@@ -17,9 +17,18 @@
 #       Image-gpu2d                the kernel with the gpu2d DRM driver
 #       opensbi_linux_gpu2d.bin    OpenSBI FW_PAYLOAD with Image-gpu2d
 #
+# and, with `linux-album` (not part of `all` either), the same kernel with
+# the photo album as its /init (sw/linux/album/album.c) and two of the
+# JPEG corpus's pictures beside it, which `linux_shows_the_photo_album`
+# in tests/rv64_soc_linux_gpu.rs loads:
+#       album_init                 its /init
+#       Image-album                the kernel with the driver and the album
+#       opensbi_linux_album.bin    OpenSBI FW_PAYLOAD with Image-album
+#
 # and none of it is ever committed.
 #
-# Usage: tools/rv64_soc_build.sh [opensbi | init | linux | linux-gpu2d | linux-trng | all]
+# Usage: tools/rv64_soc_build.sh [opensbi | init | linux | linux-gpu2d |
+#                                 linux-album | linux-trng | all]
 #        (default all, which is opensbi, init and linux)
 #
 # The kernel is the heavy part: it runs `nice make -j$JOBS` (JOBS defaults
@@ -37,6 +46,9 @@
 # files that name the driver (drivers/gpu/drm/Kconfig and Makefile) are
 # replaced by fresh copies with a line appended, and the driver's files
 # are copied into drivers/gpu/drm/reticle-gpu2d/ at every build.
+# linux-album does the same in trees of its own ($work/linux-album-src,
+# $work/linux-album): only the initramfs differs, and a build of one
+# never disturbs the other's.
 
 set -euo pipefail
 
@@ -158,13 +170,16 @@ build_linux() {
     echo "built: $out/opensbi_linux.bin"
 }
 
-build_linux_gpu2d() {
+# $1: gpu2d (/init is sw/linux/gpu2d/gpu2d_test.c) or album (/init is
+# sw/linux/album/album.c, with its pictures).
+build_linux_drm() {
+    local flavour=$1
     need "$cache/linux/$LINUX"
     local pristine=$cache/linux/$LINUX
-    local src=$work/linux-gpu2d-src
-    local dir=$work/linux-gpu2d
+    local src=$work/linux-$flavour-src
+    local dir=$work/linux-$flavour
     local gsw=$sw/linux/gpu2d
-    local headers=$work/linux-gpu2d-headers
+    local headers=$work/linux-$flavour-headers
     if [ ! -f "$src/Makefile" ]; then
         rm -rf "$src.tmp"
         cp -al "$pristine" "$src.tmp"
@@ -182,36 +197,53 @@ build_linux_gpu2d() {
     cp "$gsw/Kconfig" "$gsw/Makefile" "$gsw/gpu2d_drv.c" "$gsw/gpu2d_drm.h" "$drm/reticle-gpu2d/"
 
     mkdir -p "$dir"
-    cat "$sw/linux.config" "$gsw/gpu2d.config" > "$work/linux-gpu2d.config"
-    echo "CONFIG_INITRAMFS_SOURCE=\"$work/initramfs-gpu2d.list\"" >> "$work/linux-gpu2d.config"
+    local config=$work/linux-$flavour.config
+    local list=$work/initramfs-$flavour.list
+    cat "$sw/linux.config" "$gsw/gpu2d.config" > "$config"
+    echo "CONFIG_INITRAMFS_SOURCE=\"$list\"" >> "$config"
     local args=(-C "$src" O="$dir" ARCH=riscv LLVM=1)
-    KCONFIG_ALLCONFIG="$work/linux-gpu2d.config" nice make "${args[@]}" allnoconfig
-    taken "$work/linux-gpu2d.config" "$dir/.config"
+    KCONFIG_ALLCONFIG="$config" nice make "${args[@]}" allnoconfig
+    taken "$config" "$dir/.config"
 
     # /init, against this kernel's own uapi headers.
+    local program init
+    case $flavour in
+        gpu2d) program=$gsw/gpu2d_test.c; init=$out/gpu2d_init ;;
+        album) program=$sw/linux/album/album.c; init=$out/album_init ;;
+    esac
     rm -rf "$headers"
     nice make "${args[@]}" headers_install INSTALL_HDR_PATH="$headers"
     clang --target=riscv64-unknown-linux-gnu -march=rv64imac -mabi=lp64 \
         -nostdlib -static -ffreestanding -fno-pic -fuse-ld=lld -O2 \
         -Wall -Wextra -Werror -I"$headers/include" -I"$gsw" \
-        -o "$out/gpu2d_init" "$gsw/gpu2d_test.c"
-    echo "built: $out/gpu2d_init"
-    cat > "$work/initramfs-gpu2d.list" <<EOF
+        -o "$init" "$program"
+    echo "built: $init"
+    cat > "$list" <<EOF
 dir /dev 0755 0 0
 nod /dev/console 0600 0 0 c 5 1
 nod /dev/tty1 0600 0 0 c 4 1
 dir /dev/dri 0755 0 0
 nod /dev/dri/card0 0600 0 0 c 226 0
-file /init $out/gpu2d_init 0755 0 0
+file /init $init 0755 0 0
 EOF
+    if [ "$flavour" = album ]; then
+        # Two of the JPEG corpus's generated pictures (testdata/ip/jpeg/make.sh:
+        # the Mandelbrot set), the ones sw/album.c is given.
+        local jpeg=$here/testdata/ip/jpeg
+        cat >> "$list" <<EOF
+dir /album 0755 0 0
+file /album/0.jpg $jpeg/ff420_128x96_photo.jpg 0644 0 0
+file /album/1.jpg $jpeg/ff420_192x256_portrait.jpg 0644 0 0
+EOF
+    fi
 
     nice make "${args[@]}" -j"$JOBS" Image
-    cp "$dir/arch/riscv/boot/Image" "$out/Image-gpu2d"
-    echo "built: $out/Image-gpu2d"
-    opensbi_make "$work/opensbi-linux-gpu2d" FW_PAYLOAD_PATH="$out/Image-gpu2d"
-    cp "$work/opensbi-linux-gpu2d/platform/generic/firmware/fw_payload.bin" \
-        "$out/opensbi_linux_gpu2d.bin"
-    echo "built: $out/opensbi_linux_gpu2d.bin"
+    cp "$dir/arch/riscv/boot/Image" "$out/Image-$flavour"
+    echo "built: $out/Image-$flavour"
+    opensbi_make "$work/opensbi-linux-$flavour" FW_PAYLOAD_PATH="$out/Image-$flavour"
+    cp "$work/opensbi-linux-$flavour/platform/generic/firmware/fw_payload.bin" \
+        "$out/opensbi_linux_$flavour.bin"
+    echo "built: $out/opensbi_linux_$flavour.bin"
 }
 
 # linux-trng (not part of `all`): the kernel with the hwrng driver of
@@ -270,8 +302,9 @@ case ${1:-all} in
     opensbi) build_opensbi ;;
     init) build_init ;;
     linux) build_linux ;;
-    linux-gpu2d) build_linux_gpu2d ;;
+    linux-gpu2d) build_linux_drm gpu2d ;;
+    linux-album) build_linux_drm album ;;
     linux-trng) build_linux_trng ;;
     all) build_opensbi; build_init; build_linux ;;
-    *) echo "usage: $0 [opensbi | init | linux | linux-gpu2d | linux-trng | all]" >&2; exit 2 ;;
+    *) echo "usage: $0 [opensbi | init | linux | linux-gpu2d | linux-album | linux-trng | all]" >&2; exit 2 ;;
 esac
