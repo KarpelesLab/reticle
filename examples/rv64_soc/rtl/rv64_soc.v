@@ -705,6 +705,11 @@ module rv64_soc_base #(
         .imem_req       (imem_req),
         .imem_ready     (imem_ready),
         .imem_rdata     (imem_rdata),
+        // No bus errors: every address is answered (a fetch or an access
+        // to nothing reads zero), so the core's two bus-error inputs are
+        // tied low. Left open they read as x in simulation and are a net
+        // nothing drives to an FPGA flow, which refuses the design.
+        .imem_err       (1'b0),
         .dmem_addr      (dmem_addr),
         .dmem_req       (dmem_req),
         .dmem_we        (dmem_we),
@@ -712,6 +717,7 @@ module rv64_soc_base #(
         .dmem_wdata     (dmem_wdata),
         .dmem_ready     (dmem_ready),
         .dmem_rdata     (dmem_rdata),
+        .dmem_err       (1'b0),
         .irq_timer      (mtip),
         .irq_software   (msip),
         .irq_external   (eip[0]),

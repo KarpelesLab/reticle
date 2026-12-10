@@ -200,6 +200,30 @@ fn design_of(dir: &Path, top: Option<Top>) -> Design {
         .expect("the project elaborates to a design")
 }
 
+/// The core's bus-error inputs, `imem_err` and `dmem_err`, are tied in
+/// the SoC. They came with the core's access faults; the SoC's instance
+/// was written before and left them open, which a simulation reads as x
+/// and the FPGA flow refuses ("which nothing drives") — found building
+/// the board build for a board with an XC7A100T and a 32 MiB SDRAM. The
+/// instance must name both, with a constant.
+#[test]
+fn the_core_bus_error_inputs_are_tied_off() {
+    let Some(dir) = example() else { return };
+    let soc = read(&dir, "rtl/rv64_soc.v");
+    let from = soc.find(") cpu (").expect("the core's instance");
+    let instance = &soc[from..from + soc[from..].find(");").expect("its end")];
+    for port in ["imem_err", "dmem_err"] {
+        let tied = instance.lines().any(|line| {
+            let line = line.trim();
+            line.starts_with(&format!(".{port}")) && line.contains("(1'b0)")
+        });
+        assert!(
+            tied,
+            "the core's `{port}` is not tied low in rv64_soc_base's instance of it"
+        );
+    }
+}
+
 #[test]
 fn the_project_resolves_and_elaborates() {
     let Some(dir) = example() else { return };
