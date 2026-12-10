@@ -20,10 +20,10 @@
 //! |------|----------------|-------------------------|
 //! | `the_registers_reset_as_documented` | ID, VERSION, PARAMS, CUTOFF, CTRL, DIV and STATUS out of reset, the stand-in flagged in every register that describes the block, holes reading zero | a register the README and this test both get wrong |
 //! | `the_start_up_test_is_1024_samples` | output is withheld, and the seed port says BIST, until 1024 samples have been tested; then the source runs | a start-up test that tests the wrong samples |
-//! | `conditioning_is_sha256_of_consecutive_raw_samples` | every word out of DATA and the seed port is a word of SHA-256 over 512 consecutive raw samples, bit order and padding included, each block's eight words delivered once each, blocks from disjoint windows; SAMPLES and MAXIMA match a model of the tests on the same samples | a SHA-256 bug shared with the model here (the model is checked against FIPS 180-4's "abc" vector) |
-//! | `two_block_messages_and_the_fold_condition_too` | the same for MSG_BLOCKS = 2, and for COND = 0's XOR fold against its model | -- |
-//! | `a_stuck_source_fails_the_repetition_count_test` | a stand-in stuck at zero: the RCT fails at its 41st sample, ERROR is sticky, nothing comes out, the seed port is DEAD, RESTART runs the start-up test again and it fails again | a stuck source whose samples the tests never see |
-//! | `a_biased_source_fails_the_adaptive_proportion_test` | a stand-in giving ones 13/16 of the time fails the APT within its first window | a bias under the APT's power (any source whose bias the cutoff allows) |
+//! | `conditioning_is_sha256_of_consecutive_raw_samples` | every word out of DATA and the seed port is a word of SHA-256 over 1 024 consecutive raw samples (the default two blocks), bit order and padding included, each block's eight words delivered once each, blocks from disjoint windows; SAMPLES and MAXIMA match a model of the tests on the same samples | a SHA-256 bug shared with the model here (the model is checked against FIPS 180-4's "abc" vector) |
+//! | `one_block_messages_and_the_fold_condition_too` | the same for MSG_BLOCKS = 1, and for COND = 0's XOR fold against its model | -- |
+//! | `a_stuck_source_fails_the_repetition_count_test` | a stand-in stuck at zero: the RCT fails at its 81st sample, ERROR is sticky, nothing comes out, the seed port is DEAD, RESTART runs the start-up test again and it fails again | a stuck source whose samples the tests never see |
+//! | `a_biased_source_fails_the_adaptive_proportion_test` | a stand-in giving ones 7/8 of the time fails the APT within its first window | a bias under the APT's power (any source whose bias the cutoff allows) |
 //! | `an_alternating_source_fails_the_alternation_test` | 0101... passes the RCT and the APT and fails the developer-defined alternation test at 41 changes | any other periodic pattern (0011..., 001001...) |
 //! | `a_source_that_dies_while_running_withholds_its_output` | output flows, then the stand-in sticks: READY falls, DATA reads zero, the seed port goes DEAD, the error interrupt rises | a failure between the last test and the output, which no test of the samples can see |
 //! | `the_seed_port_walks_bist_wait_es16_and_back` | BIST at reset, WAIT, ES16 and its 16-bit halves (entropy zero outside ES16), a RESTART's BIST latched until polled after the start-up test, RAW mode's BIST | the core's side: the CSR, its access control, wipe-on-read as the core does it |
@@ -88,8 +88,8 @@ const WAIT: u32 = 1;
 const ES16: u32 = 2;
 const DEAD: u32 = 3;
 
-const RCT_C: usize = 41;
-const APT_C: usize = 793;
+const RCT_C: usize = 81;
+const APT_C: usize = 823;
 
 const SOURCES: [&str; 5] = [
     "ip/crypto/trng/rtl/trng_noise.v",
@@ -476,7 +476,9 @@ fn health_maxima(samples: &[u8]) -> (usize, usize) {
         longest = longest.max(run);
     }
     let apt = samples
-        .chunks_exact(1024)
+        .as_chunks::<1024>()
+        .0
+        .iter()
         .map(|w| {
             let ones = w.iter().filter(|&&b| b == 1).count();
             ones.max(1024 - ones)
@@ -603,8 +605,8 @@ fn the_registers_reset_as_documented() {
     );
     assert_eq!(
         t.lw(PARAMS),
-        STANDIN | 1 << 12 | 1 << 8 | 8,
-        "NRO 8, SHA-256, one block a message"
+        STANDIN | 2 << 12 | 1 << 8 | 8,
+        "NRO 8, SHA-256, two blocks a message"
     );
     assert_eq!(t.lw(CUTOFF), (APT_C as u32) << 16 | RCT_C as u32);
     assert_eq!(t.lw(CTRL), EN, "enabled out of reset, nothing else");
@@ -658,8 +660,8 @@ fn conditioning_is_sha256_of_consecutive_raw_samples() {
     let (data, seed) = drain(&mut t, 25_000);
     // Stopped, so that the counters and the recording agree.
     t.sw(CTRL, 0);
-    let whole = check_blocks(&t.raws, 512, &sha_block, &data, &seed);
-    assert!(whole >= 12, "only {whole} whole blocks");
+    let whole = check_blocks(&t.raws, 1024, &sha_block, &data, &seed);
+    assert!(whole >= 8, "only {whole} whole blocks");
     println!(
         "{whole} blocks of SHA-256 over 512 samples, {} words from DATA and {} from the seed port",
         data.len(),
@@ -677,12 +679,12 @@ fn conditioning_is_sha256_of_consecutive_raw_samples() {
 }
 
 #[test]
-fn two_block_messages_and_the_fold_condition_too() {
-    let mut t = Trng::new(&[("SAMPLE_DIV", 1), ("MSG_BLOCKS", 2)]);
-    assert_eq!(t.lw(PARAMS) & 0xF000, 2 << 12);
+fn one_block_messages_and_the_fold_condition_too() {
+    let mut t = Trng::new(&[("SAMPLE_DIV", 1), ("MSG_BLOCKS", 1)]);
+    assert_eq!(t.lw(PARAMS) & 0xF000, 1 << 12);
     let (data, seed) = drain(&mut t, 25_000);
-    let whole = check_blocks(&t.raws, 1024, &sha_block, &data, &seed);
-    assert!(whole >= 6, "only {whole} whole two-block messages");
+    let whole = check_blocks(&t.raws, 512, &sha_block, &data, &seed);
+    assert!(whole >= 12, "only {whole} whole one-block messages");
 
     let mut t = Trng::new(&[("SAMPLE_DIV", 1), ("COND", 0), ("FOLD", 3)]);
     assert_eq!(t.lw(PARAMS) & 0x00FF_F100, 3 << 16, "COND 0, FOLD 3");
@@ -695,7 +697,7 @@ fn two_block_messages_and_the_fold_condition_too() {
 fn a_stuck_source_fails_the_repetition_count_test() {
     let mut t = Trng::new(&[("SAMPLE_DIV", 1), ("SIM_FAULT", 1)]);
     let which = first_failure_matches_the_model(&mut t);
-    assert_eq!(t.raws.len(), RCT_C, "the 41st identical sample");
+    assert_eq!(t.raws.len(), RCT_C, "the 81st identical sample");
     assert_eq!(which, [true, false, false]);
     let s = t.until_status(ERROR, ERROR, 200);
     assert_ne!(s & F_RCT, 0, "the RCT failed: {s:#x}");

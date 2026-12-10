@@ -404,7 +404,7 @@ module rv64_soc #(
     endgenerate
 
     // The random number generator, at trng's defaults but the sample
-    // divider: SHA-256 over 512 raw samples a block, the SP 800-90B
+    // divider: SHA-256 over 1 024 raw samples a block, the SP 800-90B
     // cutoffs its README derives. Its Zkr-shaped seed port is not wired
     // yet: the core has no `seed` CSR (0x015), and a later change gives
     // it one and connects `seed`/`seed_rd` here. Until then the port

@@ -22,10 +22,10 @@ source rtl/trng.v
 param NRO int 8 2..16
 param SAMPLE_DIV int 64 1..65535
 param COND int 1 0..1
-param MSG_BLOCKS int 1 1..4
+param MSG_BLOCKS int 2 1..4
 param FOLD int 4 1..255
-param RCT_C int 41 2..65535
-param APT_C int 793 2..1024
+param RCT_C int 81 2..65535
+param APT_C int 823 2..1024
 param EN_RESET int 1 0..1
 param STANDIN_NOT_ENTROPY int 0 0..1
 param SIM_FAULT int 0 0..4

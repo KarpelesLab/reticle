@@ -26,8 +26,8 @@
 //   without the entropy estimate: for independent samples with
 //   P(1) = p, a given run of n samples alternates with probability at
 //   most 2 (p(1-p))^floor(n/2) <= 2 * 4^-floor(n/2), and with n = RCT_C + 1
-//   >= 22 (RCT_C is at least 21 for any H <= 1 and alpha = 2^-20) that is
-//   at most 2^-21, under the RCT's own alpha. That bound is this block's
+//   >= 22 (RCT_C is at least 21 for any H <= 1 and alpha <= 2^-20) that
+//   is at most 2^-21; at the default RCT_C of 81, at most 2^-81. That bound is this block's
 //   arithmetic, not the document's.
 //
 // `window_done` pulses with the last sample of every APT window; trng.v
@@ -44,8 +44,8 @@
 // window (max of the two APT counts). Both are a few clocks behind the
 // samples, and saturate at 16 bits.
 module trng_health #(
-    parameter RCT_C = 41,
-    parameter APT_C = 793,
+    parameter RCT_C = 81,
+    parameter APT_C = 823,
     parameter APT_W = 1024
 ) (
     input  wire        clk,

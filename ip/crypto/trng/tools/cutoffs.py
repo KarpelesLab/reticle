@@ -1,43 +1,43 @@
+#!/usr/bin/env python3
 """NIST SP 800-90B section 4.4 cutoffs for a binary noise source, and the
-section 3.1.5.1.2 Output_Entropy of SHA-256 over n_in raw bits."""
+section 3.1.5.1.2 Output_Entropy of SHA-256 over n_in raw samples.
+
+    cutoffs.py [ALPHA_LOG2]      (default 40: alpha = 2^-40)
+
+Prints the Repetition Count and Adaptive Proportion (W = 1024) cutoffs
+for a range of H, the document's Table 2 (alpha = 2^-20) beside its
+printed values, and SHA-256's credited output entropy for one to four
+512-sample blocks. No third-party package.
+"""
 import math
-from fractions import Fraction
 import sys
 
-ALPHA_LOG2 = 20  # alpha = 2^-20
+
+def rct(h, alpha_log2):
+    """Section 4.4.1: C = 1 + ceil(-log2(alpha) / H)."""
+    return 1 + math.ceil(alpha_log2 / h)
 
 
-def rct(h):
-    return 1 + math.ceil(ALPHA_LOG2 / h)
-
-
-def apt(h, w):
-    # smallest C with Pr(B >= C) <= alpha, B ~ Binomial(W-1? no: W, p)
-    # SP 800-90B: C = 1 + CRITBINOM(W, 2^-h, 1 - alpha), CRITBINOM(n,p,a) is
-    # the smallest k with CDF(k) >= a.
+def apt(h, w, alpha_log2):
+    """Section 4.4.2: C = 1 + CRITBINOM(W, 2^-H, 1 - alpha), CRITBINOM(n,
+    p, a) the smallest k whose binomial CDF reaches a."""
     p = 2.0 ** (-h)
-    alpha = 2.0 ** (-ALPHA_LOG2)
-    # exact-ish CDF via log-space terms
-    logs = [math.lgamma(w + 1) - math.lgamma(k + 1) - math.lgamma(w - k + 1)
-            + (k * math.log(p) if k else 0.0)
-            + ((w - k) * math.log1p(-p) if w - k else 0.0) for k in range(w + 1)]
+    alpha = 2.0 ** (-alpha_log2)
     cdf = 0.0
     for k in range(w + 1):
-        cdf += math.exp(logs[k])
+        cdf += math.exp(math.lgamma(w + 1) - math.lgamma(k + 1) - math.lgamma(w - k + 1)
+                        + (k * math.log(p) if k else 0.0)
+                        + ((w - k) * math.log1p(-p) if w - k else 0.0))
         if cdf >= 1 - alpha:
             return 1 + k
     return w + 1
 
 
 def output_entropy(n_in, n_out, nw, h_in):
-    # Done with big integers / logs to avoid overflow.
+    """Section 3.1.5.1.2, in base-2 logarithms (2^n_in overflows a float)."""
     n = min(n_out, nw)
-    # P_high = 2^-h_in, P_low = (1 - P_high) / (2^n_in - 1)
-    # psi = 2^(n_in - n) P_low + P_high
-    # U = 2^(n_in - n) + sqrt(2 n 2^(n_in - n) ln 2); omega = U P_low
     lp_high = -h_in
-    # log2 P_low ~= log2(1 - P_high) - n_in  (2^n_in - 1 ~ 2^n_in)
-    lp_low = math.log2(-math.expm1(-h_in * math.log(2))) - n_in if h_in < 1000 else -n_in
+    lp_low = math.log2(-math.expm1(-h_in * math.log(2))) - n_in
     a = (n_in - n) + lp_low
     psi = math.log2(2 ** (a - lp_high) + 1) + lp_high if a - lp_high < 1000 else a
     lu = (n_in - n) + math.log2(1 + math.sqrt(2 * n * math.log(2)) * 2 ** (-(n_in - n) / 2))
@@ -46,11 +46,17 @@ def output_entropy(n_in, n_out, nw, h_in):
 
 
 if __name__ == "__main__":
-    for h in [0.1, 0.2, 0.25, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0]:
-        print(f"H={h}: RCT C={rct(h)}  APT(W=1024) C={apt(h, 1024)}")
-    for h in [0.2, 0.4, 0.5, 0.6, 0.8, 0.9, 0.95, 1.0]:
-        print(f"Table2 check H={h}: {apt(h, 1024)}")
+    alpha_log2 = int(sys.argv[1]) if len(sys.argv) > 1 else 40
+    print(f"alpha = 2^-{alpha_log2}")
+    for h in [0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0]:
+        print(f"  H {h}: RCT C {rct(h, alpha_log2)}, APT C {apt(h, 1024, alpha_log2)}")
+    print("SP 800-90B Table 2 (binary, alpha = 2^-20):")
+    for h, printed in [(0.2, 941), (0.4, 840), (0.6, 748), (0.8, 664), (1.0, 589)]:
+        got = apt(h, 1024, 20)
+        print(f"  H {h}: {got}, the document {printed}{'' if got == printed else '  DIFFERS'}")
+    print("SHA-256 output entropy, bits of 256:")
     for blocks in [1, 2, 3, 4]:
-        for h in [0.2, 0.3, 0.5, 0.625, 0.8, 1.0]:
-            n_in = 512 * blocks
-            print(f"blocks={blocks} h={h}: h_in={n_in*h:.0f} h_out={output_entropy(n_in, 256, 256, n_in*h):.3f}")
+        n_in = 512 * blocks
+        row = ", ".join(f"H {h}: {output_entropy(n_in, 256, 256, n_in * h):.1f}"
+                        for h in [0.3, 0.5, 0.625, 0.8])
+        print(f"  {blocks} block(s), {n_in} samples: {row}")

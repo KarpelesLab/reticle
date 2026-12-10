@@ -54,7 +54,7 @@
 //
 //   SIM_FAULT plants a fault in the stand-in, for the tests of the health
 //   tests: 0 none, 1 stuck at zero, 2 biased (each sample 1 with
-//   probability 13/16), 3 alternating (0101...), 4 healthy for 4096
+//   probability 7/8), 3 alternating (0101...), 4 healthy for 4096
 //   steps and then stuck at zero. It has no effect on the
 //   rings.
 module trng_noise #(
@@ -166,8 +166,8 @@ endmodule
 // A 64-bit xorshift generator (shifts 13, 7, 17), one step a clock while
 // `en` is high, its low N bits on `bits`; it holds while `en` is low, as
 // a stopped ring would. SIM_FAULT replaces that with a planted fault
-// whose XOR over `bits` is: 1 always zero; 2 one with probability 13/16
-// (the generator's low four bits under 13); 3 alternating, a change
+// whose XOR over `bits` is: 1 always zero; 2 one with probability 7/8
+// (the generator's low three bits under 7); 3 alternating, a change
 // every clock; 4 healthy for 4096 steps, then always zero (a source that
 // dies while running).
 module trng_standin_NOT_ENTROPY #(
@@ -199,7 +199,7 @@ module trng_standin_NOT_ENTROPY #(
         end
     end
 
-    wire biased = x[3:0] < 4'd13;
+    wire biased = x[2:0] < 3'd7;
 
     assign bits = SIM_FAULT == 1 ? {N{1'b0}} :
                   SIM_FAULT == 2 ? {{(N-1){1'b0}}, biased} :

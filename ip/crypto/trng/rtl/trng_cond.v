@@ -29,7 +29,7 @@
 // then.
 module trng_cond #(
     parameter COND       = 1,
-    parameter MSG_BLOCKS = 1,
+    parameter MSG_BLOCKS = 2,
     parameter FOLD       = 4
 ) (
     input  wire         clk,

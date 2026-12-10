@@ -30,7 +30,8 @@
 //                      sticky with ERROR), [6] RAW_READY, [7] RUNNING
 //                      (start-up passed, no error), [9:8] the seed port's
 //                      OPST, [31] STANDIN
-//   0x18 DIV       RW  [15:0] a raw sample every DIV clocks (0 reads as
+//   0x18 DIV       RW  [15:0] a raw sample every DIV clocks, a new value
+//                      from the sample after next (0 reads as
 //                      written and counts as 1); reset SAMPLE_DIV
 //   0x1C DATA      RO  32 conditioned bits, read to consume; 0 and nothing
 //                      consumed when READY is low
@@ -77,14 +78,17 @@ module trng #(
     // The raw-sample rate: one every SAMPLE_DIV clocks out of reset.
     parameter SAMPLE_DIV          = 64,
     // Conditioning: 1 SHA-256 over MSG_BLOCKS * 512 samples; 0 XOR fold
-    // of FOLD samples a bit.
+    // of FOLD samples a bit. Two blocks: 1 024 samples a 256-bit block,
+    // 512 bits of min-entropy at H = 0.5, over SP 800-90C's 256 + 64.
     parameter COND                = 1,
-    parameter MSG_BLOCKS          = 1,
+    parameter MSG_BLOCKS          = 2,
     parameter FOLD                = 4,
     // SP 800-90B cutoffs, for the min-entropy per raw sample assumed
-    // (README.md, "Health tests"): H = 0.5, alpha = 2^-20.
-    parameter RCT_C               = 41,
-    parameter APT_C               = 793,
+    // (README.md, "The health tests"): H = 0.5, alpha = 2^-40. H is the
+    // Basys 3 measurement (0.82) derated; alpha is the document's smallest
+    // recommended rate, because a failure here is sticky.
+    parameter RCT_C               = 81,
+    parameter APT_C               = 823,
     // EN out of reset: 1 runs the source with no driver, which a seed
     // CSR read at boot needs.
     parameter EN_RESET            = 1,
@@ -179,9 +183,13 @@ module trng #(
         .sample (noise)
     );
 
-    reg  [15:0] div_cnt;
+    // A down-counter to the next sample, so that `tick` is one comparison
+    // with zero: a sum compared with DIV in the same clock was a late path
+    // on an XC7A35T. DIV is read at each reload, so a new DIV applies from
+    // the sample after the next.
+    reg  [15:0] div_left;
     wire [15:0] div_eff = div == 16'd0 ? 16'd1 : div;
-    wire        tick    = en && div_cnt + 16'd1 >= div_eff;
+    wire        tick    = en && div_left == 16'd0;
 
     assign raw       = noise;
     assign raw_valid = tick;
@@ -280,7 +288,7 @@ module trng #(
             ie         <= 1'b0;
             eie        <= 1'b0;
             div        <= SAMPLE_DIV;
-            div_cnt    <= 16'd0;
+            div_left   <= SAMPLE_DIV > 1 ? SAMPLE_DIV - 1 : 0;
             startup    <= EN_RESET != 0;
             error      <= 1'b0;
             f_rct      <= 1'b0;
@@ -313,7 +321,7 @@ module trng #(
             if (wr && dw == 9'd3 && lo)
                 div <= (div & ~mask[15:0]) | (wdata[15:0] & mask[15:0]);
 
-            div_cnt <= (!en || tick) ? 16'd0 : div_cnt + 16'd1;
+            div_left <= (!en || tick) ? div_eff - 16'd1 : div_left - 16'd1;
 
             // ---- the state of the source ----
             if (restart) begin

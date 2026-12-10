@@ -59,6 +59,8 @@ ip/
     chacha20/  reticle.ip  README.md  rtl/chacha20_qr.v
                rtl/chacha20_core.v  rtl/chacha20.v
     sha256/    reticle.ip  README.md  rtl/sha256_core.v  rtl/sha256.v
+    trng/      reticle.ip  README.md  rtl/trng_noise.v  rtl/trng_health.v
+               rtl/trng_cond.v  rtl/trng.v  fpga/  tools/
   memory/
     fifo_async/     reticle.ip  rtl/fifo_async.v
     fifo_sync/      reticle.ip  rtl/fifo_sync.v
@@ -229,6 +231,7 @@ It is distributed as part of the repository instead.
 | `apu2a03` | `apu2a03` | NES-compatible sound unit: two pulses, triangle, noise and the sample channel, the frame counter and both interrupt flags, `$4015`, and the sample channel's requests for a DMA unit to answer. **Nothing listens to its output**; see its README | — |
 | `sha256` | `sha256`, `sha256_core` | FIPS 180-4 SHA-256 over a byte stream, **padding included**: one round per cycle, 129 cycles a block, fixed latency for a given message length | — |
 | `chacha20` | `chacha20`, `chacha20_core`, `chacha20_qr` | RFC 8439 ChaCha20: the quarter round, the block function at one round per cycle (22 cycles a block), and the stream cipher over a 32-bit port, with a stop when the block counter runs out | — |
+| `trng` | `trng`, `trng_noise`, `trng_ring`, `trng_health`, `trng_cond` | a true random number generator: eight ring oscillators sampled through synchronisers, NIST SP 800-90B's Repetition Count and Adaptive Proportion tests with a start-up test, SHA-256 conditioning, a 64-bit request/ready register port with a raw-sample tap, and a seed port in the shape of the RISC-V Zkr `seed` CSR. **Its entropy was measured on one Basys 3 on one day** (its README, §8); simulation runs a deterministic stand-in, which says so in its registers | `sha256` |
 | `inflate` | `inflate`, `inflate_window`, `inflate_adler` | RFC 1951 DEFLATE **decompressing**, with RFC 1950's zlib framing: all three block types, a 32 KiB sliding window in block RAM, a copy engine that stalls mid-match, and every malformed stream reported on a code | — |
 
 | `vr4300` | `vr4300`, `vr4300_seg`, `vr4300_tlb`, `vr4300_muldiv`, `vr4300_fpu` | the Nintendo 64's processor: MIPS III in 64 bits, big-endian, multi-cycle on one request/ready bus, with CP0, the 32-entry TLB, three privilege modes in 32-bit and 64-bit addressing, precise exceptions, the timer and five interrupts. **CP1 and the two caches are parameters, both off by default** (`FPU`, `CACHE`): without the first every CP1 instruction is Coprocessor Unusable, without the second every access is a bus transfer. Held instruction for instruction to `tools/vr4300_model.py`, which is held to 762 values measured on consoles and, through an executor that runs a test ROM, to that ROM | — |
@@ -1765,6 +1768,41 @@ instead comes from the bulk cases, which are several 16 KiB blocks each.
    Huffman code is legal — and it follows `zlib`. The README marks it
    **QUOTED** and says so in one sentence, which is what keeps the rest
    of the page's **HIGH** worth something.
+
+## A random number generator, and what simulation cannot say about it
+
+`ip/crypto/trng` is the first block in the library whose central claim
+no simulation can check. A ring oscillator is a combinational loop that
+never settles; no simulator here runs one, so every simulation of the
+block runs `trng_standin_NOT_ENTROPY` in its place, a xorshift generator
+with a fixed seed. What the simulations check is everything around a
+noise source: SP 800-90B's health tests against planted faults and
+against a model of §4.4, the conditioner against SHA-256 of the recorded
+raw samples, the Zkr seed port's states, the registers. What the rings
+give was measured on a part, and the README's §8 is that measurement,
+with its reach stated: one XC7A35T, one temperature, one day.
+
+Three things from it are worth inheriting:
+
+1. **Ask the flow what it does with the loop before writing the block.**
+   The answer was reassuring and was found, not assumed: the AIG cover
+   keeps a non-settling loop as boundaries, each stage maps to its own
+   table, the router routes the arcs, the bitstream decodes, and the
+   timer cuts the loop and times what is left — which made the
+   ring-to-synchroniser path the one "late" endpoint of a build, a
+   figure to be read past rather than met. `tools/check_rings.py` reads
+   a routed netlist and says whether every ring is still a closed loop
+   of inverters.
+2. **Test the conditioner on the part, against a second implementation.**
+   A restart (EN low, EN high, everything after locked to the clock)
+   makes the first conditioned block a known function of samples the
+   host captured; `tools/trng_condcheck.py` held 220 such blocks to
+   Python's `hashlib`. That is what says `sha256_core` computes SHA-256 on
+   an Artix-7, which the library could not say before.
+3. **Know what the estimators give for perfect data.** SP 800-90B's
+   non-IID estimators give about 0.82 bits per bit for a million bits of
+   `/dev/urandom`; the rings gave 0.82 to 0.86. Read without that
+   calibration, 0.82 looks like a weak source.
 
 ## A block written from nobody's specification
 
