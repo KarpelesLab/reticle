@@ -302,6 +302,25 @@ default placement effort, the VI alone in an empty part. The latest
 endpoints are now the enables of `off` and `yrow`, the row stepping,
 all within a tenth of a nanosecond of each other.
 
+**`FILTER=1`, the two-stage filter: 13.69 ns of 16, from 17.02 before
+it was pipelined.** The same command with the harness's `n64_vi u_vi`
+given `#(.FILTER(1))` (so the coverage path and its three taps are
+built). Chained in one cycle the taps routed at `17.02 ns of 16` and
+missed the clock; split across two clocks (de-dither and anti-alias,
+then the divot median) they route at `13.69 ns of 16`, `0 bit(s)
+unexplained`, the arcs exactly the router's, the mapping proved
+equivalent. It costs 86 flip-flops — exactly the stage-one bank (the
+de-dithered centre, the two raw neighbours the median needs, the
+coverage, the index and a valid bit) — and about fifty lookup tables for
+the rebalanced combinational split; the four DSP48E1, the carry chains
+and the two block RAMs are unchanged. `FILTER=0` maps to the same
+netlist as before the pipeline (1014 LUT6, 674 FF, 99 CARRY4, 1 DSP, the
+two block RAMs — identical cell for cell to the pre-filter VI and to the
+one-stage `FILTER=0`), which is this flow's sense of *byte-identical*:
+the placer spreads dead-net naming into different bits, so even the
+one-stage `FILTER=0` already differs bitstream-wise from the pre-filter
+VI it maps identically to, but the logic the flow builds is the same.
+
 **It was 12.05 ns by the same command, and all twelve of the latest
 endpoints were one register**: `left`, the count of words to read,
 three nanoseconds behind which nothing else came (8.99). In the
