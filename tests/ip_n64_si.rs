@@ -58,6 +58,25 @@ fn ss_design() -> &'static Design {
     })
 }
 
+/// The block with one optional joybus device parameter set, for the
+/// EEPROM, RTC and second-controller tests. Each variant is elaborated
+/// once and cached.
+fn with_param(name: &'static str, value: &'static str) -> &'static Design {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    static CACHE: OnceLock<Mutex<HashMap<(&str, &str), &'static Design>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = cache.lock().expect("lock");
+    map.entry((name, value)).or_insert_with(|| {
+        let design = n64_bench::elaborate_top(
+            &n64_bench::package("ip/bus/n64_si"),
+            "n64_si",
+            &[(name, value.to_owned())],
+        );
+        Box::leak(Box::new(design))
+    })
+}
+
 const DRAM_ADDR: u32 = 0x00;
 const RD64B: u32 = 0x04;
 const WR64B: u32 = 0x10;
@@ -411,6 +430,224 @@ fn the_registers_and_an_overlapping_copy() {
     // never ran.
     assert_eq!(si.bursts.len(), 32);
     assert!(si.bursts.iter().all(|b| b.0 && b.2 == 1));
+    si.check();
+}
+
+// ---------------------------------------------------------------------------
+// The optional joybus devices: a second controller, the EEPROM, the RTC.
+//
+// Each is reached through the same copy-in / announce / copy-out path as
+// the first controller, on its own channel. A frame addresses a channel
+// by skipping the ones before it with 0x00. A handshake in PIF-RAM is
+// `[TX][RX][TX bytes...][RX bytes...]`; the device's answer overwrites
+// the RX bytes, which the copy-out brings back.
+// ---------------------------------------------------------------------------
+
+/// Copies `ram` into PIF RAM (which announces the frame), executes it on
+/// the copy-out, and returns the 64 bytes that came back.
+fn exec_frame(si: &mut Unit<'_>, ram: &[u8]) -> Vec<u8> {
+    copy_in(si, 0x1000, ram);
+    si.write_reg(STATUS, 0);
+    copy_out(si, 0x2000)
+}
+
+/// A frame that skips channels 0..`ch` and runs `handshake` on channel
+/// `ch`, ending with 0xFE.
+fn channel_frame(ch: usize, handshake: &[u8]) -> Vec<u8> {
+    let mut v = vec![0x00u8; ch]; // one 0x00 skips one channel
+    v.extend_from_slice(handshake);
+    v.push(0xFE);
+    frame(&v)
+}
+
+#[test]
+fn a_second_controller_answers_on_channel_1() {
+    // "no second controller" is what the default leaves out; `PAD2` puts
+    // a standard controller on channel 1, answering the same commands as
+    // the first from its own wires.
+    let mut si = Unit::new(with_param("PAD2", "1"), 10);
+    si.set("pad_present", 1); // the first controller is also plugged in
+    si.set("pad_buttons", 0x4002); // B and C-left (no L+R+Start combo)
+    si.set("pad2_present", 1);
+    si.set("pad2_buttons", 0x8001); // A and C-right
+    si.set("pad2_x", 0x20);
+    si.set("pad2_y", 0xE0);
+
+    // Info on channel 1: TX 1, RX 3. The identity of a standard
+    // controller is the well-known 0x05 0x00 0x02 — asserted here as a
+    // fixed value independent of the RTL, not just against a model.
+    let info = channel_frame(1, &[0x01, 0x03, 0x00, 0xFF, 0xFF, 0xFF]);
+    let out = exec_frame(&mut si, &info);
+    // Channel 0's handshake was skipped (just a 0x00), channel 1's is the
+    // one at offset 1: TX at 1, RX at 2, cmd at 3, reply at 4..7.
+    assert_eq!(&out[4..7], &[0x05, 0x00, 0x02], "controller 2 identity");
+
+    // State on channel 1: TX 1, RX 4. The four state bytes are the pad2
+    // wires, in the same order the first controller's are.
+    let state = channel_frame(1, &[0x01, 0x04, 0x01, 0, 0, 0, 0]);
+    let out = exec_frame(&mut si, &state);
+    // A and C-right -> 0x80 0x01, then the stick's two bytes.
+    assert_eq!(&out[4..8], &[0x80, 0x01, 0x20, 0xE0], "controller 2 state");
+
+    // Channel 0 still answers the first controller independently from
+    // its own wires: B is 0x40 in byte 0, C-left is 0x02 in byte 1.
+    let state0 = channel_frame(0, &[0x01, 0x04, 0x01, 0, 0, 0, 0]);
+    let out = exec_frame(&mut si, &state0);
+    assert_eq!(&out[3..5], &[0x40, 0x02], "controller 1 unaffected");
+    si.check();
+}
+
+/// A software model of a joybus EEPROM: 8-byte blocks, read and written
+/// whole, holding what was written.
+struct Eeprom {
+    mem: Vec<u8>,
+}
+
+impl Eeprom {
+    fn new(bytes: usize) -> Eeprom {
+        Eeprom {
+            mem: vec![0; bytes],
+        }
+    }
+    fn write(&mut self, block: u8, data: &[u8; 8]) {
+        let base = usize::from(block) * 8;
+        self.mem[base..base + 8].copy_from_slice(data);
+    }
+    fn read(&self, block: u8) -> [u8; 8] {
+        let base = usize::from(block) * 8;
+        self.mem[base..base + 8].try_into().expect("8 bytes")
+    }
+}
+
+fn eeprom_read_frame(block: u8) -> Vec<u8> {
+    let mut hs = vec![0x02, 0x08, 0x04, block]; // TX=2, RX=8, cmd read, block
+    hs.extend_from_slice(&[0xFF; 8]); // room for the eight bytes read
+    channel_frame(4, &hs)
+}
+
+fn eeprom_write_frame(block: u8, data: &[u8; 8]) -> Vec<u8> {
+    let mut hs = vec![0x0A, 0x01, 0x05, block]; // TX=10, RX=1, cmd write, block
+    hs.extend_from_slice(data); // the eight data bytes
+    hs.push(0xFF); // room for the status byte
+    channel_frame(4, &hs)
+}
+
+/// Exercises one EEPROM size against a model: the identity word, a block
+/// written and read back, several blocks independent, an unwritten block,
+/// and the highest block of the part.
+fn eeprom_case(param: &'static str, bytes: usize, type_byte: u8, last: u8) {
+    let mut si = Unit::new(with_param("EEPROM", param), u64::from(last) + 100);
+    let mut model = Eeprom::new(bytes);
+
+    // Status (command 0x00) on channel 4: TX 1, RX 3. The identity of an
+    // EEPROM is 0x00, the type (0x80 for 4K, 0xC0 for 16K), 0x00 — a
+    // fixed, documented value, asserted independently of the model.
+    let status = channel_frame(4, &[0x01, 0x03, 0x00, 0xFF, 0xFF, 0xFF]);
+    let out = exec_frame(&mut si, &status);
+    // Channels 0..3 skipped; channel 4's handshake at offset 4: TX 4,
+    // RX 5, cmd 6, reply 7..10.
+    assert_eq!(&out[7..10], &[0x00, type_byte, 0x00], "EEPROM identity");
+
+    // An unwritten block reads zero (the simulator zero-inits its RAM),
+    // and the model agrees.
+    let out = exec_frame(&mut si, &eeprom_read_frame(0));
+    assert_eq!(&out[8..16], &model.read(0), "unwritten block 0");
+
+    // Write a block and read it back; the model is written in step.
+    let data = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+    let out = exec_frame(&mut si, &eeprom_write_frame(0, &data));
+    assert_eq!(out[16], 0x00, "write status byte");
+    assert_eq!(out[5], 0x01, "no error on the RX byte of a write");
+    model.write(0, &data);
+    let out = exec_frame(&mut si, &eeprom_read_frame(0));
+    assert_eq!(out[5], 0x08, "no error on the RX byte of a read");
+    assert_eq!(&out[8..16], &model.read(0), "block 0 reads back");
+
+    // Several blocks, including the highest one the part has, each with a
+    // pattern that is a function of the block number so a crossed address
+    // shows. Written first, then all read back and checked against the
+    // model, so a write that landed in the wrong block is caught on read.
+    let probe: [u8; 4] = [0, 1, last / 2, last];
+    for &b in &probe {
+        let d: [u8; 8] = core::array::from_fn(|i| {
+            let i = u8::try_from(i).expect("0..8");
+            b.wrapping_mul(8).wrapping_add(i).wrapping_add(1)
+        });
+        let out = exec_frame(&mut si, &eeprom_write_frame(b, &d));
+        assert_eq!(out[16], 0x00, "write status, block {b}");
+        model.write(b, &d);
+    }
+    for &b in &probe {
+        let out = exec_frame(&mut si, &eeprom_read_frame(b));
+        assert_eq!(&out[8..16], &model.read(b), "block {b} reads back");
+    }
+    si.check();
+}
+
+#[test]
+fn eeprom_4k_holds_and_returns_its_blocks() {
+    // 4 Kbit = 512 bytes = 64 eight-byte blocks (0..63); type byte 0x80.
+    eeprom_case("1", 512, 0x80, 63);
+}
+
+#[test]
+fn eeprom_16k_holds_and_returns_its_blocks() {
+    // 16 Kbit = 2048 bytes = 256 blocks (0..255); type byte 0xC0.
+    eeprom_case("2", 2048, 0xC0, 255);
+}
+
+fn rtc_read_frame(block: u8) -> Vec<u8> {
+    let mut hs = vec![0x02, 0x09, 0x07, block]; // TX=2, RX=9, cmd read, block
+    hs.extend_from_slice(&[0xFF; 9]); // eight data bytes and a status byte
+    channel_frame(4, &hs)
+}
+
+fn rtc_write_frame(block: u8, data: &[u8; 8]) -> Vec<u8> {
+    let mut hs = vec![0x0A, 0x01, 0x08, block]; // TX=10, RX=1, cmd write, block
+    hs.extend_from_slice(data);
+    hs.push(0xFF); // status byte room
+    channel_frame(4, &hs)
+}
+
+#[test]
+fn rtc_status_and_blocks_hold_what_is_written() {
+    // The joybus RTC, on channel 4. The clock does NOT advance here (no
+    // time source in a sans-I/O block), so each block reads back what was
+    // last written to it — which is what this checks, holding it to a
+    // model block-for-block.
+    let mut si = Unit::new(with_param("RTC", "1"), 20);
+    let mut model = [[0u8; 8]; 3];
+
+    // Status (command 0x06): TX 1, RX 3, answering 0x00 0x10 0x00. The
+    // 0x0010 identity distinguishes the RTC; it is asserted as a fixed
+    // value. CAVEAT: unlike the EEPROM and controller identities, the
+    // author could not cross-check this word against a second source, so
+    // it shares the RTL's reading of the wiki (an author-shared oracle).
+    let status = channel_frame(4, &[0x01, 0x03, 0x06, 0xFF, 0xFF, 0xFF]);
+    let out = exec_frame(&mut si, &status);
+    assert_eq!(&out[7..10], &[0x00, 0x10, 0x00], "RTC status/identity");
+
+    // Each of the three blocks: written, then read back (the read returns
+    // the eight data bytes and a trailing status byte of 0x00).
+    for block in 0u8..3 {
+        let data: [u8; 8] = core::array::from_fn(|i| {
+            let i = u8::try_from(i).expect("0..8");
+            block.wrapping_mul(0x10).wrapping_add(i).wrapping_add(1)
+        });
+        let out = exec_frame(&mut si, &rtc_write_frame(block, &data));
+        assert_eq!(out[16], 0x00, "RTC write status, block {block}");
+        model[usize::from(block)] = data;
+    }
+    for block in 0u8..3 {
+        let out = exec_frame(&mut si, &rtc_read_frame(block));
+        // Read handshake: reply at offset 8..16, then the status at 16.
+        assert_eq!(
+            &out[8..16],
+            &model[usize::from(block)],
+            "RTC block {block} reads back"
+        );
+        assert_eq!(out[16], 0x00, "RTC read status byte, block {block}");
+    }
     si.check();
 }
 

@@ -75,8 +75,37 @@
 //   button. SI_PIF_AD_WR4B and SI_PIF_AD_RD4B: writes are dropped. The
 //   address written to the two copy registers: the copy is always the
 //   whole of PIF RAM.
+//   The optional devices, each behind a parameter that defaults OFF so
+//   that with all of them off this block is byte-for-byte the one above
+//   and every existing test is unchanged:
+//
+//     PAD2   a second standard controller, on channel 1, answering the
+//            same 00/FF/01 commands as the first from its own wires.
+//     EEPROM the cartridge channel's save EEPROM, on channel 4: 1 for
+//            4 Kbit (64 eight-byte blocks), 2 for 16 Kbit (256). It
+//            answers 00/FF (status: 00, the type byte 80 or C0, 00), 04
+//            (read a block: eight bytes), and 05 (write a block: ten
+//            bytes in, one status byte 00 out). The block number is the
+//            handshake's second TX byte; a write's eight data bytes are
+//            the ones after it. The contents live in an inferred RAM and
+//            are not battery-backed here — persistence is a board's or a
+//            save-state's job, and is noted in README.md.
+//     RTC    the cartridge channel's real-time clock, on channel 4 too:
+//            06 (status: 00, 10, 00), 07 (read a block: eight bytes and
+//            a status byte), 08 (write a block: ten bytes in, one status
+//            byte). Three blocks of eight bytes, held in flip-flops. The
+//            clock does NOT advance: there is no time source in a
+//            sans-I/O block, so a block reads back what was last written
+//            to it; README.md says what that leaves out.
 module n64_si #(
-    parameter SS_ENABLE = 0             // 1: wire up the save-state ports
+    parameter SS_ENABLE = 0,            // 1: wire up the save-state ports
+    parameter PAD2      = 0,            // 1: a second controller on channel 1
+    parameter EEPROM    = 0,            // 0 none, 1: 4 Kbit, 2: 16 Kbit
+    parameter RTC       = 0,            // 1: a joybus RTC on channel 4
+    // The save-state vector's width, derived: the reply counter is one
+    // bit wider when a block device (EEPROM or RTC) is present, so the
+    // scalar concatenation grows by one. Not meant to be overridden.
+    parameter SS_W      = 196 + (((EEPROM != 0) || (RTC != 0)) ? 4 : 3)
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -119,6 +148,13 @@ module n64_si #(
     input  wire [7:0]  pad_x,
     input  wire [7:0]  pad_y,
 
+    // A second controller, on channel 1. Read only when `PAD2` is set;
+    // the wires are ignored (and optimise away) otherwise.
+    input  wire        pad2_present,
+    input  wire [15:0] pad2_buttons,
+    input  wire [7:0]  pad2_x,
+    input  wire [7:0]  pad2_y,
+
     // Save-state. `ss_o` is every functional scalar flip-flop of the
     // block — the FSM state, the software-visible registers and flags
     // (SI_DRAM_ADDR, the interrupt and DMA-error bits, the two copy
@@ -135,9 +171,9 @@ module n64_si #(
     // with `SS_ENABLE` zero `ss_we` does nothing and the PIF-RAM save
     // port is compile-time dead, so the RAM keeps inferring and a
     // consumer that leaves it off pays nothing.
-    output wire [198:0] ss_o,
-    input  wire [198:0] ss_i,
-    input  wire         ss_we,
+    output wire [SS_W-1:0] ss_o,
+    input  wire [SS_W-1:0] ss_i,
+    input  wire            ss_we,
 
     // PIF RAM (64 bytes) rides an addressed save port that borrows its
     // one write port; the read is behind a literal-parameter gate so it
@@ -151,6 +187,18 @@ module n64_si #(
     // is high, it selects the scalar restore branch and holds PIF RAM's
     // ordinary write enable clear.
     wire ss_load = (SS_ENABLE != 0) & ss_we;
+
+    // A block device (EEPROM or RTC) answers with up to nine bytes, so
+    // the reply counter and the reply-length wires need four bits where
+    // the controller alone needed three. With both off the width is
+    // three and every width below is exactly the one before.
+    localparam HAS_JDEV = (EEPROM != 0) || (RTC != 0);
+    localparam RW       = HAS_JDEV ? 4 : 3;
+
+    // The EEPROM: 64 eight-byte blocks at 4 Kbit, 256 at 16 Kbit. The
+    // block number indexes the high bits of the byte address.
+    localparam EE_BYTES = (EEPROM == 2) ? 2048 : 512;
+    localparam EE_AW    = (EEPROM == 2) ? 11 : 9;
 
     localparam [4:0] S_IDLE  = 5'd0,
                      S_PR    = 5'd1,    // direct read, a byte a cycle
@@ -170,7 +218,9 @@ module n64_si #(
                      S_RB1   = 5'd15,   //   its lower byte
                      S_RC    = 5'd16,   //   its command
                      S_RD    = 5'd17,   //   its data
-                     S_DONE  = 5'd18;   // a copy has ended
+                     S_DONE  = 5'd18,   // a copy has ended
+                     S_EBLK  = 5'd19,   // a block device: the block number
+                     S_EWD   = 5'd20;   //   a write's eight data bytes in
 
     reg [4:0]  state;
     reg [23:0] dram;
@@ -195,8 +245,10 @@ module n64_si #(
     reg        skip;
     reg [5:0]  rxpos;              // where the RX byte is
     reg [7:0]  cmdb;               // the command sent
-    reg [2:0]  rk;                 // the byte of the answer
+    reg [RW-1:0] rk;               // the byte of the answer
     reg [31:0] pad_q;              // the controller's state, as sent
+    reg [7:0]  jblk;               // a block device's block number
+    reg [2:0]  jwk;                // the byte of a block being written
 
     reg [7:0]  ram [0:63];
     reg [5:0]  ptr;
@@ -220,25 +272,130 @@ module n64_si #(
     assign ss_pif_rd = (SS_ENABLE != 0) ? ram[ss_pif_addr] : 8'd0;
 
     // ------------------------------------------------------------------
-    // The controller
+    // The controllers
     // ------------------------------------------------------------------
     wire       rst_combo = pad_buttons[5] && pad_buttons[4] && pad_buttons[12];
-    wire [31:0] pad_now  = {pad_buttons[15:13], pad_buttons[12] && !rst_combo,
+    wire [31:0] pad0_now = {pad_buttons[15:13], pad_buttons[12] && !rst_combo,
                             pad_buttons[11:8],
                             rst_combo, 1'b0, pad_buttons[5:0],
                             pad_x, pad_y};
-    wire       present   = (ch == 3'd0) && pad_present;
-    wire       is_info   = (cmdb == 8'h00) || (cmdb == 8'hFF);
-    wire       is_state  = (cmdb == 8'h01);
+    // The second controller's wires, in the same shape. When `PAD2` is
+    // zero this folds to a constant (the wires are unused) and is pruned.
+    wire       rst_combo2 = pad2_buttons[5] && pad2_buttons[4] && pad2_buttons[12];
+    wire [31:0] pad1_now = {pad2_buttons[15:13], pad2_buttons[12] && !rst_combo2,
+                            pad2_buttons[11:8],
+                            rst_combo2, 1'b0, pad2_buttons[5:0],
+                            pad2_x, pad2_y};
+    wire [31:0] pad_now  = ((PAD2 != 0) && (ch == 3'd1)) ? pad1_now : pad0_now;
+
+    // ------------------------------------------------------------------
+    // Which device is on the channel being handshaked, and what it
+    // answers. With every optional parameter off, `dev_eep`/`dev_rtc`
+    // and the second controller fold away and `present`, `rlen`, `give`
+    // and the reply byte reduce to the single-controller block exactly.
+    // ------------------------------------------------------------------
+    wire       dev_pad = ((ch == 3'd0) && pad_present)
+                       || ((PAD2 != 0) && (ch == 3'd1) && pad2_present);
+    wire       dev_eep = (EEPROM != 0) && (ch == 3'd4);
+    wire       dev_rtc = (RTC    != 0) && (ch == 3'd4);
+    wire       present = dev_pad || dev_eep || dev_rtc;
+
+    // The commands. A controller: 00/FF identity, 01 state. The EEPROM:
+    // 00/FF status, 04 read, 05 write. The RTC: 06 status, 07 read, 08
+    // write.
+    wire       is_info  = (cmdb == 8'h00) || (cmdb == 8'hFF);
+    wire       is_state = (cmdb == 8'h01);
+    wire       ee_read  = (EEPROM != 0) && (cmdb == 8'h04);
+    wire       ee_write = (EEPROM != 0) && (cmdb == 8'h05);
+    wire       rtc_stat = (RTC    != 0) && (cmdb == 8'h06);
+    wire       rtc_read = (RTC    != 0) && (cmdb == 8'h07);
+    wire       rtc_write = (RTC   != 0) && (cmdb == 8'h08);
+    // A command that carries a block number (04/05/07/08).
+    wire       blk_cmd  = (dev_eep && (ee_read || ee_write))
+                        || (dev_rtc && (rtc_read || rtc_write));
+    // A command that writes eight data bytes before it answers (05/08).
+    wire       wr_cmd   = (dev_eep && ee_write) || (dev_rtc && rtc_write);
+    // The same two tests on the command byte as it is latched (`cmdb`
+    // only updates next cycle), for the branch out of `S_JCMD`.
+    wire       rq_blk   = (dev_eep && ((rq == 8'h04) || (rq == 8'h05)))
+                        || (dev_rtc && ((rq == 8'h07) || (rq == 8'h08)));
+
     // How many bytes the device answers with.
-    wire [2:0] rlen      = (!present || tx == 6'd0) ? 3'd0
-                         : is_info ? 3'd3 : is_state ? 3'd4 : 3'd0;
-    wire       short     = present && (rx > {3'd0, rlen});
-    wire [2:0] give      = (rx > {3'd0, rlen}) ? rlen : rx[2:0];
+    wire [RW-1:0] rlen =
+          (!present || tx == 6'd0) ? 0
+        : dev_pad ? (is_info ? 3 : is_state ? 4 : 0)
+        : dev_eep ? (is_info ? 3 : ee_read ? 8 : ee_write ? 1 : 0)
+        : dev_rtc ? (rtc_stat ? 3 : rtc_read ? 9 : rtc_write ? 1 : 0)
+        : 0;
+    wire       short = present && (rx > {{(6-RW){1'b0}}, rlen});
+    wire [RW-1:0] give = (rx > {{(6-RW){1'b0}}, rlen}) ? rlen : rx[RW-1:0];
+
     wire [7:0] info_byte = (rk == 3'd0) ? 8'h05 : (rk == 3'd1) ? 8'h00 : 8'h02;
     wire [7:0] state_byte = (rk == 3'd0) ? pad_q[31:24]
                           : (rk == 3'd1) ? pad_q[23:16]
                           : (rk == 3'd2) ? pad_q[15:8] : pad_q[7:0];
+
+    // The EEPROM's and RTC's memories, and the byte each returns for the
+    // answer position `rk` / stores at the write position `jwk`. Each is
+    // behind its parameter so it folds away when the device is absent.
+    wire [7:0] ee_type  = (EEPROM == 2) ? 8'hC0 : 8'h80;
+    wire [EE_AW-1:0] ee_raddr = {jblk[EE_AW-4:0], rk[2:0]};
+    wire [EE_AW-1:0] ee_waddr = {jblk[EE_AW-4:0], jwk};
+    wire       ee_we    = (state == S_EWD) && ee_write;
+    wire [7:0] ee_rdata;
+    generate
+        if (EEPROM != 0) begin : g_eeprom
+            reg [7:0] eeprom [0:EE_BYTES-1];
+            assign ee_rdata = eeprom[ee_raddr];
+            always @(posedge clk)
+                if (ee_we) eeprom[ee_waddr] <= rq;
+        end else begin : g_no_eeprom
+            assign ee_rdata = 8'h00;
+        end
+    endgenerate
+
+    // The RTC holds three eight-byte blocks; the clock does not advance.
+    wire [4:0] rtc_raddr = {jblk[1:0], rk[2:0]};
+    wire [4:0] rtc_waddr = {jblk[1:0], jwk};
+    wire       rtc_we    = (state == S_EWD) && rtc_write;
+    wire [7:0] rtc_rdata;
+    generate
+        if (RTC != 0) begin : g_rtc
+            reg [7:0] rtcmem [0:31];
+            assign rtc_rdata = rtcmem[rtc_raddr];
+            always @(posedge clk)
+                if (rtc_we) rtcmem[rtc_waddr] <= rq;
+        end else begin : g_no_rtc
+            assign rtc_rdata = 8'h00;
+        end
+    endgenerate
+
+    // The byte the answer position `rk` returns, by device and command.
+    // With no block device (`HAS_JDEV` false) this is the single
+    // controller's byte exactly, so the reply path is byte-identical.
+    reg [7:0] rep_byte;
+    always @* begin
+        if (!HAS_JDEV) begin
+            rep_byte = is_info ? info_byte : state_byte;
+        end else begin
+            rep_byte = 8'h00;
+            if (dev_pad)
+                rep_byte = is_info ? info_byte : state_byte;
+            else if (dev_eep) begin
+                if (is_info)
+                    rep_byte = (rk == 3'd1) ? ee_type : 8'h00;  // 00 type 00
+                else if (ee_read)
+                    rep_byte = ee_rdata;
+                // ee_write: one status byte, 00 (the default)
+            end else if (dev_rtc) begin
+                if (rtc_stat)
+                    rep_byte = (rk == 3'd1) ? 8'h10 : 8'h00;    // 00 10 00
+                else if (rtc_read)
+                    rep_byte = (rk < 4'd8) ? rtc_rdata : 8'h00; // eight, then status
+                // rtc_write: one status byte, 00 (the default)
+            end
+        end
+    end
 
     // Whether the handshake whose RX byte is being read fits the RAM.
     wire [7:0] hs_end    = {1'b0, ji} + 8'd1 + {2'd0, tx} + {2'd0, rq[5:0]};
@@ -272,8 +429,10 @@ module n64_si #(
             S_WB1, S_RB1:  ptr = {wi[4:0], 1'b1};
             S_JTOP, S_JRX: ptr = ji[5:0];
             S_JCMD:        ptr = rxpos + 6'd1;
+            S_EBLK:        ptr = rxpos + 6'd2;
+            S_EWD:         ptr = rxpos + 6'd3 + {3'd0, jwk};
             S_JFLAG:       ptr = rxpos;
-            S_JREP:        ptr = rxpos + 6'd1 + tx + {3'd0, rk};
+            S_JREP:        ptr = rxpos + 6'd1 + tx + {{(6-RW){1'b0}}, rk};
             default:       ptr = 6'd63;
         endcase
     end
@@ -306,7 +465,7 @@ module n64_si #(
             end
             S_JREP: begin
                 ram_we = (rk < give);
-                ram_d  = is_info ? info_byte : state_byte;
+                ram_d  = rep_byte;
             end
             default: ;
         endcase
@@ -355,7 +514,8 @@ module n64_si #(
             frame_set <= 1'b0; booting <= 1'b1; rom_lock_q <= 1'b0;
             wi <= 6'd0; bk <= 2'd0; hold <= 16'd0; word <= 32'd0; pack <= 1'b0;
             ji <= 7'd0; ch <= 3'd0; tx <= 6'd0; rx <= 6'd0; skip <= 1'b0;
-            rxpos <= 6'd0; cmdb <= 8'd0; rk <= 3'd0; pad_q <= 32'd0;
+            rxpos <= 6'd0; cmdb <= 8'd0; rk <= {RW{1'b0}}; pad_q <= 32'd0;
+            jblk <= 8'd0; jwk <= 3'd0;
             ack <= 1'b0; rdata <= 32'd0;
         end else if (ss_load) begin
             // A restore loads every scalar flop from `ss_i`, in the
@@ -484,14 +644,31 @@ module n64_si #(
                 S_JCMD: begin
                     cmdb  <= rq;
                     pad_q <= pad_now;
-                    rk    <= 3'd0;
+                    rk    <= {RW{1'b0}};
+                    jwk   <= 3'd0;
                     if (skip) begin
                         ji    <= hs_next;
                         ch    <= ch + 3'd1;
                         state <= S_JTOP;
+                    end else if (rq_blk) begin
+                        // A block device read or write: read the block
+                        // number next, then (for a write) its data.
+                        state <= S_EBLK;
                     end else begin
                         state <= S_JFLAG;
                     end
+                end
+                // A block device: latch the block number, then for a
+                // write walk its eight data bytes into the device's
+                // memory; a read falls straight through to the answer.
+                S_EBLK: begin
+                    jblk  <= rq;
+                    state <= wr_cmd ? S_EWD : S_JFLAG;
+                end
+                S_EWD: begin
+                    jwk <= jwk + 3'd1;
+                    if (jwk == 3'd7)
+                        state <= S_JFLAG;
                 end
                 S_JFLAG: state <= S_JREP;
                 S_JREP: begin

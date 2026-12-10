@@ -45,3 +45,7 @@ port pad_present in
 port pad_buttons in 16
 port pad_x in 8
 port pad_y in 8
+port pad2_present in
+port pad2_buttons in 16
+port pad2_x in 8
+port pad2_y in 8

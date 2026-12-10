@@ -923,7 +923,13 @@ module n64_core #(
         .rd_valid(r_rd_valid[P_SI]), .rd_data(r_rd_data[P_SI * 18 +: 18]),
         .rd_last(r_rd_last[P_SI]),
         .pad_present(pad_present), .pad_buttons(pad_buttons),
-        .pad_x(pad_x), .pad_y(pad_y)
+        .pad_x(pad_x), .pad_y(pad_y),
+        // The optional joybus devices (a second controller, the save
+        // EEPROM, the RTC) default off, so these tie-offs leave the
+        // console byte-identical; a board wanting them sets `n64_si`'s
+        // parameters and drives these wires.
+        .pad2_present(1'b0), .pad2_buttons(16'd0),
+        .pad2_x(8'd0), .pad2_y(8'd0)
     );
 
     // ------------------------------------------------------------------

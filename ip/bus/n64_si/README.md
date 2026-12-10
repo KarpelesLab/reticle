@@ -128,6 +128,59 @@ Controller", and 2 for "an accessory is currently not inserted" — and
 `01` with its four bytes of state. Any other command gets no answer,
 which is bit 40.
 
+## The optional joybus devices
+
+Three devices are built behind parameters that all default to **0**.
+With every one off, this block is byte-for-byte the one above — the
+save-state vector, the reply path and every register are unchanged, and
+each existing test is untouched — so a console that leaves them off pays
+nothing. (The fabric proof of this is in the commit that added them:
+features-off places and routes to the same 501 LUT6, 199 flip-flops as
+master, and features-on to the figures below.)
+
+| Parameter | |
+|---|---|
+| `PAD2` | 1: a second standard controller, on **channel 1** |
+| `EEPROM` | 1: a 4 Kbit EEPROM, 2: a 16 Kbit EEPROM, on **channel 4** |
+| `RTC` | 1: a joybus real-time clock, on **channel 4** |
+
+Each is a joybus device reached through the same copy / announce / copy
+path as the first controller. They are written from the n64brew wiki's
+*Joybus Protocol* page as the rest of this block was; **no emulator's or
+other core's source was read.**
+
+**The second controller** (`PAD2`) is the one this block's own README
+and the console's note as missing. It has its own `pad2_*` wires, in the
+shape of the first controller's, and answers `00`/`FF` with `05 00 02`
+and `01` with its four state bytes — the same code, selected by channel.
+
+**The EEPROM** (`EEPROM`) is the standard N64 save device, on the
+cartridge's joybus channel. It answers:
+
+| Command | TX | RX | |
+|---|---|---|---|
+| `00`/`FF` | 1 | 3 | status: `00`, the type byte (`80` at 4 Kbit, `C0` at 16 Kbit), `00` |
+| `04` | 2 | 8 | read: the eight bytes of the block whose number is the second TX byte |
+| `05` | 10 | 1 | write: the eight TX bytes after the block number are stored; one status byte `00` out |
+
+4 Kbit is 64 eight-byte blocks, 16 Kbit is 256. The contents live in an
+inferred RAM. **They are not battery-backed here** — a real cartridge's
+EEPROM keeps its bytes with the power off, and persisting them across a
+power cycle is a board's or a save-state's job, not this block's. The
+EEPROM's own bytes are not yet on the save-state port either (the
+save-state vector and this device are independent parameters; joining
+them is future work).
+
+**The RTC** (`RTC`) is the clock some carts carry, on channel 4 too. It
+answers `06` (status: `00 10 00`, TX 1 RX 3), `07` (read a block: eight
+data bytes and a trailing status byte, TX 2 RX 9) and `08` (write a
+block: ten TX bytes in, one status byte out). Three eight-byte blocks are
+held in flip-flops. **The clock does not advance** — there is no time
+source in a sans-I/O block — so a block reads back what was last written
+to it. The `00 10 00` identity is a **reading of the wiki, not measured**
+against a second source, unlike the EEPROM's and controller's identity
+words, which are widely attested.
+
 ## What is not done
 
 * **The wires**, and so time. A copy takes as long as RDRAM takes (32
@@ -141,9 +194,11 @@ which is bit 40.
   changed.
 * **Channel order.** The PIF runs channel 4 first; with no wire the
   order cannot be seen.
-* **Channels 1 to 4**: no second controller, and on channel 4 no
-  EEPROM and no real-time clock, so a program that saves there finds
-  nothing.
+* **Channels 1 to 4, by default.** A second controller (`PAD2`), the
+  save EEPROM (`EEPROM`) and the RTC (`RTC`) are built behind the
+  parameters above; with them off, as they ship, channels 1 to 4 answer
+  nothing. Channels 2 and 3 have no controller even with `PAD2`, and the
+  EEPROM is not battery-backed ("The optional joybus devices").
 * **Accessories**: no Controller Pak, no Rumble Pak; commands 02 and
   03 are not answered.
 * **The CIC's challenge**, the reset button, the watchdog.
@@ -167,6 +222,17 @@ which is bit 40.
 | `the_pad_wires_are_the_controllers_bits` | each button's bit, the stick's bytes, RST, the identity, a short answer, an unknown command, a controller unplugged between two reads | the stick's sign, which is this page's and nobody else's |
 | `the_command_byte_is_acted_on_and_cleared` | each command bit, booting and after | |
 | `the_registers_and_an_overlapping_copy` | the busy bit, DMA error, the address after a copy | |
+| `a_second_controller_answers_on_channel_1` | the second controller's identity and state on channel 1, its own wires, and that channel 0 is unaffected | that the two share no code path by accident — both run the one controller block |
+| `eeprom_4k_holds_and_returns_its_blocks`, `eeprom_16k_…` | the EEPROM's type byte (asserted as the fixed `80`/`C0`), a block written and read back, several blocks kept independent (so a write to the wrong block is caught on read), an unwritten block, the highest block of the part | persistence across power — there is none here; whether a real part's unwritten bytes are `00` (they are `FF`) |
+| `rtc_status_and_blocks_hold_what_is_written` | the RTC's command framing (06/07/08 lengths), the three blocks held and read back, the status identity `00 10 00` | time advancing — it does not here; and the `00 10 00` word is the RTL's own reading (author-shared oracle), not independently attested as the EEPROM's and controller's are |
+
+**EEPROM and controller identity words are asserted as fixed, documented
+constants** (`05 00 02`, `00 80 00`, `00 C0 00`), independent of the
+model, since they are widely attested. The read/write round-trips are
+held to a Rust model record-for-record, but that model and the RTL were
+written by one reader from one wiki — the shared-oracle caveat this
+block's last paragraph already names. The RTC's `00 10 00` is weaker
+still: it is quoted, not measured.
 
 Broken on purpose, all nine caught: no no-device bit; a controller on
 every channel; RST not made and wires 7 and 6 passed through; the
