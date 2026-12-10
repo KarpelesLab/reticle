@@ -913,6 +913,174 @@ fn a_program_starts_the_rsp_and_it_runs() {
     );
 }
 
+/// A program that starts the RSP on a microcode that uses its **vector
+/// unit**, and reads back three results the program checks against
+/// vectors worked out by hand.
+///
+/// The microcode loads two vectors and a third of constant twos out of
+/// DMEM with `LQV`, computes their lane-wise sum (`VADD`), difference
+/// (`VSUB`) and product (`VMUDH`), stores the three with `SQV`, and
+/// `BREAK`s. VCO is cleared with `CTC2` first, so `VADD`'s carry-in is a
+/// known zero. The processor fills the operands into DMEM, copies the
+/// microcode into IMEM, starts the RSP exactly as the scalar program
+/// does, waits enough processor steps for the executor's RSP to finish
+/// (see `rsp_program`), sees it halt, then reads the twelve result words
+/// out of DMEM and checks every one against a table built here by hand:
+///
+/// * `A = [1,2,3,4,5,6,7,8]`, `B = [10,20,…,80]`, `C = [2,…,2]`;
+/// * `A+B = [11,22,…,88]`, none of it clamping;
+/// * `A−B = [−9,−18,…,−72]`, as the two's-complement halfwords it is;
+/// * `A×C = [2,4,…,16]`, the plain products `VMUDH` leaves in the middle
+///   of the accumulator and clamps back to a halfword.
+///
+/// So "VU ok" prints only if the vector unit computed those exact
+/// numbers, not merely if the RTL and the executor agreed.
+fn rsp_vector_program() -> Image {
+    // The microcode, assembled on its own to start at IMEM address 0. It
+    // is straight-line but for the final BREAK, so needs no fixed
+    // address. The scalar registers hold DMEM pointers; the vectors live
+    // in $v0..$v5.
+    let microcode = assemble(
+        "
+        ctc2  zero, 0               # VCO = 0: VADD's carry-in is zero
+        addiu t0, zero, 0x00        # &A in DMEM
+        addiu t1, zero, 0x10        # &B
+        addiu t2, zero, 0x20        # &C
+        lqv   v0, 0(t0)
+        lqv   v1, 0(t1)
+        lqv   v2, 0(t2)
+        vadd  v3, v0, v1            # lane-wise A + B
+        vsub  v4, v0, v1            # lane-wise A - B
+        vmudh v5, v0, v2            # lane-wise A * C
+        addiu t3, zero, 0x30        # the three result slots
+        addiu t4, zero, 0x40
+        addiu t5, zero, 0x50
+        sqv   v3, 0(t3)
+        sqv   v4, 0(t4)
+        sqv   v5, 0(t5)
+        break
+",
+        0,
+        &[],
+    )
+    .expect("the RSP vector microcode assembles");
+    let words: Vec<String> = microcode
+        .words
+        .iter()
+        .map(|w| format!("{w:#010x}"))
+        .collect();
+
+    let body = format!(
+        "
+main:
+# Copy the microcode into the RSP's instruction memory.
+        la    t0, ucode
+        li    t1, 0xA4001000
+        li    t2, {nwords}
+uc:     lw    t3, 0(t0)
+        sw    t3, 0(t1)
+        addiu t0, t0, 4
+        addiu t1, t1, 4
+        addiu t2, t2, -1
+        bnez  t2, uc
+        nop
+
+# Fill DMEM with the operand vectors: eight big-endian halfwords each,
+# lane 0 in the high half of the first word.
+        la    t0, operands
+        li    t1, 0xA4000000
+        li    t2, 12                 # A, B and C: twelve words
+op:     lw    t3, 0(t0)
+        sw    t3, 0(t1)
+        addiu t0, t0, 4
+        addiu t1, t1, 4
+        addiu t2, t2, -1
+        bnez  t2, op
+        nop
+
+# Point the RSP at IMEM and clear its halt bit: run it.
+        li    t0, 0xA4080000         # SP_PC
+        sw    zero, 0(t0)
+        li    t0, 0xA4040010         # SP_STATUS
+        li    t1, 1                   # bit 0 set, bit 1 clear: clear HALT
+        sw    t1, 0(t0)
+
+# Let enough processor steps pass for the executor's RSP to finish.
+        li    t2, 64
+wait:   addiu t2, t2, -1
+        bnez  t2, wait
+        nop
+
+# See it halted, then check the twelve result words against the hand
+# table.
+poll:   lw    t1, 0(t0)              # SP_STATUS
+        andi  t1, t1, 1               # the HALT bit
+        beqz  t1, poll
+        nop
+        la    t4, expect
+        li    t0, 0xA4000030          # the result region of DMEM
+        li    t2, 12
+chk:    lw    t5, 0(t0)
+        lw    t6, 0(t4)
+        bne   t5, t6, bad
+        nop
+        addiu t0, t0, 4
+        addiu t4, t4, 4
+        addiu t2, t2, -1
+        bnez  t2, chk
+        nop
+        la    a0, ok
+        b     show
+        nop
+bad:    la    a0, no
+show:   li    a1, 6
+        jal   print
+        nop
+done:   b     done
+        nop
+ok:     .ascii \"VU ok\\n\"
+no:     .ascii \"VU no\\n\"
+operands:
+        .word 0x00010002, 0x00030004, 0x00050006, 0x00070008   # A = 1..8
+        .word 0x000A0014, 0x001E0028, 0x0032003C, 0x00460050   # B = 10..80
+        .word 0x00020002, 0x00020002, 0x00020002, 0x00020002   # C = 2
+expect:
+        .word 0x000B0016, 0x0021002C, 0x00370042, 0x004D0058   # A+B
+        .word 0xFFF7FFEE, 0xFFE5FFDC, 0xFFD3FFCA, 0xFFC1FFB8   # A-B
+        .word 0x00020004, 0x00060008, 0x000A000C, 0x000E0010   # A*C
+ucode:  .word {ucode}
+",
+        nwords = words.len(),
+        ucode = words.join(", "),
+    );
+    assemble(&format!("{PRELUDE}\n{body}"), ENTRY, &[])
+        .unwrap_or_else(|e| panic!("the RSP vector program: {e}"))
+}
+
+#[test]
+fn a_program_runs_the_rsp_vector_unit() {
+    if !example() {
+        return;
+    }
+    let program = rsp_vector_program();
+    let (out, clocks) = program_in_lockstep(&program, "VU ok\n", 400_000);
+    // "VU ok" prints only if VADD, VSUB and VMUDH produced the exact
+    // vectors worked out by hand, so this is a real computation on the
+    // vector unit held to those values and, step for step, to the
+    // executor. What it does not cover: every other vector opcode (the
+    // multiply-accumulates, the clamps that saturate, the compares,
+    // clips and reciprocals), element broadcasts other than the whole
+    // vector, the other eleven kinds of vector load and store, and the
+    // RSP's DMA. And, as with the scalar RSP and the FPU, the RTL vector
+    // unit and the executor's are one reading of the model; the
+    // hand-computed vectors are what make the three ops it uses
+    // independent of that reading.
+    println!(
+        "the RSP vector unit ran and halted: {} events agreed in {clocks} clocks",
+        out.agreed
+    );
+}
+
 /// A program that runs CP1 instructions through the console's memory.
 ///
 /// It loads two single-precision constants from RDRAM with `LWC1`, does
@@ -1074,6 +1242,142 @@ fn a_doubleword_read_of_an_rcp_register_does_not_hang() {
         "a 64-bit RCP read ran {} events in {clocks} clocks without hanging",
         out.agreed
     );
+}
+
+// ---------------------------------------------------------------------------
+// The processor's caches
+// ---------------------------------------------------------------------------
+
+/// A program that exercises the processor's data and instruction caches
+/// with directed CACHE operations, holding each to a value worked out by
+/// hand and, step for step, to the executor.
+///
+/// It runs four things, and prints "CACHE ok" only if every one of them
+/// came out right:
+///
+/// 1. **An instruction-cache loop.** A loop that sums 1..100, which runs
+///    from the cached segment (`ENTRY` is in kseg0): its body is fetched
+///    into the instruction cache once and hit thereafter. The sum is
+///    checked against 5050.
+/// 2. **A data-cache fill and `Hit_Write_Back`.** A word stored through
+///    the cached segment stays in the data cache — a read of the same
+///    physical word through the *uncached* segment still sees what memory
+///    held — until `CACHE Hit_Write_Back` puts the line in RDRAM, after
+///    which the uncached read sees the stored word. Every read is pinned
+///    to a constant.
+/// 3. **`Index_Load_Tag`.** The written-back line is valid for physical
+///    frame `0x200`; `Index_Load_Tag` into `TagLo` must read
+///    `0x0002_00C0` — the frame in bits 19:8 and a valid data line's
+///    state (3) in bits 7:6, the layout of figure 5-18.
+/// 4. **`Hit_Invalidate` drops a dirty store.** A word stored through the
+///    cached segment and then invalidated with `CACHE Hit_Invalidate` is
+///    *lost*: the uncached word keeps what memory held, and a cached read
+///    reloads that, not the invalidated store.
+///
+/// The cached and uncached views are two segments onto the same RDRAM, so
+/// every "memory has it / memory does not" check is an independent fact
+/// about what reached RDRAM, not a comparison of the two machines. The
+/// two addresses used sit in different data-cache lines (`0x..000` is
+/// line 0, `0x..100` line 16), so neither test evicts the other's line.
+fn cache_program() -> Image {
+    let body = "
+        .equ  CU1, 0xA0200000         # uncached and cached views of one word
+        .equ  CC1, 0x80200000
+        .equ  CU2, 0xA0200100         # a second word, a different cache line
+        .equ  CC2, 0x80200100
+
+main:
+# 1. An instruction-cache loop: sum 1..100 = 5050, run from kseg0.
+        li    t0, 0                   # the running sum
+        li    t1, 1                   # i
+        li    t2, 100                 # the limit
+iloop:  addu  t0, t0, t1
+        addiu t1, t1, 1
+        slt   t3, t2, t1              # stop once i passes 100
+        beqz  t3, iloop
+        nop
+        li    t4, 5050
+        bne   t0, t4, bad
+        nop
+
+# 2. A data-cache fill and Hit_Write_Back.
+        li    t0, CU1
+        li    t1, CC1
+        li    s0, 0x11110000
+        sw    s0, 0(t0)               # memory (uncached) = 0x11110000
+        li    s1, 0x22220000
+        sw    s1, 0(t1)               # into the data cache, dirty; fills the line
+        lw    t4, 0(t0)               # uncached: still 0x11110000, not written back
+        bne   t4, s0, bad
+        nop
+        lw    t4, 0(t1)               # cached: the store, 0x22220000
+        bne   t4, s1, bad
+        nop
+        cache 0x19, 0(t1)             # Hit_Write_Back (data)
+        lw    t4, 0(t0)               # uncached: memory now has 0x22220000
+        bne   t4, s1, bad
+        nop
+
+# 3. Index_Load_Tag reads the documented tag of that valid line.
+        cache 0x05, 0(t1)             # Index_Load_Tag (data) -> TagLo
+        mfc0  t4, 28                  # TagLo
+        li    t5, 0x000200C0          # frame 0x200, a valid data line
+        bne   t4, t5, bad
+        nop
+
+# 4. Hit_Invalidate drops a dirty store.
+        li    t0, CU2
+        li    t1, CC2
+        li    s2, 0x33330000
+        sw    s2, 0(t0)               # memory (uncached) = 0x33330000
+        li    s3, 0x44440000
+        sw    s3, 0(t1)               # into the data cache, dirty
+        cache 0x11, 0(t1)             # Hit_Invalidate (data): no write-back
+        lw    t4, 0(t0)               # uncached: still 0x33330000, the store lost
+        bne   t4, s2, bad
+        nop
+        lw    t4, 0(t1)               # cached: reloads 0x33330000 from memory
+        bne   t4, s2, bad
+        nop
+
+        la    a0, ok
+        b     show
+        nop
+bad:    la    a0, no
+show:   li    a1, 9
+        jal   print
+        nop
+done:   b     done
+        nop
+ok:     .ascii \"CACHE ok\\n\"
+no:     .ascii \"CACHE no\\n\"
+";
+    assemble(&format!("{PRELUDE}\n{body}"), ENTRY, &[])
+        .unwrap_or_else(|e| panic!("the cache program: {e}"))
+}
+
+#[test]
+fn a_program_exercises_the_caches() {
+    if !example() {
+        return;
+    }
+    let program = cache_program();
+    let (out, clocks) = program_in_lockstep(&program, "CACHE ok\n", 400_000);
+    // "CACHE ok" prints only if the instruction-cache loop summed right,
+    // a store survived in the data cache and reached RDRAM on
+    // Hit_Write_Back, Index_Load_Tag read the documented tag, and
+    // Hit_Invalidate threw a dirty store away — each pinned to a value
+    // worked out by hand, and every retired instruction equal to the
+    // executor's. What it does not cover: the CACHE forms it does not
+    // issue (Index_Write_Back_Invalidate, Index_Store_Tag,
+    // Create_Dirty_Exclusive, Hit_Write_Back_Invalidate, and the
+    // instruction-cache Fill and Store_Tag), eviction by capacity across
+    // many lines, self-modifying code and instruction/data cache
+    // coherence, and the TagLo state bits beyond the valid data line's,
+    // which rest on the shared reading of figure 5-18. The frame in that
+    // tag (0x200) and every memory value are independent of either
+    // machine.
+    println!("the caches ran {} events in {clocks} clocks", out.agreed);
 }
 
 // ---------------------------------------------------------------------------
