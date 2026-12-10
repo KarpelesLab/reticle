@@ -53,6 +53,9 @@ package.
 | `BHT_BITS` | 6 | log2 of the number of counters |
 | `TLB_BITS` | 2 | log2 of the number of entries in each TLB: four each by default, one at 0 |
 | `SVADU` | 0 | 1 builds hardware A/D update (Svadu): the walker updates A, and D on a store/SC/AMO, in a committed data leaf by an atomic PTE read-modify-write when `menvcfg.ADUE` is set. 0 keeps the read-only Svade walker and `menvcfg.ADUE` reads 0. A speculative fetch walk never updates A/D either way |
+| `ICACHE`, `DCACHE` | 0 | 1 splices a write-through cache (`rtl/rv64imac_cache.v` through `rv64imac_icache.v` / `rv64imac_dcache.v`) between the pipeline's port and the module's `imem_*` / `dmem_*`. **0 is today's direct bus**: no cache is instantiated and the core is functionally the one it always was (the splice shifts synthesis tie-breaking by a few cells, below — not byte-identical, but no cache logic and the same behaviour). The caches are transparent to the RVFI trace: a cached build retires the same records as an uncached one |
+| `ICACHE_SETS`/`_WAYS`/`_LINE`, `DCACHE_*` | 64 / 2 / 4 | each cache's geometry — sets, ways and doublewords per line, powers of two. The default is 4 KiB of data per cache, two-way |
+| `DEV_BASE`, `DEV_MASK` | `0x1000_0000`, `…F000` | the uncacheable (device / MMIO) window, used only when `DCACHE=1`: a data access whose physical address is `DEV_BASE` under `DEV_MASK` bypasses the D-cache, forwarding its byte lanes so a device's reads decode. The default is a 4 KiB page at the platform's MMIO base |
 | `RVFI` | 0 | 1 drives the `rvfi_*` ports |
 
 There is no `EXT_U`: S mode needs U, and a Linux-capable hart has both.
@@ -95,6 +98,67 @@ both ports alike:
   request the other's arrival would interrupt: a walk for the fetch
   starts only when M is not asking for the port, and M asks only when
   no walk is under way.
+
+### Caches (optional, off by default)
+
+`ICACHE` and `DCACHE` each splice a write-through cache — the shared
+`rtl/rv64imac_cache.v` engine behind `rv64imac_icache.v` /
+`rv64imac_dcache.v`, whose own headers are the contract — between the
+pipeline's memory port and the module's `imem_*` / `dmem_*`. The pipeline
+drives and reads internal `ci_*` / `cd_*` nets; a generate block at the end of
+`rv64imac.v` either aliases those straight to the ports (cache off) or routes
+them through the cache, whose memory side becomes the port (cache on). The
+far side of the handshake is unchanged either way, so **a memory or SoC built
+for the uncached core is untouched** — `examples/rv64_soc` instantiates the
+core with no cache parameter and is unaffected.
+
+**Both are off by default.** With both off no cache is instantiated and the
+behaviour is exactly the uncached core's — but the netlist is not quite
+byte-identical: the splice routes the memory interface through internal nets,
+which shifts the synthesizer's tie-breaking by about ninety LUTs and eight
+flip-flops (down, with block RAM, DSP and carry unchanged; see "Resources and
+timing"). Every existing consumer still sees the same ports and the same
+behaviour; `examples/rv64_soc` instantiates the core with no cache parameter
+and is unaffected.
+
+The caches sit on the core's **post-translation (physical)** ports, so they
+are physically indexed and physically tagged. Write-through, no
+write-allocate: every store reaches memory in order and a cached doubleword
+always equals memory, so the core's bus-level LR/SC reservation and its AMO
+logic are untouched (`rv64imac_cache.v` argues this in full). The D-cache
+carries both M's data accesses and the walker's PTE reads and Svadu
+writebacks, all already muxed onto `dmem_*`; its `cacheable` is deasserted in
+the `DEV_BASE`/`DEV_MASK` window so MMIO bypasses, forwarding the access's own
+byte lanes, and is always asserted for a walker PTE read (it addresses RAM).
+
+**Invalidation, and why these events and no others.** For physically tagged
+caches the spec makes the choice precise:
+
+- **FENCE.I invalidates the I-cache, and nothing else does.** FENCE.I orders
+  instruction fetch after stores; self-modified code is the only thing that
+  changes the bytes at a physical fetch address while leaving the address
+  alone (the store is write-through, so memory already holds the new bytes,
+  but the I-cache may hold the old ones).
+- **SFENCE.VMA / SINVAL.VMA and `satp` writes invalidate the D-cache.**
+  SFENCE.VMA orders *translation* — which physical address a virtual one maps
+  to — which the TLBs are flushed for; a physically tagged I-cache still holds
+  correct bytes per physical address across a remap, so SFENCE.VMA does **not**
+  touch the I-cache. The D-cache is invalidated per the integration contract.
+  *Reading, worth a second opinion:* with write-through keeping cache ==
+  memory, a single-hart D-cache does not strictly need this (a store to a PTE
+  already updates or bypasses its cached line, and the walker reads PTEs
+  through the same write-through port), so the flush is conservative and
+  harmless rather than load-bearing; an ASID-only `satp` write would not need
+  it at all (the data is physical), but every `satp` write triggers it, which
+  is simplest. The directed `sv39.S` on a cached build (below) exercises the
+  walker-through-the-D-cache and these flushes and holds every check.
+
+A fence drains the pipeline, so the cache is usually idle when `inval` is
+pulsed; but the I-cache fetches ahead and can be mid-fill when FENCE.I lands,
+so the engine latches a pulse raised while it is busy and applies it the
+moment it is next idle, taking no request until it has — dropping even a line
+the in-flight fill just allocated. A speculative or abandoned fetch through
+the I-cache stays side-effect-free: a read miss fills read-only.
 
 ### Privileged architecture
 
@@ -352,6 +416,17 @@ anything that never reaches the signature, and the whole of S mode, Sv39,
 interrupts and the A extension, which this release has no `rv64i_m` test
 for.
 
+**On a cached core.** `arch_i_cached` runs the whole base-integer suite and
+`arch_zifencei_cached` runs Zifencei on a build with both caches on
+(`ICACHE=1, DCACHE=1`, the device window at the bench's `0xF000_0000`): every
+signature still matches the shipped reference word for word, so the caches are
+transparent. Zifencei is the I-cache's integration check — `fence_i` modifies
+instructions in memory and FENCE.I must drop the stale lines so the new code
+runs. That this means something is a planted fault:
+`a_cache_that_never_invalidates_fails_zifencei` ties the I-cache's `inval`
+off and confirms the self-modifying test then **fails** the shipped
+signature.
+
 ### 2. Directed S-mode and Sv39 programs
 
 Three self-checking assembly programs written for this repository
@@ -372,10 +447,18 @@ the bench reads whose byte lanes it checks: every data transfer's
 `dmem_be` must be one naturally aligned access, and a run with no read
 narrower than eight lanes fails.
 
-Each runs on the full build and on one with one-entry TLBs, no branch
-prediction and the iterative multiplier, each with no wait states and
-with up to three random ones on both ports, with the bus contract
-checked every cycle. All twelve runs halt with 0.
+Each runs on the full build, on one with one-entry TLBs, no branch
+prediction and the iterative multiplier, and on one with both caches on
+(`ICACHE=1, DCACHE=1`, device window at `0xF000_0000`), each with no wait
+states and with up to three random ones on both ports, with the bus contract
+checked every cycle. All eighteen runs halt with 0. The cached build is the
+D-cache's integration check: `sv39.S` drives the page-table walker — whose
+PTE reads go through the D-cache — and SFENCE.VMA / `satp` writes, which
+invalidate it, and still passes every one of its 73 checks. (With a D-cache a
+narrow load to RAM becomes a whole-line fill, so the memory-side "no read
+narrower than eight lanes" guard, which stands for the uncached builds, is not
+applied to the cached one — the narrowness is on the hart side, which this
+bench cannot see.)
 
 **Is it alive?** `planted_faults_are_caught` plants twenty-one one-line
 faults in the RTL, one at a time, and requires some program to notice
@@ -466,6 +549,7 @@ each instruction. The bench provides the model's platform (devices at
 |---|---|---|---|
 | the corpus, each program under the default build with no wait states and with up to three, with one-entry TLBs, no branch prediction and the iterative multiplier, and with static prediction | 15 | 38 788, four times | all agree |
 | the same, with the three `irq` programs added on 2026-12-10 (below) | 18 | 48 400, four times | all agree |
+| the corpus again with both caches on (`ICACHE=1, DCACHE=1`), under up to three random wait states, added 2026-12-10 | 18 | 48 400, a fifth build | all agree — the write-through caches are transparent to the RVFI trace, so a cached core retires record for record what an uncached one does, and what the cacheless model does |
 | the two `async` programs under random interrupts on all four lines, four seeds each, outside the handler against the model's uninterrupted trace | 2 | 1 641 | all agree |
 | `a_long_random_run_agrees_with_the_model` (`#[ignore]`d): fresh programs, every kind and configuration, a third of them with one-entry TLBs | 300 | 2 791 783 | all agree (on the last timing commit, `517a79dc`) |
 
@@ -611,6 +695,32 @@ printed checksums, and a core that hangs or traps on real code. **What
 it would not**: anything privileged (M mode, Bare, no interrupt), and a
 fault whose effect never reaches what is printed.
 
+**What the caches buy, in clocks.** `cache_clocks_per_program` in
+`tests/ip_rv64imac.rs` (`#[ignore]`d; it asserts no number, only that each run
+prints the host's answer and halts with 0, and that the two builds retire the
+same instruction count) runs the same four programs uncached and with both
+caches on, under a sweep of random memory wait states. Clocks, never seconds,
+and two builds in one process. The cache hides memory latency, so the payoff
+grows with it — and against a memory that answers in the clock it is asked the
+cache *costs*, because a hit still takes a clock and a cold miss fills a whole
+line. The figure below is cached clocks ÷ uncached clocks, so below 1 the
+cache is faster; measured 2026-12-10 with clang 22.1.8:
+
+| Program (RV64IMAC) | 0 wait states | up to 1 | up to 2 | up to 4 |
+|---|---|---|---|---|
+| crc | 1.25× | 1.16× | 1.03× | **0.82×** |
+| sort | 1.53× | 1.32× | 1.14× | **0.89×** |
+| divide | 1.16× | 1.09× | 0.98× | **0.79×** |
+| kernels | 1.46× | 1.27× | 1.10× | **0.87×** |
+
+(For scale, `crc` at 0 is 34 470 cached clocks against 27 610 uncached, and at
+up to 4 it is 36 436 against 44 680.) So with a memory that answers at once the
+caches lose — 16–53 % more clocks, the cost of a per-hit clock and whole-line
+cold misses; the crossover is around two wait states; and against a memory with
+up to four they save 11–21 % (the bold column). A cache is worth building here
+only in front of a slow memory — which is the memory this handshake was
+widened for (see "The bus").
+
 ### What rests on what
 
 | Claim | Arch tests (1) | Directed programs (2) | The model (3) |
@@ -679,6 +789,38 @@ DSP48E1 by the same flow, so this core is about two and a half times its
 size: the datapath doubled, the 65 x 65 product (four times the DSP
 blocks of the 33 x 33 one), two TLBs of four entries, the walker, and the
 S-mode CSRs.
+
+**The cache parameter, and its fabric cost.** Adding the optional caches
+(`ICACHE` / `DCACHE`) perturbs even the caches-*off* build a little: the
+pipeline's memory interface now runs through internal `ci_*` / `cd_*` nets that
+a generate aliases to the ports, and the synthesizer's wide-mux and LUT-packing
+tie-breaking shifts. It is **not** byte-identical — a net splice cannot be — but
+the shift is small, downward, and leaves the block RAM, DSP and carry
+unchanged; the core is functionally identical, which the model comparison (51
+555 records × 5 builds, record for record), the architecture tests (shipped
+signatures, cached) and the directed Sv39 programs (cached) all confirm. The
+same harness and command, measured 2026-12-10 on XC7A100T-FGG484 grade 2:
+
+| Build | LUT6 | Flip-flops | RAMB36E1 | DSP48E1 | CARRY4 | MUXF7 / F8 | Routed estimate | Bits set (all decode) |
+|---|---|---|---|---|---|---|---|---|
+| pre-splice full build (above) | 9942 | 4122 | 2 | 16 | 522 | 264 / 84 | 12.02 ns | 732 886 |
+| caches off (`ICACHE=DCACHE=0`) | 9851 | 4114 | 2 | 16 | 522 | 387 / 51 | 11.44 ns | 704 148 |
+| **both caches on (`ICACHE=DCACHE=1`)** | 11 537 | 4789 | **10** | 16 | 542 | 453 / 67 | 14.16 ns | 821 436 |
+
+Both the caches-off and the caches-on build pass the two sacred checks: every
+configuration bit decodes back through the database (704 148 and 821 436 bits,
+**0 unexplained, 0 tiles with no segbits** in each) and the interconnect arcs
+those bits select are exactly the ones the router chose and the block RAM ties
+added. The caches add **8 RAMB36E1** (2 → 10): the four data arrays and four
+tag arrays — two ways each, two caches — **infer as block RAM, not walls of
+flip-flops** (the netlist names them `data_mem` and `tag_mem`); the only
+flip-flops they add are the 256 valid bits and the small per-cache FSM state
+(≈ 675 in all). DSP is unchanged — the caches have no multiplier — and the LUTs
+(≈ 1.7 k) are the tag compares, the hit/fill muxing and the round-robin victim.
+The critical path stays the walker's `wk_a` register, now 14.16 ns because the
+D-cache's state sits between the data port and it; a real cached part would pipe
+that, which this measurement harness does not. **Neither cached build was loaded
+into a part.**
 
 **How the clock came down.** Each row is one build of the same harness,
 the same command, on the commit named; every one of them decoded with 0
@@ -755,7 +897,11 @@ No ECP5 or iCE40 build was made.
   hardware A/D update is Svadu's, for committed data accesses only.
 - **No F or D.**
 - **No debug module, no triggers.**
-- **No caches**, and no instruction buffer in front of a clocked memory.
+- **Optional write-through I- and D-caches** (`ICACHE` / `DCACHE`, default
+  off, so the default build is cacheless and behaves exactly as before — the
+  splice shifts synthesis by a few cells but adds no cache logic). They are
+  transparent to the model and the architecture tests (below); there is still
+  no instruction buffer, and no write-back cache.
 - **Nothing was run on a part.** Every figure here is simulation or the
   flow's own estimate.
 - **RVFI is a trace, not a proof.** No formal property was run on it.
