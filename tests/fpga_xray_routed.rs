@@ -49,16 +49,22 @@ fn chipdb() -> Option<String> {
     }
 }
 
-#[test]
-fn a_routed_netlist_computes_what_its_rtl_does() {
-    let Some(root) = chipdb() else { return };
+/// Builds `testdata/fpga/<name>/dut.v` for a Basys 3, under `seed` when
+/// there is one and the flow's own otherwise, writes
+/// the routed netlist, and simulates it beside the RTL with that folder's
+/// `tb.v`, which prints `PASS:` when every cycle agreed. Returns the
+/// build's messages, or `None` when it skipped.
+fn routed_agrees_with_rtl(name: &str, seed: Option<&str>) -> Option<String> {
+    let root = chipdb()?;
     let here = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let dir = here.join("testdata/fpga/routed");
+    let dir = here.join("testdata/fpga").join(name);
     if !dir.join("dut.v").is_file() {
         eprintln!("skipped: `testdata/` is not in the published crate");
-        return;
+        return None;
     }
-    let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join("routed-netlist");
+    let seed_name = seed.unwrap_or("default");
+    let out =
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("routed-netlist-{name}-{seed_name}"));
     let _ = std::fs::remove_dir_all(&out);
     std::fs::create_dir_all(&out).unwrap();
     let routed = out.join("routed.v");
@@ -72,6 +78,7 @@ fn a_routed_netlist_computes_what_its_rtl_does() {
             "--top",
             "dut",
         ])
+        .args(seed.iter().flat_map(|s| ["--place-seed", *s]))
         .arg("--constraints")
         .arg(dir.join("dut.rcf"))
         .arg("--output-dir")
@@ -83,12 +90,12 @@ fn a_routed_netlist_computes_what_its_rtl_does() {
         .arg(dir.join("dut.v"))
         .output()
         .expect("the reticle binary runs");
-    let stderr = String::from_utf8_lossy(&run.stderr);
-    assert!(run.status.success(), "{stderr}");
+    let built = String::from_utf8_lossy(&run.stderr).into_owned();
+    assert!(run.status.success(), "{built}");
     // The test is only worth its time if tables were moved.
     assert!(
-        stderr.contains("take their inputs on other pins than mapped"),
-        "{stderr}"
+        built.contains("take their inputs on other pins than mapped"),
+        "{built}"
     );
 
     let text = std::fs::read_to_string(&routed).unwrap();
@@ -109,7 +116,42 @@ fn a_routed_netlist_computes_what_its_rtl_does() {
     let stdout = String::from_utf8_lossy(&run.stdout);
     let stderr = String::from_utf8_lossy(&run.stderr);
     assert!(run.status.success(), "{stderr}");
-    assert!(stdout.contains("PASS:"), "{stdout}\n{stderr}");
+    assert!(
+        stdout.contains("PASS:"),
+        "{name}, seed {seed_name}:\n{stdout}\n{stderr}"
+    );
+    Some(built)
+}
+
+#[test]
+fn a_routed_netlist_computes_what_its_rtl_does() {
+    routed_agrees_with_rtl("routed", None);
+}
+
+/// **A pair of tables with one function on both outputs keeps `A6` for
+/// choosing the half.** `testdata/fpga/negate` is `x[15] ? ~x + 1 : x`:
+/// each lane of the negation's carry chain has `~x[i]` as its propagate and
+/// as its generate, paired into one `LUT6_2` whose two halves are equal.
+/// Such a table does not read `I5` by its truth table, the router was
+/// offered `A6` for `x[i]`, and where it took it `O5` — the generate, which
+/// cannot see `A6` — became a constant one: the routed netlist of this
+/// design differed from its RTL on a quarter to a half of the cycles under
+/// each of these seeds, and an XC7A100T built so converted negative
+/// integers to floats wrongly while every simulation before routing was
+/// right. Three seeds, since which lanes the router moves is its choice.
+/// Would catch `A6` offered for a table that drives `O5`; would not catch a
+/// bitstream that encodes the netlist wrongly.
+#[test]
+fn a_negation_on_the_carry_chain_survives_routing() {
+    for seed in ["1", "2", "3"] {
+        let Some(built) = routed_agrees_with_rtl("negate", Some(seed)) else {
+            return;
+        };
+        assert!(
+            built.contains("of the pairs are a carry lane's propagate and generate"),
+            "the lanes are no longer paired, so this no longer tests them:\n{built}"
+        );
+    }
 }
 
 /// **`--place-seed` chooses the placement, and the same seed the same

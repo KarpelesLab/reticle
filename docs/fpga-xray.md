@@ -3909,7 +3909,16 @@ So, in the order they went in:
   input of the same signal, not yet routed, was neither; `sdp_65536x4`'s
   read multiplexer had the first ended on the second's input and the
   second on its own, two sinks on one input, and the build stopped
-  (`` `$lut4` has two signals routed to one input ``). Measured on one placement with a first version of it:
+  (`` `$lut4` has two signals routed to one input ``). And a table
+  that drives `O5` keeps its `I5` whatever its truth table reads
+  (2026-12-10): a pair of two equal functions — every lane of a negation
+  on the carry chain, `S = DI = ~x[i]`, and any two duplicate tables —
+  has equal halves, so does not read `I5`, and was offered `A6`; where
+  the router took it, `O5`, which cannot see `A6`, became a constant.
+  An XC7A100T board's processor converted negative integers to floats
+  wrongly while the RTL and the mapped netlist simulated right; the
+  routed netlist showed it (`tests/fpga_xray_routed.rs`,
+  `testdata/fpga/negate`). Measured on one placement with a first version of it:
   13,731 nodes overused at the thirteenth pass without it, 9,698 with
   it, and the later passes cheaper. Vivado's 3,808 tables that are only
   a wire, a flip-flop's way in through the table's own inputs, are not

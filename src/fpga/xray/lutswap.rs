@@ -20,7 +20,9 @@
 //! left and the table would read the signal instead. Nor does the second
 //! of two inputs carrying one signal: the router could end the first on
 //! it, and the table would have two signals on one input and one on none
-//! (see [`movable_inputs`]).
+//! (see [`movable_inputs`]). And a table that drives `O5` keeps its `I5`
+//! whatever its truth table reads, since `O5` cannot see `A6` (see
+//! [`drives_o5`]).
 //!
 //! Nor does a buffer in front of a carry propagate that `legalise_carries`
 //! put on `A6` ([`super::carry::ROUTE_THROUGH`]): that is Vivado's way through
@@ -77,7 +79,36 @@ fn movable(design: &Design, top: ModuleId, netlist: &Netlist, instance: usize) -
             .find(|p| !p.output && p.role == role)
             .map(|p| p.signal)
     });
-    movable_inputs(&init, &signals)
+    let mut free = movable_inputs(&init, &signals);
+    if drives_o5(netlist, instance) {
+        free[5] = false;
+    }
+    free
+}
+
+/// Whether `instance` is a table with a function on `O5` that something
+/// reads: a `LUT6_2` with both outputs in use.
+///
+/// **Its `I5` never moves, whatever the truth table says.** `O5` is the
+/// lower half of the table and cannot see `A6`, so `A6` has to stay the
+/// one that makes `O6` the upper half, and no signal may be put there.
+/// [`movable_inputs`] keeps a constant the table reads, and a pair whose
+/// halves differ reads `I5`; a pair whose halves are **the same function**
+/// does not, by its truth table, and was offered to the router: a carry
+/// lane whose propagate and generate are one function of one signal, which
+/// is every lane of `~x + 1` (`s ? -x : x`'s adder, `S = DI = ~x`). The
+/// router ended `x` on `A6` on some lanes, the table became `O6 = ~A6`
+/// with a lower half of all ones, `O5` — the generate — read one, and the
+/// chain carried out of every such lane where `x` was set. An XC7A100T
+/// built so converted `-2` to a float as `-56447950.0`, where simulation of
+/// the RTL and of the mapped netlist both gave `-2.0`; only the netlist
+/// after routing (`--routed-netlist`) showed it.
+fn drives_o5(netlist: &Netlist, instance: usize) -> bool {
+    netlist.instances[instance]
+        .pins
+        .iter()
+        .map(|p| &netlist.pins[*p])
+        .any(|p| p.output && p.role == "o5" && p.signal.is_some())
 }
 
 /// [`movable`], of a table whose truth table is `init` and whose input `k`
