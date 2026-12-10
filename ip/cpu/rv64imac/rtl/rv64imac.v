@@ -14,7 +14,8 @@
 //   The pipeline is `rv32imac`'s five stages:
 //
 //     F  fetch     `imem_req` asks for a doubleword, translated through
-//                  the instruction TLB when paging applies to the fetch;
+//                  the instruction TLB when paging applies to the fetch
+//                  (looked up a clock ahead and registered, `ft_same`);
 //                  half-words land in a queue of up to eight, each with a
 //                  page-fault bit.
 //     D  decode    the head of the queue is expanded if compressed
@@ -22,15 +23,18 @@
 //                  register file is read. A head whose half-words carry
 //                  a fault bit becomes an instruction page fault.
 //     X  execute   forwarding, the ALU, the branch decision, the address,
-//                  and the data TLB looked up on it; M-extension
-//                  operations wait here (`rv64imac_muldiv`). A branch or
-//                  jump that went the wrong way is not redirected from
-//                  here but from M, a clock later (`x_misp`).
-//     M  memory    the commit point. The data address is translated with
-//                  what the TLB said in X (or what a walk filled), its
-//                  permissions checked, data memory is accessed, CSRs
-//                  are read and written, and every trap — exception or
-//                  interrupt, to M or delegated to S — is taken here.
+//                  the data TLB's tag comparison and permission check on
+//                  it, and the decode M needs (system instructions, CSR
+//                  addresses); M-extension operations wait here
+//                  (`rv64imac_muldiv`). A branch or jump that went the
+//                  wrong way is not redirected from here but from M, a
+//                  clock later (`x_misp`).
+//     M  memory    the commit point. The data address is translated
+//                  through the entry X found (or the one a walk filled),
+//                  data memory is accessed, CSRs are read and written,
+//                  and every trap — exception or interrupt, to M or
+//                  delegated to S — is taken here. A write to `satp` or
+//                  to a CSR the interrupt masks are made from refetches.
 //     W  write     the register file is written; the trace is presented.
 //
 //   The bus. Both ports keep `rv32i`'s request/ready handshake and their
@@ -109,7 +113,7 @@ module rv64imac #(
     parameter        EXT_M        = 1,
     // With EXT_M, 1 builds the divisions too; 0 is Zmmul.
     parameter        DIVIDER      = 1,
-    // 1 multiplies with a 65 x 65 product in two clocks, four in execute; 0
+    // 1 multiplies with a 65 x 65 product in three clocks, five in execute; 0
     // by shift and add, sixty-six.
     parameter        MUL_FAST     = 1,
     // 1 builds LR, SC and the AMOs, .W and .D.
@@ -439,6 +443,7 @@ module rv64imac #(
     wire        d_go;
     wire        x_go;
     wire        m_free;
+    wire        m_free_nt;    // `m_free` if M does not trap
     wire        m_flush;
 
     // Debug control, driven by the DEBUG generate below (0 / inert when
@@ -472,7 +477,9 @@ module rv64imac #(
     // The walker, as the fetch sees it.
     wire        wk_idle;
     wire        wk_ifault;     // a fetch walk ends in a page fault now
+    wire        wk_ifault_nr;  // ... were there no redirect (which overrides it)
     wire        wk_iafault;    // ... or in an access fault (a PTE read bus-errored)
+    wire        wk_iafault_nr; // ... were there no redirect
     wire        wk_start_d;    // M starts a data walk now
     wire        m_req_raw;     // M wants the data port now
 
@@ -518,10 +525,32 @@ module rv64imac #(
     wire        it_hit;
     wire [43:0] it_ppn;
     wire [5:0]  it_perm;
-    wire        f_iok   = ~f_tr | (f_canon & it_hit & pte_ok(it_perm, ACC_X, priv, 1'b0, 1'b0));
-    wire [60:0] f_pword = f_tr ? {8'd0, it_ppn, f_pc[10:2]} : f_pc[62:2];
+    // The fetch TLB is looked up on `f_pc` every clock and what it says is
+    // registered (`ft_ok`, `ft_ppn`); the fetch uses the registered answer,
+    // and only while `ft_same` says it is still `f_pc`'s: nothing has
+    // redirected the fetch, it has not crossed into another page, and
+    // nothing has filled or flushed a TLB or written `satp` since. A
+    // lookup in front of the request put the comparators, and everything
+    // the request decides, on the core's longest path. It costs a clock
+    // after every redirect and every page crossing, while the fetch is
+    // translated; untranslated, `f_iok` is one as before.
+    reg         ft_same;
+    reg         ft_ok;
+    reg  [43:0] ft_ppn;
+    wire        f_lk_ok = f_canon & it_hit & pte_ok(it_perm, ACC_X, priv, 1'b0, 1'b0);
+    wire        f_iok   = ~f_tr | (ft_same & ft_ok);
+    wire        f_imiss = f_tr & ft_same & ~ft_ok;   // the fetch must walk
+    wire        f_redir_same; // a redirect that keeps the translation (below)
+    wire [60:0] f_pword = f_tr ? {8'd0, ft_ppn, f_pc[10:2]} : f_pc[62:2];
 
     wire [60:0] f_word = bus_busy ? bus_addr : f_pword;
+    // A `satp` write makes every TLB entry foreign for one clock
+    // (`rv64imac_tlb`, `asid_new`), so the lookup made in the clock after
+    // it is not trusted either (`satp_moved`): a fetch on it would walk for
+    // a translation the buffer holds.
+    reg         satp_moved;
+    wire        satp_we;      // satp is written on this edge
+    wire        itlb_moved;   // the fetch TLB is filled or flushed on this edge
     // No fetch while parked in debug mode; the program-buffer fetch below
     // supplies words during `dbg_exec`.
     wire        f_want = ~bus_busy & (q_cnt <= 4'd4) & ~f_stop & ~dbg_park;
@@ -541,39 +570,55 @@ module rv64imac #(
     wire        f_pb_done  = dbg_exec & f_want & f_iok;
     wire        f_done = f_mem_done | f_pb_done;
     wire        f_err  = f_mem_done & ci_err;
-    // The response was a bus error: an instruction access fault on this
-    // fetch, which travels with the half-words as a page fault does.
-    wire        f_aerr = f_err & ~bus_stale & ~redirect;
-    wire        f_take = f_done & ~f_err & ~bus_stale & ~redirect;
     // A fetch aimed into a doubleword keeps the half-words from there on.
     wire [2:0]  f_n    = 3'd4 - {1'b0, f_pc[1:0]};
     wire [63:0] f_data = (dbg_exec ? dbg_pb_rdata : ci_rdata) >> {f_pc[1:0], 4'b0000};
-    // A fetch fault marks the half-words from `f_pc` on: a page fault from a
-    // fetch walk (`wk_ifault`), or an instruction access fault — from a walk
-    // PTE-read bus error (`wk_iafault`) or a direct fetch bus error (`f_aerr`).
-    wire        f_fpf  = wk_ifault;
-    wire        f_faf  = wk_iafault | f_aerr | f_pmp_fault;
-    wire        f_fault = f_fpf | f_faf;
-    wire        f_push = f_take | f_fault;
-    wire [63:0] f_in   = f_fault ? 64'd0 : f_data;
-    wire [3:0]  f_fl   = f_fault ? (4'b1111 >> f_pc[1:0]) : 4'b0000;
-    wire [3:0]  f_afl  = f_faf   ? (4'b1111 >> f_pc[1:0]) : 4'b0000;
+    // What reaches the queue on this edge if nothing redirects (a redirect
+    // empties the queue instead, so it is not in any of these: it comes
+    // late): a fetch that was not overtaken, or a fetch fault, which marks
+    // the half-words from `f_pc` on — a page fault from a fetch walk
+    // (`wk_ifault_nr`), or an instruction access fault from a walk's
+    // PTE-read bus error, a direct fetch bus error, or PMP.
+    wire        f_faf   = wk_iafault_nr | (f_err & ~bus_stale) | f_pmp_fault;
+    wire        f_fault = wk_ifault_nr | f_faf;
+    wire        f_push  = (f_done & ~bus_stale) | f_fault;
+    wire [63:0] f_in    = f_fault ? 64'd0 : f_data;
+    wire [3:0]  f_fl    = f_fault ? (4'b1111 >> f_pc[1:0]) : 4'b0000;
+    wire [3:0]  f_afl   = f_faf   ? (4'b1111 >> f_pc[1:0]) : 4'b0000;
 
     wire        d_c;
     wire [1:0]  d_n     = d_go ? (d_c ? 2'd1 : 2'd2) : 2'd0;
-    wire [3:0]  q_left  = q_cnt - {2'b00, d_n};
-    wire [127:0] q_shift = (d_n == 2'd2) ? {32'd0, q_data[127:32]}
-                         : (d_n == 2'd1) ? {16'd0, q_data[127:16]}
-                         :                 q_data;
-    wire [7:0]  qf_shift = (d_n == 2'd2) ? {2'd0, q_flt[7:2]}
-                         : (d_n == 2'd1) ? {1'd0, q_flt[7:1]}
-                         :                 q_flt;
-    wire [7:0]  qa_shift = (d_n == 2'd2) ? {2'd0, q_af[7:2]}
-                         : (d_n == 2'd1) ? {1'd0, q_af[7:1]}
-                         :                 q_af;
-    wire [127:0] q_merge = q_shift | ({64'd0, f_in} << {q_left[2:0], 4'b0000});
-    wire [7:0]  qf_merge = qf_shift | ({4'd0, f_fl} << q_left[2:0]);
-    wire [7:0]  qa_merge = qa_shift | ({4'd0, f_afl} << q_left[2:0]);
+    // The queue's next contents for each of the three things D can take
+    // (none, one half-word, two), made before it is known which: that
+    // comes late, out of whether everything behind D moves, and the shift,
+    // the merge of the fetched half-words at the place it leaves and the
+    // count after it were on the core's longest path. D's choice selects
+    // among the three at the end.
+    wire [3:0]   q_left0 = q_cnt;
+    wire [3:0]   q_left1 = q_cnt - 4'd1;
+    wire [3:0]   q_left2 = q_cnt - 4'd2;
+    wire [127:0] q_sh0   = q_data;
+    wire [127:0] q_sh1   = {16'd0, q_data[127:16]};
+    wire [127:0] q_sh2   = {32'd0, q_data[127:32]};
+    wire [7:0]   qf_sh0  = q_flt;
+    wire [7:0]   qf_sh1  = {1'd0, q_flt[7:1]};
+    wire [7:0]   qf_sh2  = {2'd0, q_flt[7:2]};
+    wire [127:0] q_nx0   = f_push ? (q_sh0 | ({64'd0, f_in} << {q_left0[2:0], 4'b0000})) : q_sh0;
+    wire [127:0] q_nx1   = f_push ? (q_sh1 | ({64'd0, f_in} << {q_left1[2:0], 4'b0000})) : q_sh1;
+    wire [127:0] q_nx2   = f_push ? (q_sh2 | ({64'd0, f_in} << {q_left2[2:0], 4'b0000})) : q_sh2;
+    wire [7:0]   qf_nx0  = f_push ? (qf_sh0 | ({4'd0, f_fl} << q_left0[2:0])) : qf_sh0;
+    wire [7:0]   qf_nx1  = f_push ? (qf_sh1 | ({4'd0, f_fl} << q_left1[2:0])) : qf_sh1;
+    wire [7:0]   qf_nx2  = f_push ? (qf_sh2 | ({4'd0, f_fl} << q_left2[2:0])) : qf_sh2;
+    wire [3:0]   q_add   = f_push ? {1'b0, f_n} : 4'd0;
+    wire [3:0]   qc_nx0  = q_left0 + q_add;
+    wire [3:0]   qc_nx1  = q_left1 + q_add;
+    wire [3:0]   qc_nx2  = q_left2 + q_add;
+    wire [7:0]   qa_sh0  = q_af;
+    wire [7:0]   qa_sh1  = {1'd0, q_af[7:1]};
+    wire [7:0]   qa_sh2  = {2'd0, q_af[7:2]};
+    wire [7:0]   qa_nx0  = f_push ? (qa_sh0 | ({4'd0, f_afl} << q_left0[2:0])) : qa_sh0;
+    wire [7:0]   qa_nx1  = f_push ? (qa_sh1 | ({4'd0, f_afl} << q_left1[2:0])) : qa_sh1;
+    wire [7:0]   qa_nx2  = f_push ? (qa_sh2 | ({4'd0, f_afl} << q_left2[2:0])) : qa_sh2;
 
     // The head's address one and two half-words on, added before it is
     // known whether D takes one, two or none: that decision comes late,
@@ -596,7 +641,14 @@ module rv64imac #(
             q_af      <= 8'd0;
             q_cnt     <= 4'd0;
             q_pc      <= RESET_VECTOR[63:1];
+            ft_same   <= 1'b0;
+            ft_ok     <= 1'b0;
+            ft_ppn    <= 44'd0;
         end else begin
+            ft_ok   <= f_lk_ok;
+            ft_ppn  <= it_ppn;
+            ft_same <= (redirect ? f_redir_same : ~(f_push & (f_pc[10:2] == 9'h1FF)))
+                     & ~itlb_moved & ~satp_we & ~satp_moved;
             if (f_done) begin
                 bus_busy  <= 1'b0;
                 bus_stale <= 1'b0;
@@ -615,13 +667,13 @@ module rv64imac #(
                 f_pc   <= redirect_pc;
                 f_stop <= 1'b0;
             end else begin
-                q_data <= f_push ? q_merge : q_shift;
-                q_flt  <= f_push ? qf_merge : qf_shift;
-                q_af   <= f_push ? qa_merge : qa_shift;
-                q_cnt  <= q_left + (f_push ? {1'b0, f_n} : 4'd0);
+                q_data <= (d_n == 2'd2) ? q_nx2  : (d_n == 2'd1) ? q_nx1  : q_nx0;
+                q_flt  <= (d_n == 2'd2) ? qf_nx2 : (d_n == 2'd1) ? qf_nx1 : qf_nx0;
+                q_af   <= (d_n == 2'd2) ? qa_nx2 : (d_n == 2'd1) ? qa_nx1 : qa_nx0;
+                q_cnt  <= (d_n == 2'd2) ? qc_nx2 : (d_n == 2'd1) ? qc_nx1 : qc_nx0;
                 q_pc   <= (d_n == 2'd2) ? q_pc_2 : (d_n == 2'd1) ? q_pc_1 : q_pc;
-                if (f_push)   f_pc   <= {f_pc[62:2] + 61'd1, 2'b00};
-                if (f_fault)  f_stop <= 1'b1;
+                if (f_push)  f_pc   <= {f_pc[62:2] + 61'd1, 2'b00};
+                if (f_fault) f_stop <= 1'b1;
             end
         end
     end
@@ -750,7 +802,24 @@ module rv64imac #(
     wire [4:0] d_rs2 = (d_legal & d_uses_rs2) ? d_ir[24:20] : 5'd0;
     wire [4:0] d_rd  = (d_legal & d_writes)   ? d_ir[11:7]  : 5'd0;
 
-    wire [62:0] d_bt = q_pc + {{32{d_imm[31]}}, d_imm[31:1]};
+    // The offset of the only instructions D redirects for (JAL, a branch,
+    // C.J, C.BEQZ, C.BNEZ), taken straight from the queue's bits rather
+    // than out of the expander and the decode: in front of the target's
+    // adder and the fetch address, they were on the core's longest path.
+    // For those five it equals `d_imm`; for anything else D does not
+    // redirect and it is not used.
+    wire [15:0] d_h = q_data[15:0];
+    wire [31:0] d_cj_imm = {{21{d_h[12]}}, d_h[8], d_h[10:9], d_h[6], d_h[7], d_h[2], d_h[11],
+                            d_h[5:3], 1'b0};
+    wire [31:0] d_cb_imm = {{24{d_h[12]}}, d_h[6:5], d_h[2], d_h[11:10], d_h[4:3], 1'b0};
+    wire [31:0] d_w      = q_data[31:0];
+    wire [31:0] d_wj_imm = {{11{d_w[31]}}, d_w[31], d_w[19:12], d_w[20], d_w[30:21], 1'b0};
+    wire [31:0] d_wb_imm = {{19{d_w[31]}}, d_w[31], d_w[7], d_w[30:25], d_w[11:8], 1'b0};
+    // C.J is funct3 101, C.BEQZ and C.BNEZ 110 and 111; JAL's opcode has
+    // bit 2 set and BRANCH's does not.
+    wire [31:0] d_pimm   = d_c ? (d_h[14] ? d_cb_imm : d_cj_imm)
+                         : (d_w[2] ? d_wj_imm : d_wb_imm);
+    wire [62:0] d_bt = q_pc + {{32{d_pimm[31]}}, d_pimm[31:1]};
     assign d_target  = d_bt;
 
     wire [1:0] bht_rd;
@@ -955,6 +1024,18 @@ module rv64imac #(
     // the ASID in rs2 and whether rs2 is x0 (all address spaces).
     reg [ASIDLEN-1:0] m_asid_val;
     reg        m_asid_all;
+    // Decoded in X (see `x_sys`, `x_csr_known`).
+    reg [6:0]  m_sys;
+    reg        m_csr_known;
+    reg        m_csr_rowr;
+    reg        m_csr_ucnt;
+    reg [2:0]  m_csr_cnt;
+    reg        m_csr_satp;
+    reg        m_csr_irq;
+    reg        m_csr_stc;
+    reg        m_csr_dbg;
+    reg        m_canon_r;  // the address is canonical (`x_canon`)
+    reg        m_tr_r;     // the access is translated (`m_tr`)
 
     wire m_c   = has_c & m_c_r;
     wire m_amo = has_a & m_amo_r;
@@ -995,8 +1076,15 @@ module rv64imac #(
     wire [64:0] x_b_ext  = {x_b[63]  & x_cmp_sign, x_b};
     wire [64:0] x_addsub = x_do_sub ? (x_a_ext - x_b_ext) : (x_a_ext + x_b_ext);
     wire [63:0] x_sum    = x_addsub[63:0];
+    // The address of a load, store or AMO alone (rs1 plus the immediate,
+    // zero for an AMO), for the data TLB and the canonical check: the
+    // same value as `x_sum` there, without the choice of rs2 or the
+    // immediate, or the subtraction, in front of the adder.
+    wire [63:0] x_addr   = x_r1 + x_imm64;
     wire        x_less   = x_addsub[64];
-    wire        x_equal  = (x_r1 == x_b);
+    // Only a branch reads it, and a branch compares two registers: the
+    // immediate's multiplexer in `x_b` is not put in front of it.
+    wire        x_equal  = (x_r1 == x_r2);
 
     // Shifts: six bits of amount, five for the word forms, whose right
     // shifts work on the low word extended as the shift wants it.
@@ -1012,7 +1100,7 @@ module rv64imac #(
     reg [63:0] x_alu_raw;
     always @(*) begin
         case (x_f3)
-            3'b000:  x_alu_raw = x_sum;
+            3'b000:  x_alu_raw = 64'd0;   // never read: `x_sel_sum` takes the sum
             3'b001:  x_alu_raw = x_shl;
             3'b010:  x_alu_raw = {63'd0, x_less};
             3'b011:  x_alu_raw = {63'd0, x_less};
@@ -1109,20 +1197,43 @@ module rv64imac #(
                        : (x_load | x_amo_lr) ? 4'd4
                        :                       4'd6;
 
-    reg [63:0] x_result;
-    always @(*) begin
-        if      (x_ipf)           x_result = {x_pc + {62'd0, x_ipf_hi}, 1'b0};
-        else if (x_tgt_bad)       x_result = {x_npc, 1'b0};
-        else if (x_is_mem)        x_result = x_sum;
-        else if (x_lui)           x_result = x_imm64;
-        else if (x_auipc)         x_result = {x_pc_imm, 1'b0};
-        else if (x_jal | x_jalr)  x_result = {x_pc_next, 1'b0};
-        else if (x_md)            x_result = md_result;
-        else if (x_csr)           x_result = x_f3[2] ? {59'd0, x_ir[19:15]} : x_r1;
-        else                      x_result = x_alu_out;
-    end
+    // Everything whose value is the adder's sum, decided from registers
+    // alone: an address, and an ALU instruction with funct3 000 (ADD, SUB,
+    // ADDI and their word forms, extended). It is chosen by one
+    // multiplexer in front of `m_result`, against everything else
+    // (`x_rest`, which never needs the sum), rather than at the end of a
+    // chain of choices: that kept the 64-bit adder, the latest arrival in
+    // X, five lookup tables from the register.
+    wire        x_by_sum  = x_is_mem
+                          | (~(x_lui | x_auipc | x_jal | x_jalr | x_md | x_csr) & (x_f3 == 3'b000));
+    wire        x_sel_sum = x_by_sum & ~x_ipf & ~x_tgt_bad;
+    wire [63:0] x_sum_out = x_word ? {{32{x_sum[31]}}, x_sum[31:0]} : x_sum;
 
-    assign x_go = x_valid & x_ready & ~x_md_wait & m_free & ~m_flush;
+    // The other ALU results (the shifts, the comparisons and the logic),
+    // which come next latest, by the second multiplexer, likewise.
+    wire        x_sel_alu = ~(x_ipf | x_tgt_bad | x_is_mem | x_lui | x_auipc | x_jal | x_jalr
+                            | x_md | x_csr) & ~x_by_sum;
+
+    reg [63:0] x_rest;
+    always @(*) begin
+        if      (x_ipf)           x_rest = {x_pc + {62'd0, x_ipf_hi}, 1'b0};
+        else if (x_tgt_bad)       x_rest = {x_npc, 1'b0};
+        else if (x_lui)           x_rest = x_imm64;
+        else if (x_auipc)         x_rest = {x_pc_imm, 1'b0};
+        else if (x_jal | x_jalr)  x_rest = {x_pc_next, 1'b0};
+        else if (x_md)            x_rest = md_result;
+        else if (x_csr)           x_rest = x_f3[2] ? {59'd0, x_ir[19:15]} : x_r1;
+        else                      x_rest = 64'd0;   // never read: `x_sel_alu`
+    end
+    // SLT and SLTU, whose one bit is the adder's carry out, the very last
+    // thing it makes, are chosen outermost.
+    wire        x_sel_slt = x_sel_alu & (x_f3[2:1] == 2'b01);
+    wire [63:0] x_result = x_sel_slt ? {63'd0, x_less}
+                         : x_sel_sum ? x_sum_out
+                         : x_sel_alu ? x_alu_out
+                         :             x_rest;
+
+    assign x_go = x_valid & x_ready & ~x_md_wait & m_free_nt & ~m_flush;
 
     // Whether the fetch went the wrong way after this instruction: a
     // branch predicted wrongly, a jump not predicted, and every JALR.
@@ -1142,22 +1253,107 @@ module rv64imac #(
             localparam BHT_N = 1 << BHT_BITS;
             reg  [2*BHT_N-1:0] bht;
             wire [BHT_BITS-1:0] bht_ri = q_pc[BHT_BITS-1:0];
-            wire [BHT_BITS-1:0] bht_wi = x_pc[BHT_BITS-1:0];
-            wire [1:0] bht_old = bht[{bht_wi, 1'b0} +: 2];
-            wire [1:0] bht_new = x_taken ? ((bht_old == 2'd3) ? 2'd3 : bht_old + 2'd1)
-                                         : ((bht_old == 2'd0) ? 2'd0 : bht_old - 2'd1);
+            // A branch's outcome is registered as it leaves X and counted
+            // a clock later: the comparison and whether X moves come late,
+            // and in front of every counter's input they were among the
+            // core's longest paths. Updates stay in order; only a
+            // prediction made in that one clock reads the counter before.
+            reg                 bu_v;
+            reg [BHT_BITS-1:0]  bu_i;
+            reg                 bu_t;
+            wire [1:0] bht_old = bht[{bu_i, 1'b0} +: 2];
+            wire [1:0] bht_new = bu_t ? ((bht_old == 2'd3) ? 2'd3 : bht_old + 2'd1)
+                                      : ((bht_old == 2'd0) ? 2'd0 : bht_old - 2'd1);
             assign bht_rd = bht[{bht_ri, 1'b0} +: 2];
             always @(posedge clk or negedge rst_n) begin
                 if (!rst_n) begin
-                    bht <= {(2*BHT_N){1'b0}};
-                end else if (x_go & x_branch) begin
-                    bht[{bht_wi, 1'b0} +: 2] <= bht_new;
+                    bht  <= {(2*BHT_N){1'b0}};
+                    bu_v <= 1'b0;
+                    bu_i <= {BHT_BITS{1'b0}};
+                    bu_t <= 1'b0;
+                end else begin
+                    bu_v <= x_go & x_branch;
+                    bu_i <= x_pc[BHT_BITS-1:0];
+                    bu_t <= x_taken;
+                    if (bu_v) bht[{bu_i, 1'b0} +: 2] <= bht_new;
                 end
             end
         end else begin : g_no_bht
             assign bht_rd = 2'b00;
         end
     endgenerate
+
+    // ---- what M decodes, decoded a stage early ------------------------
+    // Whether an instruction in M is a system instruction, and whether
+    // its CSR address names a CSR that exists, is read-only, is a counter
+    // or is `satp`, depend on its bits alone, so they are decoded here and
+    // registered into M with it. Decoding them in M put the comparisons of
+    // `m_ir` in front of the decision that M traps, and so in front of
+    // whether anything in the pipeline moves, which was the core's
+    // longest path. What depends on the privilege and the CSRs of the
+    // moment (`csr_prv_ok`, `csr_cnt_ok`, `csr_tvm_bad`) is still decided
+    // in M.
+    wire x_sfence = x_priv & ((x_ir[31:25] == 7'b0001001) | (x_ir[31:25] == 7'b0001011));
+    // Svinval's ordering fences (funct7 0001100): a legal no-op here,
+    // privilege-checked like SFENCE.VMA but flushing nothing.
+    wire x_svfence = x_priv & (x_ir[31:25] == 7'b0001100);
+    wire x_ecall  = x_priv & ~x_sfence & (x_ir[31:20] == 12'h000);
+    wire x_ebreak = x_priv & ~x_sfence & (x_ir[31:20] == 12'h001);
+    wire x_mret   = x_priv & ~x_sfence & (x_ir[31:20] == 12'h302);
+    wire x_sret   = x_priv & ~x_sfence & (x_ir[31:20] == 12'h102);
+    wire x_wfi    = x_priv & ~x_sfence & (x_ir[31:20] == 12'h105);
+    wire [6:0] x_sys = {x_wfi, x_sret, x_mret, x_ebreak, x_ecall, x_svfence, x_sfence};
+
+    // The CSRs that exist: the addresses `csr_rdata` reads in M (the two
+    // lists must agree), and the unimplemented counters, which read zero.
+    wire [11:0] x_csra = x_ir[31:20];
+    reg         x_csr_known;
+    always @(*) begin
+        case (x_csra)
+            12'h100, 12'h104, 12'h105, 12'h106, 12'h10A, 12'h140, 12'h141,
+            12'h142, 12'h143, 12'h144, 12'h180, 12'h300, 12'h301, 12'h302,
+            12'h303, 12'h304, 12'h305, 12'h306, 12'h30A, 12'h320, 12'h340,
+            12'h341, 12'h342, 12'h343, 12'h344, 12'hB00, 12'hC00, 12'hC01,
+            12'hB02, 12'hC02, 12'hF11, 12'hF12, 12'hF13, 12'hF14, 12'hF15:
+                x_csr_known = 1'b1;
+            default:
+                x_csr_known = (x_csra[4:0] >= 5'd3)
+                            & ((x_csra[11:5] == 7'b1011_000) | (x_csra[11:5] == 7'b0011_001)
+                             | (x_csra[11:5] == 7'b1100_000));
+        endcase
+        // The CSRs that exist only when built: PMP's `pmpcfg0` / `pmpcfg2`
+        // and `pmpaddr0..15`, Sstc's `stimecmp`, the triggers' `tselect`,
+        // `tdata1`, `tdata2` and `tinfo`, and debug's `dcsr` and `dpc`.
+        if ((PMP_REGIONS > 0) & ((x_csra == 12'h3A0) | (x_csra == 12'h3A2)
+                                 | (x_csra[11:4] == 8'h3B)))
+            x_csr_known = 1'b1;
+        if ((EXT_SSTC != 0) & (x_csra == 12'h14D))
+            x_csr_known = 1'b1;
+        if ((TRIGGERS > 0) & ((x_csra == 12'h7A0) | (x_csra == 12'h7A1)
+                              | (x_csra == 12'h7A2) | (x_csra == 12'h7A4)))
+            x_csr_known = 1'b1;
+        if ((DEBUG != 0) & ((x_csra == 12'h7B0) | (x_csra == 12'h7B1)))
+            x_csr_known = 1'b1;
+    end
+    // A write (CSRRW/CSRRWI, or a set or clear with a nonzero rs1 field)
+    // to a read-only CSR.
+    wire        x_csr_rowr = ((x_f3[1:0] == 2'b01) | (x_ir[19:15] != 5'd0))
+                           & (x_csra[11:10] == 2'b11);
+    // A user counter, C00..C1F, and which of the three that exist.
+    wire        x_csr_ucnt = (x_csra[11:5] == 7'b1100_000);
+    wire [2:0]  x_csr_cnt  = {x_csra[4:0] == 5'd2, x_csra[4:0] == 5'd1, x_csra[4:0] == 5'd0};
+    wire        x_csr_satp = (x_csra == 12'h180);
+    wire        x_csr_stc  = (x_csra == 12'h14D);
+    wire        x_csr_dbg  = (x_csra == 12'h7B0) | (x_csra == 12'h7B1);
+    // A CSR whose write changes what is registered a clock ahead of its use
+    // and so must refetch: which interrupts are taken (`irq_mask_m`: mstatus,
+    // sstatus, mie, sie, mideleg), the software-pending bits (`irq_soft`:
+    // mip, sip), Sstc's STIP (`stip_r`: menvcfg.STCE, stimecmp), and the
+    // triggers matched in X (tselect, tdata1, tdata2).
+    wire        x_csr_irq  = (x_csra == 12'h300) | (x_csra == 12'h100) | (x_csra == 12'h304)
+                           | (x_csra == 12'h104) | (x_csra == 12'h303) | (x_csra == 12'h344)
+                           | (x_csra == 12'h144) | (x_csra == 12'h30A) | (x_csra == 12'h14D)
+                           | (x_csra == 12'h7A0) | (x_csra == 12'h7A1) | (x_csra == 12'h7A2);
 
     // -----------------------------------------------------------------
     // M: the commit point.
@@ -1169,15 +1365,14 @@ module rv64imac #(
     wire m_sc     = m_amo & (m_f5 == 5'b00011);
     wire m_rmw    = m_amo & ~m_lr & ~m_sc;
     wire m_amo_w  = ~m_f3[0];
-    wire m_sfence = m_priv & ((m_ir[31:25] == 7'b0001001) | (m_ir[31:25] == 7'b0001011));
-    // Svinval's ordering fences (funct7 0001100): a legal no-op here,
-    // privilege-checked like SFENCE.VMA but flushing nothing.
-    wire m_svfence = m_priv & (m_ir[31:25] == 7'b0001100);
-    wire m_ecall  = m_priv & ~m_sfence & (m_ir[31:20] == 12'h000);
-    wire m_ebreak = m_priv & ~m_sfence & (m_ir[31:20] == 12'h001);
-    wire m_mret   = m_priv & ~m_sfence & (m_ir[31:20] == 12'h302);
-    wire m_sret   = m_priv & ~m_sfence & (m_ir[31:20] == 12'h102);
-    wire m_wfi    = m_priv & ~m_sfence & (m_ir[31:20] == 12'h105);
+    // The system instructions, decoded in X (`x_sys`) and registered.
+    wire m_sfence  = m_sys[0];
+    wire m_svfence = m_sys[1];
+    wire m_ecall   = m_sys[2];
+    wire m_ebreak  = m_sys[3];
+    wire m_mret    = m_sys[4];
+    wire m_sret    = m_sys[5];
+    wire m_wfi     = m_sys[6];
 
     // ---- CSR state ----------------------------------------------------
     reg        mstatus_sie;
@@ -1285,16 +1480,11 @@ module rv64imac #(
     wire [62:0]      dpc_r;        // dpc[63:1] (DEBUG only)
 
     // ---- CSR access -----------------------------------------------------
-    wire csr_lo5_hpm = (m_csra[4:0] >= 5'd3);
-    wire csr_is_hpm  = csr_lo5_hpm
-                     & ((m_csra[11:5] == 7'b1011_000) | (m_csra[11:5] == 7'b0011_001)
-                      | (m_csra[11:5] == 7'b1100_000));
-
+    // The addresses read here are the ones `x_csr_known` lists as
+    // existing; the unimplemented counters, there too, read zero.
     reg [63:0] csr_rdata;
-    reg        csr_known;
     always @(*) begin
         csr_rdata = 64'd0;
-        csr_known = 1'b1;
         case (m_csra)
             12'h100: csr_rdata = sstatus_w;
             12'h104: csr_rdata = mie_w & mideleg_w;
@@ -1325,42 +1515,34 @@ module rv64imac #(
             12'hC01: csr_rdata = mtime;
             12'hB02, 12'hC02: csr_rdata = minstret_r;
             12'hF11, 12'hF12, 12'hF13, 12'hF14, 12'hF15: csr_rdata = 64'd0;
-            default: csr_known = csr_is_hpm;
+            default: csr_rdata = 64'd0;  // an unimplemented counter, or nothing
         endcase
         // PMP CSRs exist only when built; pmpcfg0 / pmpcfg2 and pmpaddr0..15.
         if (PMP_REGIONS > 0) begin
             if (m_csra == 12'h3A0) begin
                 csr_rdata = pmp_cfg_word(0);
-                csr_known = 1'b1;
             end else if (m_csra == 12'h3A2) begin
                 csr_rdata = pmp_cfg_word(8);
-                csr_known = 1'b1;
             end else if ((m_csra >= 12'h3B0) && (m_csra <= 12'h3BF)) begin
                 csr_rdata = pmp_addr_word(m_csra[3:0]);
-                csr_known = 1'b1;
             end
         end
         // stimecmp exists only when Sstc is built (else it is illegal and
         // the register optimizes away).
         if ((EXT_SSTC != 0) && (m_csra == 12'h14D)) begin
             csr_rdata = stimecmp_r;
-            csr_known = 1'b1;
         end
         // Trigger CSRs (Sdtrig), when built. tselect, tdata1, tdata2 of the
         // selected trigger, and tinfo (bit 2 set: type-2 mcontrol supported).
         if (TRIGGERS > 0) begin
             if (m_csra == 12'h7A0) begin
                 csr_rdata = {{(64-TSELW){1'b0}}, trig_tsel};
-                csr_known = 1'b1;
             end else if (m_csra == 12'h7A1) begin
                 csr_rdata = trig_t1_rd;
-                csr_known = 1'b1;
             end else if (m_csra == 12'h7A2) begin
                 csr_rdata = trig_t2_rd;
-                csr_known = 1'b1;
             end else if (m_csra == 12'h7A4) begin
                 csr_rdata = 64'h4;
-                csr_known = 1'b1;
             end
         end
         // dcsr / dpc exist only when DEBUG is built, and are legal only in
@@ -1369,40 +1551,32 @@ module rv64imac #(
         if (DEBUG != 0) begin
             if (m_csra == 12'h7B0) begin
                 csr_rdata = dcsr_rd;
-                csr_known = 1'b1;
             end else if (m_csra == 12'h7B1) begin
                 csr_rdata = {dpc_r, 1'b0};
-                csr_known = 1'b1;
             end
         end
     end
 
     // Bits 9:8 of the address are the lowest privilege that may touch it,
-    // bits 11:10 = 11 make it read-only. The counters at C00..C1F are
-    // gated by `mcounteren` below M and by `scounteren` too in U.
-    wire csr_is_ucnt = (m_csra[11:5] == 7'b1100_000);
-    wire cnt_m = (m_csra[4:0] == 5'd0) ? mcen[0]
-               : (m_csra[4:0] == 5'd1) ? mcen[1]
-               : (m_csra[4:0] == 5'd2) ? mcen[2]
-               :                         1'b0;
-    wire cnt_s = (m_csra[4:0] == 5'd0) ? scen[0]
-               : (m_csra[4:0] == 5'd1) ? scen[1]
-               : (m_csra[4:0] == 5'd2) ? scen[2]
-               :                         1'b0;
-    wire csr_cnt_ok  = ~csr_is_ucnt | (priv == PRV_M) | (cnt_m & ((priv == PRV_S) | cnt_s));
+    // bits 11:10 = 11 make it read-only (`m_csr_rowr`, decoded in X). The
+    // counters at C00..C1F are gated by `mcounteren` below M and by
+    // `scounteren` too in U; `m_csr_cnt` says which of the three it is,
+    // and none of them for the unimplemented ones, which no enable lets
+    // through below M.
+    wire cnt_m = |(m_csr_cnt & mcen);
+    wire cnt_s = |(m_csr_cnt & scen);
+    wire csr_cnt_ok  = ~m_csr_ucnt | (priv == PRV_M) | (cnt_m & ((priv == PRV_S) | cnt_s));
     wire csr_prv_ok  = (priv >= m_csra[9:8]);
-    wire csr_tvm_bad = (m_csra == 12'h180) & (priv == PRV_S) & mstatus_tvm;
+    wire csr_tvm_bad = m_csr_satp & (priv == PRV_S) & mstatus_tvm;
     // stimecmp in S needs menvcfg.STCE and mcounteren.TM (Sstc).
-    wire csr_stc_bad = (m_csra == 12'h14D) & (priv == PRV_S)
-                     & (~menvcfg_stce | ~mcen[1]);
+    wire csr_stc_bad = m_csr_stc & (priv == PRV_S) & (~menvcfg_stce | ~mcen[1]);
     // dcsr (0x7B0) and dpc (0x7B1) are accessible only in debug mode; any
     // access to them outside it is illegal (DEBUG only — they are unknown,
     // and so already illegal, when DEBUG = 0).
-    wire csr_dbg_bad = (DEBUG != 0) & ((m_csra == 12'h7B0) | (m_csra == 12'h7B1))
-                     & ~dbg_mode;
+    wire csr_dbg_bad = (DEBUG != 0) & m_csr_dbg & ~dbg_mode;
     wire csr_wsel    = (m_f3[1:0] == 2'b01);
     wire csr_wr      = csr_wsel | (m_ir[19:15] != 5'd0);
-    wire csr_bad     = ~csr_known | (csr_wr & (m_csra[11:10] == 2'b11))
+    wire csr_bad     = ~m_csr_known | m_csr_rowr
                      | ~csr_prv_ok | ~csr_cnt_ok | csr_tvm_bad | csr_stc_bad | csr_dbg_bad;
 
     wire [63:0] csr_old = (m_csra == 12'h344) ? mip_sw : csr_rdata;
@@ -1419,11 +1593,62 @@ module rv64imac #(
     wire [11:0] irq_pend = mip_w[11:0] & mie_w[11:0];
     wire        m_irq_en = (priv != PRV_M) | mstatus_mie;
     wire        s_irq_en = (priv == PRV_U) | ((priv == PRV_S) & mstatus_sie);
-    wire [11:0] irq_to_m = irq_pend & ~mideleg_w[11:0] & {12{m_irq_en}};
-    wire [11:0] irq_to_s = irq_pend & mideleg_w[11:0] & {12{s_irq_en}};
+    // Which pending interrupts would be taken, and in which mode, is a
+    // mask of `mie`, `mideleg`, the mode and MIE / SIE, kept a clock ahead
+    // (`irq_mask_m`, `irq_mask_s`) rather than made in the clock it is
+    // used: made there, it put four lookup tables in front of the decision
+    // that M traps, and so of everything that moves. Only the pending bits
+    // are live. Everything that changes a mask refetches, so no
+    // instruction reaches M while one is a clock late: a trap, MRET and
+    // SRET redirect, and a write to `mstatus`, `sstatus`, `mie`, `sie`,
+    // `mideleg`, `mip` or `sip` is serialising (`m_csr_irq`, `m_serial`).
+    //
+    // Whether any interrupt is taken at all (`irq_any`, which is all the
+    // decision that M traps needs) is split the same way: the software
+    // bits SSIP, STIP and SEIP's own, which only a CSR write changes, are
+    // checked against the masks a clock ahead too (`irq_soft`), and only
+    // the four lines are live, against the masks' union (`irq_mask_a`). It
+    // is the same as `irq_set != 0`, since the two masks never share a bit.
+    //
+    // Sstc's STIP, when it drives it (`sstc_on`), is `time` >= `stimecmp`:
+    // a 64-bit comparison, made a clock ahead too (`stip_r`), so the timer
+    // is seen a clock after `time` passes `stimecmp` — as a line raised a
+    // clock later would be. A write to `stimecmp` or `menvcfg` refetches,
+    // so no instruction reaches M before the comparison has seen it. The
+    // CSR read of `mip` still shows the comparison as it is.
+    reg  [11:0] irq_mask_m;
+    reg  [11:0] irq_mask_s;
+    reg  [11:0] irq_mask_a;
+    reg         irq_soft;
+    reg         stip_r;
+    wire [11:0] irq_mask_m_d = mie_w[11:0] & ~mideleg_w[11:0] & {12{m_irq_en}};
+    wire [11:0] irq_mask_s_d = mie_w[11:0] & mideleg_w[11:0] & {12{s_irq_en}};
+    wire [11:0] irq_mask_a_d = irq_mask_m_d | irq_mask_s_d;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            irq_mask_m <= 12'd0;
+            irq_mask_s <= 12'd0;
+            irq_mask_a <= 12'd0;
+            irq_soft   <= 1'b0;
+            stip_r     <= 1'b0;
+        end else begin
+            irq_mask_m <= irq_mask_m_d;
+            irq_mask_s <= irq_mask_s_d;
+            irq_mask_a <= irq_mask_a_d;
+            irq_soft   <= (mip_se & irq_mask_a_d[9]) | (mip_st & ~sstc_on & irq_mask_a_d[5])
+                        | (mip_ss & irq_mask_a_d[1]);
+            stip_r     <= (EXT_SSTC != 0) & (mtime >= stimecmp_r);
+        end
+    end
+    // `mip` as the interrupt logic sees it: STIP from `stip_r` under Sstc.
+    wire [11:0] mip_i    = {mip_w[11:6], sstc_on ? stip_r : mip_st, mip_w[4:0]};
+    wire [11:0] irq_to_m = mip_i & irq_mask_m;
+    wire [11:0] irq_to_s = mip_i & irq_mask_s;
     wire        irq_s    = (irq_to_m == 12'd0);
     wire [11:0] irq_set  = irq_s ? irq_to_s : irq_to_m;
-    wire        irq_any  = (irq_set != 12'd0);
+    wire        irq_any  = irq_soft | (sstc_on & stip_r & irq_mask_a[5])
+                         | (irq_external & irq_mask_a[11]) | (irq_s_external & irq_mask_a[9])
+                         | (irq_timer & irq_mask_a[7])    | (irq_software & irq_mask_a[3]);
     wire [3:0]  irq_code = irq_set[11] ? 4'd11
                          : irq_set[3]  ? 4'd3
                          : irq_set[7]  ? 4'd7
@@ -1495,20 +1720,42 @@ module rv64imac #(
         end
     end
 
-    wire        m_trap    = m_irq | m_exc_any;
+    // m_irq | m_exc_any, without `m_exc_any`'s `~m_irq`, which changes nothing
+    // here and put the interrupt decision in front of the exception's.
+    wire        m_trap    = m_irq | (m_valid & (trig_bp | m_exc | m_ill | m_ecall | m_ebreak_exc
+                                                | m_pf | m_acc_fault));
     wire [3:0]  trap_code = m_irq ? irq_code : exc_code;
+    // Whether `medeleg` delegates the exception, `medeleg_r[exc_code]`,
+    // looked up for each cause before it is known which cause it is (the
+    // same order as `exc_code`): `m_ill` comes late, out of the CSR checks,
+    // and a sixteen-way selection after it was on the core's longest path.
+    wire        ecall_deleg = (priv == PRV_M) ? medeleg_r[11]
+                            : (priv == PRV_S) ? medeleg_r[9] : medeleg_r[8];
+    wire        exc_deleg   = m_exc    ? medeleg_r[m_ecode]
+                            : m_ill    ? medeleg_r[2]
+                            : m_pf     ? (m_is_st ? medeleg_r[15] : medeleg_r[13])
+                            : m_ebreak ? medeleg_r[3]
+                            :            ecall_deleg;
     // Taken in S: from S or U, and delegated.
-    wire        trap_s    = (priv != PRV_M) & (m_irq ? irq_s : medeleg_r[exc_code]);
-    wire [61:0] trap_base = trap_s
-                          ? stvec_base + ((stvec_vec & m_irq) ? {58'd0, irq_code} : 62'd0)
-                          : mtvec_base + ((mtvec_vec & m_irq) ? {58'd0, irq_code} : 62'd0);
+    wire        trap_s    = (priv != PRV_M) & (m_irq ? irq_s : exc_deleg);
+    // Both vectors are added before it is known which mode takes the trap,
+    // and the choice between them is made in `m_target`, not here: the
+    // decision comes late, out of the cause, and an adder after it was on
+    // the core's longest path. (Written as one choice of two sums, the
+    // synthesis shares the two adders behind a multiplexer on their
+    // operands, which puts the adder back after the decision.)
+    wire [61:0] trap_base_s = stvec_base + ((stvec_vec & m_irq) ? {58'd0, irq_code} : 62'd0);
+    wire [61:0] trap_base_m = mtvec_base + ((mtvec_vec & m_irq) ? {58'd0, irq_code} : 62'd0);
 
     // ---- data translation ---------------------------------------------------
     wire        m_mem   = m_load | m_store | m_amo;
-    // Data accesses during program-buffer execution are untranslated (the
-    // debug ROM runs as M mode); 0 effect when DEBUG = 0.
-    wire        m_tr    = satp_sv39 & (eff_prv != PRV_M) & ~dbg_exec;
-    wire        m_canon = (&m_result[63:38]) | ~(|m_result[63:38]);
+    wire        m_tr    = m_tr_r;   // satp_sv39 & (eff_prv != PRV_M), from X (below)
+    // Whether the address is canonical is found in X, on `x_addr`, and
+    // registered (`m_canon_r`): found here, on `m_result`, it stood in
+    // front of the decision that M is done. It is only read for an
+    // access, whose `m_result` is that address.
+    wire        x_canon = (&x_addr[63:38]) | ~(|x_addr[63:38]);
+    wire        m_canon = m_canon_r;
     wire [26:0] m_vpn_w = m_result[38:12];
     wire [1:0]  m_acc   = m_is_st ? ACC_W : ACC_R;
     // The data TLB is looked up in X, on the address the adder makes
@@ -1520,21 +1767,60 @@ module rv64imac #(
     // flush is M's own SFENCE.VMA or `satp` write, after which the
     // instruction in X is refetched. The permissions are still checked
     // in M, against the privilege, SUM and MXR of that moment.
-    wire        xt_hit;
-    wire [43:0] xt_ppn;
-    wire [5:0]  xt_perm;
-    reg         dt_hit;
-    reg  [43:0] dt_ppn;
-    reg  [5:0]  dt_perm;
-    wire        m_xok   = ~m_tr | (m_canon & dt_hit
-                        & pte_ok(dt_perm, m_acc, eff_prv, mstatus_sum, mstatus_mxr));
+    //
+    // Only the tag comparison is made in X, and only which entry matched
+    // is registered (`dt_sel`, one bit per entry): the physical page and
+    // the permissions are selected from that entry in M, through the
+    // buffer's read port. Selecting them in X as well put the comparison
+    // and a four-way selection of 44 bits between the register file and
+    // the register, which was the core's longest path. The entry cannot
+    // change in between, for the reason above; when a walk fills the
+    // buffer for M, `dt_sel` becomes the slot it wrote.
+    localparam  TLB_N = 1 << TLB_BITS;
+    wire [TLB_N-1:0] xt_sel;
+    wire [TLB_N-1:0] dt_wslot;
+    reg  [TLB_N-1:0] dt_sel;
+    wire [43:0] dt_ppn;
+    // The permissions are checked in X too, for every entry at once from
+    // the entries' own bits, and registered (`dt_okv`); M takes the
+    // selected entry's answer. Checked in M they stood in front of the
+    // decision that M is done. What the check reads cannot change between
+    // the two: the entry, for the reason above; the privilege, MPRV, MPP,
+    // SUM and MXR only by a trap, an xRET or a write to `mstatus` or
+    // `sstatus`, all of which refetch the instruction in X; and the kind
+    // of access is the instruction's. When a walk fills the buffer for M
+    // the check is made again on the leaf it filled. So is whether the
+    // access is translated at all (`m_tr_r`). No entry selected is no
+    // permission, so the check needs no separate hit.
+    wire [TLB_N*6-1:0] dt_eperm;
+    wire [TLB_N-1:0]   dt_ok_x;
+    reg  [TLB_N-1:0]   dt_okv;
+    wire [1:0]  x_acc = (x_store | (x_amo & ~x_amo_lr)) ? ACC_W : ACC_R;
+    genvar ok_i;
+    generate
+        for (ok_i = 0; ok_i < TLB_N; ok_i = ok_i + 1) begin : g_dt_ok
+            assign dt_ok_x[ok_i] = pte_ok(dt_eperm[ok_i*6 +: 6], x_acc, eff_prv,
+                                          mstatus_sum, mstatus_mxr);
+        end
+    endgenerate
+    wire        m_xok   = ~m_tr | (m_canon & ((dt_sel & dt_okv) != {TLB_N{1'b0}}));
     wire [63:0] m_pa    = m_tr ? {8'd0, dt_ppn, m_result[11:0]} : m_result;
     // PMP on the (translated) data access: a denial is a load (5) or
     // store/AMO (7) access fault, raised before any bus request. Checked
     // only once translation has a physical address (m_xok); a page fault
     // comes first (it leaves m_xok low and the access never reaches here).
+    // Like the translation's own check it is registered, beside it: made
+    // on M's physical address in the access's first clock in M (`m_pmp_r`,
+    // valid with `m_pmp_v`) and used from the next, so with PMP built an
+    // access spends one clock more in M, and the check is never in front
+    // of the decision that M is done. With PMP_REGIONS = 0 none of it is
+    // built and an access is as before.
     wire        m_pmp     = pmp_ok(m_pa[55:0], m_acc, eff_prv);
-    wire        m_pmp_bad = m_valid & ~m_exc & m_mem & m_xok & ~m_pmp;
+    reg         m_pmp_v;
+    reg         m_pmp_r;
+    wire        m_pmp_wait = (PMP_REGIONS != 0) & m_mem & ~m_pmp_v;
+    wire        m_pmp_bad  = (PMP_REGIONS != 0) & m_valid & ~m_exc & m_mem & m_xok
+                           & m_pmp_v & ~m_pmp_r;
 
     // ---- data memory ----------------------------------------------------
     // SC compares its physical address with the reservation, and spends
@@ -1548,7 +1834,7 @@ module rv64imac #(
     // A deferred instruction (debug entry / progbuf end) makes no access; it
     // re-runs from `dpc`, as an interrupt's instruction does. `dbg_defer`
     // is 0 when DEBUG = 0.
-    assign m_req_raw = m_valid & ~m_trap & ~dbg_defer & m_asks & m_xok;
+    assign m_req_raw = m_valid & ~m_trap & ~dbg_defer & m_asks & m_xok & ~m_pmp_wait;
     wire m_req   = m_req_raw & wk_idle;
     wire m_write = m_store | m_sc | (m_rmw & amo_ph);
     // M's own data transfer responded with a bus error: a load (5) or
@@ -1592,13 +1878,19 @@ module rv64imac #(
     // The updated PTE and the leaf fields, latched when a writeback begins,
     // because `dmem_rdata` holds the write's response while it is in flight.
     reg [63:0]  wk_wr;
-    reg [43:0]  wk_fdppn;
     reg [5:0]   wk_fperm;
     reg         wk_fnapot;
 
     assign wk_idle = ~wk_busy;
     assign wk_start_d = wk_idle & m_valid & ~m_trap & m_mem & ~m_xok;
-    wire   wk_start_i = wk_idle & ~wk_start_d & f_want & ~f_iok & ~m_req_raw & ~redirect;
+    // A fetch walk does not start on a redirect from M: that may be a
+    // flush or a `satp` write taking effect on this edge, and a walk begun
+    // under the old translation would fill after it. A redirect from D (a
+    // prediction) changes no translation, so a walk may start beside one,
+    // stale from its first clock (`wk_stale`); waiting for D's decision,
+    // which comes out of whether anything moves, put the whole pipeline's
+    // stall logic in front of the walker's registers.
+    wire   wk_start_i = wk_idle & ~wk_start_d & f_want & f_imiss & ~m_req_raw & ~m_redirect;
     wire   wk_start   = wk_start_d | wk_start_i;
     wire   st_canon   = wk_start_d ? m_canon : f_canon;
     wire [26:0] st_vpn = wk_start_d ? m_vpn_w : f_vpn;
@@ -1669,18 +1961,18 @@ module rv64imac #(
     // bus-errored, or PMP denies it.
     wire        wk_afault = wk_rerr | wk_werr | wk_pmp_bad;
     wire        wk_src   = wk_busy ? wk_src_i : wk_start_i;
-    assign wk_ifault = wk_fault  & wk_src & ~(wk_busy & wk_stale) & ~redirect;
-    assign wk_iafault = wk_afault & wk_src & ~(wk_busy & wk_stale) & ~redirect;
+    assign wk_ifault_nr  = wk_fault  & wk_src & ~(wk_busy & wk_stale);
+    assign wk_ifault     = wk_ifault_nr & ~redirect;
+    assign wk_iafault_nr = wk_afault & wk_src & ~(wk_busy & wk_stale);
+    assign wk_iafault    = wk_iafault_nr & ~redirect;
     wire        wk_dfault  = wk_fault  & ~wk_src;
     wire        wk_dafault = wk_afault & ~wk_src;
 
-    // The leaf a walk fills, as the 4 KiB page of the address walked. A
-    // NAPOT leaf takes its low four PPN bits from the address, not from
-    // the PTE's encoding field (pte[13:10] = 1000).
-    wire [43:0] wk_leaf_ppn = (wk_lvl == 2'd2) ? {pte[53:28], wk_vpn[17:0]}
-                            : (wk_lvl == 2'd1) ? {pte[53:19], wk_vpn[8:0]}
-                            : pte_napot        ? {pte[53:14], wk_vpn[3:0]}
-                            :                    pte[53:10];
+    // (The leaf a walk fills is not assembled here as the 4 KiB page of
+    // the address walked: M reads it back out of the entry it was filled
+    // into, `dt_sel`, where the buffer's `page` does that — a NAPOT leaf
+    // taking its low four PPN bits from the address, not from the PTE's
+    // encoding field, pte[13:10] = 1000.)
 
     wire [8:0]  wk_next_idx = (wk_lvl == 2'd2) ? wk_vpn[17:9] : wk_vpn[8:0];
 
@@ -1703,7 +1995,6 @@ module rv64imac #(
             wk_acc    <= 2'd0;
             wk_a      <= 53'd0;
             wk_wr     <= 64'd0;
-            wk_fdppn  <= 44'd0;
             wk_fperm  <= 6'd0;
             wk_fnapot <= 1'b0;
         end else if (wk_busy) begin
@@ -1729,7 +2020,6 @@ module rv64imac #(
                         // Set A (and D for a store) and write the PTE back.
                         wk_wb     <= 1'b1;
                         wk_wr     <= pte | 64'h40 | (wk_store ? 64'h80 : 64'd0);
-                        wk_fdppn  <= wk_leaf_ppn;
                         wk_fperm  <= pte_perm | 6'b010000 | (wk_store ? 6'b100000 : 6'd0);
                         wk_fnapot <= pte_napot;
                     end else begin
@@ -1743,7 +2033,7 @@ module rv64imac #(
         end else if (wk_start & st_canon) begin
             wk_busy  <= 1'b1;
             wk_src_i <= ~wk_start_d;
-            wk_stale <= 1'b0;
+            wk_stale <= ~wk_start_d & d_redirect;
             wk_wb    <= 1'b0;
             wk_lvl   <= 2'd2;
             wk_vpn   <= st_vpn;
@@ -1753,6 +2043,7 @@ module rv64imac #(
     end
 
     wire tlb_flush;
+    assign itlb_moved = (wk_fill & wk_src_i) | tlb_flush;
     wire tlb_flush_all;
 
     rv64imac_tlb #(.BITS(TLB_BITS), .ASIDW(ASIDLEN)) u_itlb (
@@ -1763,9 +2054,17 @@ module rv64imac #(
         .fasid     (m_asid_val),
         .vpn       (f_vpn),
         .asid      (satp_asid),
+        .asid_new  (satp_we),
         .hit       (it_hit),
         .ppn       (it_ppn),
         .perm      (it_perm),
+        .sel       (),
+        .rsel      ({TLB_N{1'b0}}),
+        .rvpn      (27'd0),
+        .rppn      (),
+        .rperm     (),
+        .eperm     (),
+        .wslot     (),
         .we        (wk_fill & wk_src_i),
         .wvpn      (wk_vpn),
         .wlvl      (wk_lvl),
@@ -1782,11 +2081,19 @@ module rv64imac #(
         .flush     (tlb_flush),
         .flush_all (tlb_flush_all),
         .fasid     (m_asid_val),
-        .vpn       (x_sum[38:12]),
+        .vpn       (x_addr[38:12]),
         .asid      (satp_asid),
-        .hit       (xt_hit),
-        .ppn       (xt_ppn),
-        .perm      (xt_perm),
+        .asid_new  (satp_we),
+        .hit       (),
+        .ppn       (),
+        .perm      (),
+        .sel       (xt_sel),
+        .rsel      (dt_sel),
+        .rvpn      (m_vpn_w),
+        .rppn      (dt_ppn),
+        .rperm     (),
+        .eperm     (dt_eperm),
+        .wslot     (dt_wslot),
         .we        (wk_fill & ~wk_src_i),
         .wvpn      (wk_vpn),
         .wlvl      (wk_lvl),
@@ -1832,45 +2139,91 @@ module rv64imac #(
 
     // ---- completion -------------------------------------------------------
     wire wfi_wake  = (irq_pend != 12'd0);
-    wire m_satp_w  = m_csr & csr_wr & (m_csra == 12'h180);
+    wire m_satp_w  = m_csr & csr_wr & m_csr_satp;
     // A satp write whose MODE or PPN changes is a remap and flushes both
     // TLBs; one that changes only the ASID needs no flush, since every
     // entry is tagged by the ASID it was filled under and a lookup filters
     // by the current one. (A write of a mode other than Bare or Sv39 has
-    // no effect and so is not a remap.)
-    wire [3:0] satp_new_mode = csr_wdata[63:60];
+    // no effect and so is not a remap.) The value written is `csr_wdata`
+    // as it is when the CSR is satp, made here from `satp_w` itself rather
+    // than through the selection of every CSR's value by address, which
+    // put that selection in front of the flush.
+    reg  [63:0] satp_wdata;
+    always @(*) begin
+        case (m_f3[1:0])
+            2'b01:   satp_wdata = m_result;
+            2'b10:   satp_wdata = satp_w | m_result;
+            default: satp_wdata = satp_w & ~m_result;
+        endcase
+    end
+    wire [3:0] satp_new_mode = satp_wdata[63:60];
     wire       satp_valid_w  = (satp_new_mode == 4'h8) | (satp_new_mode == 4'h0);
     wire       m_satp_remap  = m_satp_w & satp_valid_w
                              & (((satp_new_mode == 4'h8) != satp_sv39)
-                              | (csr_wdata[43:0] != satp_ppn));
+                              | (satp_wdata[43:0] != satp_ppn));
     // SFENCE.VMA, SINVAL.VMA and a write to satp wait for a walk under way
     // to end, so that nothing it finds is filled after a flush, and refetch
-    // the pipeline; the flush itself is below.
-    wire m_serial  = m_sfence | m_satp_w;
-    wire m_done    = m_valid & ~m_trap
-                   & (m_mem ? (m_xok & (~m_sc | sc_chk) & (~m_asks | (m_req & cd_ready & ~cd_err & (~m_rmw | amo_ph))))
-                      : m_wfi ? wfi_wake
-                      : m_serial ? wk_idle
-                      :         1'b1);
+    // the pipeline; the flush itself is below. A write to a CSR the
+    // interrupt masks are made from refetches the same way, so that the
+    // next instruction meets the new masks (`irq_mask_m`).
+    wire m_serial  = m_sfence | m_satp_w | (m_csr & csr_wr & m_csr_irq);
+    // Whether M would be done if it did not trap (`m_ready`, with the bus
+    // request as `m_req` would make it without its `~m_trap`), so that
+    // the trap, which comes late, out of the interrupts and the CSR
+    // checks, is one term at the end of what decides whether anything
+    // moves rather than at the start of it.
+    wire m_req_nt  = m_valid & ~dbg_defer & m_asks & m_xok & ~m_pmp_wait & wk_idle;
+    wire m_ready   = m_mem ? (m_xok & ~m_pmp_wait & (~m_sc | sc_chk)
+                              & (~m_asks | (m_req_nt & cd_ready & ~cd_err & (~m_rmw | amo_ph))))
+                   : m_wfi ? wfi_wake
+                   : m_serial ? wk_idle
+                   :         1'b1;
+    wire m_done    = m_valid & ~m_trap & m_ready;
     // A debug entry or program-buffer end suppresses the M instruction (it
     // retires nothing, takes no normal trap, and re-runs from `dpc` after
     // resume), exactly as an interrupt defers the instruction it is taken on.
     wire m_leave   = m_done | m_trap | dbg_defer;
     assign m_free  = ~m_valid | m_leave;
+    // `m_free` where M does not trap: what X moves on, since a trap
+    // flushes X anyway (`x_go` has `~m_flush`).
+    assign m_free_nt = ~m_valid | m_ready;
 
     wire m_do_mret   = m_done & m_mret & ~dbg_defer;
     wire m_do_sret   = m_done & m_sret & ~dbg_defer;
     wire m_do_fence  = m_done & (m_fencei | m_serial) & ~dbg_defer;
     wire m_do_br     = m_done & m_misp & ~dbg_defer;
+    // A redirect into the page the fetch is in keeps the fetch's
+    // registered translation (`ft_same`): one from D (a prediction), or
+    // one from M to the next pc of a transfer X found mispredicted
+    // (`m_npc`), which changes neither the privilege nor the translation.
+    // Without this a translated loop paid a clock on every taken branch.
+    // The whole address above the page offset is compared, so the
+    // registered canonical check still holds. A debug event never keeps it.
+    // D's target is not compared with `f_pc` itself, which would put the
+    // decode, the target's adder and a 52-bit comparison in a row: it is
+    // in `q_pc`'s page when the offset's upper bits are a sign extension
+    // that the carry out of its low eleven cancels, and `q_pc` is in
+    // `f_pc`'s page by a comparison of registers.
+    wire [11:0] d_lo_sum  = {1'b0, q_pc[10:0]} + {1'b0, d_pimm[11:1]};
+    wire        d_tgt_same = d_lo_sum[11] ? (&d_pimm[31:12]) : ~(|d_pimm[31:12]);
+    wire        q_f_same   = (q_pc[62:11] == f_pc[62:11]);
+    assign f_redir_same = dbg_redirect ? 1'b0
+                        : m_redirect   ? (m_do_br & (m_npc[62:11] == f_pc[62:11]))
+                        :                (d_tgt_same & q_f_same);
     // The flush: on SFENCE.VMA / SINVAL.VMA, or a satp remap. It flushes
     // everything on a satp remap or an SFENCE naming all address spaces
     // (rs2 = x0); otherwise only the named ASID and every global entry.
     assign tlb_flush     = m_done & (m_sfence | m_satp_remap) & ~dbg_defer;
     assign tlb_flush_all = m_satp_remap | (m_sfence & m_asid_all);
+    // m_trap | m_do_mret | m_do_sret | m_do_fence | m_do_br, written with
+    // `m_ready` so that `m_trap` is its last term (`m_done` is `m_ready`
+    // without a trap, and a trap redirects anyway).
     assign m_redirect = ~dbg_defer
-                      & (m_trap | m_do_mret | m_do_sret | m_do_fence | m_do_br);
+                      & (m_trap
+                       | (m_valid & m_ready & (m_mret | m_sret | m_fencei | m_serial | m_misp)));
     assign m_flush    = m_redirect | dbg_redirect;
-    assign m_target   = m_trap    ? {trap_base, 1'b0}
+    assign m_target   = (m_trap & trap_s) ? {trap_base_s, 1'b0}
+                      : m_trap    ? {trap_base_m, 1'b0}
                       : m_do_mret ? mepc_w[63:1]
                       : m_do_sret ? sepc_w[63:1]
                       :             m_npc;
@@ -1885,6 +2238,7 @@ module rv64imac #(
     end
 
     wire csr_we = m_done & m_csr & csr_wr & ~dbg_defer;
+    assign satp_we = csr_we & m_csr_satp;
 
     // ---- W and the trace --------------------------------------------------
     reg        w_valid;
@@ -1921,11 +2275,23 @@ module rv64imac #(
             m_misp   <= 1'b0;
             m_asid_val <= {ASIDLEN{1'b0}};
             m_asid_all <= 1'b0;
+            m_sys       <= 7'd0;
+            m_csr_known <= 1'b0;
+            m_csr_rowr  <= 1'b0;
+            m_csr_ucnt  <= 1'b0;
+            m_csr_cnt   <= 3'd0;
+            m_csr_satp  <= 1'b0;
+            m_csr_irq   <= 1'b0;
+            m_csr_stc   <= 1'b0;
+            m_csr_dbg   <= 1'b0;
+            m_canon_r   <= 1'b0;
             sc_chk   <= 1'b0;
+            m_pmp_v  <= 1'b0;
+            m_pmp_r  <= 1'b0;
             sc_hit   <= 1'b0;
-            dt_hit   <= 1'b0;
-            dt_ppn   <= 44'd0;
-            dt_perm  <= 6'd0;
+            dt_sel   <= {TLB_N{1'b0}};
+            dt_okv   <= {TLB_N{1'b0}};
+            m_tr_r   <= 1'b0;
             m_busy   <= 1'b0;
             m_pf     <= 1'b0;
             m_af     <= 1'b0;
@@ -1995,12 +2361,15 @@ module rv64imac #(
             minstret_r    <= 64'd0;
             resv_v        <= 1'b0;
             resv_addr     <= 61'd0;
+            satp_moved    <= 1'b0;
         end else begin
+            satp_moved <= satp_we;
             // -- the M register --
             if (m_free) begin
                 m_valid <= x_go;
                 m_busy  <= 1'b0;
                 sc_chk  <= 1'b0;
+                m_pmp_v <= 1'b0;
                 m_pf    <= 1'b0;
                 m_af    <= 1'b0;
                 amo_ph  <= 1'b0;
@@ -2025,25 +2394,36 @@ module rv64imac #(
                     m_misp   <= x_misp;
                     m_asid_val <= x_r2[ASIDLEN-1:0];
                     m_asid_all <= (x_rs2 == 5'd0);
-                    dt_hit   <= xt_hit;
-                    dt_ppn   <= xt_ppn;
-                    dt_perm  <= xt_perm;
+                    m_sys       <= x_sys;
+                    m_csr_known <= x_csr_known;
+                    m_csr_rowr  <= x_csr_rowr;
+                    m_csr_ucnt  <= x_csr_ucnt;
+                    m_csr_cnt   <= x_csr_cnt;
+                    m_csr_satp  <= x_csr_satp;
+                    m_csr_irq   <= x_csr_irq;
+                    m_csr_stc   <= x_csr_stc;
+                    m_csr_dbg   <= x_csr_dbg;
+                    m_canon_r   <= x_canon;
+                    dt_sel   <= xt_sel;
+                    dt_okv   <= dt_ok_x;
+                    m_tr_r   <= satp_sv39 & (eff_prv != PRV_M) & ~dbg_exec;
                 end
             end else begin
                 m_busy <= 1'b1;
                 sc_chk <= m_xok;
+                m_pmp_v <= m_xok;
+                m_pmp_r <= m_pmp;
                 sc_hit <= sc_ok;
                 if (wk_dfault)             m_pf <= 1'b1;
                 // An access fault: this access's own bus error, or its
                 // page-table walk's. Taken as cause 5/7 next clock.
                 if (m_acc_err | wk_dafault) m_af <= 1'b1;
-                // A data walk for this instruction filled the TLB: what it
-                // filled is the translation now. After an A/D writeback the
-                // leaf fields come from the values latched when it began.
+                // A data walk for this instruction filled the TLB: the
+                // entry it filled is the translation now. (After an A/D
+                // writeback the entry holds the updated leaf, A and D set.)
                 if (wk_fill & ~wk_src_i) begin
-                    dt_hit  <= 1'b1;
-                    dt_ppn  <= wk_wb ? wk_fdppn : wk_leaf_ppn;
-                    dt_perm <= wk_wb ? wk_fperm : pte_perm;
+                    dt_sel <= dt_wslot;
+                    dt_okv <= {TLB_N{pte_ok(fill_wperm, m_acc, eff_prv, mstatus_sum, mstatus_mxr)}};
                 end
                 if (m_req & cd_ready & ~cd_err & m_rmw & ~amo_ph) begin
                     amo_ph <= 1'b1;
@@ -2366,9 +2746,17 @@ module rv64imac #(
                 end
             end
 
-            // The matcher, over the committing instruction in M.
-            wire trg_is_load  = m_load | m_lr;
-            wire trg_is_store = m_is_st;
+            // The matcher, over the instruction in X, registered into M with
+            // it (`bp_q`, `dbg_q`, `tv_q`) and taken there: matched in M, the
+            // 64-bit comparisons stood in front of the decision that M traps.
+            // Nothing it reads changes between the two: the privilege and
+            // MPRV / MPP only by a trap, an xRET or a write to `mstatus` /
+            // `sstatus`, and `tselect` / `tdata1` / `tdata2` only by a CSR
+            // write, all of which refetch X; the address is `x_addr` (what
+            // `m_result` will be for an access), the pc and the store data
+            // and lanes are what M will hold.
+            wire trg_is_load  = x_load | x_amo_lr;
+            wire trg_is_store = x_store | (x_amo & ~x_amo_lr);
             reg bp_f, dbg_f, found;
             reg [63:0] tvv;
             reg [63:0] t1;
@@ -2387,16 +2775,16 @@ module rv64imac #(
                         :                      t1[3];
                     // Only exact match (t1[10:7] == 0) is supported.
                     hit_e  = t1[2] & (t1[10:7] == 4'd0) & ~t1[19] & pmE
-                           & (tdata2_r[mi] == {m_pc, 1'b0});
+                           & (tdata2_r[mi] == {x_pc, 1'b0});
                     hit_la = t1[0] & trg_is_load  & (t1[10:7] == 4'd0) & ~t1[19] & pmD
-                           & (tdata2_r[mi] == m_result);
+                           & (tdata2_r[mi] == x_addr);
                     hit_sa = t1[1] & trg_is_store & (t1[10:7] == 4'd0) & ~t1[19] & pmD
-                           & (tdata2_r[mi] == m_result);
+                           & (tdata2_r[mi] == x_addr);
                     // Data match (select = 1): a 64-bit store only.
                     hit_sd = t1[1] & trg_is_store & (t1[10:7] == 4'd0) & t1[19] & pmD
-                           & (m_be == 8'hFF) & (tdata2_r[mi] == m_sdata);
+                           & (x_be == 8'hFF) & (tdata2_r[mi] == x_sdata);
                     any_h    = hit_e | hit_la | hit_sa | hit_sd;
-                    this_tv  = hit_e ? {m_pc, 1'b0} : m_result;
+                    this_tv  = hit_e ? {x_pc, 1'b0} : x_addr;
                     this_dbg = (t1[15:12] == 4'd1);
                     if (any_h & ~found) begin
                         found = 1'b1;
@@ -2406,9 +2794,23 @@ module rv64imac #(
                 end
             end
 
-            assign trig_bp   = m_valid & ~m_irq & bp_f;
-            assign trig_dbg  = (DEBUG != 0) & m_valid & ~m_irq & dbg_f;
-            assign trig_tval = tvv;
+            reg        bp_q, dbg_q;
+            reg [63:0] tv_q;
+            always @(posedge clk or negedge rst_n) begin
+                if (!rst_n) begin
+                    bp_q  <= 1'b0;
+                    dbg_q <= 1'b0;
+                    tv_q  <= 64'd0;
+                end else if (m_free & x_go) begin
+                    bp_q  <= bp_f;
+                    dbg_q <= dbg_f;
+                    tv_q  <= tvv;
+                end
+            end
+
+            assign trig_bp   = m_valid & ~m_irq & bp_q;
+            assign trig_dbg  = (DEBUG != 0) & m_valid & ~m_irq & dbg_q;
+            assign trig_tval = tv_q;
         end else begin : g_no_trig
             assign trig_tsel  = {TSELW{1'b0}};
             assign trig_t1_rd = 64'd0;

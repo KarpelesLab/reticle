@@ -445,7 +445,7 @@ const FAULTS: &[Fault] = &[
     Fault {
         name: "medeleg is ignored",
         file: CORE,
-        find: "(m_irq ? irq_s : medeleg_r[exc_code]);",
+        find: "(m_irq ? irq_s : exc_deleg);",
         replace: "(m_irq ? irq_s : 1'b0);",
     },
     Fault {
@@ -515,6 +515,12 @@ const FAULTS: &[Fault] = &[
         replace: "assign tlb_flush     = 1'b0;",
     },
     Fault {
+        name: "a write to an interrupt-enable CSR does not refetch",
+        file: CORE,
+        find: "wire m_serial  = m_sfence | m_satp_w | (m_csr & csr_wr & m_csr_irq);",
+        replace: "wire m_serial  = m_sfence | m_satp_w;",
+    },
+    Fault {
         name: "a TLB fill leaves the entries it overlaps",
         file: "rv64imac_tlb.v",
         find: "end else if (overlap) begin",
@@ -523,14 +529,14 @@ const FAULTS: &[Fault] = &[
     Fault {
         name: "a straddling fetch fault names the first half",
         file: CORE,
-        find: "x_result = {x_pc + {62'd0, x_ipf_hi}, 1'b0};",
-        replace: "x_result = {x_pc, 1'b0};",
+        find: "x_rest = {x_pc + {62'd0, x_ipf_hi}, 1'b0};",
+        replace: "x_rest = {x_pc, 1'b0};",
     },
     Fault {
         name: "a stale fetch walk's fault is kept",
         file: CORE,
-        find: "assign wk_ifault = wk_fault  & wk_src & ~(wk_busy & wk_stale) & ~redirect;",
-        replace: "assign wk_ifault = wk_fault  & wk_src & ~redirect;",
+        find: "assign wk_ifault_nr  = wk_fault  & wk_src & ~(wk_busy & wk_stale);",
+        replace: "assign wk_ifault_nr  = wk_fault  & wk_src;",
     },
     Fault {
         name: "a division waiting in X is interrupted",
@@ -672,7 +678,7 @@ const FAULTS: &[Fault] = &[
     Fault {
         name: "a trigger never fires a breakpoint (TRIGGERS=2)",
         file: CORE,
-        find: "assign trig_bp   = m_valid & ~m_irq & bp_f;",
+        find: "assign trig_bp   = m_valid & ~m_irq & bp_q;",
         replace: "assign trig_bp   = 1'b0;",
     },
 ];

@@ -15,7 +15,18 @@
 //            {D, A, U, X, W, R}. Nothing here checks the permissions:
 //            whether they allow an access depends on the privilege mode,
 //            SUM and MXR at the time of the access, which the core
-//            decides.
+//            decides. `sel` is the same lookup as one bit per entry: at
+//            most one is set, since the entries never overlap.
+//   read     combinational, the lookup's second half on its own: given
+//            `rsel`, a `sel` the core registered a clock or more ago,
+//            and `rvpn`, the address it was for, `rppn` and `rperm` are
+//            what `ppn` and `perm` were then, as long as no fill or flush
+//            has touched the entry since. This splits the lookup across
+//            a register: the tag comparison in one clock, the selection
+//            of the physical page in the next. `wslot` is the entry a
+//            fill writes, one bit per entry, so that the core can select
+//            what it has just filled. `eperm` is every entry's {D, A, U,
+//            X, W, R}, so that the core can check each before selecting.
 //   fill     on a rising edge with `we`, the entry `wvpn` / `wlvl` /
 //            `wppn` / `wperm` is written into the next slot in round
 //            robin, and on the same edge every valid entry whose range
@@ -34,7 +45,9 @@
 //   ASIDs: each entry carries the ASID it was filled under and its leaf's
 //   global bit. A lookup hits only a global entry or one whose ASID is the
 //   current `asid`, so entries of other address spaces survive a `satp`
-//   ASID change without a flush.
+//   ASID change without a flush. Which entries those are is registered,
+//   so the core raises `asid_new` with the edge `asid` changes on, and in
+//   the clock after it every lookup misses.
 //
 // What it does not do
 //   Nothing kept across a matching flush.
@@ -52,9 +65,18 @@ module rv64imac_tlb #(
 
     input  wire [26:0]      vpn,
     input  wire [ASIDW-1:0] asid,        // the current satp.ASID, for the lookup
+    input  wire             asid_new,    // `asid` may change on this edge
     output reg              hit,
     output reg  [43:0]      ppn,
     output reg  [5:0]       perm,
+    output wire [(1<<BITS)-1:0] sel,
+
+    input  wire [(1<<BITS)-1:0] rsel,
+    input  wire [26:0]      rvpn,
+    output reg  [43:0]      rppn,
+    output reg  [5:0]       rperm,
+    output wire [(1<<BITS)-1:0] wslot,
+    output wire [(1<<BITS)*6-1:0] eperm,  // every entry's {D, A, U, X, W, R}
 
     input  wire             we,
     input  wire [26:0]      wvpn,
@@ -67,11 +89,37 @@ module rv64imac_tlb #(
 );
     localparam N = 1 << BITS;
 
+    // The 4 KiB page within an entry's range that holds the address whose
+    // index is `v`: a superpage's low page-number bits come from `v`, and
+    // a Svnapot leaf (64 KiB, level 0) takes its low four from `v` too.
+    function [43:0] page;
+        input [1:0]  lvl;
+        input        napot;
+        input [43:0] p;
+        input [26:0] v;
+        begin
+            page = (lvl == 2'd2) ? {p[43:18], v[17:0]}
+                 : (lvl == 2'd1) ? {p[43:9], v[8:0]}
+                 : napot         ? {p[43:4], v[3:0]}
+                 :                 p;
+        end
+    endfunction
+
     reg [BITS-1:0] victim;
 
     wire [N-1:0]    match;
     wire [N*44-1:0] ppns;
+    wire [N*44-1:0] rppns;
     wire [N*6-1:0]  perms;
+
+    assign sel   = match;
+    assign eperm = perms;
+    genvar wi;
+    generate
+        for (wi = 0; wi < N; wi = wi + 1) begin : g_wslot
+            assign wslot[wi] = (victim == wi);
+        end
+    endgenerate
 
     genvar gi;
     generate
@@ -91,15 +139,30 @@ module rv64imac_tlb #(
             // current one. A Svnapot leaf (64 KiB, level 0) covers sixteen
             // pages: the low four bits of the level-0 index are don't-cares,
             // and the physical page takes them from `vpn`.
-            assign match[gi] = v & (e_global | (e_asid == asid))
+            // Whether the entry belongs to the current address space, kept
+            // a clock ahead of the lookup instead of compared in it: the
+            // comparison is between registers alone, and in the lookup it
+            // sat beside the tag's on the fetch's longest path. It is
+            // made from the entry being written when this one is filled,
+            // and so is right from the clock after a fill. On the edge
+            // `asid` changes (`asid_new`) every entry is taken as foreign
+            // for one clock, so a lookup then can miss, and walk, but
+            // never hit an entry of the old address space.
+            reg asid_ok;
+            always @(posedge clk or negedge rst_n) begin
+                if (!rst_n)                      asid_ok <= 1'b0;
+                else if (asid_new)               asid_ok <= 1'b0;
+                else if (we && (victim == gi))   asid_ok <= wglobal | (wasid == asid);
+                else                             asid_ok <= e_global | (e_asid == asid);
+            end
+
+            assign match[gi] = v & asid_ok
                              & (e_vpn[26:18] == vpn[26:18])
                              & ((e_lvl == 2'd2) | (e_vpn[17:9] == vpn[17:9]))
                              & ((e_lvl != 2'd0) | (e_napot ? (e_vpn[8:4] == vpn[8:4])
                                                            : (e_vpn[8:0] == vpn[8:0])));
-            assign ppns[gi*44 +: 44] = (e_lvl == 2'd2) ? {e_ppn[43:18], vpn[17:0]}
-                                     : (e_lvl == 2'd1) ? {e_ppn[43:9], vpn[8:0]}
-                                     : e_napot         ? {e_ppn[43:4], vpn[3:0]}
-                                     :                   e_ppn;
+            assign ppns[gi*44 +: 44]  = page(e_lvl, e_napot, e_ppn, vpn);
+            assign rppns[gi*44 +: 44] = page(e_lvl, e_napot, e_ppn, rvpn);
             assign perms[gi*6 +: 6] = e_perm;
 
             // Overlaps the entry being filled: compared at the coarser of
@@ -169,6 +232,26 @@ module rv64imac_tlb #(
             sh_p = sh_p >> 44;
             sh_q = sh_q >> 6;
             sh_m = sh_m >> 1;
+        end
+    end
+
+    // The read port: the same selection, by a registered `rsel`.
+    reg [N*44-1:0] rsh_p;
+    reg [N*6-1:0]  rsh_q;
+    reg [N-1:0]    rsh_m;
+    integer j;
+    always @(*) begin
+        rppn  = 44'd0;
+        rperm = 6'd0;
+        rsh_p = rppns;
+        rsh_q = perms;
+        rsh_m = rsel;
+        for (j = 0; j < N; j = j + 1) begin
+            rppn  = rppn  | (rsh_p[43:0] & {44{rsh_m[0]}});
+            rperm = rperm | (rsh_q[5:0]  & {6{rsh_m[0]}});
+            rsh_p = rsh_p >> 44;
+            rsh_q = rsh_q >> 6;
+            rsh_m = rsh_m >> 1;
         end
     end
 

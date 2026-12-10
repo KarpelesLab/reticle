@@ -22,6 +22,14 @@
 //! requires some program to notice each, after requiring that the
 //! unmodified core passes the same procedure.
 //!
+//! `a_predicted_jump_into_another_page_is_translated` runs a small program
+//! written into this file (`JUMP_PAGE`): in S mode, a JAL that D predicts
+//! jumps from one 4 KiB page into another mapped to an unrelated physical
+//! page. It requires the unmodified core to fetch the target through the
+//! target's own translation, and the core with the fetch's registered
+//! translation kept across that jump to fetch the wrong page — which
+//! neither the programs above nor the model's corpus notice.
+//!
 //! What this would catch: a misreading of the privileged manual on any
 //! of the points above **that the programs' author did not share**, and
 //! any pipeline or walker defect that changes the outcome of a check. What
@@ -173,7 +181,7 @@ const FAULTS: &[Fault] = &[
     Fault {
         name: "medeleg is ignored",
         file: "rv64imac.v",
-        find: "(m_irq ? irq_s : medeleg_r[exc_code])",
+        find: "(m_irq ? irq_s : exc_deleg)",
         replace: "(m_irq ? irq_s : 1'b0)",
     },
     Fault {
@@ -197,8 +205,8 @@ const FAULTS: &[Fault] = &[
     Fault {
         name: "a delegated interrupt ignores SIE and the mode",
         file: "rv64imac.v",
-        find: "irq_pend & mideleg_w[11:0] & {12{s_irq_en}}",
-        replace: "irq_pend & mideleg_w[11:0]",
+        find: "mie_w[11:0] & mideleg_w[11:0] & {12{s_irq_en}}",
+        replace: "mie_w[11:0] & mideleg_w[11:0]",
     },
     Fault {
         name: "S-level interrupts before M-level",
@@ -257,14 +265,14 @@ const FAULTS: &[Fault] = &[
     Fault {
         name: "a straddling fetch fault names the first half",
         file: "rv64imac.v",
-        find: "x_result = {x_pc + {62'd0, x_ipf_hi}, 1'b0};",
-        replace: "x_result = {x_pc, 1'b0};",
+        find: "x_rest = {x_pc + {62'd0, x_ipf_hi}, 1'b0};",
+        replace: "x_rest = {x_pc, 1'b0};",
     },
     Fault {
         name: "a non-canonical data address is translated",
         file: "rv64imac.v",
-        find: "wire        m_canon = (&m_result[63:38]) | ~(|m_result[63:38]);",
-        replace: "wire        m_canon = 1'b1;",
+        find: "wire        x_canon = (&x_addr[63:38]) | ~(|x_addr[63:38]);",
+        replace: "wire        x_canon = 1'b1;",
     },
     Fault {
         name: "MPRV is ignored",
@@ -300,8 +308,8 @@ const FAULTS: &[Fault] = &[
     Fault {
         name: "SINVAL.VMA does not flush the TLBs",
         file: "rv64imac.v",
-        find: "wire m_sfence = m_priv & ((m_ir[31:25] == 7'b0001001) | (m_ir[31:25] == 7'b0001011));",
-        replace: "wire m_sfence = m_priv & (m_ir[31:25] == 7'b0001001);",
+        find: "wire x_sfence = x_priv & ((x_ir[31:25] == 7'b0001001) | (x_ir[31:25] == 7'b0001011));",
+        replace: "wire x_sfence = x_priv & (x_ir[31:25] == 7'b0001001);",
     },
     Fault {
         name: "a Svinval ordering fence is not a legal instruction",
@@ -315,6 +323,19 @@ const FAULTS: &[Fault] = &[
         find: "| ((m_sfence | m_svfence) & ((priv == PRV_U) | ((priv == PRV_S) & mstatus_tvm)));",
         replace: "| ((m_sfence) & ((priv == PRV_U) | ((priv == PRV_S) & mstatus_tvm)));",
     },
+    // The fetch's registered translation (`ft_same`).
+    Fault {
+        name: "a mispredicted transfer into another page keeps the fetch's translation",
+        file: "rv64imac.v",
+        find: "(m_do_br & (m_npc[62:11] == f_pc[62:11]))",
+        replace: "m_do_br",
+    },
+    Fault {
+        name: "the fetch's translation survives a page crossing",
+        file: "rv64imac.v",
+        find: "~(f_push & (f_pc[10:2] == 9'h1FF))",
+        replace: "1'b1",
+    },
     // Svnapot.
     Fault {
         name: "a NAPOT leaf is not recognized",
@@ -325,8 +346,8 @@ const FAULTS: &[Fault] = &[
     Fault {
         name: "a NAPOT TLB entry maps every sub-page to the first",
         file: "rv64imac_tlb.v",
-        find: ": e_napot         ? {e_ppn[43:4], vpn[3:0]}",
-        replace: ": e_napot         ? e_ppn",
+        find: ": napot         ? {p[43:4], v[3:0]}",
+        replace: ": napot         ? p",
     },
     Fault {
         name: "a wrong NAPOT encoding is accepted",
@@ -602,7 +623,7 @@ const ASID_FAULTS: &[Fault] = &[
     Fault {
         name: "a satp ASID-only change triggers a full flush",
         file: "rv64imac.v",
-        find: "| (csr_wdata[43:0] != satp_ppn));",
+        find: "| (satp_wdata[43:0] != satp_ppn));",
         replace: "| 1'b1);",
     },
 ];
@@ -964,7 +985,7 @@ const SSTC_FAULTS: &[Fault] = &[
     Fault {
         name: "the stimecmp S-mode gating is ignored",
         file: "rv64imac.v",
-        find: "wire csr_stc_bad = (m_csra == 12'h14D) & (priv == PRV_S)\n                     & (~menvcfg_stce | ~mcen[1]);",
+        find: "wire csr_stc_bad = m_csr_stc & (priv == PRV_S) & (~menvcfg_stce | ~mcen[1]);",
         replace: "wire csr_stc_bad = 1'b0;",
     },
 ];
@@ -1112,8 +1133,8 @@ const ACCESSFAULT_FAULTS: &[Fault] = &[
     Fault {
         name: "a fetch bus error is ignored (treated as good data)",
         file: "rv64imac.v",
-        find: "wire        f_aerr = f_err & ~bus_stale & ~redirect;",
-        replace: "wire        f_aerr = 1'b0;",
+        find: "wire        f_faf   = wk_iafault_nr | (f_err & ~bus_stale) | f_pmp_fault;",
+        replace: "wire        f_faf   = wk_iafault_nr | f_pmp_fault;",
     },
     Fault {
         name: "a load access fault is reported as a store (wrong cause)",
@@ -1136,8 +1157,8 @@ const ACCESSFAULT_FAULTS: &[Fault] = &[
     Fault {
         name: "a bus-errored data access still completes",
         file: "rv64imac.v",
-        find: "(m_req & cd_ready & ~cd_err & (~m_rmw | amo_ph))",
-        replace: "(m_req & cd_ready & (~m_rmw | amo_ph))",
+        find: "(m_req_nt & cd_ready & ~cd_err & (~m_rmw | amo_ph))",
+        replace: "(m_req_nt & cd_ready & (~m_rmw | amo_ph))",
     },
 ];
 
@@ -1307,7 +1328,7 @@ const TRIG_FAULTS: &[Fault] = &[
     Fault {
         name: "a trigger fires regardless of address (match ignored)",
         file: "rv64imac.v",
-        find: "& (tdata2_r[mi] == {m_pc, 1'b0});",
+        find: "& (tdata2_r[mi] == {x_pc, 1'b0});",
         replace: "& 1'b1;",
     },
     Fault {
@@ -1771,5 +1792,111 @@ fn planted_faults_are_caught() {
         missed.is_empty(),
         "faults the programs do not catch:\n{}",
         missed.join("\n")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// A predicted jump into another page. The fetch keeps a registered
+// translation across a redirect into its own page (`ft_same` in
+// rv64imac.v); this is the case where it must not.
+// ---------------------------------------------------------------------------
+
+/// M mode maps virtual page 8 to physical page 5 and virtual page 9 to
+/// physical page 7 (4 KiB pages, three levels: root at 0x10000, then
+/// 0x11000, then 0x12000), and MRETs into S at virtual 0x9200, where a
+/// JAL jumps back to virtual 0x8100. Physical 0x5100 halts with 0 (by an
+/// ECALL from S, which M turns into the halt); physical 0x7100, which a
+/// fetch through page 9's translation would read instead, halts with 1.
+/// Any other trap halts with `0xBAD0_0000` and the cause.
+const JUMP_PAGE: &str = r#"
+    .section .text.start
+    .globl _start
+_start:
+    la   t0, trap
+    csrw mtvec, t0
+    li   t0, 0x8000000000000010
+    csrw satp, t0
+    sfence.vma
+    li   t0, 0x1800
+    csrc mstatus, t0
+    li   t0, 0x0800
+    csrs mstatus, t0
+    li   t0, 0x9200
+    csrw mepc, t0
+    mret
+    .balign 4
+trap:
+    csrr t0, mcause
+    li   t1, 9
+    beq  t0, t1, 1f
+    li   a0, 0xBAD00000
+    or   a0, a0, t0
+1:  li   t0, 0xF0000000
+    sd   a0, 0(t0)
+2:  j    2b
+
+    .org 0x5100
+    li   a0, 0
+    ecall
+    .org 0x7100
+    li   a0, 1
+    ecall
+    .org 0x7200
+    jal  x0, . - 0x1100
+    .org 0x10000
+    .dword 0x4401
+    .org 0x11000
+    .dword 0x4801
+    .org 0x12040
+    .dword 0x14CB
+    .dword 0x1CCB
+"#;
+
+fn jump_page_image(tools: &Tools) -> Vec<u8> {
+    let dir = bench::root().join("tests/rv64imac_bench/sv39");
+    let scratch = bench::scratch("jump-page");
+    let source = scratch.join("jump_page.S");
+    fs::write(&source, JUMP_PAGE).expect("write jump_page.S");
+    let image = bench::build(
+        tools,
+        "rv64imac",
+        &source,
+        &[],
+        &[],
+        &dir.join("link.ld"),
+        &scratch.join("jump_page.elf"),
+    )
+    .unwrap_or_else(|e| panic!("jump_page.S: {e}"));
+    let _ = fs::remove_dir_all(&scratch);
+    image.bytes
+}
+
+#[test]
+fn a_predicted_jump_into_another_page_is_translated() {
+    let Some(sources) = bench::sources() else {
+        return;
+    };
+    let Some(tools) = bench::tools() else { return };
+    let image = jump_page_image(&tools);
+    let mut planted = sources.clone();
+    let core = planted
+        .iter_mut()
+        .find(|(name, _)| name.ends_with("/rv64imac.v"))
+        .expect("the core");
+    let find = ":                (d_tgt_same & q_f_same);";
+    assert_eq!(core.1.matches(find).count(), 1, "the text to plant in");
+    core.1 = core.1.replace(find, ":                1'b1;");
+    let designs = jobs::map(&[&sources, &planted], |s| bench::design(s, &[]));
+    for stalls in [0, 3] {
+        assert_eq!(
+            run_cfg(&designs[0], &image, stalls, false),
+            Ok(0),
+            "the unmodified core, up to {stalls} wait states"
+        );
+    }
+    assert_eq!(
+        run_cfg(&designs[1], &image, 0, false),
+        Ok(1),
+        "the core that keeps the fetch's translation across the jump"
     );
 }
