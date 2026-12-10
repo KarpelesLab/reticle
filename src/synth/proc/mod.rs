@@ -477,7 +477,7 @@ impl Ctx<'_> {
         attrs
     }
 
-    fn write_port(&mut self, w: &MemWrite, clk: Option<ExprId>) {
+    fn write_port(&mut self, w: &MemWrite, clk: Option<ExprId>) -> CellId {
         let base = format!("{}$wr", self.m.memories[w.mem].name);
         let mut inputs = vec![("addr", w.addr), ("data", w.data), ("en", w.en)];
         if let Some(clk) = clk {
@@ -495,6 +495,7 @@ impl Ctx<'_> {
             w.span,
         );
         self.keep_cell(cell);
+        cell
     }
 
     fn lower_seq(
@@ -573,6 +574,10 @@ impl Ctx<'_> {
         }
         let uses = net_use_counts(exec.m, &roots);
         let mem_writes = exec.mem_writes.clone();
+        let mem_resets: Vec<Option<(NetId, bool)>> = mem_writes
+            .iter()
+            .map(|w| reset_write(&mut exec, w, resets))
+            .collect();
         let rd_ports = exec.rd_ports.clone();
         let mut stats = std::mem::take(&mut exec.stats);
         drop(exec);
@@ -651,8 +656,27 @@ impl Ctx<'_> {
             self.keep_cell(cell);
             stats.bump("flip-flops", 1);
         }
-        for w in mem_writes {
-            self.write_port(&w, Some(clk));
+        for (w, reset) in mem_writes.iter().zip(mem_resets) {
+            match reset {
+                Some((net, active_high)) => {
+                    // The port's enable is the reset net itself, as it is
+                    // on the pin, and the attribute says which level
+                    // resets: `MemScalarize` makes the word a flip-flop
+                    // with that asynchronous reset, and a memory it cannot
+                    // make registers of is refused after the loop
+                    // (`refuse_async_memory_resets`).
+                    let en = mk_net(self.m, net, w.span);
+                    let w = MemWrite { en, ..w.clone() };
+                    let cell = self.write_port(&w, Some(clk));
+                    self.m.cells[cell]
+                        .attrs
+                        .set(ASYNC_RESET_ATTR, i64::from(active_high));
+                    stats.bump("asynchronous memory resets", 1);
+                }
+                None => {
+                    self.write_port(w, Some(clk));
+                }
+            }
             stats.bump("memory write ports", 1);
         }
         self.stats.merge(&stats);
@@ -786,6 +810,73 @@ fn split_reset(
         else_,
         unreset,
     )
+}
+
+/// The attribute on a memory write port that is the asynchronous reset of
+/// its word rather than a clocked write: `1` when the port's `en`, the
+/// reset net itself, resets high, `0` when it resets low. Spelt with a `$`
+/// so that no source can write it.
+pub(crate) const ASYNC_RESET_ATTR: &str = "$async_reset";
+
+/// Whether memory write `w` is in the asynchronous reset branch of its
+/// process, `if (!rst_n) for (i ..) mem[i] <= 0; else ...` under
+/// `always @(posedge clk or negedge rst_n)`; if so, the reset net and
+/// whether it resets high.
+///
+/// A plain register in that branch becomes a flip-flop with an
+/// asynchronous reset ([`split_reset`]). A memory's write was a clocked
+/// port whatever branch it was in, so an array reset this way became a
+/// **synchronous** reset with no word said about it: the RTL's registers
+/// cleared at the next clock edge rather than when the reset fell, which
+/// is a different circuit, and every later step (equivalence checks
+/// included) started from the changed one. Such a write is now kept apart
+/// as the word's reset; one that cannot be a reset — under a further
+/// condition, at an address or with a value known only at run time, or
+/// written in part — is an error, since there is no circuit with that
+/// behaviour to build from a clocked write.
+fn reset_write(exec: &mut Exec<'_>, w: &MemWrite, resets: &[Edge]) -> Option<(NetId, bool)> {
+    let head = w.head?;
+    if resets.is_empty() {
+        return None;
+    }
+    let (rst, active_high) = reset_polarity(exec, head);
+    let net = exec.m.expr(rst).as_net()?;
+    let edge = resets.iter().find(|e| e.net == net)?;
+    let expected = if active_high {
+        Polarity::Pos
+    } else {
+        Polarity::Neg
+    };
+    if edge.polarity != expected && edge.polarity != Polarity::Any {
+        // The other branch of the reset's `if`, or a test of the control
+        // at the polarity it does not act on: a clocked write.
+        return None;
+    }
+    let whole = exec.m.expr(w.en).ty.width() == Some(1);
+    let constant = eval_closed(exec.m, w.addr).is_some() && eval_closed(exec.m, w.data).is_some();
+    if w.depth == 1 && whole && constant {
+        return Some((net, active_high));
+    }
+    let mem = exec.m.memories[w.mem].name.clone();
+    let rst_name = exec.m.nets[net].name.clone();
+    let why = if w.depth != 1 {
+        "under a further condition"
+    } else if !whole {
+        "in part"
+    } else {
+        "at an address or with a value that is not constant"
+    };
+    exec.diags.push(
+        Diagnostic::error(format!(
+            "memory `{mem}` is written {why} in the asynchronous reset branch of `{rst_name}`"
+        ))
+        .with_code("S0046")
+        .with_span(w.span)
+        .with_note(
+            "only a constant written whole at a constant address can be an element's asynchronous reset; a clocked write would change when it happens",
+        ),
+    );
+    None
 }
 
 /// Writes `data` at `addr` of a memory's initial contents.

@@ -89,7 +89,10 @@ fn wide(m: &Module, cell: CellId) -> bool {
         .is_some_and(|w| w > 1)
 }
 
-/// Whether two write ports are on one clock at one address.
+/// Whether two write ports are on one clock at one address. A port that is
+/// an element's asynchronous reset ([`super::ASYNC_RESET_ATTR`]) is never
+/// merged with a clocked one: merged, the reset would be a clocked write
+/// again.
 fn together(m: &Module, a: CellId, b: CellId) -> bool {
     let (x, y) = (&m.cells[a], &m.cells[b]);
     let same = |port: &str| match (x.input(port), y.input(port)) {
@@ -97,7 +100,8 @@ fn together(m: &Module, a: CellId, b: CellId) -> bool {
         (None, None) => true,
         _ => false,
     };
-    x.kind == y.kind && same("addr") && same("clk")
+    let reset = |c: &crate::ir::Cell| c.attrs.get(super::ASYNC_RESET_ATTR).cloned();
+    x.kind == y.kind && same("addr") && same("clk") && reset(x) == reset(y)
 }
 
 /// The first run of two or more consecutive write ports of `mem` that

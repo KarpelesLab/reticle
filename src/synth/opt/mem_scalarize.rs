@@ -30,18 +30,33 @@
 //! word is both a wire and a register, the writers of one word disagree
 //! about their clock, or anything reads the memory other than through a
 //! port.
+//!
+//! **An array reset asynchronously** — `if (!rst_n) for (i ..) m[i] <= 0;`
+//! in `always @(posedge clk or negedge rst_n)` — is the exception to the
+//! first two: no memory can be reset that way, so registers are the only
+//! circuit that does what it says. Process lowering marks the writes of
+//! the reset branch ([`ASYNC_RESET_ATTR`]); here they become the words'
+//! asynchronous resets, a write at a variable address becomes a write to
+//! every word under `addr == k`, and a read at one a multiplexer whatever
+//! the size. Until 11 December 2026 the reset branch's writes were
+//! ordinary clocked ports, and the words came out with a **synchronous**
+//! reset (`FDRE` where the RTL said `FDCE`) without a word; an array this
+//! pass still leaves alone keeps its marks, and
+//! [`refuse_async_memory_resets`] refuses it once synthesis's passes are
+//! done (`S0046`).
 
-use crate::diag::Diagnostics;
+use crate::diag::{Diagnostic, Diagnostics};
 use crate::ir::{
     Assign, AttrValue, Attrs, BinaryOp, CellId, CellKind, Const, ExprId, ExprKind, Lvalue,
-    MemoryId, Module, NetId, UnaryOp,
+    MemoryId, Module, NetId, Reset, UnaryOp,
 };
 use crate::source::Span;
 use crate::synth::eval::eval_closed;
 use crate::synth::opt::dce::map_memories;
+use crate::synth::proc::ASYNC_RESET_ATTR;
 use crate::synth::util::{
-    FreshNames, add_cell_in, add_wire_in, const_bit, mk_binary, mk_blend, mk_const, mk_mux, mk_net,
-    mk_undef,
+    FreshNames, add_cell_in, add_wire_in, const_bit, mk_and, mk_binary, mk_blend, mk_const, mk_mux,
+    mk_net, mk_not, mk_undef, same_expr,
 };
 use crate::synth::{Pass, PassStats};
 
@@ -83,6 +98,7 @@ impl Pass for MemScalarize {
 const VARIABLE_READ_WORDS: usize = 256;
 
 /// One port, with its address resolved and its pins read out.
+#[derive(Clone)]
 struct Port {
     cell: CellId,
     /// The word, or `None` for an address past the end.
@@ -97,6 +113,9 @@ struct Port {
     /// The read value's net, for a read port.
     out: Option<NetId>,
     clocked: bool,
+    /// For a write that is its word's asynchronous reset
+    /// ([`ASYNC_RESET_ATTR`]): whether the reset, `en`, acts high.
+    reset: Option<bool>,
 }
 
 /// Replaces `mem` with registers when every port names a constant word;
@@ -142,7 +161,7 @@ fn scalarize(m: &mut Module, mem: MemoryId) -> Option<u64> {
                     .filter(|a| *a < size),
                 None,
             ),
-            None if is_write || m.expr(address).ty.is_signed() => return None,
+            None if m.expr(address).ty.is_signed() => return None,
             None => (None, Some(address)),
         };
         let port = Port {
@@ -154,6 +173,11 @@ fn scalarize(m: &mut Module, mem: MemoryId) -> Option<u64> {
             data: cell.input("data"),
             out: cell.output("data"),
             clocked,
+            reset: cell
+                .attrs
+                .get(ASYNC_RESET_ATTR)
+                .and_then(AttrValue::as_int)
+                .map(|v| v != 0),
         };
         if clocked && port.clk.is_none() {
             return None;
@@ -168,6 +192,15 @@ fn scalarize(m: &mut Module, mem: MemoryId) -> Option<u64> {
             reads.push(port);
         }
     }
+    // A write at an address known only at run time is a memory's, unless
+    // the memory is reset asynchronously, which no memory can be: then it
+    // is registers, and the write one to every word, enabled where the
+    // address names it.
+    let reset = writes.iter().any(|p| p.reset.is_some());
+    if !reset && writes.iter().any(|p| p.variable.is_some()) {
+        return None;
+    }
+
     // Continuous assignments to an element, `assign w[0] = a` on an
     // unpacked wire array: each drives its word as a wire does. One whose
     // address is not constant, or that writes this memory inside a
@@ -195,7 +228,11 @@ fn scalarize(m: &mut Module, mem: MemoryId) -> Option<u64> {
     // A read at a variable address is a multiplexer over the words, which
     // is worth building only where the words are wires: a memory with
     // write ports and a read like that is a memory in earnest.
+    // Except one reset asynchronously, which no memory can be: registers
+    // are the only circuit that does what it says, so its variable reads
+    // are multiplexers whatever their size.
     if reads.iter().any(|p| p.variable.is_some())
+        && !reset
         && (!writes.is_empty() || assigned.is_empty() || size > VARIABLE_READ_WORDS)
     {
         return None;
@@ -211,9 +248,33 @@ fn scalarize(m: &mut Module, mem: MemoryId) -> Option<u64> {
     // One clock per word.
     for word in 0..size {
         let mut clock: Option<NetId> = None;
-        for port in writes.iter().filter(|p| p.word == Some(word)) {
+        for port in writes
+            .iter()
+            .filter(|p| p.word == Some(word) || p.variable.is_some())
+        {
             let net = m.expr(port.clk?).as_net()?;
             if *clock.get_or_insert(net) != net {
+                return None;
+            }
+        }
+    }
+
+    // A word's asynchronous resets: on one net at one level, each a
+    // constant. Anything else leaves the memory as it is, and
+    // [`refuse_async_memory_resets`] says so once the passes are done.
+    for word in 0..size {
+        let resets: Vec<&Port> = writes
+            .iter()
+            .filter(|p| p.word == Some(word) && p.reset.is_some())
+            .collect();
+        let Some(first) = resets.first() else {
+            continue;
+        };
+        for port in &resets {
+            let (en, data) = (port.en?, port.data?);
+            m.expr(en).as_net()?;
+            eval_closed(m, data)?;
+            if port.reset != first.reset || !same_expr(m, en, first.en?, 4) {
                 return None;
             }
         }
@@ -242,8 +303,30 @@ fn scalarize(m: &mut Module, mem: MemoryId) -> Option<u64> {
             });
             continue;
         }
-        let writers: Vec<&Port> = writes.iter().filter(|p| p.word == Some(k)).collect();
-        if writers.is_empty() {
+        let all: Vec<&Port> = writes
+            .iter()
+            .filter(|p| p.word == Some(k) || p.variable.is_some())
+            .collect();
+        // The word's asynchronous reset, from the writes in its process's
+        // reset branch (checked before anything changed, above), and the
+        // clocked writes that make its `d`.
+        let reset = word_reset(m, &all);
+        let clocked: Vec<Port> = all
+            .iter()
+            .filter(|p| p.reset.is_none())
+            .filter_map(|p| {
+                let mut p = (*p).clone();
+                if let (Some(addr), Some(en)) = (p.variable, p.en) {
+                    p.en = Some(at_word(m, en, addr, k, span)?);
+                }
+                if let (Some((rst, r)), Some(en)) = (&reset, p.en) {
+                    p.en = Some(out_of_reset(m, en, *rst, r.active_high, span));
+                }
+                Some(p)
+            })
+            .collect();
+        let writers: Vec<&Port> = clocked.iter().collect();
+        if writers.is_empty() && reset.is_none() {
             let value = match init.get(k) {
                 Some(c) => mk_const(m, c.clone(), span),
                 None => mk_undef(m, &ty, span),
@@ -258,7 +341,7 @@ fn scalarize(m: &mut Module, mem: MemoryId) -> Option<u64> {
             continue;
         }
         let hold = mk_net(m, *net, span);
-        let clk = writers.last().and_then(|p| p.clk);
+        let clk = all.last().and_then(|p| p.clk);
         // A write of part of a word has an enable per bit: each bit is
         // chosen on its own, which the decision tree does not do.
         let per_bit = writers.iter().any(|p| {
@@ -287,6 +370,11 @@ fn scalarize(m: &mut Module, mem: MemoryId) -> Option<u64> {
             }
         };
         let Some(clk) = clk else { continue };
+        let mut inputs = vec![("clk", clk), ("d", d)];
+        let reset = reset.map(|(rst, reset)| {
+            inputs.push(("rst", rst));
+            reset
+        });
         add_cell_in(
             m,
             &mut cell_names,
@@ -294,9 +382,9 @@ fn scalarize(m: &mut Module, mem: MemoryId) -> Option<u64> {
             CellKind::Dff {
                 clk_pos: true,
                 has_enable: false,
-                reset: None,
+                reset,
             },
-            vec![("clk", clk), ("d", d)],
+            inputs,
             vec![("q", *net)],
             span,
         );
@@ -362,6 +450,119 @@ fn scalarize(m: &mut Module, mem: MemoryId) -> Option<u64> {
         keep
     });
     u64::try_from(size).ok()
+}
+
+/// The asynchronous reset of a word, from those of its writers that are one
+/// ([`Port::reset`]): the reset net's expression and the flip-flop's
+/// [`Reset`], the latest writer's value winning as it would in the memory.
+/// `scalarize` has checked that they agree on the net and the level and
+/// that each value is a constant.
+fn word_reset(m: &Module, writers: &[&Port]) -> Option<(ExprId, Reset)> {
+    let last = writers.iter().rev().find(|p| p.reset.is_some())?;
+    let value = eval_closed(m, last.data?)?;
+    Some((
+        last.en?,
+        Reset {
+            asynchronous: true,
+            active_high: last.reset?,
+            value,
+        },
+    ))
+}
+
+/// The enable `en` of a write at address `addr`, for word `k` of the
+/// registers it became: `en` where `addr == k`, or `None` when `addr` is
+/// too narrow ever to name `k`.
+fn at_word(m: &mut Module, en: ExprId, addr: ExprId, k: usize, span: Span) -> Option<ExprId> {
+    let bits = m.expr(addr).ty.width()?;
+    let k = u64::try_from(k).ok()?;
+    if bits < 64 && k >> bits != 0 {
+        return None;
+    }
+    let at = mk_const(m, Const::from_u64(k, bits), span);
+    let hit = mk_binary(m, BinaryOp::Eq, addr, at, span);
+    let width = m.expr(en).ty.width().unwrap_or(1);
+    if width == 1 {
+        return Some(mk_and(m, en, hit, span));
+    }
+    let lanes = crate::synth::util::mk(
+        m,
+        ExprKind::Replicate {
+            expr: hit,
+            count: width,
+        },
+        span,
+    );
+    Some(mk_binary(m, BinaryOp::And, en, lanes, span))
+}
+
+/// A clocked write's enable `en` with the test that the reset is not
+/// active taken out of it, for a word whose asynchronous reset is `rst`:
+/// the write is in the `else` of the reset's `if`, so its enable is that
+/// test and its own condition, `rst_n & we & (a == 3)`, and the flip-flop's
+/// reset, which wins over its enable, already says it. Left in, it is an
+/// input more on every word's enable. An enable that is not a product of
+/// single-bit tests is left as it is.
+fn out_of_reset(m: &mut Module, en: ExprId, rst: ExprId, active_high: bool, span: Span) -> ExprId {
+    let Some(net) = m.expr(rst).as_net() else {
+        return en;
+    };
+    if m.expr(en).ty.width() != Some(1) {
+        return en;
+    }
+    let mut cube = Vec::new();
+    if product(m, en, &mut cube).is_none() {
+        return en;
+    }
+    // The reset is inactive when the net is at the other level.
+    let inactive = |l: &Literal| l.0 == Atom::Net(net) && l.1 != active_high;
+    if !cube.iter().any(inactive) {
+        return en;
+    }
+    let mut acc: Option<ExprId> = None;
+    for l in cube.iter().filter(|l| !inactive(l)) {
+        let term = if l.1 { l.2 } else { mk_not(m, l.2, span) };
+        acc = Some(match acc {
+            Some(a) => mk_and(m, a, term, span),
+            None => term,
+        });
+    }
+    acc.unwrap_or_else(|| mk_const(m, Const::ones(1), span))
+}
+
+/// Errors for every memory write port still marked as an element's
+/// asynchronous reset ([`ASYNC_RESET_ATTR`]) once synthesis's passes are
+/// done: a memory [`MemScalarize`] could not make registers of, whose
+/// reset would otherwise have become a clocked write — the synchronous
+/// reset the RTL did not ask for. One error a memory. Returns how many.
+pub(crate) fn refuse_async_memory_resets(m: &Module, diags: &mut Diagnostics) -> usize {
+    let mut seen: Vec<MemoryId> = Vec::new();
+    for (_, cell) in m.cells.iter() {
+        let CellKind::MemWrPort { mem, .. } = cell.kind else {
+            continue;
+        };
+        if !cell.attrs.contains(ASYNC_RESET_ATTR) || seen.contains(&mem) {
+            continue;
+        }
+        seen.push(mem);
+        let memory = &m.memories[mem];
+        diags.push(
+            Diagnostic::error(format!(
+                "memory `{}` is reset asynchronously, which a memory cannot be",
+                memory.name
+            ))
+            .with_code("S0046")
+            .with_label(memory.span, "declared here")
+            .with_label(cell.span, "reset here")
+            .with_note(
+                "an array reset asynchronously is built as registers, each with the reset; this one could not be (written on more than one clock, or read other than through its ports), so it stays a memory, whose writes are clocked",
+            )
+            .with_note(
+                "write it on one clock, reset it from the clocked branch on purpose, or drop the reset",
+            ),
+        );
+    }
+    seen.len()
 }
 
 /// True when any of `parts` writes an element of `mem`.

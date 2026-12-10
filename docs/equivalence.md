@@ -204,6 +204,65 @@ each of the five mappings the test now makes of a block (measured
 all: nothing that test maps puts a product on a DSP block, so it would be
 proving a 33 x 33 multiplier in lookup tables, which nobody builds.
 
+## What neither check sees: a register's reset made synchronous
+
+*11 December 2026.* An array reset asynchronously — `reg [4:0] a [0:15]`
+cleared by a loop in the `if (!rst_n)` branch of `always @(posedge clk or
+negedge rst_n)` — was built with a **synchronous** reset: `FDRE`/`FDSE`
+with `rst_n` on `R` on the 7 series, `SB_DFFESR` on the iCE40,
+`SRMODE="LSR_OVER_CE"` on the ECP5, `DFFRE` on Gowin, where the same reset
+written on a vector gives `FDCE`/`FDPE` and their kin. No diagnostic said
+so. The H.264 parser's context arrays showed it
+(`ip/video/h264_parse/README.md`, *Resources*), and a survey of the library
+afterwards found two blocks already shipping it: `sdram_burst`'s queues
+and timers (111 element resets) and `rv64imac_debug`'s data and program
+buffer registers (10). Both reset with the clock running, where the two
+kinds of reset agree, so neither misbehaved that anyone saw; a reset that
+falls with the clock stopped, or a reset released and re-asserted inside
+a cycle, they would not have honoured.
+
+**Where it happened** (checked, by reading the netlists of a four-element
+case after each pass): process lowering. A plain register in the reset
+branch becomes a flip-flop with an asynchronous reset, but an array
+element's write was a clocked memory write port whichever branch it was
+in, so the reset's writes became ports enabled by `!rst_n`;
+`MemScalarize` made the array registers, and `FfOpt` read `mux(!rst_n, 5,
+...)` as the synchronous reset it now was. Every backend then built
+faithfully what it was given.
+
+**Why the checks passed it.** Neither looks at that step:
+
+- `every_block_maps_to_the_logic_it_was_mapped_from` (above) proves the
+  mapped network against the **synthesised** netlist, which already had
+  the synchronous reset, and it cuts the design at its flip-flops, whose
+  outputs are its inputs and whose kind it does not compare. It would not
+  catch this class by construction; nothing about it is weakened by
+  saying so, and strengthening it would not help, because both of its
+  sides are downstream of the change.
+- `reticle synth --verify` lowers its reference with process lowering
+  itself, which `src/synth/verify.rs` says it takes on trust, so both of
+  its sides had the synchronous reset too. (Whether its sequential
+  engine would tell the two kinds of reset apart at all was not
+  looked at.)
+
+What catches it is a comparison with the **source's** behaviour:
+`tests/synth_async_reset.rs` simulates the elaborated design and the
+synthesised netlist with the reset dropped while the clock is still, and
+counts, per family, the flip-flops built with an asynchronous reset. With
+the fix reverted it fails both ways (the netlist keeps what was written;
+the count is 0 of 16).
+
+**The fix.** Process lowering keeps a write in an asynchronous reset
+branch apart (`proc::ASYNC_RESET_ATTR`) when it is a constant written
+whole at a constant index, and `MemScalarize` makes it the word's
+asynchronous reset; a write at a run-time index of such an array becomes
+a write to every word under `addr == k`, and a read one a multiplexer,
+since no memory can be reset that way. What cannot be built so is an
+error, `S0046`, naming the memory: a reset branch writing a value or
+index known only at run time, in part, or under a further condition, and
+an array still a memory when synthesis is done (written on two clocks,
+say).
+
 ## Not yet
 
 The sequential case (bounded search and k-induction over a miter with

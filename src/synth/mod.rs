@@ -440,6 +440,15 @@ pub fn run(design: &mut Design, options: &SynthOptions, diags: &mut Diagnostics)
         }
     }
 
+    // An array reset asynchronously that stayed a memory: its reset is
+    // still a clocked write port, which is a synchronous reset, so it is
+    // refused here rather than built as one (`proc::ASYNC_RESET_ATTR`).
+    for (_, module) in design.modules.iter() {
+        if !module.blackbox {
+            opt::refuse_async_memory_resets(module, diags);
+        }
+    }
+
     if options.cellify {
         let s = run_pass(&cellify::Cellify, design, options, diags);
         stats.passes.push(("cellify".to_owned(), s));

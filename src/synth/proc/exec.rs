@@ -95,6 +95,12 @@ pub(super) struct MemWrite {
     pub en: ExprId,
     /// Where the write was.
     pub span: Span,
+    /// The outermost condition the write is under, and how many conditions
+    /// it is under: what tells a write in a process's asynchronous reset
+    /// branch (`if (!rst_n) mem[0] <= 0;`) from one in its clocked body.
+    pub head: Option<ExprId>,
+    /// How many conditions the write is under, `head` the outermost.
+    pub depth: usize,
 }
 
 /// Control flow out of a block.
@@ -716,6 +722,8 @@ impl<'a> Exec<'a> {
             data,
             en,
             span,
+            head: self.path.first().copied(),
+            depth: self.path.len(),
         });
     }
 
@@ -1111,6 +1119,8 @@ impl<'a> Exec<'a> {
             data,
             en,
             span,
+            head: self.path.first().copied(),
+            depth: self.path.len(),
         });
     }
 
