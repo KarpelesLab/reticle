@@ -5,7 +5,7 @@
 //! |------|---------------|-------|
 //! | `the_driver_uses_the_registers_and_opcodes_the_gpu_documents` | every register offset, opcode and the `ID` the driver's source names are the ones `ip/video/gpu2d/README.md` gives | nothing |
 //! | `the_driver_and_its_test_program_compile` | the driver compiles in the kernel tree `tools/rv64_soc_build.sh linux-gpu2d` configured, with `W=1` and warnings as errors, and `/init`'s program against that kernel's uapi headers | that build, `make`, clang |
-//! | `linux_shows_and_draws_through_the_gpu` (ignored: about an hour) | Linux with the driver boots on `rv64_soc_sim`, the GPU and all; the driver probes, DRM registers it and the fbdev console comes up on the display; `/init` draws two pictures through the ring, flips between them through KMS, and the pixel stream shows exactly those pictures | `tools/rv64_soc_build.sh linux-gpu2d` |
+//! | `linux_shows_and_draws_through_the_gpu` (ignored: about an hour) | Linux with the driver boots on `rv64_soc_sim`, the GPU and all; the driver probes, DRM registers it and the fbdev console comes up on the display; `/init` draws two pictures through the ring, halts the engine on purpose and is told EIO, draws again after the driver's reset, flips between the pictures through KMS, then shows two configurations of the overlay planes (scaled, moved, blended), and the pixel stream shows exactly those four frames | `tools/rv64_soc_build.sh linux-gpu2d` |
 //!
 //! The simulation is `tests/rv64_soc.rs`'s, on the compiled engine,
 //! written again here in the part this needs (RAM answered in the clock
@@ -616,12 +616,33 @@ const C_BAR: u16 = 0x07E0;
 const C_MID: u16 = 0x001F;
 const C_CORNER: u16 = 0xFFE0;
 const C_DIAG: u16 = 0xFFFF;
+const C_AFTER: u16 = 0x07FF;
+
+/// What the display shows at each step of `gpu2d_test.c`: A and B drawn
+/// through the ring and shown by the scanout, then C and D composed by
+/// the layers from the overlay planes.
+struct Pictures {
+    a: Vec<u16>,
+    b: Vec<u16>,
+    c: Vec<u16>,
+    d: Vec<u16>,
+}
 
 /// Pictures A and B as `gpu2d_test.c` draws them, rendered again by the
 /// GPU's reference renderer from its script (the addresses do not change
-/// the pixels: two surfaces with the dumb buffers' pitch, 8-byte aligned).
-fn pictures() -> (Vec<u16>, Vec<u16>) {
-    use gpu::{Rect, Surface};
+/// the pixels: two surfaces with the dumb buffers' pitch, 8-byte aligned),
+/// and the frames C and D the display's layers compose from them, by the
+/// reference's `Layers`.
+///
+/// The layers' registers for C and D are worked out here by hand from the
+/// planes' rectangles in `gpu2d_test.c`, as README.md in the driver's
+/// directory says a plane becomes a layer, not by the driver's code: a
+/// step is `src_w / crtc_w` in 16.16, rounded down; the window starts at
+/// the source's first whole pixel (its column on a doubleword, four
+/// pixels) and ends at the first whole pixel past it; the origin is the
+/// source's offset in the window less `crtc_x` steps.
+fn pictures() -> Pictures {
+    use gpu::{Layer, Layers, Rect, Surface};
     let (wu, hu) = (RASTER.h[0] as u32, RASTER.v[0] as u32);
     let (w, h) = (i64::from(wu), i64::from(hu));
     let pitch = (2 * wu).next_multiple_of(8);
@@ -649,11 +670,78 @@ fn pictures() -> (Vec<u16>, Vec<u16>) {
     mem.fill(&b, r(w / 4, h / 4, w / 2, h / 2), C_MID);
     mem.fill(&b, r(-4, -4, 10, 10), C_CORNER);
     let pa = mem.image(&a);
-    let mut pb = mem.image(&b);
-    for i in 0..wu.min(hu) as usize {
-        pb[i * wu as usize + i] = C_DIAG;
+    // The CPU's diagonal through the mapping; then the FILL after the
+    // engine's reset (the whole-B FILL of C_LOST before it must have been
+    // dropped with the SCALE that halted the engine).
+    for i in 0..w.min(h) {
+        mem.fill(&b, r(i, i, 1, 1), C_DIAG);
     }
-    (pa, pb)
+    mem.fill(&b, r(w - 12, 2, 8, 6), C_AFTER);
+    let pb = mem.image(&b);
+
+    // C: B on the primary at 1:1 is layer 0; A's 32 x 24 at (0, 0) scaled
+    // to 48 x 36 at (10, 6) is layer 1: steps 32 * 65536 / 48 = 43 690.67
+    // and 24 * 65536 / 36, both 43 690; the window A's 32 x 24 from its
+    // first pixel; the origin -10 and -6 steps.
+    let whole = |s: Surface, alpha: u8, bil: bool| Layer {
+        en: true,
+        bil,
+        alpha,
+        surface: Some(s),
+        ox: 0,
+        oy: 0,
+        sx: 0x1_0000,
+        sy: 0x1_0000,
+    };
+    let c = Layers {
+        bg: 0,
+        l: [
+            whole(b, 255, false),
+            Layer {
+                en: true,
+                bil: true,
+                alpha: 0xC0,
+                surface: Some(Surface { w: 32, h: 24, ..a }),
+                ox: -10 * 43_690,
+                oy: -6 * 43_690,
+                sx: 43_690,
+                sy: 43_690,
+            },
+        ],
+    };
+    // D: the primary off. B whole on the lower overlay, alpha 0x80, is
+    // layer 0. A from (2.5, 1.25), 32.5 x 24, to 48 x 36 at (-6, 20),
+    // nearest, is layer 1: steps 32.5 * 65536 / 48 = 44 373.33 and 43 690;
+    // the window from column 0 (2 rounded down to four pixels) and row 1
+    // to column 35 and row 26 (32.5 + 2.5 and 24 + 1.25 rounded up), 35 x
+    // 25; the origin 2.5 + 6 steps across and 0.25 - 20 steps down.
+    let d = Layers {
+        bg: 0,
+        l: [
+            whole(b, 0x80, true),
+            Layer {
+                en: true,
+                bil: false,
+                alpha: 0xFF,
+                surface: Some(Surface {
+                    base: a.base + u64::from(pitch),
+                    w: 35,
+                    h: 25,
+                    ..a
+                }),
+                ox: 0x2_8000 + 6 * 44_373,
+                oy: 0x4000 - 20 * 43_690,
+                sx: 44_373,
+                sy: 43_690,
+            },
+        ],
+    };
+    Pictures {
+        a: pa,
+        b: pb,
+        c: c.frame(&mem, wu, hu),
+        d: d.frame(&mem, wu, hu),
+    }
 }
 
 /// The colours of a frame and how many pixels of each.
@@ -667,56 +755,74 @@ fn colours(frame: &[u16]) -> BTreeMap<u16, usize> {
 
 /// Holds the frames shown to the program's story: the console's text
 /// (black and one other colour, more of it than a cursor makes) in some
-/// frame before A; then A, whole, for at least a frame; then B, whole,
-/// to the end; nothing torn or half drawn between. Returns a summary.
-fn frames_tell_the_story(runs: &[(Vec<u16>, u64)], a: &[u16], b: &[u16]) -> Result<String, String> {
-    let first_a = runs.iter().position(|(f, _)| f == a).ok_or_else(|| {
+/// frame before the first picture; then each of `pictures` in turn,
+/// whole, for at least a frame, the last to the end; nothing torn or half
+/// drawn between, and no picture before the first. Returns a summary.
+fn frames_tell_the_story(
+    runs: &[(Vec<u16>, u64)],
+    pictures: &[(&str, &[u16])],
+) -> Result<String, String> {
+    let (first_name, first) = pictures[0];
+    let first_at = runs.iter().position(|(f, _)| f == first).ok_or_else(|| {
         format!(
-            "picture A was never shown, in {} distinct frames",
+            "picture {first_name} was never shown, in {} distinct frames",
             runs.len()
         )
     })?;
-    let console = runs[..first_a].iter().find(|(f, _)| {
+    let console = runs[..first_at].iter().find(|(f, _)| {
         let c = colours(f);
         c.len() == 2 && c.contains_key(&0) && c.iter().any(|(&k, &n)| k != 0 && n >= 40)
     });
     let Some((console, _)) = console else {
         return Err(format!(
-            "no frame before A looks like console text (black and one colour): {} distinct \
-             frames, colours of each: {:?}",
-            first_a,
-            runs[..first_a]
+            "no frame before {first_name} looks like console text (black and one colour): {} \
+             distinct frames, colours of each: {:?}",
+            first_at,
+            runs[..first_at]
                 .iter()
                 .map(|(f, n)| (colours(f).len(), *n))
                 .collect::<Vec<_>>()
         ));
     };
-    if runs[..first_a].iter().any(|(f, _)| f == b) {
-        return Err("picture B was shown before A".to_owned());
+    if let Some((name, _)) = pictures[1..]
+        .iter()
+        .find(|(_, p)| runs[..first_at].iter().any(|(f, _)| f == p))
+    {
+        return Err(format!("picture {name} was shown before {first_name}"));
     }
-    let after = &runs[first_a..];
-    let expected: Vec<&[u16]> = vec![a, b];
-    if after.len() != 2 || after[0].0 != expected[0] || after[1].0 != expected[1] {
+    let after = &runs[first_at..];
+    let same = after.len() == pictures.len()
+        && after
+            .iter()
+            .zip(pictures)
+            .all(|((f, _), (_, p))| f.as_slice() == *p);
+    if !same {
+        let last = pictures[pictures.len() - 1].1;
         let at = after
             .iter()
             .map(|(f, n)| {
-                let which = if f == a {
-                    "A".to_owned()
-                } else if f == b {
-                    "B".to_owned()
-                } else {
-                    let d = f.iter().zip(b).position(|(x, y)| x != y).unwrap_or(0);
-                    format!("other (first pixel differing from B: {d})")
-                };
+                let which = pictures.iter().find(|(_, p)| f == p).map_or_else(
+                    || {
+                        let d = f.iter().zip(last).position(|(x, y)| x != y).unwrap_or(0);
+                        format!("other (first pixel differing from the last picture: {d})")
+                    },
+                    |(name, _)| (*name).to_owned(),
+                );
                 format!("{which} x{n}")
             })
             .collect::<Vec<_>>();
+        let want: Vec<&str> = pictures.iter().map(|(name, _)| *name).collect();
         return Err(format!(
-            "from the first frame of A on, the frames were {at:?}, not A then B"
+            "from the first frame of {first_name} on, the frames were {at:?}, not {want:?}"
         ));
     }
+    let counts: Vec<String> = after
+        .iter()
+        .zip(pictures)
+        .map(|((_, n), (name, _))| format!("{name} for {n}"))
+        .collect();
     Ok(format!(
-        "console text before A ({} pixels of {:#06x}); A for {} frames, then B for {}",
+        "console text before {first_name} ({} pixels of {:#06x}); then {}",
         colours(console)
             .iter()
             .find(|(k, _)| **k != 0)
@@ -726,8 +832,7 @@ fn frames_tell_the_story(runs: &[(Vec<u16>, u64)], a: &[u16], b: &[u16]) -> Resu
             .find(|k| **k != 0)
             .copied()
             .unwrap_or(0),
-        after[0].1,
-        after[1].1
+        counts.join(", ")
     ))
 }
 
@@ -743,11 +848,23 @@ fn frames_tell_the_story(runs: &[(Vec<u16>, u64)], a: &[u16], b: &[u16]) -> Resu
 /// (the program would block in `read`, and no `done`), the fence
 /// interrupt not waking the waiter, a command check refusing good
 /// commands or letting the two bad ones through, the console not reaching
-/// the display, and any kernel warning on the way (`cut here`). What it
-/// would not: the board's raster or memory (the simulation's is 64 x 48
-/// and answers at once), the decoders through the driver, an engine
-/// error and the reset after it, more than one client, or anything about
-/// timing beyond the order of frames.
+/// the display, and any kernel warning on the way (`cut here`). The
+/// engine error: the ERROR interrupt not waking the waiter or not
+/// reported as EIO, `ERR_AT` or the error code misread (the driver's
+/// line names both), the reset not ending or leaving the ring where the
+/// driver does not expect it (the next submission would not run), the
+/// fence before the error reported lost, or commands after the fault
+/// carried out (B would be all `C_LOST`). The planes: a layer register,
+/// step, origin or window worked out wrong enough to move a sample, the
+/// alpha or the filter not reaching the layer, the primary not becoming
+/// layer 0, the layers not taken together with a commit (a frame between
+/// would show), or a configuration the GPU cannot show taken instead of
+/// refused. What it would not: the board's raster or memory (the
+/// simulation's is 64 x 48 and answers at once), the decoders through the
+/// driver, an engine error other than SCALE's error 3 or one while a
+/// decoder is busy, more than one client, a layer whose sample lands
+/// within 1/256 of a pixel of where it should, or anything about timing
+/// beyond the order of frames.
 #[test]
 #[ignore = "runs for about an hour: Linux to a program that draws through the GPU"]
 fn linux_shows_and_draws_through_the_gpu() {
@@ -831,7 +948,13 @@ fn linux_shows_and_draws_through_the_gpu() {
         );
     };
     has("gpu2d 10020000.gpu: gpu2d version 5, 64x48 RGB565, decoders 0x3, ring at 0x");
+    has(", irq 2, 2 overlay planes");
     has("Initialized gpu2d 1.0.0 for 10020000.gpu on minor 0");
+    // The engine error: SCALE's error 3, at the SCALE's offset in the
+    // ring. The first submission is 22 doublewords and its FENCE, so the
+    // second starts at 0xb8, and its SCALE comes after a SET_SRC and a
+    // SET_DST, at 0xd8.
+    has("gpu2d 10020000.gpu: [drm] engine halted: error 3 at ring offset 0xd8; resetting");
     // The ring and both buffers inside the display region the driver
     // found in the tree (sw/rv64_soc.dts's gpu-display), and apart.
     let hex = |line: &str, key: &str| -> u64 {
@@ -884,8 +1007,14 @@ fn linux_shows_and_draws_through_the_gpu() {
         "gpu2d-test: buffers at 0x",
         "gpu2d-test: fence 1 reached",
         "gpu2d-test: bad submissions refused",
+        "gpu2d-test: fence 2 lost to an engine error (EIO), fence 1 still reached, fence 3 \
+         reached after the reset",
         "gpu2d-test: showing A",
         "gpu2d-test: flipped to B, event sequence ",
+        "gpu2d-test: planes ",
+        "gpu2d-test: showing C, event sequence ",
+        "gpu2d-test: three planes and an unaligned window refused",
+        "gpu2d-test: showing D, event sequence ",
         "gpu2d-test: done",
     ];
     let mut at = 0;
@@ -896,48 +1025,88 @@ fn linux_shows_and_draws_through_the_gpu() {
             .unwrap_or_else(|| panic!("no line `{want}...` after the one before"));
         at += k + 1;
     }
-    let (a, b) = pictures();
-    match frames_tell_the_story(&soc.shown.runs, &a, &b) {
+    let p = pictures();
+    let pictures: [(&str, &[u16]); 4] = [("A", &p.a), ("B", &p.b), ("C", &p.c), ("D", &p.d)];
+    match frames_tell_the_story(&soc.shown.runs, &pictures) {
         Ok(summary) => println!("frames: {summary}"),
         Err(e) => panic!("{e}"),
     }
 }
 
 /// What the frame check would let through, on made-up frames: a torn
-/// frame between A and B, B never reached, A missing, no console before.
+/// frame between two pictures, the last never reached, the first
+/// missing, no console before, a picture before the first, one skipped,
+/// two out of order. And the four pictures all differ, so that a frame
+/// cannot pass for the wrong one.
 #[test]
 fn the_frame_check_refuses_what_it_should() {
-    let (a, b) = pictures();
-    assert_ne!(a, b);
-    let mut console = vec![0u16; a.len()];
-    for p in console.iter_mut().take(60) {
-        *p = 0xAD55;
+    let p = pictures();
+    let all = [&p.a, &p.b, &p.c, &p.d];
+    for (i, x) in all.iter().enumerate() {
+        for y in &all[i + 1..] {
+            assert_ne!(x, y, "two of the pictures are the same");
+        }
     }
-    let border = vec![0u16; a.len()];
+    let story: [(&str, &[u16]); 4] = [("A", &p.a), ("B", &p.b), ("C", &p.c), ("D", &p.d)];
+    let mut console = vec![0u16; p.a.len()];
+    for px in console.iter_mut().take(60) {
+        *px = 0xAD55;
+    }
+    let border = vec![0u16; p.a.len()];
     let good = vec![
         (border.clone(), 3),
         (console.clone(), 5),
-        (a.clone(), 2),
-        (b.clone(), 4),
+        (p.a.clone(), 2),
+        (p.b.clone(), 4),
+        (p.c.clone(), 1),
+        (p.d.clone(), 3),
     ];
-    frames_tell_the_story(&good, &a, &b).expect("the story as it should be");
-    let mut torn = a.clone();
-    torn[..a.len() / 2].copy_from_slice(&b[..a.len() / 2]);
-    let bad = [
+    frames_tell_the_story(&good, &story).expect("the story as it should be");
+    let mut torn = p.a.clone();
+    torn[..p.a.len() / 2].copy_from_slice(&p.b[..p.a.len() / 2]);
+    let mut bad = vec![
         vec![
             (console.clone(), 1),
-            (a.clone(), 1),
+            (p.a.clone(), 1),
             (torn, 1),
-            (b.clone(), 1),
+            (p.b.clone(), 1),
         ],
-        vec![(console.clone(), 1), (a.clone(), 3)],
-        vec![(console.clone(), 1), (b.clone(), 3)],
-        vec![(border, 1), (a.clone(), 1), (b.clone(), 1)],
-        vec![(console, 1), (b.clone(), 1), (a, 1), (b, 1)],
+        vec![(console.clone(), 1), (p.a.clone(), 3)],
+        vec![(console.clone(), 1), (p.b.clone(), 3)],
+        vec![(border, 1), (p.a.clone(), 1), (p.b.clone(), 1)],
+        vec![
+            (console.clone(), 1),
+            (p.b.clone(), 1),
+            (p.a.clone(), 1),
+            (p.b.clone(), 1),
+        ],
     ];
+    for runs in &mut bad {
+        runs.push((p.c.clone(), 1));
+        runs.push((p.d.clone(), 1));
+    }
+    bad.push(vec![
+        (console.clone(), 1),
+        (p.a.clone(), 1),
+        (p.b.clone(), 1),
+        (p.d.clone(), 1),
+    ]);
+    bad.push(vec![
+        (console.clone(), 1),
+        (p.a.clone(), 1),
+        (p.b.clone(), 1),
+        (p.c.clone(), 1),
+    ]);
+    bad.push(vec![
+        (console, 1),
+        (p.a.clone(), 1),
+        (p.b.clone(), 1),
+        (p.d.clone(), 1),
+        (p.c.clone(), 1),
+    ]);
     for (k, runs) in bad.iter().enumerate() {
         assert!(
-            frames_tell_the_story(runs, &pictures().0, &pictures().1).is_err(),
+            frames_tell_the_story(runs, &story).is_err(),
             "case {k} passed"
         );
     }

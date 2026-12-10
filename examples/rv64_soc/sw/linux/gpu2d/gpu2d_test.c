@@ -21,12 +21,20 @@
 //   5. maps B and writes a diagonal into it with the CPU;
 //   6. checks that two submissions are refused: a surface outside the
 //      display region, and a FENCE (the driver's own);
-//   7. shows A (SETCRTC), then flips to B with an event, reads the event;
-//   8. prints `gpu2d-test: done` and sleeps forever, holding the device,
-//      so that B stays on the screen.
+//   7. halts the engine on purpose: a SCALE whose source rectangle is
+//      off its surface (the driver lets it through; the GPU refuses it,
+//      error 3), with a FILL of all B after it that must be dropped.
+//      WAIT on it must say EIO; the fence before it must still read as
+//      reached; a FILL into B submitted after the driver's reset must run;
+//   8. shows A (SETCRTC), then flips to B with an event, reads the event;
+//   9. finds the planes and, through atomic commits with events, shows C
+//      and D, two configurations of the overlays (planes() below), and
+//      checks that two it cannot show are refused;
+//  10. prints `gpu2d-test: done` and sleeps forever, holding the device,
+//      so that D stays on the screen.
 //
 // Every step prints a line to the console (the 16550); a failure prints
-// `gpu2d-test: error ...` and stops there. The test renders A and B
+// `gpu2d-test: error ...` and stops there. The test renders A, B, C and D
 // again from this script, with the GPU's reference renderer, and holds
 // the pixel stream to them.
 
@@ -50,6 +58,7 @@
 #define O_NOCTTY 0400
 #define PROT_RW 3
 #define MAP_SHARED 1
+#define EIO 5
 #define EINVAL 22
 
 typedef unsigned long u64l;
@@ -225,6 +234,8 @@ static long submit(int fd, unsigned *fence)
 #define C_MID 0x001F
 #define C_CORNER 0xFFE0
 #define C_DIAG 0xFFFF
+#define C_LOST 0xF81F
+#define C_AFTER 0x07FF
 
 struct buffer {
 	unsigned handle, fb, pitch;
@@ -250,6 +261,223 @@ static void make_buffer(int fd, int w, int h, struct buffer *b)
 	struct drm_gpu2d_gem_info g = { .handle = c.handle };
 	must(ioc(fd, DRM_IOCTL_GPU2D_GEM_INFO, &g), "GPU2D_GEM_INFO");
 	b->address = g.address;
+}
+
+// ---------------------------------------------------------------------------
+// Planes, through atomic commits
+// ---------------------------------------------------------------------------
+
+static int same(const char *x, const char *y)
+{
+	while (*x && *x == *y) {
+		x++;
+		y++;
+	}
+	return *x == *y;
+}
+
+// The id of object `obj`'s property `name`, and its value; 0 if it has none.
+static unsigned prop(int fd, unsigned obj, unsigned type, const char *name,
+		     unsigned long long *value)
+{
+	unsigned ids[48];
+	unsigned long long vals[48];
+	struct drm_mode_obj_get_properties gp = {
+		.props_ptr = (unsigned long long)(u64l)ids,
+		.prop_values_ptr = (unsigned long long)(u64l)vals,
+		.count_props = 48,
+		.obj_id = obj,
+		.obj_type = type,
+	};
+	must(ioc(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &gp), "OBJ_GETPROPERTIES");
+	for (unsigned i = 0; i < gp.count_props && i < 48; i++) {
+		struct drm_mode_get_property p = { .prop_id = ids[i] };
+		must(ioc(fd, DRM_IOCTL_MODE_GETPROPERTY, &p), "GETPROPERTY");
+		if (same(p.name, name)) {
+			if (value)
+				*value = vals[i];
+			return ids[i];
+		}
+	}
+	return 0;
+}
+
+struct plane {
+	unsigned id, fb, crtc, sx, sy, sw, sh, cx, cy, cw, ch, alpha, filter;
+	unsigned long long type, zpos;
+};
+
+static void plane_props(int fd, unsigned id, struct plane *p)
+{
+	const unsigned t = DRM_MODE_OBJECT_PLANE;
+	p->id = id;
+	p->fb = prop(fd, id, t, "FB_ID", 0);
+	p->crtc = prop(fd, id, t, "CRTC_ID", 0);
+	p->sx = prop(fd, id, t, "SRC_X", 0);
+	p->sy = prop(fd, id, t, "SRC_Y", 0);
+	p->sw = prop(fd, id, t, "SRC_W", 0);
+	p->sh = prop(fd, id, t, "SRC_H", 0);
+	p->cx = prop(fd, id, t, "CRTC_X", 0);
+	p->cy = prop(fd, id, t, "CRTC_Y", 0);
+	p->cw = prop(fd, id, t, "CRTC_W", 0);
+	p->ch = prop(fd, id, t, "CRTC_H", 0);
+	p->alpha = prop(fd, id, t, "alpha", 0);
+	p->filter = prop(fd, id, t, "SCALING_FILTER", 0);
+	if (!prop(fd, id, t, "type", &p->type))
+		fail("a plane without a type", id);
+	if (!prop(fd, id, t, "zpos", &p->zpos))
+		fail("a plane without a zpos", id);
+	if (!p->fb || !p->crtc || !p->sx || !p->sy || !p->sw || !p->sh || !p->cx ||
+	    !p->cy || !p->cw || !p->ch)
+		fail("a plane without the standard properties", id);
+}
+
+static unsigned a_objs[4], a_counts[4], a_props[48];
+static unsigned long long a_vals[48];
+static unsigned n_objs, n_props;
+
+static void aset(unsigned obj, unsigned prop_id, unsigned long long v)
+{
+	if (!n_objs || a_objs[n_objs - 1] != obj) {
+		a_objs[n_objs] = obj;
+		a_counts[n_objs++] = 0;
+	}
+	a_counts[n_objs - 1]++;
+	a_props[n_props] = prop_id;
+	a_vals[n_props++] = v;
+}
+
+// src in 16.16, crtc in pixels; alpha 16 bits; filter 0 default
+// (bilinear), 1 nearest.
+static void show(const struct plane *p, unsigned crtc, unsigned fb, unsigned sx, unsigned sy,
+		 unsigned sw, unsigned sh, int cx, int cy, unsigned cw, unsigned ch,
+		 unsigned alpha, unsigned filter)
+{
+	aset(p->id, p->fb, fb);
+	aset(p->id, p->crtc, crtc);
+	aset(p->id, p->sx, sx);
+	aset(p->id, p->sy, sy);
+	aset(p->id, p->sw, sw);
+	aset(p->id, p->sh, sh);
+	aset(p->id, p->cx, (unsigned long long)(long long)cx);
+	aset(p->id, p->cy, (unsigned long long)(long long)cy);
+	aset(p->id, p->cw, cw);
+	aset(p->id, p->ch, ch);
+	if (p->alpha)
+		aset(p->id, p->alpha, alpha);
+	if (p->filter)
+		aset(p->id, p->filter, filter);
+}
+
+static void hide(const struct plane *p)
+{
+	aset(p->id, p->fb, 0);
+	aset(p->id, p->crtc, 0);
+}
+
+static long acommit(int fd, unsigned flags)
+{
+	struct drm_mode_atomic at = {
+		.flags = flags,
+		.count_objs = n_objs,
+		.objs_ptr = (unsigned long long)(u64l)a_objs,
+		.count_props_ptr = (unsigned long long)(u64l)a_counts,
+		.props_ptr = (unsigned long long)(u64l)a_props,
+		.prop_values_ptr = (unsigned long long)(u64l)a_vals,
+		.user_data = 0xC,
+	};
+	long r = ioc(fd, DRM_IOCTL_MODE_ATOMIC, &at);
+	n_objs = n_props = 0;
+	return r;
+}
+
+// A commit with an event, and the event read back.
+static unsigned acommit_and_wait(int fd, const char *what)
+{
+	must(acommit(fd, DRM_MODE_PAGE_FLIP_EVENT), what);
+	struct drm_event_vblank ev;
+	long got = sys3(SYS_read, fd, (long)&ev, sizeof ev);
+	if (got != (long)sizeof ev || ev.base.type != DRM_EVENT_FLIP_COMPLETE || ev.user_data != 0xC)
+		fail("an atomic commit's event", got);
+	return ev.sequence;
+}
+
+// The "type" property's values (its enum: "Overlay" 0, "Primary" 1, "Cursor"
+// 2), which the uapi headers do not name.
+#define PLANE_OVERLAY 0
+#define PLANE_PRIMARY 1
+
+// 16.16 of a number of quarter pixels.
+#define FX4(q) ((unsigned)(q) << 14)
+
+// With B on the primary plane, the overlays (tests/rv64_soc_linux_gpu.rs
+// renders C and D from the same numbers):
+//   C: A's top-left quarter, 32 x 24, scaled 1.5x to 48 x 36 at (10, 6),
+//      bilinear, alpha 0xC0, over B on the primary;
+//   refused (TEST_ONLY): a third plane visible, and a window whose left
+//      edge is on the screen but not on a doubleword of its surface;
+//   D: the primary off; B on the lower overlay, alpha 0x80, over the
+//      black background; A from (2.5, 1.25), 32.5 x 24, on the upper one
+//      at (-6, 20), 48 x 36 (partly off the left and the bottom), nearest,
+//      opaque.
+static void planes(int fd, unsigned crtc, const struct buffer *a, const struct buffer *b)
+{
+	struct drm_set_client_cap cap = { .capability = DRM_CLIENT_CAP_ATOMIC, .value = 1 };
+	must(ioc(fd, DRM_IOCTL_SET_CLIENT_CAP, &cap), "SET_CLIENT_CAP ATOMIC");
+	unsigned ids[8];
+	struct drm_mode_get_plane_res pr = {
+		.plane_id_ptr = (unsigned long long)(u64l)ids,
+		.count_planes = 8,
+	};
+	must(ioc(fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &pr), "GETPLANERESOURCES");
+	if (pr.count_planes != 3)
+		fail("planes (want a primary and two overlays)", pr.count_planes);
+	struct plane all[3], *primary = 0, *ov[2] = { 0, 0 };
+	for (int i = 0; i < 3; i++) {
+		plane_props(fd, ids[i], &all[i]);
+		if (all[i].type == PLANE_PRIMARY)
+			primary = &all[i];
+		else if (all[i].type == PLANE_OVERLAY && all[i].zpos >= 1 &&
+			 all[i].zpos <= 2)
+			ov[all[i].zpos - 1] = &all[i];
+	}
+	if (!primary || !ov[0] || !ov[1] || primary->zpos != 0 || !ov[0]->alpha ||
+	    !ov[0]->filter || !ov[1]->alpha || !ov[1]->filter)
+		fail("the planes are not a primary at zpos 0 and overlays at 1 and 2 with "
+		     "alpha and SCALING_FILTER", 0);
+	put("gpu2d-test: planes ");
+	putu(primary->id);
+	put(" (primary), ");
+	putu(ov[0]->id);
+	put(" and ");
+	putu(ov[1]->id);
+	put(" (overlays, zpos 1 and 2)");
+	end();
+
+	show(ov[0], crtc, a->fb, 0, 0, FX4(128), FX4(96), 10, 6, 48, 36, 0xC0C0, 0);
+	unsigned seq = acommit_and_wait(fd, "ATOMIC (C)");
+	put("gpu2d-test: showing C, event sequence ");
+	putu(seq);
+	end();
+
+	show(ov[1], crtc, a->fb, 0, 0, FX4(64), FX4(64), 0, 0, 16, 16, 0xFFFF, 0);
+	long r = acommit(fd, DRM_MODE_ATOMIC_TEST_ONLY);
+	if (r != -EINVAL)
+		fail("three planes visible were not refused", r);
+	show(ov[0], crtc, a->fb, FX4(4), 0, FX4(128), FX4(96), 10, 6, 48, 36, 0xC0C0, 0);
+	r = acommit(fd, DRM_MODE_ATOMIC_TEST_ONLY);
+	if (r != -EINVAL)
+		fail("a window off its doubleword on the screen was not refused", r);
+	put("gpu2d-test: three planes and an unaligned window refused");
+	end();
+
+	hide(primary);
+	show(ov[0], crtc, b->fb, 0, 0, FX4(256), FX4(192), 0, 0, 64, 48, 0x8080, 0);
+	show(ov[1], crtc, a->fb, FX4(10), FX4(5), FX4(130), FX4(96), -6, 20, 48, 36, 0xFFFF, 1);
+	seq = acommit_and_wait(fd, "ATOMIC (D)");
+	put("gpu2d-test: showing D, event sequence ");
+	putu(seq);
+	end();
 }
 
 void _start(void)
@@ -364,6 +592,41 @@ void _start(void)
 	put("gpu2d-test: bad submissions refused");
 	end();
 
+	// An engine error. SCALE's source rectangle is not checked by the
+	// driver (the GPU checks it: README, "Errors", code 3), so this
+	// submission is let through and halts the engine at the SCALE,
+	// which writes nothing; the FILL after it is dropped with it. WAIT
+	// then says EIO, the driver resets the engine, the fence before is
+	// still reached, and the next submission runs.
+	surface(0x02, a.address, (int)a.pitch, w, h);
+	surface(0x01, b.address, (int)b.pitch, w, h);
+	cmds[ncmd++] = 0x05;
+	cmds[ncmd++] = rect(0, 0, 16, 16);
+	cmds[ncmd++] = rect(w - 4, 0, 8, 8);
+	fill(0, 0, w, h, C_LOST);
+	unsigned bad;
+	must(submit((int)fd, &bad), "SUBMIT (the halting one)");
+	wt = (struct drm_gpu2d_wait){ .fence = bad, .timeout_ns = 2000000000 };
+	r = ioc((int)fd, DRM_IOCTL_GPU2D_WAIT, &wt);
+	if (r != -EIO)
+		fail("WAIT on the halting submission did not say EIO", r);
+	wt = (struct drm_gpu2d_wait){ .fence = fence, .timeout_ns = 0 };
+	must(ioc((int)fd, DRM_IOCTL_GPU2D_WAIT, &wt), "WAIT on the fence before the error");
+	surface(0x01, b.address, (int)b.pitch, w, h);
+	fill(w - 12, 2, 8, 6, C_AFTER);
+	unsigned after;
+	must(submit((int)fd, &after), "SUBMIT (after the error)");
+	wt = (struct drm_gpu2d_wait){ .fence = after, .timeout_ns = 2000000000 };
+	must(ioc((int)fd, DRM_IOCTL_GPU2D_WAIT, &wt), "WAIT (after the error)");
+	put("gpu2d-test: fence ");
+	putu(bad);
+	put(" lost to an engine error (EIO), fence ");
+	putu(fence);
+	put(" still reached, fence ");
+	putu(after);
+	put(" reached after the reset");
+	end();
+
 	struct drm_mode_crtc sc = {
 		.set_connectors_ptr = (unsigned long long)(u64l)conns,
 		.count_connectors = 1,
@@ -389,6 +652,8 @@ void _start(void)
 	put("gpu2d-test: flipped to B, event sequence ");
 	putu(ev.sequence);
 	end();
+
+	planes((int)fd, crtcs[0], &a, &b);
 	put("gpu2d-test: done");
 	end();
 	sleep_forever();
