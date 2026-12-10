@@ -1032,6 +1032,13 @@ module vr4300 #(
     wire e_nmi = DO_PF & in_exec & (nmi_pend | (nmi & ~nmi_q));
     wire e_int = DO_PF & in_exec & ~e_nmi & irq_now;
     wire exec_intr = e_int | e_nmi;
+    // A preempted instruction commits nothing and starts no unit, exactly
+    // as one the decode faults early (`e_early`) does. Folding `exec_intr`
+    // in here, rather than a separate `& ~exec_intr` on each commit enable,
+    // keeps those enables to the same number of terms — `e_early` had room
+    // — so the suppression adds no lookup-table level to EXEC's commit cone,
+    // the core's critical path. Constant `e_early` when prefetch is off.
+    wire e_early_pf = e_early | exec_intr;
 
     // -----------------------------------------------------------------
     // MEM: a load or store.
@@ -1215,9 +1222,11 @@ module vr4300 #(
     wire [63:0] hi;
     wire [63:0] lo;
     // `exec_intr` preempts the instruction, so it neither commits nor
-    // starts a unit: the interrupt or NMI is taken in its place.
-    wire        exec_ok = in_exec & ~e_any   & ~exec_intr;
-    wire        exec_go = in_exec & ~e_early & ~exec_intr;
+    // starts a unit: the interrupt or NMI is taken in its place. It rides
+    // `e_early_pf` into the enables below; `exec_ok` carries it beside
+    // `~e_any` for `commit_exec` and the retire.
+    wire        exec_ok = in_exec & ~e_any & ~exec_intr;
+    wire        exec_go = in_exec & ~e_early_pf;
 
     wire [SS_MD_W-1:0] md_ss_o;
 
@@ -1342,8 +1351,7 @@ module vr4300 #(
     // the COP0 and COP2 writes below, none of which is ADD/SUB/DADD/DSUB
     // or a trap — `d_ovf`, `d_ovf64` and `d_trap` are all zero, so
     // `e_any == e_early` and this is bit-identical to `commit_exec`.
-    wire commit_exec_ne = in_exec & ~e_early & ~exec_intr
-                        & ~d_mem & ~d_md & ~d_tlbp & ~d_fp;
+    wire commit_exec_ne = in_exec & ~e_early_pf & ~d_mem & ~d_md & ~d_tlbp & ~d_fp;
     wire commit_fp    = in_fp & fp_done & ~fp_fault;
     wire commit_md    = (state == S_MD) & md_done;
     wire commit_probe = (state == S_TLB) & (tlb_for == T_PROBE);
@@ -1429,7 +1437,7 @@ module vr4300 #(
     // exception cone — e_ov | e_tr | e_early, then exec_ok and
     // commit_exec — off the register file's write enable, which was the
     // latest endpoint once the TLB and CP0 enables came off it.
-    wire gpr_commit = in_exec & ~e_early & ~exec_intr & ~d_mem & ~d_md & ~d_tlbp & ~d_fp
+    wire gpr_commit = in_exec & ~e_early_pf & ~d_mem & ~d_md & ~d_tlbp & ~d_fp
                     & (ex_dest != 5'd0);
     assign rf_we = (gpr_commit & ~e_ov)
                  | (commit_mem & mem_writes_reg & (rt != 5'd0));
