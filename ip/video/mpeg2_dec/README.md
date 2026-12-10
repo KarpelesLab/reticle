@@ -70,7 +70,13 @@ Each with a sticky bit of `status`, the picture abandoned and not shown:
 | 4 | a P or B picture whose references are not there |
 
 A refused I or P picture takes the references with it, so the P and B
-pictures after it are refused (bit 4) until the next I picture. Field
+pictures after it are refused (bit 4) until the next I picture. A bit
+is set a cycle after the state that finds the fault. Corrupt data found
+inside a block ends that macroblock with its later coded blocks empty,
+so that its reconstruction finishes, and the picture is abandoned at
+the next start code. (Until 10 December 2026 the later blocks were
+never sent, the reconstruction waited for them, and the decoder stopped
+for good: *The deliberate faults*.) Field
 pictures and field prediction are what an interlaced broadcast stream
 uses; ffmpeg writes them with `+ilme` (field prediction; field pictures
 it does not write at all). They are the first thing to add (*Not done*).
@@ -116,11 +122,14 @@ the window at once; the state uses the one it needs.
 A macroblock's header and vectors are parsed; the parser hands the
 reconstruction a descriptor (place, intra, coded blocks, dct_type,
 directions, vectors, slots) once the macroblock before is written, then
-parses the coded blocks into `coef_iq` and `idct8` while `mpeg2_mc`
-fetches the prediction: an issuer sends every burst of the three planes
-(a row is one burst, or two where it crosses a tile), each command from
-a register, and a receiver, walking the same rows, interpolates each row
-the cycle its last word arrives and writes it the cycle after. A bidirectional macroblock is fetched twice, the second
+parses the coded blocks into `coef_iq` (each level with its weight,
+looked up a cycle before from the decoder's own copy of the matrices)
+and `idct8` while `mpeg2_mc` fetches the prediction: an issuer sends
+every burst of the three planes (a row is one burst, or two where it
+crosses a tile), each command from a register, and a receiver, walking
+the same rows, registers each row as its last word arrives,
+interpolates it the cycle after and writes it the cycle after that. A
+bidirectional macroblock is fetched twice, the second
 averaged into the first. Then block by block, row by row, the prediction
 plus the transform's row (or zero, for a block not coded) is limited and
 written by `blk_wr`.
@@ -159,7 +168,8 @@ rounding carries into the pictures predicted from it:
 | the RTL decodes all nine bit for bit with the model, in display order, under stalls: I/P with a short GOP; B pictures two between anchors in an open GOP; the intra VLC table with the alternate scan at a fine quantiser; the non-linear scale with ten-bit DC at a coarse one; field DCT on interlaced content; long vectors from a panning window (larger f_codes); a motion code of +16 whose sign changes the vector (`pan16_64x48`, made to hold one: the model counts them, and the tolerance test asserts it still does); a size of whole macroblocks plus a part (40x24); downloaded matrices — 67 pictures, 648 macroblocks | `mpeg2_dec_decodes_the_corpus` | **checked** |
 | field prediction (bit 1, and bit 4 for the P pictures after), MPEG-1, 4:2:2 and field pictures (bit 0) refused, nothing of them shown that the model does not show | `mpeg2_dec_refuses_what_it_does_not_decode` | **checked**; the field-picture stream is ffmpeg's with picture_structure rewritten, since ffmpeg writes none |
 | the committed `.yuv` files are what the ffmpeg here decodes | `ffmpeg_decodes_the_corpus_as_committed` (skips without ffmpeg) | **checked**: identical with ffmpeg 8.1.2 |
-| rate | `mpeg2_dec_cycles_a_macroblock` | **counted**: 894 cycles a macroblock on I/P, 1 003 with B pictures, 913 on the pan, read latency 12, nothing stalled (889, 997 and 908 before the changes of *Timing*) |
+| a run past the 64th coefficient (corrupt data) refused with bit 3, the P pictures after the damaged I picture with bit 4, what is shown the model's; the decoder not stopped by it | `mpeg2_dec_refuses_a_run_past_the_block` | **checked**, on two single-bit flips of `ip_64x48` (bits 440 and 443 of the file) after which the model abandons a slice for that reason and no other |
+| rate | `mpeg2_dec_cycles_a_macroblock` | **counted**: 894 cycles a macroblock on I/P, 1 004 with B pictures, 913 on the pan, read latency 12, nothing stalled (889, 997 and 908 before the changes of *Timing*; 894, 1 003, 913 before those of *In `gpu2d`'s build*) |
 | Main Level in real time | — | **arithmetic, not measured**: 720 x 576 x 25 is 40 500 macroblocks a second, about 40 M cycles at ~1 000 a macroblock, 40 % of 100 MHz — if the SDRAM keeps up with some 500 words a bidirectional macroblock, which this test's memory always does |
 | IDCT conformance | `dct8_common`'s README | **checked** there |
 
@@ -172,6 +182,8 @@ rounding carries into the pictures predicted from it:
 | the bidirectional average rounded down | `ipb_64x48` | picture 1 (a B picture), sample 3: 63, the model says 64 |
 | dct_type ignored (field-DCT rows written as frame rows) | `ildct_64x48` | picture 0, sample 64: 74, the model says 64 |
 | motion_code +16 taken as -16 (the decoder as it was until 10 December 2026: `mpeg2_vlc`'s five-bit code is 5'b10000 for both) | `pan16_64x48` | a reference read of a word never written: the vector points outside what was decoded |
+| a run past the 64th coefficient not refused (`ac_far` never set) | `ip_64x48`, bit 443 flipped | status 0x00, the model says 0x18: the block carries on and the picture is shown |
+| the blocks after a damaged one left unsent (the decoder as it was until 10 December 2026) | `ip_64x48`, bit 440 flipped | the decoder stops: 1 515 of the 7 586 bytes taken, nothing shown |
 
 The field-DCT fault passed at first: the stream then was progressive
 content encoded with `+ildct`, and ffmpeg chose frame DCT for every
@@ -181,6 +193,11 @@ implementation said nothing until then.*
 
 ### What these tests would not catch
 
+- Corrupt data beyond the two flips above: a code no table has, a bad
+  DC size, a macroblock outside the picture are refused by the same
+  path, but no stream here holds one. Nor would one code more or less
+  consumed after a run past the block show: the search for the next
+  start code hides it unless that code holds the start code.
 - What ffmpeg's encoder never writes: concealment motion vectors, slices
   starting mid-row, macroblock_escape, quantiser_scale_code changes
   within a slice beyond what rate control does, B pictures before the
@@ -275,6 +292,75 @@ every one in `gpu2d`'s engine** — the blend's multiplier chain into
 one decodes, 0 unexplained, the arcs exactly the router's. (21 684 LUT6
 in the netlist, harness included, from 21 856.) What is left is
 `gpu2d`'s to change, not this package's.
+
+*That last reading did not last.* Once `gpu2d` had its layers and its
+own late paths were fixed, the decoder was the only thing late in its
+build: `gpu2d`'s README (*Routed timing*, round 3 at `b07f8918`) has
+**`status` at 10.15 ns** under the default seed and 11.39 under
+`--place-seed 3`, `lv_level` and `st` near 10.4 and 10.1 (*quoted*).
+
+### In `gpu2d`'s build, closed
+
+`gpu2d`'s README's command (*Routed timing*: the seven-pin harness, the
+JPEG + MPEG-2 build with `gpu2d_layer.v` and `gpu2d_lay.v` and the
+default `LAYERS` = 1, 10 ns asked of `clk`), 10 December 2026, a release
+build of the flow, about twenty-five minutes a build; `gpu2d` as it is
+at `a275ac1c` throughout, this package before (`a275ac1c`) and after
+(`6592b8ab`). Every endpoint's arrival is read from the
+`--timing-endpoints` file, which lists them all.
+
+| | before, default seed | before, seed 3 | **after, default seed** | **after, seed 3** |
+|---|---|---|---|---|
+| routed estimate, `clk` | 10.61 ns of 10 | 10.98 ns | **9.89 ns** | **9.61 ns** |
+| its latest path | this decoder's `status` | this decoder's `status` | `jpeg_dec`'s bit window (`u_win.a`) | `jpeg_dec`'s bit window |
+| endpoints later than 10 ns | 13, every one this decoder's: `status` (8, 10.61), `lv_level` (5, 10.07) | 38, every one this decoder's: `status` (8, 10.98), `st` (7, 10.85), `lv_level` (12, 10.67), `first`, `mx` (8, 10.06), `lv_k` | **none** | **none** |
+| this decoder's latest | 10.61 ns, `status` | 10.98 ns, `status` | **9.39 ns**, its bit window (`u_win.a`); then 8.80 (`u_wr.cmd_addr`, `st`) | **9.04 ns**, `blk_wr`'s command address; then 9.02, its bit window |
+| LUT6, flip-flops in the netlist (harness included) | 28 873, 13 719 | | 28 601, 13 925 | |
+| `RAM64M`, `CARRY4` | 76, 2 307 | | 70, 2 292 | |
+| the bitstream: bits decoded, unexplained | 2 035 468, **0** | 1 918 814, **0** | 1 994 708, **0** | 1 928 306, **0** |
+| the arcs those bits select | **exactly the router's** | **exactly the router's** | **exactly the router's** | **exactly the router's** |
+
+Every path of this decoder's that was late, or became the latest as
+each was fixed (two diagnostic builds between, with 9 ns asked so that
+the list reaches below 10), and what was done:
+
+| path | latest | the change |
+|---|---|---|
+| `S_MBA`: the window, B.1's table, the increment's sum with `incr` and its comparison with `mbw`, into the enable all eight `status` bits shared | 10.61 ns | the increment registered (`mba_q`); a new state, `S_MBB`, places it in the cycle `S_MBA` waits for its code to be consumed (a state with bits 5 and 4 set runs in that cycle). A refusal's bit is set a cycle after the state that finds it, through a register of its own (`sset`) |
+| `lv_level`: the window shifted by the B.14 / B.15 code's length for the sign, the level negated after it | 10.07 ns | `mpeg2_vlc` gives each row's sign bit (the bit after the code: it takes the window's seventeenth bit) and the negated level, so the signed level is a choice between table outputs. The columns were added to the transcription by a script, from each row's length and level |
+| `st` (and `pic_bad`, `status`): `S_AC`'s comparison of the run with what is left in the block | 10.08 ns (9 asked) | the comparison goes into a register (`ac_far`); the block ends the cycle after, consuming nothing more, the level having gone to `coef_iq` at a wrapped place in a picture that is abandoned |
+| `lv_level`, `dcp0` to `dcp2`: `S_DCD`'s dcsz bits, their comparison with half the range, two corrections and the predictor's sum | 10.06 ns (9 asked) | `S_DCD` registers the bits and their first; a new state, `S_DCE`, in `S_DCD`'s waiting cycle, adds `(bits \| ~mask) + 1` or the bits to the predictor, the 1 as the carry in. A size of 0 takes the predictor in `S_DCD` |
+| `mpeg2_mc`'s `outrow`: the port's data, the shift by x0's parity and three adders, in the cycle a row's last word arrives | 9.79 ns (9 asked); 10.20 ns once from the bridge's `r_lane` | the row registered as it comes (`x_row`), interpolated the cycle after, written the cycle after that. `gpu2d`'s README proposed moving the bridge's `rd_data` a clock instead; not needed: in the final builds `x_row` is at most 7.27 ns and `outrow` 7.04 |
+| `status[7:5]`: three flip-flops held at 0, placed apart, at the end of the soft reset's net from `gpu2d_dec` (`rst_n & dec_run`) | 9.85 ns (9 asked) | constant wires |
+| `coef_iq`'s `a_wq`: `lv_k` through `scan8`, the matrix and W x scale in one clock | 10.09 ns (`175c4c9d`, default seed) | `dct8_common` unchanged: the decoder keeps its own copy of the two matrices (`wq`, 6 `RAM64M`; `coef_iq`'s own, 12, is then never read and goes), looks the weight up from `lv_k` and registers it with the level, and gives `coef_iq` the weight (`i_wovr`). `S_BEND`'s three cycles of drain still cover it: two fails the corpus |
+
+Between, at `175c4c9d` (all but the last row): 11.21 ns under the
+default seed — `gpu2d`'s layer (`l_sub0`, 11.21) and `a_wq` (10.09)
+late — and 9.40 ns under seed 3, none late; both bitstreams decoded
+whole (1 998 976 and 1 926 536 bits, 0 unexplained, the arcs exactly
+the router's). The layer's path is `gpu2d`'s and was not late in the
+final builds; it is another example of what one placement can do.
+
+**What it cost: a tenth of a per cent.** `mpeg2_dec_cycles_a_macroblock`
+counts the last picture offered at cycle 85 904, 120 568 and 87 740 on
+the I/P, B and panning streams, from 85 832, 120 405 and 87 671 —
+894, 1 004 and 913 cycles a macroblock from 894, 1 003 and 913, or
+10 738, 12 057 and 10 968 cycles a picture (8, 10 and 8 pictures, the
+start of the stream included) from 10 729, 12 041 and 10 959. All of it
+is `mpeg2_mc`'s extra cycle a prediction (two for a bidirectional
+macroblock): the counts were the old ones at every commit before that
+one (`0bb4866d` counted) and did not move after it (`6592b8ab`).
+`S_MBB` and `S_DCE` run in cycles that were idle, and the weight's
+stage fits in the drain that was there.
+
+The decoder placed alone (the table at the head of *Timing*, and
+*Resources*) has not been built again since these changes: those
+figures are of the netlist before them.
+
+**Found on the way, and fixed**: a block refused as corrupt sent the
+parser to `S_ERR` with the macroblock's later coded blocks unsent, and
+the reconstruction waited for them for ever (*What it refuses*; the
+test and the fault are in *What is checked*).
 
 What the figures are: the flow's delay model, fitted to Vivado's timer,
 not a measurement on a part.
