@@ -124,6 +124,9 @@ module h264_itrans4 (
                               colrow(rows0[31:16], rows1[31:16], rows2[31:16], rows3[31:16], ck, k03, hd),
                               colrow(rows0[15:0],  rows1[15:0],  rows2[15:0],  rows3[15:0],  ck, k03, hd)};
 
+    // A row's last coefficient: its row pass is written.
+    wire              row_we = in_valid && (in_col == 2'd3);
+
     // The row being sent.
     reg        [63:0] sel;
     // The next row goes in: at a block's column pass, and after each row
@@ -160,27 +163,27 @@ module h264_itrans4 (
                     blk_had <= had;
                     blk_tag <= in_tag;
                 end
-                case (in_col)
-                    2'd0: g0 <= in_d;
-                    2'd1: g1 <= in_d;
-                    2'd2: g2 <= in_d;
-                    default: begin
-                        case (in_rowi)
-                            2'd0: rows0 <= row_out;
-                            2'd1: rows1 <= row_out;
-                            2'd2: rows2 <= row_out;
-                            default: begin
-                                rows3   <= row_out;
-                                col_go  <= 1'b1;
-                                col_tag <= blk_tag;
-                                col_had <= blk_had;
-                            end
-                        endcase
-                        in_rowi <= in_rowi + 2'd1;
+                if (in_col == 2'd3) begin
+                    if (in_rowi == 2'd3) begin
+                        col_go  <= 1'b1;
+                        col_tag <= blk_tag;
+                        col_had <= blk_had;
                     end
-                endcase
+                    in_rowi <= in_rowi + 2'd1;
+                end
                 in_col <= in_col + 2'd1;
             end
+            // Each register by its own enable and with one value: written
+            // inside the case above, the flow gave each bit a choice
+            // between itself and that value as well (until 10 December
+            // 2026, some 200 lookup tables).
+            if (in_valid && in_col == 2'd0) g0 <= in_d;
+            if (in_valid && in_col == 2'd1) g1 <= in_d;
+            if (in_valid && in_col == 2'd2) g2 <= in_d;
+            if (row_we && in_rowi == 2'd0) rows0 <= row_out;
+            if (row_we && in_rowi == 2'd1) rows1 <= row_out;
+            if (row_we && in_rowi == 2'd2) rows2 <= row_out;
+            if (row_we && in_rowi == 2'd3) rows3 <= row_out;
 
             // Column pass: output row ck of every column.
             if (col_go || next_row) sel <= crow;

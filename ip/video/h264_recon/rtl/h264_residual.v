@@ -498,6 +498,7 @@ module h264_residual #(
 
     // Chroma DC levels as they are read.
     reg signed [15:0] cdc0, cdc1, cdc2, cdc3, cdc4, cdc5, cdc6, cdc7;
+    wire              cdc_we;
 
     assign busy = (state != S_IDLE);
 
@@ -597,6 +598,7 @@ module h264_residual #(
     // gives it, a value a cycle, and a chroma one from the 2x2 transform
     // below. The walk sends no level while either is going on.
     wire signed [15:0] lvl = r_bit ? $signed(cq) : 16'sd0;
+    assign             cdc_we = r_v && (r_what == 2'd2);
 
     // Table stage.
     reg                r2_v;
@@ -801,18 +803,17 @@ module h264_residual #(
             else
                 t_d <= r4_scaled;
 
-            if (r_v && r_what == 2'd2) begin
-                case (r_pos[2:0])
-                    3'd0: cdc0 <= lvl;
-                    3'd1: cdc1 <= lvl;
-                    3'd2: cdc2 <= lvl;
-                    3'd3: cdc3 <= lvl;
-                    3'd4: cdc4 <= lvl;
-                    3'd5: cdc5 <= lvl;
-                    3'd6: cdc6 <= lvl;
-                    default: cdc7 <= lvl;
-                endcase
-            end
+            // Each by its own enable, the level shared: written in a case
+            // on the position, each register had the level's logic of its
+            // own (until 10 December 2026).
+            if (cdc_we && r_pos[2:0] == 3'd0) cdc0 <= lvl;
+            if (cdc_we && r_pos[2:0] == 3'd1) cdc1 <= lvl;
+            if (cdc_we && r_pos[2:0] == 3'd2) cdc2 <= lvl;
+            if (cdc_we && r_pos[2:0] == 3'd3) cdc3 <= lvl;
+            if (cdc_we && r_pos[2:0] == 3'd4) cdc4 <= lvl;
+            if (cdc_we && r_pos[2:0] == 3'd5) cdc5 <= lvl;
+            if (cdc_we && r_pos[2:0] == 3'd6) cdc6 <= lvl;
+            if (cdc_we && r_pos[2:0] == 3'd7) cdc7 <= lvl;
 
             // PCM samples: four to a word, written below.
             if (r_v && r_what == 2'd3)
