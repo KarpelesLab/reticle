@@ -12,6 +12,8 @@
 //! |------|----------------|
 //! | `compiled_c_runs` | each program prints, on the core, exactly what the same source prints compiled for the machine running the test, and halts with 0 — an expected answer that neither the core's author, the model's, nor the architecture suite had a hand in |
 //! | `clocks_per_program` (`#[ignore]`) | prints retirements and clocks for each program under each branch predictor, with memories that answer in the clock they are asked; the README's figures. Nothing is asserted about the numbers |
+//! | `compiled_c_runs_under_sv39` | the same programs for RV64IMAC, started by `CRT0_SV39` in S mode through one identity-mapped Sv39 gigapage, print the host's answer and halt with 0, with no wait states and with up to two: every fetch and every load and store translated, nearly all of them TLB hits |
+//! | `clocks_per_program_under_sv39` (`#[ignore]`) | prints the clocks of each program in M mode Bare and in S mode through Sv39 on the default build: what translation costs in clocks when every access hits the TLB. Nothing is asserted about the numbers |
 //!
 //! What this would catch: a wrong result of anything a compiler emits
 //! for RV64 — the `*W` arithmetic, LD/SD, RV64C, calls and a stack — that
@@ -81,10 +83,103 @@ fn host_output(cc: &str, name: &str, scratch: &Path) -> String {
     bench::run(&mut Command::new(&exe)).unwrap_or_else(|e| panic!("{name} on the host: {e}"))
 }
 
+/// A start-up file that runs the program in S mode through Sv39, for the
+/// clocks a translated program takes: `tests/rv64imac_model/c/crt0.S`
+/// with, before `main`, a root page table whose first entry is one
+/// identity-mapped gigapage (RWX, A and D set, so neither a fault nor a
+/// walker write ever happens), `satp` pointing at it, and an MRET into S.
+/// The console, the halt and the stack are inside that gigapage, so the
+/// program runs unchanged; after the first two walks (one for the fetch,
+/// one for data) every access hits a TLB. A trap still lands in M, which
+/// halts with the cause as the plain start-up file does.
+const CRT0_SV39: &str = r#"
+    .section .text.init
+    .globl _start
+_start:
+    la   sp, _stack_top
+    la   t0, _trap
+    csrw mtvec, t0
+    la   t0, _bss_start
+    la   t1, _bss_end
+1:  bgeu t0, t1, 2f
+    sd   zero, 0(t0)
+    addi t0, t0, 8
+    j    1b
+2:  la   t0, _root
+    srli t0, t0, 12
+    li   t1, 8
+    slli t1, t1, 60
+    or   t0, t0, t1
+    csrw satp, t0
+    sfence.vma
+    li   t0, 0x1800
+    csrc mstatus, t0
+    li   t0, 0x0800
+    csrs mstatus, t0
+    la   t0, _smode
+    csrw mepc, t0
+    mret
+_smode:
+    call main
+_halt:
+    li   t0, 0x10000000
+    sw   a0, 0(t0)
+3:  j    3b
+
+    .balign 4
+_trap:
+    csrr a0, mcause
+    li   t0, 0xBAD00000
+    or   a0, a0, t0
+    j    _halt
+
+    .globl memset
+memset:
+    mv   t0, a0
+4:  beqz a2, 5f
+    sb   a1, 0(t0)
+    addi t0, t0, 1
+    addi a2, a2, -1
+    j    4b
+5:  ret
+
+    .globl memcpy
+memcpy:
+    mv   t0, a0
+6:  beqz a2, 7f
+    lb   t1, 0(a1)
+    sb   t1, 0(t0)
+    addi t0, t0, 1
+    addi a1, a1, 1
+    addi a2, a2, -1
+    j    6b
+7:  ret
+
+    .section .data
+    .balign 4096
+_root:
+    .dword 0xCF
+    .zero 4088
+"#;
+
+/// Which start-up file a program is linked with.
+#[derive(Clone, Copy, PartialEq)]
+enum Start {
+    /// `tests/rv64imac_model/c/crt0.S`: M mode, Bare.
+    Bare,
+    /// `CRT0_SV39`: S mode through one Sv39 gigapage.
+    Sv39,
+}
+
 /// The program compiled and linked for `march`, as bytes from address 0.
 /// The console header is force-included in the C source only, so the
 /// start-up file is assembled on its own and the two linked after.
 fn compile(tools: &Tools, name: &str, march: &str, scratch: &Path) -> Vec<u8> {
+    compile_with(tools, name, march, scratch, Start::Bare)
+}
+
+/// `compile`, with the start-up file chosen.
+fn compile_with(tools: &Tools, name: &str, march: &str, scratch: &Path, start: Start) -> Vec<u8> {
     let root = bench::root();
     let c = root.join("tests/rv64imac_model/c");
     let base = |cc: &mut Command| {
@@ -101,9 +196,21 @@ fn compile(tools: &Tools, name: &str, march: &str, scratch: &Path) -> Vec<u8> {
                 "-w",
             ]);
     };
-    let obj = scratch.join(format!("{name}.{march}.o"));
-    let crt = scratch.join(format!("crt0.{name}.{march}.o"));
-    let elf = scratch.join(format!("{name}.{march}.elf"));
+    let tag = match start {
+        Start::Bare => "",
+        Start::Sv39 => ".sv39",
+    };
+    let obj = scratch.join(format!("{name}.{march}{tag}.o"));
+    let crt = scratch.join(format!("crt0.{name}.{march}{tag}.o"));
+    let elf = scratch.join(format!("{name}.{march}{tag}.elf"));
+    let crt_src = match start {
+        Start::Bare => c.join("crt0.S"),
+        Start::Sv39 => {
+            let path = scratch.join(format!("crt0.{name}.{march}.sv39.S"));
+            fs::write(&path, CRT0_SV39).expect("write the Sv39 start-up file");
+            path
+        }
+    };
     let mut cc = Command::new(&tools.cc);
     base(&mut cc);
     cc.arg("-c")
@@ -115,7 +222,7 @@ fn compile(tools: &Tools, name: &str, march: &str, scratch: &Path) -> Vec<u8> {
     bench::run(&mut cc).unwrap_or_else(|e| panic!("{name} for {march}: {e}"));
     let mut cc = Command::new(&tools.cc);
     base(&mut cc);
-    cc.arg("-c").arg("-o").arg(&crt).arg(c.join("crt0.S"));
+    cc.arg("-c").arg("-o").arg(&crt).arg(&crt_src);
     bench::run(&mut cc).unwrap_or_else(|e| panic!("crt0.S for {march}: {e}"));
     let mut cc = Command::new(&tools.cc);
     base(&mut cc);
@@ -264,6 +371,109 @@ fn clocks_per_program() {
         println!(
             "{name:<10} {march:<10} {:>4} {:>14} {:>11}   {:.4}",
             builds[b].1,
+            out.retired,
+            out.cycles,
+            out.retired as f64 / out.cycles as f64
+        );
+    }
+}
+
+/// Each program for RV64IMAC, linked with the start-up file `start`
+/// names: (name, image, expected).
+fn programs_with(
+    tools: &Tools,
+    cc: &str,
+    scratch: &Path,
+    start: Start,
+) -> Vec<(String, Vec<u8>, String)> {
+    PROGRAMS
+        .iter()
+        .map(|name| {
+            (
+                (*name).to_owned(),
+                compile_with(tools, name, "rv64imac", scratch, start),
+                host_output(cc, name, scratch),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn compiled_c_runs_under_sv39() {
+    let Some(sources) = bench::sources() else {
+        return;
+    };
+    let Some(tools) = bench::tools() else { return };
+    let Some(cc) = host_cc() else { return };
+    println!("compiled by {}", tools.version);
+    let scratch = bench::scratch("c-sv39");
+    let all = programs_with(&tools, cc, &scratch, Start::Sv39);
+    let design = Build::new("mac").design(&sources);
+    let runs: Vec<(usize, u64)> = (0..all.len()).flat_map(|i| [(i, 0), (i, 2)]).collect();
+    let results = jobs::map(&runs, |&(i, stalls)| {
+        let (name, image, expected) = &all[i];
+        let out = run_on(&design, image, stalls);
+        if out.halt != Some(0) || out.console != *expected {
+            return Err(format!(
+                "{name} in S mode through Sv39, up to {stalls} wait states: halted with \
+                 {:?} having printed {:?} where the host printed {expected:?}",
+                out.halt, out.console
+            ));
+        }
+        Ok(format!(
+            "{name} in S mode through Sv39, up to {stalls} wait states: the host's output, \
+             {} instructions in {} clocks",
+            out.retired, out.cycles
+        ))
+    });
+    let _ = fs::remove_dir_all(&scratch);
+    let mut failures = Vec::new();
+    for result in results {
+        match result {
+            Ok(line) => println!("{line}"),
+            Err(why) => failures.push(why),
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+#[ignore = "prints the README's translated-program figures; nothing is asserted about them"]
+fn clocks_per_program_under_sv39() {
+    let Some(sources) = bench::sources() else {
+        return;
+    };
+    let Some(tools) = bench::tools() else { return };
+    let Some(cc) = host_cc() else { return };
+    println!("compiled by {}", tools.version);
+    let scratch = bench::scratch("clocks-sv39");
+    let starts = [Start::Bare, Start::Sv39];
+    let all: Vec<Vec<(String, Vec<u8>, String)>> = starts
+        .iter()
+        .map(|&s| programs_with(&tools, cc, &scratch, s))
+        .collect();
+    let design = Build::new("mac").design(&sources);
+    let runs: Vec<(usize, usize)> = (0..starts.len())
+        .flat_map(|s| (0..PROGRAMS.len()).map(move |i| (s, i)))
+        .collect();
+    let results = jobs::map(&runs, |&(s, i)| {
+        let (name, image, expected) = &all[s][i];
+        let out = run_on(&design, image, 0);
+        assert_eq!(out.console, *expected, "{name}");
+        assert_eq!(out.halt, Some(0), "{name}");
+        out
+    });
+    let _ = fs::remove_dir_all(&scratch);
+    println!("RV64IMAC, default build, memories that answer in the clock they are asked");
+    println!("program    start   instructions      clocks   per clock");
+    for (&(s, i), out) in runs.iter().zip(results) {
+        let start = match starts[s] {
+            Start::Bare => "M/Bare",
+            Start::Sv39 => "S/Sv39",
+        };
+        println!(
+            "{:<10} {start:<7} {:>12} {:>11}   {:.4}",
+            PROGRAMS[i],
             out.retired,
             out.cycles,
             out.retired as f64 / out.cycles as f64
