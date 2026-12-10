@@ -12,9 +12,12 @@
 //   remain. A byte is taken whenever `count` is 56 or less, so a consumer
 //   that wants 32 bits has them once the input keeps up.
 //
-//   A `skip` larger than `count` empties the window, as if it were
-//   `count`: a byte taken in that cycle is then the window's first. (So
-//   a decoder at the end of a stream may ask for more than is left.)
+//   With `SAT` = 1 (the default) a `skip` larger than `count` empties
+//   the window, as if it were `count`: a byte taken in that cycle is then
+//   the window's first. (So a decoder at the end of a stream may ask for
+//   more than is left, as `mpeg2_dec` does.) With `SAT` = 0 the consumer
+//   promises never to, as `jpeg_dec` does, and the comparison that sees
+//   it — a carry chain between `skip` and the window — is not built.
 //
 //   `count mod 8` is how many bits remain of the byte being read, so a
 //   consumer aligns to a byte by skipping that many (H.262's
@@ -33,7 +36,11 @@
 // What it does not do
 //   No byte-stuffing or start-code handling: those are the codec's and
 //   sit in front of `in_*`.
-module bitwin (
+module bitwin #(
+    // 1: a `skip` past `count` empties the window. 0: no such skip is
+    // ever made, and none of the logic that checks for it is built.
+    parameter SAT = 1
+) (
     input  wire        clk,
     input  wire        rst_n,
     input  wire        clr,
@@ -58,8 +65,32 @@ module bitwin (
     // subtraction and a shift by its result after `skip`: 12.3 ns of 10.)
     wire [63:0] ins   = take ? ({in_byte, 56'd0} >> count[5:0]) : 64'd0;
     wire [7:0]  cnt8  = {1'b0, count} + {4'd0, take, 3'd0};
-    wire        over  = ({1'b0, skip} > count);
+    wire        over  = (SAT != 0) && ({1'b0, skip} > count);
     wire [7:0]  left  = cnt8 - {2'd0, skip};
+    // The shift by `skip` in three steps of four ways each, a lookup
+    // table deep apiece (`<<` maps as six steps of two ways, which the
+    // covering does not always pair: one or two tables deeper).
+    wire [63:0] sh0 = a | ins;
+    reg  [63:0] sh1, sh2, sh3;
+    always @(*) begin
+        case (skip[1:0])
+            2'd0: sh1 = sh0;
+            2'd1: sh1 = {sh0[62:0], 1'd0};
+            2'd2: sh1 = {sh0[61:0], 2'd0};
+            default: sh1 = {sh0[60:0], 3'd0};
+        endcase
+        case (skip[3:2])
+            2'd0: sh2 = sh1;
+            2'd1: sh2 = {sh1[59:0], 4'd0};
+            2'd2: sh2 = {sh1[55:0], 8'd0};
+            default: sh2 = {sh1[51:0], 12'd0};
+        endcase
+        case (skip[5:4])
+            2'd0: sh3 = sh2;
+            2'd1: sh3 = {sh2[47:0], 16'd0};
+            default: sh3 = {sh2[31:0], 32'd0};
+        endcase
+    end
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -72,7 +103,7 @@ module bitwin (
             a <= take ? {in_byte, 56'd0} : 64'd0;
             count <= {3'd0, take, 3'd0};
         end else begin
-            a <= (a | ins) << skip;
+            a <= sh3;
             count <= left[6:0];
         end
     end
