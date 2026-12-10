@@ -320,15 +320,20 @@ module n64_si #(
     wire       rq_blk   = (dev_eep && ((rq == 8'h04) || (rq == 8'h05)))
                         || (dev_rtc && ((rq == 8'h07) || (rq == 8'h08)));
 
-    // How many bytes the device answers with.
-    wire [RW-1:0] rlen =
-          (!present || tx == 6'd0) ? 0
-        : dev_pad ? (is_info ? 3 : is_state ? 4 : 0)
-        : dev_eep ? (is_info ? 3 : ee_read ? 8 : ee_write ? 1 : 0)
-        : dev_rtc ? (rtc_stat ? 3 : rtc_read ? 9 : rtc_write ? 1 : 0)
-        : 0;
-    wire       short = present && (rx > {{(6-RW){1'b0}}, rlen});
-    wire [RW-1:0] give = (rx > {{(6-RW){1'b0}}, rlen}) ? rlen : rx[RW-1:0];
+    // How many bytes the device answers with. With no block device the
+    // expression is the single controller's exactly (and three bits
+    // wide), so the reply path is byte-identical.
+    wire [RW-1:0] rlen = !HAS_JDEV
+        ? ((!present || tx == 6'd0) ? 0 : is_info ? 3 : is_state ? 4 : 0)
+        : ((!present || tx == 6'd0) ? 0
+           : dev_pad ? (is_info ? 3 : is_state ? 4 : 0)
+           : dev_eep ? (is_info ? 3 : ee_read ? 8 : ee_write ? 1 : 0)
+           : dev_rtc ? (rtc_stat ? 3 : rtc_read ? 9 : rtc_write ? 1 : 0)
+           : 0);
+    wire       short = !HAS_JDEV ? (present && (rx > {3'd0, rlen}))
+                                 : (present && (rx > {{(6-RW){1'b0}}, rlen}));
+    wire [RW-1:0] give = !HAS_JDEV ? ((rx > {3'd0, rlen}) ? rlen : rx[2:0])
+                       : ((rx > {{(6-RW){1'b0}}, rlen}) ? rlen : rx[RW-1:0]);
 
     wire [7:0] info_byte = (rk == 3'd0) ? 8'h05 : (rk == 3'd1) ? 8'h00 : 8'h02;
     wire [7:0] state_byte = (rk == 3'd0) ? pad_q[31:24]
@@ -429,12 +434,16 @@ module n64_si #(
             S_WB1, S_RB1:  ptr = {wi[4:0], 1'b1};
             S_JTOP, S_JRX: ptr = ji[5:0];
             S_JCMD:        ptr = rxpos + 6'd1;
-            S_EBLK:        ptr = rxpos + 6'd2;
-            S_EWD:         ptr = rxpos + 6'd3 + {3'd0, jwk};
             S_JFLAG:       ptr = rxpos;
             S_JREP:        ptr = rxpos + 6'd1 + tx + {{(6-RW){1'b0}}, rk};
             default:       ptr = 6'd63;
         endcase
+        // The block device's two address positions, gated so they add no
+        // adder when no block device is built.
+        if (HAS_JDEV) begin
+            if (state == S_EBLK) ptr = rxpos + 6'd2;
+            else if (state == S_EWD) ptr = rxpos + 6'd3 + {3'd0, jwk};
+        end
     end
 
     always @* begin
@@ -465,7 +474,7 @@ module n64_si #(
             end
             S_JREP: begin
                 ram_we = (rk < give);
-                ram_d  = rep_byte;
+                ram_d  = HAS_JDEV ? rep_byte : (is_info ? info_byte : state_byte);
             end
             default: ;
         endcase
@@ -645,14 +654,14 @@ module n64_si #(
                     cmdb  <= rq;
                     pad_q <= pad_now;
                     rk    <= {RW{1'b0}};
-                    jwk   <= 3'd0;
                     if (skip) begin
                         ji    <= hs_next;
                         ch    <= ch + 3'd1;
                         state <= S_JTOP;
-                    end else if (rq_blk) begin
+                    end else if (HAS_JDEV && rq_blk) begin
                         // A block device read or write: read the block
                         // number next, then (for a write) its data.
+                        jwk   <= 3'd0;
                         state <= S_EBLK;
                     end else begin
                         state <= S_JFLAG;
@@ -661,11 +670,13 @@ module n64_si #(
                 // A block device: latch the block number, then for a
                 // write walk its eight data bytes into the device's
                 // memory; a read falls straight through to the answer.
-                S_EBLK: begin
+                // Both arms are gated, so with no block device built the
+                // two states are dead and add nothing.
+                S_EBLK: if (HAS_JDEV) begin
                     jblk  <= rq;
                     state <= wr_cmd ? S_EWD : S_JFLAG;
                 end
-                S_EWD: begin
+                S_EWD: if (HAS_JDEV) begin
                     jwk <= jwk + 3'd1;
                     if (jwk == 3'd7)
                         state <= S_JFLAG;
