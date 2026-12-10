@@ -264,7 +264,12 @@ impl<'d> Simulator<'d> {
             match self.exec(pid, inst, stmt) {
                 Flow::Next => {}
                 Flow::Push(frame) => {
-                    if !frame.block.is_empty() {
+                    // An empty plain block does nothing and can be
+                    // skipped, but a loop with an empty body still steps
+                    // and re-tests its condition at the end of each pass
+                    // (`for (i = 0; i < 4; i = i + 1) begin end` leaves
+                    // `i` at 4), so its frame is kept.
+                    if !frame.block.is_empty() || !matches!(frame.kind, FrameKind::Plain) {
                         self.procs[pid.idx()].frames.push(frame);
                     }
                 }
