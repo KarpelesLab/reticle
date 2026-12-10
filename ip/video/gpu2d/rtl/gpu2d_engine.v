@@ -482,27 +482,44 @@ module gpu2d_engine #(
     reg  [LBA-1:0] g_ob;        // the next pixel's place in the operand row
 
     // ---- the pipeline ----
-    reg           s1_v, s2_v, s3_v, s4_v;
+    // Stages, each a clock: 1 the generator's sample; 2 the four
+    // neighbours (their differences across); 2m the products across;
+    // 3 the sums across; 3v down (the vertical multiply-add); 3a the
+    // pixel's products with the alpha; 4 the blended pixel, which the
+    // packer takes. 2m, 3v and 3a were added for timing (README.md,
+    // "Routed timing"): each was half of a stage before.
+    reg           s1_v, s2_v, s2m_v, s3_v, s3v_v, s3a_v, s4_v;
     reg           s1_b0, s1_e0h, s1_o0h, s1_b1, s1_e1h, s1_o1h;
-    reg           s1_xs, s1_last, s2_last, s3_last, s4_last;
+    reg           s1_xs, s1_last, s2_last, s2m_last, s3_last, s3v_last, s3a_last, s4_last;
     reg  [7:0]    s1_fx, s2_fx;
-    reg  [AW-1:3] s1_da, s2_da, s3_da, s4_da;
-    reg  [1:0]    s1_ln, s2_ln, s3_ln, s4_ln;
-    reg           s2_kh, s3_kh, s4_kh;
+    reg  [AW-1:3] s1_da, s2_da, s2m_da, s3_da, s3v_da, s3a_da, s4_da;
+    reg  [1:0]    s1_ln, s2_ln, s2m_ln, s3_ln, s3v_ln, s3a_ln, s4_ln;
+    reg           s2_kh, s2m_kh, s3_kh, s3v_kh, s3a_kh, s4_kh;
     reg  [15:0]   s2_c00, s2_c01;
     reg  signed [5:0] s2_d0r, s2_d0b, s2_d1r, s2_d1b;  // c10 - c00, c11 - c01
     reg  signed [6:0] s2_d0g, s2_d1g;
+    // The products across, to their sums' widths (the sums are taken
+    // modulo them), and the left-hand neighbours beside them.
+    reg  [12:0]   s2m_f0r, s2m_f0b, s2m_f1r, s2m_f1b;
+    reg  [13:0]   s2m_f0g, s2m_f1g;
+    reg  [15:0]   s2m_c00, s2m_c01;
     reg  [12:0]   s3_h0r, s3_h1r, s3_h0b, s3_h1b;
     reg  [13:0]   s3_h0g, s3_h1g;
-    // Stage 4's pixel, as the vertical pass makes it: each channel's
-    // whole sum is the register, so the flow can take it into the
+    // The pixel, as the vertical pass makes it: each channel's whole
+    // sum is the register, so the flow can take it into the
     // multiply-add's own output register (PREG).
-    reg  [21:0]   s4_vr, s4_vb;
-    reg  [22:0]   s4_vg;
-    wire [15:0]   s4_px = {s4_vr[20:16], s4_vg[21:16], s4_vb[20:16]};
+    reg  [21:0]   s3v_vr, s3v_vb;
+    reg  [22:0]   s3v_vg;
+    wire [15:0]   s3v_px = {s3v_vr[20:16], s3v_vg[21:16], s3v_vb[20:16]};
+    // Its channels times the alpha, and the pixel beside them.
+    reg  [12:0]   s3a_pr, s3a_pb;  // at most 31 * 256
+    reg  [13:0]   s3a_pg;          // at most 63 * 256
+    reg  [15:0]   s3a_px;
+    reg  [15:0]   s4_px;         // the pixel to pack, blended or not
     reg  [1:0]    s1_ol;
-    reg  [15:0]   s2_op, s3_op;  // the operand pixel
-    reg  [13:0]   s4_opr, s4_opb;  // and its weighted channels
+    reg  [15:0]   s2_op, s2m_op, s3_op, s3v_op;  // the operand pixel
+    // and its weighted channels, made beside 3a
+    reg  [13:0]   s4_opr, s4_opb;
     reg  [14:0]   s4_opg;
     // The packer, and the write it hands the port.
     reg  [63:0]   pk_d;
@@ -624,12 +641,14 @@ module gpu2d_engine #(
     wire [15:0] n11 = ysame ? n10 : (s1_xs ? paQ : pbQ);
     wire        n_kh = m_key && !m_bil && !m_fill && (paP == m_colour);
 
-    // Stage 2: across. Weights 256 - f and f: c0 (256 - fx) + c1 fx,
-    // as c0 * 256 + (c1 - c0) fx, one product a channel and the same
-    // integer (it fits its width, so the sum is taken modulo it), the
-    // layers' form. The differences are made in stage 1: as two
-    // products a channel and their sum, into the vertical pass's
-    // multipliers, this was a late routed path (10.10 ns).
+    // Stages 2m and 3: across. Weights 256 - f and f: c0 (256 - fx) +
+    // c1 fx, as c0 * 256 + (c1 - c0) fx, one product a channel and the
+    // same integer (it fits its width, so the sum is taken modulo it),
+    // the layers' form. The differences are made in stage 1, the
+    // products in 2m, the sums in 3: as two products a channel and
+    // their sum in one clock, into the vertical pass's multipliers,
+    // this was a late routed path (10.10 ns), and one product and its
+    // sum still were (10.75).
     wire signed [8:0]  wx1 = {1'b0, s2_fx};
     wire signed [14:0] f0r = s2_d0r * wx1;
     wire signed [15:0] f0g = s2_d0g * wx1;
@@ -637,33 +656,36 @@ module gpu2d_engine #(
     wire signed [14:0] f1r = s2_d1r * wx1;
     wire signed [15:0] f1g = s2_d1g * wx1;
     wire signed [14:0] f1b = s2_d1b * wx1;
-    wire [12:0] h0r = {s2_c00[15:11], 8'd0} + f0r[12:0];
-    wire [13:0] h0g = {s2_c00[10:5],  8'd0} + f0g[13:0];
-    wire [12:0] h0b = {s2_c00[4:0],   8'd0} + f0b[12:0];
-    wire [12:0] h1r = {s2_c01[15:11], 8'd0} + f1r[12:0];
-    wire [13:0] h1g = {s2_c01[10:5],  8'd0} + f1g[13:0];
-    wire [12:0] h1b = {s2_c01[4:0],   8'd0} + f1b[12:0];
+    wire [12:0] h0r = {s2m_c00[15:11], 8'd0} + s2m_f0r;
+    wire [13:0] h0g = {s2m_c00[10:5],  8'd0} + s2m_f0g;
+    wire [12:0] h0b = {s2m_c00[4:0],   8'd0} + s2m_f0b;
+    wire [12:0] h1r = {s2m_c01[15:11], 8'd0} + s2m_f1r;
+    wire [13:0] h1g = {s2m_c01[10:5],  8'd0} + s2m_f1g;
+    wire [12:0] h1b = {s2m_c01[4:0],   8'd0} + s2m_f1b;
 
-    // Stage 3: down, and the rounding.
+    // Stage 3v: down, and the rounding.
     wire [8:0]  wy1 = {1'b0, fy};
     wire [8:0]  wy0 = fy0;
     wire [21:0] vr  = s3_h0r * wy0 + s3_h1r * wy1 + 22'd32768;
     wire [22:0] vg  = s3_h0g * wy0 + s3_h1g * wy1 + 23'd32768;
     wire [21:0] vb  = s3_h0b * wy0 + s3_h1b * wy1 + 22'd32768;
 
-    // Stage 4: the blend, each channel at its own width (README.md,
-    // "Blending"): (A * src + (256 - A) * operand + 128) >> 8.
-    // The operand's products are made a stage early (s4_opr, s4_opg,
-    // s4_opb), with its weight 256 - A registered once a command.
+    // Stages 3a and 4: the blend, each channel at its own width
+    // (README.md, "Blending"): (A * src + (256 - A) * operand + 128) >>
+    // 8. The pixel's products with A are made in 3a, and the operand's
+    // beside them (s4_opr, s4_opg, s4_opb), with its weight 256 - A
+    // registered once a command; stage 4 sums them. The products and
+    // the sums in one clock, from the vertical pass's output, and the
+    // packer after them, were a late routed path (10.98 ns).
     wire [8:0]  ba  = m_alpha;
-    wire [13:0] blr = s4_px[15:11] * ba + s4_opr + 14'd128;
-    wire [14:0] blg = s4_px[10:5]  * ba + s4_opg + 15'd128;
-    wire [13:0] blb = s4_px[4:0]   * ba + s4_opb + 14'd128;
-    wire [15:0] s4_out = m_blend ? {blr[12:8], blg[13:8], blb[12:8]} : s4_px;
+    wire [13:0] blr = s3a_pr + s4_opr + 14'd128;
+    wire [14:0] blg = s3a_pg + s4_opg + 15'd128;
+    wire [13:0] blb = s3a_pb + s4_opb + 14'd128;
+    wire [15:0] s4_out = m_blend ? {blr[12:8], blg[13:8], blb[12:8]} : s3a_px;
 
     // The packer: stage 4's pixel into its lane.
     wire [63:0] pk_dn  = (pk_d & ~(64'hFFFF << {s4_ln, 4'b0}))
-                         | ({48'd0, s4_out} << {s4_ln, 4'b0});
+                         | ({48'd0, s4_px} << {s4_ln, 4'b0});
     wire [7:0]  pk_ben = pk_be | (s4_kh ? 8'd0 : (8'b11 << {s4_ln, 1'b0}));
 
     always @(posedge clk) begin
@@ -684,27 +706,59 @@ module gpu2d_engine #(
             s2_ln   <= s1_ln;
             s2_last <= s1_last;
             s2_op   <= q_ob[{s1_ol, 4'b0000} +: 16];
-            s3_op   <= s2_op;
-            s4_opr  <= s3_op[15:11] * m_beta;
-            s4_opg  <= s3_op[10:5]  * m_beta;
-            s4_opb  <= s3_op[4:0]   * m_beta;
+            // 2m
+            s2m_f0r  <= f0r[12:0];
+            s2m_f0g  <= f0g[13:0];
+            s2m_f0b  <= f0b[12:0];
+            s2m_f1r  <= f1r[12:0];
+            s2m_f1g  <= f1g[13:0];
+            s2m_f1b  <= f1b[12:0];
+            s2m_c00  <= s2_c00;
+            s2m_c01  <= s2_c01;
+            s2m_op   <= s2_op;
+            s2m_kh   <= s2_kh;
+            s2m_da   <= s2_da;
+            s2m_ln   <= s2_ln;
+            s2m_last <= s2_last;
+            // 3
             s3_h0r  <= h0r;
             s3_h0g  <= h0g;
             s3_h0b  <= h0b;
             s3_h1r  <= h1r;
             s3_h1g  <= h1g;
             s3_h1b  <= h1b;
-            s3_kh   <= s2_kh;
-            s3_da   <= s2_da;
-            s3_ln   <= s2_ln;
-            s3_last <= s2_last;
-            s4_vr   <= vr;
-            s4_vg   <= vg;
-            s4_vb   <= vb;
-            s4_kh   <= s3_kh;
-            s4_da   <= s3_da;
-            s4_ln   <= s3_ln;
-            s4_last <= s3_last;
+            s3_op   <= s2m_op;
+            s3_kh   <= s2m_kh;
+            s3_da   <= s2m_da;
+            s3_ln   <= s2m_ln;
+            s3_last <= s2m_last;
+            // 3v
+            s3v_vr   <= vr;
+            s3v_vg   <= vg;
+            s3v_vb   <= vb;
+            s3v_op   <= s3_op;
+            s3v_kh   <= s3_kh;
+            s3v_da   <= s3_da;
+            s3v_ln   <= s3_ln;
+            s3v_last <= s3_last;
+            // 3a
+            s3a_pr   <= s3v_px[15:11] * ba;
+            s3a_pg   <= s3v_px[10:5]  * ba;
+            s3a_pb   <= s3v_px[4:0]   * ba;
+            s3a_px   <= s3v_px;
+            s4_opr   <= s3v_op[15:11] * m_beta;
+            s4_opg   <= s3v_op[10:5]  * m_beta;
+            s4_opb   <= s3v_op[4:0]   * m_beta;
+            s3a_kh   <= s3v_kh;
+            s3a_da   <= s3v_da;
+            s3a_ln   <= s3v_ln;
+            s3a_last <= s3v_last;
+            // 4
+            s4_px   <= s4_out;
+            s4_kh   <= s3a_kh;
+            s4_da   <= s3a_da;
+            s4_ln   <= s3a_ln;
+            s4_last <= s3a_last;
         end
     end
 
@@ -795,7 +849,8 @@ module gpu2d_engine #(
     wire [15:0]   ya1   = ya + 1'b1;
     wire          t_hitq = ya[0] ? (tv0 && tag0 == ya1) : (tv1 && tag1 == ya1);
 
-    wire          run_done = (g_n == 16'd0) && !s1_v && !s2_v && !s3_v && !s4_v && !wb_v;
+    wire          run_done = (g_n == 16'd0) && !s1_v && !s2_v && !s2m_v && !s3_v && !s3v_v
+                             && !s3a_v && !s4_v && !wb_v;
 
     reg           rst_pend;
     wire          rst_go = rst_pend && (!e_req || e_ready);
@@ -828,7 +883,10 @@ module gpu2d_engine #(
             g_n       <= 16'd0;
             s1_v      <= 1'b0;
             s2_v      <= 1'b0;
+            s2m_v     <= 1'b0;
             s3_v      <= 1'b0;
+            s3v_v     <= 1'b0;
+            s3a_v     <= 1'b0;
             s4_v      <= 1'b0;
             wb_v      <= 1'b0;
             wb_a      <= {(AW-3){1'b0}};
@@ -1022,7 +1080,10 @@ module gpu2d_engine #(
             g_n       <= 16'd0;
             s1_v      <= 1'b0;
             s2_v      <= 1'b0;
+            s2m_v     <= 1'b0;
             s3_v      <= 1'b0;
+            s3v_v     <= 1'b0;
+            s3a_v     <= 1'b0;
             s4_v      <= 1'b0;
             wb_v      <= 1'b0;
             pk_be     <= 8'd0;
@@ -1129,9 +1190,12 @@ module gpu2d_engine #(
 
             // ---- the pipeline, whatever the state ----
             if (adv) begin
-                s2_v <= s1_v;
-                s3_v <= s2_v;
-                s4_v <= s3_v;
+                s2_v  <= s1_v;
+                s2m_v <= s2_v;
+                s3_v  <= s2m_v;
+                s3v_v <= s3_v;
+                s3a_v <= s3v_v;
+                s4_v  <= s3a_v;
                 if (s4_v) begin
                     if (s4_emit) begin
                         pk_be <= 8'd0;
