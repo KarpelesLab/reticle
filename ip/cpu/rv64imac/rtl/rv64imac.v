@@ -82,9 +82,11 @@
 // What it does not do
 //   No F or D, no PMP (zero regions; `pmpcfg*` and `pmpaddr*` do not
 //   exist), no access faults (there is no bus error input), no Sstc, no
-//   hardware A/D update, no ASIDs, no debug module, no hypervisor. Svnapot
-//   (bit 63, N) and Svpbmt (bits 62:61, PBMT, gated by menvcfg.PBMTE) are
-//   implemented; bits 60:54 are reserved, else a page fault.
+//   ASIDs, no debug module, no hypervisor. Svnapot (bit 63, N) and Svpbmt
+//   (bits 62:61, PBMT, gated by menvcfg.PBMTE) are implemented; bits 60:54
+//   are reserved, else a page fault. Svadu (hardware A/D update for
+//   committed data accesses, gated by menvcfg.ADUE) is built with SVADU=1;
+//   a fetch walk, which may be speculative, never updates A/D.
 //   Misaligned loads and stores trap. `x1`..`x31` are undefined until
 //   written. The interrupt inputs and `mtime` must be synchronous to
 //   `clk`.
@@ -109,6 +111,12 @@ module rv64imac #(
     parameter        BHT_BITS     = 6,
     // log2 of the number of entries in each of the two TLBs.
     parameter        TLB_BITS     = 2,
+    // 1 builds Svadu: the walker updates A (and D on a store/SC/AMO) in a
+    // committed data leaf by an atomic PTE read-modify-write when
+    // menvcfg.ADUE is set, instead of a page fault. 0 keeps the read-only
+    // Svade walker, and menvcfg.ADUE reads 0 and is read-only. A fetch
+    // walk may be speculative and never updates A/D either way.
+    parameter        SVADU        = 0,
     // 1 drives the `rvfi_*` ports; 0 ties them low.
     parameter        RVFI         = 0
 ) (
@@ -921,6 +929,9 @@ module rv64imac #(
     // menvcfg.PBMTE (bit 62) gates Svpbmt: PBMT in a leaf is honoured only
     // when it is set, else a nonzero PBMT is a reserved-bit page fault.
     reg        menvcfg_pbmte;
+    // menvcfg.ADUE (bit 61) gates Svadu's hardware A/D update. Writable
+    // only when SVADU is built; read-only zero otherwise.
+    reg        menvcfg_adue;
     reg        senvcfg_fiom;
     reg [63:0] mscratch_r;
     reg [63:0] sscratch_r;
@@ -1001,7 +1012,7 @@ module rv64imac #(
             12'h304: csr_rdata = mie_w;
             12'h305: csr_rdata = {mtvec_base, 1'b0, mtvec_vec};
             12'h306: csr_rdata = {61'd0, mcen};
-            12'h30A: csr_rdata = {1'b0, menvcfg_pbmte, 61'd0, menvcfg_fiom};
+            12'h30A: csr_rdata = {1'b0, menvcfg_pbmte, menvcfg_adue, 60'd0, menvcfg_fiom};
             12'h320: csr_rdata = 64'd0;                 // mcountinhibit
             12'h340: csr_rdata = mscratch_r;
             12'h341: csr_rdata = mepc_w;
@@ -1174,10 +1185,17 @@ module rv64imac #(
     reg         wk_busy;
     reg         wk_src_i;
     reg         wk_stale;
+    reg         wk_wb;         // the Svadu A/D writeback phase
     reg [1:0]   wk_lvl;
     reg [26:0]  wk_vpn;
     reg [1:0]   wk_acc;
     reg [52:0]  wk_a;          // the PTE's physical doubleword address
+    // The updated PTE and the leaf fields, latched when a writeback begins,
+    // because `dmem_rdata` holds the write's response while it is in flight.
+    reg [63:0]  wk_wr;
+    reg [43:0]  wk_fdppn;
+    reg [5:0]   wk_fperm;
+    reg         wk_fnapot;
 
     assign wk_idle = ~wk_busy;
     assign wk_start_d = wk_idle & m_valid & ~m_trap & m_mem & ~m_xok;
@@ -1209,14 +1227,35 @@ module rv64imac #(
                          :                    1'b0;
     wire [1:0]  wk_prv   = wk_src_i ? priv : eff_prv;
     wire        leaf_ok  = ~pte_mis & pte_ok(pte_perm, wk_acc, wk_prv, mstatus_sum, mstatus_mxr);
-    wire        wk_step  = wk_busy & dmem_ready;
-    wire        wk_end   = wk_step & (pte_bad | pte_leaf | (wk_lvl == 2'd0));
-    wire        wk_fill  = wk_step & ~pte_bad & pte_leaf & leaf_ok;
-    // A walk ends in a fault now: an address that is not canonical (at
-    // the start, with no read), or a PTE that is invalid, reserved, a
-    // pointer at level 0, a misaligned superpage, or a leaf whose
-    // permissions or A / D forbid the access.
-    wire        wk_fault = (wk_start & ~st_canon) | (wk_end & ~wk_fill);
+
+    // Svadu: on a committed data walk (never a speculative fetch) with
+    // menvcfg.ADUE, a leaf whose only obstacle is A clear — or, for a
+    // store/SC/AMO, D clear — is updated instead of faulting. The access
+    // must otherwise be permitted, checked with A (and D for a store)
+    // forced set; a misaligned superpage still faults.
+    wire        wk_store     = (wk_acc == ACC_W);
+    wire        adue         = (SVADU != 0) & menvcfg_adue;
+    wire [5:0]  pte_perm_ad  = pte_perm | 6'b010000 | (wk_store ? 6'b100000 : 6'd0);
+    wire        leaf_perm_ok = ~pte_mis & pte_ok(pte_perm_ad, wk_acc, wk_prv, mstatus_sum, mstatus_mxr);
+    wire        wk_ad_miss   = ~pte_perm[4] | (wk_store & ~pte_perm[5]);
+    wire        wk_update    = adue & ~wk_src_i & leaf_perm_ok & wk_ad_miss;
+
+    wire        wk_rstep    = wk_busy & ~wk_wb & dmem_ready;      // a PTE read responded
+    wire        wk_goodleaf = ~pte_bad & pte_leaf & leaf_ok;      // a leaf usable as is
+    wire        wk_towb     = wk_rstep & ~pte_bad & pte_leaf & wk_update;  // a leaf to update
+    // The read stops at a bad PTE, a leaf, or level 0 reached.
+    wire        wk_rend     = wk_rstep & (pte_bad | pte_leaf | (wk_lvl == 2'd0));
+    // It faults when the stop is neither a usable leaf nor one to update.
+    wire        wk_rfault   = wk_rend & ~wk_goodleaf & ~wk_towb;
+    wire        wk_wstep    = wk_wb & dmem_ready;                 // the A/D write responded
+    // A TLB fill happens on a usable leaf read, or an A/D write completing.
+    wire        wk_fill     = (wk_rstep & wk_goodleaf) | wk_wstep;
+    // A walk ends in a fault now: an address that is not canonical (at the
+    // start, with no read), or a read that is neither a usable leaf nor a
+    // leaf the walker may update — an invalid or reserved PTE, a pointer at
+    // level 0, a misaligned superpage, or a leaf whose permissions (or A/D,
+    // without Svadu) forbid the access.
+    wire        wk_fault = (wk_start & ~st_canon) | wk_rfault;
     wire        wk_src   = wk_busy ? wk_src_i : wk_start_i;
     assign wk_ifault = wk_fault & wk_src & ~(wk_busy & wk_stale) & ~redirect;
     wire        wk_dfault = wk_fault & ~wk_src;
@@ -1231,20 +1270,46 @@ module rv64imac #(
 
     wire [8:0]  wk_next_idx = (wk_lvl == 2'd2) ? wk_vpn[17:9] : wk_vpn[8:0];
 
+    // The fields a fill carries: from the PTE just read, or — when a fill
+    // follows an A/D writeback — from the values latched when it began.
+    wire        fill_napot = wk_wb ? wk_fnapot : pte_napot;
+    wire [43:0] fill_wppn  = wk_wb ? wk_wr[53:10] : pte[53:10];
+    wire [5:0]  fill_wperm = wk_wb ? wk_fperm : pte_perm;
+
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            wk_busy  <= 1'b0;
-            wk_src_i <= 1'b0;
-            wk_stale <= 1'b0;
-            wk_lvl   <= 2'd0;
-            wk_vpn   <= 27'd0;
-            wk_acc   <= 2'd0;
-            wk_a     <= 53'd0;
+            wk_busy   <= 1'b0;
+            wk_src_i  <= 1'b0;
+            wk_stale  <= 1'b0;
+            wk_wb     <= 1'b0;
+            wk_lvl    <= 2'd0;
+            wk_vpn    <= 27'd0;
+            wk_acc    <= 2'd0;
+            wk_a      <= 53'd0;
+            wk_wr     <= 64'd0;
+            wk_fdppn  <= 44'd0;
+            wk_fperm  <= 6'd0;
+            wk_fnapot <= 1'b0;
         end else if (wk_busy) begin
             if (redirect & wk_src_i) wk_stale <= 1'b1;
-            if (wk_step) begin
-                if (wk_end) begin
+            if (wk_wb) begin
+                // The A/D write is in flight; the walk ends when it lands.
+                if (dmem_ready) begin
                     wk_busy <= 1'b0;
+                    wk_wb   <= 1'b0;
+                end
+            end else if (dmem_ready) begin
+                if (wk_rend) begin
+                    if (wk_towb) begin
+                        // Set A (and D for a store) and write the PTE back.
+                        wk_wb     <= 1'b1;
+                        wk_wr     <= pte | 64'h40 | (wk_store ? 64'h80 : 64'd0);
+                        wk_fdppn  <= wk_leaf_ppn;
+                        wk_fperm  <= pte_perm | 6'b010000 | (wk_store ? 6'b100000 : 6'd0);
+                        wk_fnapot <= pte_napot;
+                    end else begin
+                        wk_busy <= 1'b0;
+                    end
                 end else begin
                     wk_lvl <= wk_lvl - 2'd1;
                     wk_a   <= {pte[53:10], wk_next_idx};
@@ -1254,6 +1319,7 @@ module rv64imac #(
             wk_busy  <= 1'b1;
             wk_src_i <= ~wk_start_d;
             wk_stale <= 1'b0;
+            wk_wb    <= 1'b0;
             wk_lvl   <= 2'd2;
             wk_vpn   <= st_vpn;
             wk_acc   <= wk_start_d ? m_acc : ACC_X;
@@ -1274,9 +1340,9 @@ module rv64imac #(
         .we    (wk_fill & wk_src_i),
         .wvpn  (wk_vpn),
         .wlvl  (wk_lvl),
-        .wnapot(pte_napot),
-        .wppn  (pte[53:10]),
-        .wperm (pte_perm)
+        .wnapot(fill_napot),
+        .wppn  (fill_wppn),
+        .wperm (fill_wperm)
     );
 
     rv64imac_tlb #(.BITS(TLB_BITS)) u_dtlb (
@@ -1290,19 +1356,20 @@ module rv64imac #(
         .we    (wk_fill & ~wk_src_i),
         .wvpn  (wk_vpn),
         .wlvl  (wk_lvl),
-        .wnapot(pte_napot),
-        .wppn  (pte[53:10]),
-        .wperm (pte_perm)
+        .wnapot(fill_napot),
+        .wppn  (fill_wppn),
+        .wperm (fill_wperm)
     );
 
     // ---- the data port: the walker's, or M's ---------------------------------
     assign dmem_addr  = wk_busy ? {8'd0, wk_a, 3'b000} : {m_pa[63:3], 3'b000};
     assign dmem_req   = wk_busy | m_req;
-    assign dmem_we    = m_req & m_write;
+    // The walker writes the updated PTE back during its Svadu A/D phase.
+    assign dmem_we    = wk_wb | (m_req & m_write);
     // The access's own byte lanes on reads as well as writes: a device
-    // whose reads have side effects decodes them. A PTE read is all eight.
+    // whose reads have side effects decodes them. A PTE access is all eight.
     assign dmem_be    = wk_busy ? 8'hFF : m_be;
-    assign dmem_wdata = wk_busy ? 64'd0 : m_wdata;
+    assign dmem_wdata = wk_wb ? wk_wr : (wk_busy ? 64'd0 : m_wdata);
 
     wire [2:0]  m_off   = m_result[2:0];
     wire [31:0] ld_word = m_off[2] ? dmem_rdata[63:32] : dmem_rdata[31:0];
@@ -1439,6 +1506,7 @@ module rv64imac #(
             mscratch_r    <= 64'd0;
             menvcfg_fiom  <= 1'b0;
             menvcfg_pbmte <= 1'b0;
+            menvcfg_adue  <= 1'b0;
             senvcfg_fiom  <= 1'b0;
             sscratch_r    <= 64'd0;
             mepc_r        <= 63'd0;
@@ -1501,11 +1569,12 @@ module rv64imac #(
                 sc_hit <= sc_ok;
                 if (wk_dfault) m_pf <= 1'b1;
                 // A data walk for this instruction filled the TLB: what it
-                // filled is the translation now.
+                // filled is the translation now. After an A/D writeback the
+                // leaf fields come from the values latched when it began.
                 if (wk_fill & ~wk_src_i) begin
                     dt_hit  <= 1'b1;
-                    dt_ppn  <= wk_leaf_ppn;
-                    dt_perm <= pte_perm;
+                    dt_ppn  <= wk_wb ? wk_fdppn : wk_leaf_ppn;
+                    dt_perm <= wk_wb ? wk_fperm : pte_perm;
                 end
                 if (m_req & dmem_ready & m_rmw & ~amo_ph) begin
                     amo_ph <= 1'b1;
@@ -1615,6 +1684,7 @@ module rv64imac #(
                     12'h30A: begin
                         menvcfg_fiom  <= csr_wdata[0];
                         menvcfg_pbmte <= csr_wdata[62];
+                        menvcfg_adue  <= (SVADU != 0) & csr_wdata[61];
                     end
                     12'h340: mscratch_r <= csr_wdata;
                     12'h341: mepc_r <= csr_wdata[63:1];

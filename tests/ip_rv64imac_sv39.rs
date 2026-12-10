@@ -350,6 +350,156 @@ fn caught_by(sources: &[(String, String)], images: &[(String, Vec<u8>)]) -> Opti
     None
 }
 
+// ---------------------------------------------------------------------------
+// Svadu (SVADU=1): its own program and builds, because the feature is off
+// in every build above.
+// ---------------------------------------------------------------------------
+
+/// svadu.S assembled and linked.
+fn svadu_image(tools: &Tools) -> Vec<u8> {
+    let dir = bench::root().join("tests/rv64imac_bench/sv39");
+    let scratch = bench::scratch("svadu");
+    let image = bench::build(
+        tools,
+        "rv64imac",
+        &dir.join("svadu.S"),
+        &[],
+        std::slice::from_ref(&dir),
+        &dir.join("link.ld"),
+        &scratch.join("svadu.elf"),
+    )
+    .unwrap_or_else(|e| panic!("svadu.S: {e}"));
+    let _ = fs::remove_dir_all(&scratch);
+    image.bytes
+}
+
+/// The SVADU=1 builds svadu.S runs on: the full one, and one stripped down.
+fn svadu_builds() -> Vec<(&'static str, Vec<(&'static str, String)>)> {
+    vec![
+        ("full, SVADU=1", vec![("SVADU", "1".to_owned())]),
+        (
+            "one-entry TLBs, no prediction, iterative multiplier, SVADU=1",
+            vec![
+                ("SVADU", "1".to_owned()),
+                ("TLB_BITS", "0".to_owned()),
+                ("BRANCH_PRED", "0".to_owned()),
+                ("MUL_FAST", "0".to_owned()),
+            ],
+        ),
+    ]
+}
+
+#[test]
+fn svadu_program_passes() {
+    let Some(sources) = bench::sources() else {
+        return;
+    };
+    let Some(tools) = bench::tools() else { return };
+    let image = svadu_image(&tools);
+    for (what, params) in svadu_builds() {
+        let design = bench::design(&sources, &params);
+        for stalls in [0, 3] {
+            match run(&design, &image, stalls) {
+                Ok(0) => println!("svadu.S on {what}, up to {stalls} wait states: every check holds"),
+                Ok(n) => panic!("svadu.S on {what}, up to {stalls} wait states: check {n} fails"),
+                Err(why) => panic!("svadu.S on {what}, up to {stalls} wait states: {why}"),
+            }
+        }
+    }
+    println!("toolchain: {}", tools.version);
+}
+
+/// Faults that only a Svadu (SVADU=1) build can show.
+const SVADU_FAULTS: &[Fault] = &[
+    Fault {
+        name: "Svadu never updates A/D",
+        file: "rv64imac.v",
+        find: "wire        wk_update    = adue & ~wk_src_i & leaf_perm_ok & wk_ad_miss;",
+        replace: "wire        wk_update    = 1'b0 & adue & ~wk_src_i & leaf_perm_ok & wk_ad_miss;",
+    },
+    Fault {
+        name: "Svadu updates A/D on a speculative fetch walk",
+        file: "rv64imac.v",
+        find: "adue & ~wk_src_i & leaf_perm_ok & wk_ad_miss",
+        replace: "adue & leaf_perm_ok & wk_ad_miss",
+    },
+    Fault {
+        name: "Svadu does not set D on a store",
+        file: "rv64imac.v",
+        find: "pte | 64'h40 | (wk_store ? 64'h80 : 64'd0)",
+        replace: "pte | 64'h40",
+    },
+    Fault {
+        name: "menvcfg.ADUE is ignored (A/D updated regardless)",
+        file: "rv64imac.v",
+        find: "wire        adue         = (SVADU != 0) & menvcfg_adue;",
+        replace: "wire        adue         = (SVADU != 0);",
+    },
+];
+
+/// Whether svadu.S notices a core built from `sources` (SVADU=1).
+fn svadu_caught_by(sources: &[(String, String)], image: &[u8]) -> Option<String> {
+    let design = bench::design(sources, &[("SVADU", "1".to_owned())]);
+    let outcome =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&design, image, 2)));
+    match outcome {
+        Ok(Ok(0)) => None,
+        Ok(Ok(n)) => Some(format!("svadu.S check {n}")),
+        Ok(Err(why)) => Some(format!("svadu.S: {why}")),
+        Err(payload) => {
+            let why = payload
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| payload.downcast_ref::<&str>().copied())
+                .unwrap_or("a panic");
+            Some(format!(
+                "svadu.S: the bench stops it: {}",
+                why.lines().next().unwrap_or(why)
+            ))
+        }
+    }
+}
+
+#[test]
+fn svadu_planted_faults_are_caught() {
+    let Some(sources) = bench::sources() else {
+        return;
+    };
+    let Some(tools) = bench::tools() else { return };
+    let image = svadu_image(&tools);
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let mut items: Vec<Option<&Fault>> = vec![None];
+    items.extend(SVADU_FAULTS.iter().map(Some));
+    let results = jobs::map(&items, |fault| {
+        let mut planted = sources.clone();
+        if let Some(fault) = fault {
+            let source = planted
+                .iter_mut()
+                .find(|(name, _)| name.ends_with(&format!("/{}", fault.file)))
+                .expect("the file");
+            let count = source.1.matches(fault.find).count();
+            if count != 1 {
+                return Err(format!("{}: the text to replace occurs {count} times", fault.name));
+            }
+            source.1 = source.1.replace(fault.find, fault.replace);
+        }
+        Ok(svadu_caught_by(&planted, &image))
+    });
+    std::panic::set_hook(hook);
+    let mut missed = Vec::new();
+    for (fault, result) in items.iter().zip(results) {
+        match (fault, result) {
+            (None, Ok(None)) => println!("control: the unmodified SVADU=1 core passes"),
+            (None, Ok(Some(by))) => missed.push(format!("the unmodified core fails: {by}")),
+            (Some(f), Ok(Some(by))) => println!("{}: caught by {by}", f.name),
+            (Some(f), Ok(None)) => missed.push(format!("{}: no program noticed", f.name)),
+            (_, Err(why)) => missed.push(why),
+        }
+    }
+    assert!(missed.is_empty(), "svadu faults not caught:\n{}", missed.join("\n"));
+}
+
 #[test]
 fn planted_faults_are_caught() {
     let Some(sources) = bench::sources() else {

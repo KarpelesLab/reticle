@@ -27,6 +27,7 @@ param EXT_C int 1 0..1
 param BRANCH_PRED int 2 0..2
 param BHT_BITS int 6 1..10
 param TLB_BITS int 2 0..5
+param SVADU int 0 0..1
 param RVFI int 0 0..1
 
 port clk in

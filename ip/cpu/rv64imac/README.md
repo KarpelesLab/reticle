@@ -52,6 +52,7 @@ package.
 | `BRANCH_PRED` | 2 | as `rv32imac`: 0 none, 1 static, 2 a table of two-bit counters. A misprediction, and every JALR, is redirected from M, a clock after X finds it ("Resources and timing") |
 | `BHT_BITS` | 6 | log2 of the number of counters |
 | `TLB_BITS` | 2 | log2 of the number of entries in each TLB: four each by default, one at 0 |
+| `SVADU` | 0 | 1 builds hardware A/D update (Svadu): the walker updates A, and D on a store/SC/AMO, in a committed data leaf by an atomic PTE read-modify-write when `menvcfg.ADUE` is set. 0 keeps the read-only Svade walker and `menvcfg.ADUE` reads 0. A speculative fetch walk never updates A/D either way |
 | `RVFI` | 0 | 1 drives the `rvfi_*` ports |
 
 There is no `EXT_U`: S mode needs U, and a Linux-capable hart has both.
@@ -194,10 +195,22 @@ is MEI, MSI, MTI, SEI, SSI, STI.
   execute-only page readable; a U page is reachable from U, from S for
   loads and stores only with SUM, and **never executed from S**; an S page
   is never reachable from U.
-- **A and D: Svade.** A leaf with A clear, or a store (or SC, or AMO) to
-  a leaf with D clear, is a page fault. **The walker never writes a PTE**;
-  software sets the bits, as Linux does in its fault handler. Chosen over
-  hardware update because it keeps the walker read-only: no atomic
+- **A and D: Svade, or Svadu (`SVADU`).** With `SVADU=0` (the default) a
+  leaf with A clear, or a store (SC, AMO) to a leaf with D clear, is a page
+  fault, and **the walker never writes a PTE**; software sets the bits.
+  With `SVADU=1` and `menvcfg.ADUE` set, a **committed data** walk whose
+  leaf is otherwise permitted but has A clear (or, for a store/SC/AMO, D
+  clear) sets those bits by an atomic PTE read-modify-write — a second
+  data-port transaction, all eight lanes, while M waits — and proceeds,
+  filling the TLB with the updated leaf. **A fetch never updates A/D**:
+  its walk happens in F and may be speculative (for an instruction never
+  executed), and the manual requires A/D updates to be non-speculative, so
+  a fetch with A clear faults (Svade) even under Svadu, leaving instruction
+  A bits to software. An SC's walk runs before the reservation is checked,
+  so a failing SC does set A/D under Svadu. `menvcfg.ADUE` reads 0 and is
+  read-only when `SVADU=0`.
+- **A and D (the Svade rationale), kept for the record.** Svade was chosen
+  as the default because it keeps the walker read-only: no atomic
   read-modify-write of a PTE, nothing a speculative fetch walk could
   change.
 - **The TLBs.** Two, fully associative, `2^TLB_BITS` entries each, filled
@@ -339,6 +352,7 @@ check that failed, or 0. `tests/ip_rv64imac_sv39.rs`.
 | `deleg.S` | 37 + 3 (and 38–43) | `misa`; the writable bits of `medeleg` and `mideleg`; `sstatus` as a view; MPP's WARL; where each trap lands with and without delegation, a delegated cause raised in M staying in M; `sepc`, `stval`, SPP; SRET into U; in U, SRET, `sstatus`, WFI, SFENCE.VMA and counters illegal; TSR, TW and TVM in S; `mcounteren` and `scounteren` for `cycle`, `time` and `instret`; the three Svinval instructions illegal in U (38–40) and in S under TVM (41–43) |
 | `irq.S` | 26 + 3 | `sie` / `sip` through `mideleg`; a delegated interrupt not taken in M, nor in S with SIE clear; SSIP and STIP from software, STIP not clearable through `sip`; SEIP from `irq_s_external`; a machine interrupt in S taken in M with MIE clear; M-level before S-level, shown by where M's interrupt was taken; vectored `stvec` for interrupts and not exceptions; WFI in S waking with SIE clear |
 | `sv39.S` | 64 + 3 | a page table built in memory: a 4 KiB page through three levels; a 1 GiB identity page the S code runs from; a 2 MiB page with data and code through it; a misaligned 2 MiB and 1 GiB page; an invalid PTE, a read-only page, A clear, D clear for a store, an AMO and (not) for LR; W without R, a level-0 pointer, a reserved bit; SFENCE.VMA after software sets D and after a page is moved; SUM for loads and stores, and S never executing a U page under SUM; MXR; a fetch from a page without X; an instruction straddling into an unmapped page (`xepc` the instruction, `xtval` the second half); non-canonical load, store and fetch; page faults delegated to S; U running code through a U mapping and faulting on its return to an S page; MPRV with MPP = S and with MPP = U; back to Bare; SINVAL.VMA flushing a stale entry and the two ordering fences as no-ops (65, 66); a 64 KiB Svnapot leaf mapping sixteen pages, the TLB entry covering the block, and a wrong NAPOT encoding faulting (67–69); Svpbmt PBMT faulting without PBMTE, NC accepted as PMA once PBMTE is set, and a reserved PBMT (11) faulting (70–73) |
+| `svadu.S` | 11 + 3 | **built with `SVADU=1`** (`svadu_program_passes`): `menvcfg.ADUE` writable; a load setting A only, a store setting A and D, a store to an A=1 leaf setting D, LR setting A only (a load), an AMO setting A and D; a fetch from an A=0 executable page still faulting (the walk is speculative, so A is not written); and, with ADUE cleared, an A=0 leaf faulting again (Svade) |
 
 The "+ 3" is the same three narrow loads at the start of each (checks
 90 to 92: a word, a half-word and a byte at known offsets), which give
@@ -387,6 +401,10 @@ each — after requiring the unmodified core to pass the same procedure:
 | PBMT is honoured without `menvcfg.PBMTE` | `sv39.S` check 70 |
 | a reserved PBMT (11) is accepted | `sv39.S` check 73 |
 | Svpbmt honours no PBMT at all | `sv39.S` check 71 |
+| Svadu never updates A/D (`SVADU=1`) | `svadu.S` check 2 |
+| Svadu updates A/D on a speculative fetch (`SVADU=1`) | `svadu.S` check 9 |
+| Svadu does not set D on a store (`SVADU=1`) | `svadu.S` check 5 |
+| `menvcfg.ADUE` is ignored (`SVADU=1`) | `svadu.S` check 11 |
 
 One of them was **not** caught by the first version of `irq.S`, and
 that is the useful result: with the priority reversed, S's handler is
@@ -435,10 +453,15 @@ each instruction. The bench provides the model's platform (devices at
 | the two `async` programs under random interrupts on all four lines, four seeds each, outside the handler against the model's uninterrupted trace | 2 | 1 641 | all agree |
 | `a_long_random_run_agrees_with_the_model` (`#[ignore]`d): fresh programs, every kind and configuration, a third of them with one-entry TLBs | 300 | 2 791 783 | all agree (on the last timing commit, `517a79dc`) |
 
-Measured 2026-12-09. The corpus is all Svade, the A/D policy this core
-implements, except `full_vm_hw`, which keeps the model's
-hardware-update path in the corpus and which this test skips and says
-so.
+Measured 2026-12-09. The corpus is all Svade but for two programs:
+`full_vm_hw`, which keeps the model's *unrestricted* hardware-update path
+(A updated on fetches too) and which this test skips and says so; and
+`full_vm_svadu` (added with Svadu), which the test runs **on a `SVADU=1`
+core** and which the model traces under its `svadu` A/D policy — hardware
+A/D for committed data accesses, gated by `menvcfg.ADUE`, a fetch left to
+software. It agrees record for record, the speculative-fetch rule
+included (a planted fault that lets a fetch walk update A is caught by
+it, below).
 
 **What it found.** The two agreed from the first run on every
 unprivileged instruction, on Sv39 and its page faults, on delegation and
@@ -516,6 +539,9 @@ model:
 | `time` reads the cycle count | `full_irq_1` (before: `full_mix_1`) |
 | DIV of the most negative number by -1 gives 0 | `full_flow` |
 | DIVW of the most negative word by -1 gives 0 | `full_flow` |
+| Svadu never updates A/D (`SVADU=1`) | `full_vm_svadu` |
+| Svadu updates A/D on a speculative fetch walk (`SVADU=1`) | `full_vm_svadu` |
+| Svadu does not set D on a store (`SVADU=1`) | `full_vm_svadu` |
 
 Four of them were **not** caught by the corpus as the model's author
 left it (regenerated for Svade): M-level before S-level, MPRV across
@@ -544,9 +570,10 @@ differed, on everything the generator emits — which is most of the
 privileged architecture this hart has. **What it would not**: a reading
 both authors shared (the model's notes list the ones most worth a
 third opinion); anything the generator does not emit; `cycle`, which
-the model does not count; hardware A/D update, which the core does not
-do; and the order of events no program can see, such as a walk's
-timing. It is still not Sail or Spike.
+the model does not count; the model's *unrestricted* `hw` A/D path
+(fetches updated), which the core does not do (its Svadu leaves fetch A
+to software); and the order of events no program can see, such as a
+walk's timing. It is still not Sail or Spike.
 
 ### 4. Compiled C, against the host
 
@@ -698,8 +725,9 @@ No ECP5 or iCE40 build was made.
 - **PMP**: zero regions; `pmpcfg*` and `pmpaddr*` do not exist, which an
   SBI probing them must tolerate (OpenSBI probes with a trap handler).
 - **No access faults** (there is no bus error input), **no Sstc**, **no
-  **no ASIDs**, no hardware A/D update. Svinval, Svnapot and Svpbmt are
-  implemented (above).
+  **no ASIDs**. Svinval, Svnapot, Svpbmt and Svadu (as the `SVADU`
+  parameter, default off) are implemented (above); hardware A/D update is
+  Svadu's, for committed data accesses only.
 - **No F or D.**
 - **No debug module, no triggers.**
 - **No caches**, and no instruction buffer in front of a clocked memory.

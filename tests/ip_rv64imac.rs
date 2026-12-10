@@ -27,9 +27,10 @@
 //! disagreement was settled from the manual rather than by moving one side
 //! to the other; anything the generator does not emit
 //! (`tools/rv64imac_gen.py` says what it does); `cycle`, which the model
-//! does not count; and the `hw` A/D policy, which the core does not
-//! implement — the corpus programs written for it are skipped here, and
-//! say so.
+//! does not count; and the model's unrestricted `hw` A/D policy (A updated
+//! on fetches), which the core does not implement — its `full_vm_hw`
+//! program is skipped here and says so. The `svadu` A/D policy, which the
+//! core does implement (`SVADU=1`), is compared through `full_vm_svadu`.
 //!
 //! Every run also checks the bus contract a cycle at a time, as the
 //! other two `rv64imac` tests do.
@@ -128,40 +129,51 @@ fn core_trace(
 /// The builds a deterministic program is compared on, and the wait
 /// states for each: as built by default without and with wait states,
 /// then under what the model cannot see.
-fn variants(letters: &str) -> Vec<(Build, u64)> {
-    let default = Build::new(letters);
+fn variants(letters: &str, ad: &str) -> Vec<(Build, u64)> {
+    let default = build_for(letters, ad);
     vec![
         (default.clone(), 0),
-        (default, 3),
+        (default.clone(), 3),
         (
             Build {
                 branch_pred: 0,
                 mul_fast: false,
                 tlb_bits: 0,
-                ..Build::new(letters)
+                ..default.clone()
             },
             2,
         ),
         (
             Build {
                 branch_pred: 1,
-                ..Build::new(letters)
+                ..default
             },
             2,
         ),
     ]
 }
 
-/// Whether the core can run a program: it implements Svade only.
+/// Whether the core can run a program: Svade (SVADU=0) or Svadu
+/// (SVADU=1). The `hw` A/D policy (A updated on fetches too) is skipped,
+/// because a Svadu hart does not update A/D on a speculative fetch.
 fn runnable(name: &str, program: &Program) -> bool {
-    if program.ad == "svade" {
+    if program.ad == "svade" || program.ad == "svadu" {
         return true;
     }
     println!(
-        "{name}: skipped, written for hardware A/D update (ad={}), which the core does not do",
+        "{name}: skipped, written for unrestricted hardware A/D update (ad={}), which the core \
+         does not do (it is Svade, or Svadu with no fetch update)",
         program.ad
     );
     false
+}
+
+/// The build for a program: Svadu when its A/D policy asks for it.
+fn build_for(letters: &str, ad: &str) -> Build {
+    Build {
+        svadu: ad == "svadu",
+        ..Build::new(letters)
+    }
 }
 
 #[test]
@@ -174,7 +186,11 @@ fn the_corpus_retires_as_the_model_says() {
         .iter()
         .enumerate()
         .filter(|(_, (name, p, _))| p.kind != "async" && runnable(name, p))
-        .flat_map(|(i, (_, p, _))| variants(&p.config).into_iter().map(move |(b, s)| (i, b, s)))
+        .flat_map(|(i, (_, p, _))| {
+            variants(&p.config, &p.ad)
+                .into_iter()
+                .map(move |(b, s)| (i, b, s))
+        })
         .collect();
     let builds: Vec<Build> = runs.iter().map(|(_, b, _)| b.clone()).collect();
     let designs = Designs::new(&sources, &builds);
@@ -201,7 +217,7 @@ fn the_corpus_retires_as_the_model_says() {
     println!(
         "{} programs, {records} records, each compared under {} builds and wait states",
         programs.len(),
-        variants("").len()
+        variants("", "svade").len()
     );
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     assert!(programs.len() >= 10, "only {} programs ran", programs.len());
@@ -572,6 +588,25 @@ const FAULTS: &[Fault] = &[
         find: "wire [63:0]  quotient  = neg_q ? (64'd0 - lo) : lo;",
         replace: "wire [63:0]  quotient  = neg_q ? (64'd0 - lo) : (~op[0] & word & lo[31]) ? 64'd0 : lo;",
     },
+    // Svadu (caught by the ad=svadu program, built with SVADU=1).
+    Fault {
+        name: "Svadu never updates A/D (always faults)",
+        file: CORE,
+        find: "wire        wk_update    = adue & ~wk_src_i & leaf_perm_ok & wk_ad_miss;",
+        replace: "wire        wk_update    = 1'b0 & adue & ~wk_src_i & leaf_perm_ok & wk_ad_miss;",
+    },
+    Fault {
+        name: "Svadu updates A/D on a speculative fetch walk",
+        file: CORE,
+        find: "adue & ~wk_src_i & leaf_perm_ok & wk_ad_miss",
+        replace: "adue & leaf_perm_ok & wk_ad_miss",
+    },
+    Fault {
+        name: "Svadu does not set D on a store",
+        file: CORE,
+        find: "pte | 64'h40 | (wk_store ? 64'h80 : 64'd0)",
+        replace: "pte | 64'h40",
+    },
 ];
 
 /// Whether any program in the corpus tells a core built from `sources`
@@ -584,16 +619,16 @@ fn corpus_catches(
     // the bench interrupts at random.
     let ordered: Vec<&(String, Program, String)> = all
         .iter()
-        .filter(|(_, p, _)| p.kind != "async" && p.ad == "svade")
+        .filter(|(_, p, _)| p.kind != "async" && (p.ad == "svade" || p.ad == "svadu"))
         .chain(all.iter().filter(|(_, p, _)| p.kind == "async"))
         .collect();
     let builds: Vec<Build> = ordered
         .iter()
-        .map(|(_, p, _)| Build::new(&p.config))
+        .map(|(_, p, _)| build_for(&p.config, &p.ad))
         .collect();
     let designs = Designs::new(sources, &builds);
     for (name, program, trace) in ordered {
-        let design = designs.get(&Build::new(&program.config));
+        let design = designs.get(&build_for(&program.config, &program.ad));
         let interrupted = program.kind == "async";
         let expected: Vec<String> = if interrupted {
             outside_handler(trace.lines())

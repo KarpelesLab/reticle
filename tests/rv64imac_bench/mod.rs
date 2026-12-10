@@ -835,6 +835,8 @@ pub struct Build {
     pub branch_pred: u32,
     pub mul_fast: bool,
     pub tlb_bits: u32,
+    /// Builds Svadu (hardware A/D update); the model's `svadu` A/D policy.
+    pub svadu: bool,
 }
 
 impl Build {
@@ -844,6 +846,7 @@ impl Build {
             branch_pred: 2,
             mul_fast: true,
             tlb_bits: 2,
+            svadu: false,
         }
     }
 
@@ -861,6 +864,7 @@ impl Build {
             ("EXT_C", flag(self.has('c'))),
             ("BRANCH_PRED", self.branch_pred.to_string()),
             ("TLB_BITS", self.tlb_bits.to_string()),
+            ("SVADU", flag(self.svadu)),
         ]
     }
 

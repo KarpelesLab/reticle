@@ -45,12 +45,15 @@ python3 tools/rv64imac_spike.py fresh --count 200      # fresh programs, against
 
 ## For whoever compares a core with it
 
-- **The A/D policy is an option** (`--ad hw` or `--ad svade`, and an
-  `ad=` field in a program's header). The RTL core implements Svade, so
-  since 2026-12-09 the corpus is all `svade` but for one program,
-  `full_vm_hw`, which keeps the hardware-update path in it. *Before
-  that it was the other way round*, mostly `hw` with one `svade`
-  program, written before the core's choice was known.
+- **The A/D policy is an option** (`--ad hw`, `--ad svade` or `--ad
+  svadu`, and an `ad=` field in a program's header). The RTL core
+  implements Svade (`SVADU=0`) and Svadu (`SVADU=1`), so the corpus is
+  mostly `svade`, with one `hw` program (`full_vm_hw`, the unrestricted
+  hardware path, which the core does not do — fetches are not updated on a
+  Svadu hart) and one `svadu` program (`full_vm_svadu`, which the core's
+  `SVADU=1` build matches record for record). `svadu` differs from `hw`
+  (N20): a fetch is Svade (its walk may be speculative), hardware update is
+  gated by `menvcfg.ADUE`, and an SC sets A/D while translating.
 - **`asid_bits=0`** in every header: `satp.ASID` reads zero (N8). A core
   that implements ASID bits writes different `satp` values into the
   trace, and the model takes the field (`Config(asid_bits=...)`).
@@ -525,6 +528,7 @@ The readings most worth a second opinion, and where they now stand:
 | N17 | Svinval: SINVAL.VMA is SFENCE.VMA; the two ordering fences are no-ops; all three share SFENCE.VMA's privilege (U and TVM). The last point — TVM on the ordering fences — is the reading worth a second opinion | model's reading (the RTL core shares it; the directed programs check it) |
 | N18 | Svnapot: the 64 KiB encoding (N, level-0 leaf, ppn[3:0]=1000) maps sixteen contiguous pages; any other N is a reserved-bit fault. No `menvcfg` gate, advertised by presence | model's reading (RTL core and directed programs check it; `selftest` has three hand-worked cases) |
 | N19 | Svpbmt: PBMT (62:61) gated by `menvcfg.PBMTE`; NC and IO behave as PMA on this cacheless hart, 11 is reserved, PBMT on a non-leaf is reserved | model's reading (RTL core and directed programs check it; `selftest` has three hand-worked cases) |
+| N20 | Svadu (`--ad svadu`): hardware A/D for committed data accesses gated by `menvcfg.ADUE`; a fetch is Svade (speculative walk, not updated); an SC sets A/D while translating (so a failing SC does, unlike `hw`'s N13). The fetch and SC points are the readings worth a second opinion | agreed with the RTL core's `SVADU=1` (`full_vm_svadu` record for record, planted faults caught); `selftest` has four hand-worked cases |
 | N4 | `mip.SEIP` reads the software bit OR the line; CSRRS/CSRRC start from the software bit | agreed, line included, since 2026-12-10 (a planted fault is caught by 3 programs) |
 | N2, N3 | the writable bits of `medeleg` and `mideleg` | agreed but for `medeleg` bit 0 with C (WARL) |
 | C3 | misalignment is checked before translation, so a misaligned access never page-faults | agreed |

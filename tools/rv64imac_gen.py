@@ -132,9 +132,13 @@ CORPUS = [
     ("full_vm_1", "vm", 113, "mac", "svade", 35),
     ("full_vm_2", "vm", 138, "mac", "svade", 35),
     ("full_vm_3", "vm", 149, "mac", "svade", 35),
-    # The one program for hardware A/D update, which the core does not do:
-    # it keeps the model's own path in the corpus.
+    # The one program for unrestricted hardware A/D update (`hw`, A updated
+    # on fetches too), which the core does not do: it keeps that path in
+    # the corpus and the comparison skips it.
     ("full_vm_hw", "vm", 113, "mac", "hw", 35),
+    # Svadu, the hardware-update path the core does implement (SVADU=1):
+    # data A/D updated under menvcfg.ADUE, fetches Svade.
+    ("full_vm_svadu", "vm", 113, "mac", "svadu", 35),
     ("min_mix", "mix", 10, "", "svade", 100),
     ("mc_mix", "mix", 11, "mc", "svade", 130),
     ("za_vm", "vm", 12, "za", "svade", 30),
@@ -681,6 +685,11 @@ class Gen:
                 # Svadu: the hart updates A and D once menvcfg.ADUE is set.
                 a.li(TP, 1 << 61)
                 a.csr("csrrs", 0, C["menvcfg"], TP)
+        if self.cfg.ad == "svadu":
+            # Svadu on the model's own platform: enable hardware A/D update
+            # for committed data accesses by setting menvcfg.ADUE.
+            a.li(TP, 1 << 61)
+            a.csr("csrrs", 0, C["menvcfg"], TP)
         a.li(TP, SAVE_M)
         a.csrw(C["mscratch"], TP)
         a.li(TP, SAVE_S)
