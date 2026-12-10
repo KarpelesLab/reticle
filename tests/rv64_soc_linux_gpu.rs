@@ -8,7 +8,7 @@
 //! | `the_album_frame_check_refuses_what_it_should` | the album's frame check refuses a configuration skipped, shown again, torn, shown before the first, never reaching the last, and a frame after it | nothing |
 //! | `the_album_script_stays_inside_its_pictures` | `album.c`'s script, written again here, keeps every source rectangle and layer window inside its picture, never zooms below 1x, and changes the picture every frame | nothing |
 //! | `linux_shows_the_photo_album` (ignored: about an hour) | Linux with the driver, `/init` the photo album (`sw/linux/album/album.c`): two JPEGs decoded through the driver's SUBMIT into its buffers, a stream the decoder refuses recovered from, then zoomed, panned, crossfaded and scrolled on the overlay planes, an atomic commit a frame; the decoded pictures against ffmpeg's, the buffers and every frame of the pixel stream against the reference renderer | `tools/rv64_soc_build.sh linux-album` |
-//! | `linux_shows_and_draws_through_the_gpu` (ignored: about an hour) | Linux with the driver boots on `rv64_soc_sim`, the GPU and all; the driver probes, DRM registers it and the fbdev console comes up on the display; `/init` draws two pictures through the ring, halts the engine on purpose and is told EIO, draws again after the driver's reset, flips between the pictures through KMS, then shows two configurations of the overlay planes (scaled, moved, blended), and the pixel stream shows exactly those four frames | `tools/rv64_soc_build.sh linux-gpu2d` |
+//! | `linux_shows_and_draws_through_the_gpu` (ignored: about an hour) | Linux with the driver boots on `rv64_soc_sim`, the GPU and all; the driver probes, DRM registers it and the fbdev console comes up on the display; `/init` draws two pictures through the ring, halts the engine on purpose and is told EIO, draws again after the driver's reset, hangs the decoder with a stream it never finishes and is told EIO by the driver's watchdog (run every 100 ms in this kernel), decodes again after its reset, flips between the pictures through KMS, then shows two configurations of the overlay planes (scaled, moved, blended), and the pixel stream shows exactly those four frames | `tools/rv64_soc_build.sh linux-gpu2d` |
 //!
 //! The simulation is `tests/rv64_soc.rs`'s, on the compiled engine,
 //! written again here in the part this needs (RAM answered in the clock
@@ -1023,6 +1023,30 @@ fn linux_shows_and_draws_through_the_gpu() {
     // second starts at 0xb8, and its SCALE comes after a SET_SRC and a
     // SET_DST, at 0xd8.
     has("gpu2d 10020000.gpu: [drm] engine halted: error 3 at ring offset 0xd8; resetting");
+    // The hang (`hang()` in gpu2d_test.c): found by the watchdog, which
+    // this kernel runs every 100 ms (`gpu2d_drv.hang_ms=100` on its
+    // command line), so "for 200 ms", twice the interval, and never by an
+    // error the GPU raised.
+    has(
+        "Kernel command line: earlycon=sbi console=ttyS0,115200 random.trust_cpu=off \
+         gpu2d_drv.hang_ms=100",
+    );
+    let stuck = lines
+        .iter()
+        .find(|l| l.contains("[drm] engine stuck at ring offset 0x"))
+        .unwrap_or_else(|| panic!("the watchdog did not report the hang"));
+    assert!(
+        stuck.contains(" for 200 ms; resetting"),
+        "the watchdog's line: {stuck}"
+    );
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|l| l.contains("engine halted") || l.contains("engine stuck"))
+            .count(),
+        2,
+        "one engine error and one hang, no more"
+    );
     // The ring and both buffers inside the display region the driver
     // found in the tree (sw/rv64_soc.dts's gpu-display), and apart.
     let hex = |line: &str, key: &str| -> u64 {
@@ -1077,6 +1101,7 @@ fn linux_shows_and_draws_through_the_gpu() {
         "gpu2d-test: bad submissions refused",
         "gpu2d-test: fence 2 lost to an engine error (EIO), fence 1 still reached, fence 3 \
          reached after the reset",
+        "gpu2d-test: fence 4 left 7 pictures in the decoder, fence 5 hung (EIO after ",
         "gpu2d-test: showing A",
         "gpu2d-test: flipped to B, event sequence ",
         "gpu2d-test: planes ",

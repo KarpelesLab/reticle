@@ -26,6 +26,10 @@
 //      error 3), with a FILL of all B after it that must be dropped.
 //      WAIT on it must say EIO; the fence before it must still read as
 //      reached; a FILL into B submitted after the driver's reset must run;
+//  7a. hangs the engine through the decoder (hang() below), which only the
+//      driver's watchdog can find: WAIT must say EIO, and a decode after
+//      the reset must run. The kernel this runs on is given a 100 ms
+//      watchdog (gpu2d_drv.hang_ms) instead of the 2 s default;
 //   8. shows A (SETCRTC), then flips to B with an event, reads the event;
 //   9. finds the planes and, through atomic commits with events, shows C
 //      and D, two configurations of the overlays (planes() below), and
@@ -50,7 +54,10 @@
 #define SYS_read 63
 #define SYS_write 64
 #define SYS_ppoll 73
+#define SYS_clock_gettime 113
 #define SYS_mmap 222
+#define O_RDONLY 0
+#define CLOCK_MONOTONIC 1
 
 #define AT_FDCWD -100
 #define O_RDWR 2
@@ -480,6 +487,101 @@ static void planes(int fd, unsigned crtc, const struct buffer *a, const struct b
 	end();
 }
 
+// ---------------------------------------------------------------------------
+// A hang, and the driver's watchdog
+// ---------------------------------------------------------------------------
+
+#define OP_DEC_START 0x10
+#define OP_DEC_WAIT 0x11
+#define OP_DEC_RELEASE 0x13
+#define DEC_JPEG 0
+#define DEC_LAST (1ull << 12)
+// Pictures in the stream that hangs: more than the one its submission
+// takes plus the simulation's three JPEG slots, with a whole picture's
+// bytes to spare.
+#define HANG_COPIES 8
+
+static unsigned char jpeg[2048];
+
+static u64l now_ms(void)
+{
+	struct {
+		long sec, nsec;
+	} t;
+	must(sys3(SYS_clock_gettime, CLOCK_MONOTONIC, (long)&t, 0), "clock_gettime");
+	return (u64l)t.sec * 1000 + (u64l)t.nsec / 1000000;
+}
+
+// One submission decoding the JPEG stream at `at`, `bytes` long, and
+// taking one picture: DEC_START, DEC_WAIT, DEC_RELEASE, the shape the
+// driver's rules allow.
+static long decode_one(int fd, unsigned long long at, unsigned bytes, unsigned *fence)
+{
+	cmds[ncmd++] = OP_DEC_START | (unsigned long long)DEC_JPEG << 8 | DEC_LAST |
+		       (at & 0xFFFFFFFFull) << 32;
+	cmds[ncmd++] = bytes;
+	cmds[ncmd++] = OP_DEC_WAIT | (unsigned long long)DEC_JPEG << 8;
+	cmds[ncmd++] = OP_DEC_RELEASE | (unsigned long long)DEC_JPEG << 8;
+	return submit(fd, fence);
+}
+
+// A hang that the driver's rules allow (README.md, "What a submission may
+// do": "its slots full of pictures the stream's own submission never
+// took"). One submission starts a Motion JPEG stream of HANG_COPIES
+// pictures and takes only the first; the decoder fills its three slots
+// with the next three and stops taking the stream. The next submission's
+// DEC_START waits for the decoder to take the rest of that stream first
+// (ip/video/gpu2d/README.md, "The commands"), which it never does: the
+// ring stops. The watchdog must find it, WAIT say EIO, and after its
+// reset a decode must run again.
+static void hang(int fd, int w)
+{
+	long f = sys6(SYS_openat, AT_FDCWD, (long)"/hang.jpg", O_RDONLY, 0, 0, 0);
+	must(f, "open /hang.jpg");
+	long n = sys3(SYS_read, f, (long)jpeg, sizeof jpeg);
+	if (n <= 0 || n == (long)sizeof jpeg)
+		fail("read /hang.jpg", n);
+	sys3(SYS_close, f, 0, 0);
+	unsigned bytes = (unsigned)n, total = HANG_COPIES * bytes;
+	int rows = (int)((total + 2 * (unsigned)w - 1) / (2 * (unsigned)w));
+	struct buffer s;
+	make_buffer(fd, w, rows, &s);
+	struct drm_mode_map_dumb md = { .handle = s.handle };
+	must(ioc(fd, DRM_IOCTL_MODE_MAP_DUMB, &md), "MAP_DUMB (the stream)");
+	long map = sys6(SYS_mmap, 0, (long)s.size, PROT_RW, MAP_SHARED, fd, (long)md.offset);
+	if (map < 0 && map > -4096)
+		fail("mmap (the stream)", map);
+	for (int k = 0; k < HANG_COPIES; k++)
+		memcpy((void *)(map + (long)k * bytes), jpeg, bytes);
+
+	unsigned first, stuck, again;
+	must(decode_one(fd, s.address, total, &first), "SUBMIT (the stream left in the decoder)");
+	struct drm_gpu2d_wait wt = { .fence = first, .timeout_ns = 2000000000 };
+	must(ioc(fd, DRM_IOCTL_GPU2D_WAIT, &wt), "WAIT (the stream left in the decoder)");
+	must(decode_one(fd, s.address, bytes, &stuck), "SUBMIT (the one that hangs)");
+	u64l t0 = now_ms();
+	wt = (struct drm_gpu2d_wait){ .fence = stuck, .timeout_ns = 20000000000ll };
+	long r = ioc(fd, DRM_IOCTL_GPU2D_WAIT, &wt);
+	u64l t1 = now_ms();
+	if (r != -EIO)
+		fail("WAIT on the hung submission did not say EIO", r);
+	must(decode_one(fd, s.address, bytes, &again), "SUBMIT (after the hang)");
+	wt = (struct drm_gpu2d_wait){ .fence = again, .timeout_ns = 2000000000 };
+	must(ioc(fd, DRM_IOCTL_GPU2D_WAIT, &wt), "WAIT (after the hang)");
+	put("gpu2d-test: fence ");
+	putu(first);
+	put(" left ");
+	putu(HANG_COPIES - 1);
+	put(" pictures in the decoder, fence ");
+	putu(stuck);
+	put(" hung (EIO after ");
+	putu(t1 - t0);
+	put(" ms), fence ");
+	putu(again);
+	put(" decoded after the reset");
+	end();
+}
+
 void _start(void)
 {
 	static const char hello[] = "gpu2d console\n";
@@ -626,6 +728,8 @@ void _start(void)
 	putu(after);
 	put(" reached after the reset");
 	end();
+
+	hang((int)fd, w);
 
 	struct drm_mode_crtc sc = {
 		.set_connectors_ptr = (unsigned long long)(u64l)conns,

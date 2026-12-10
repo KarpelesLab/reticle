@@ -148,6 +148,25 @@
  */
 #define GPU2D_HANG_MS		2000
 
+/*
+ * The watchdog's interval, GPU2D_HANG_MS unless the command line says
+ * otherwise (gpu2d_drv.hang_ms=). For the simulation, whose 10 MHz
+ * timebase makes the 2 s interval 20 to 40 million clocks to find a
+ * hang: tools/rv64_soc_build.sh sets it in the linux-gpu2d kernel only.
+ * A shorter interval takes a single command running longer than it for
+ * a hang (README.md, "What a submission may do"); a board leaves it.
+ * Read-only at run time; less than 10 is taken as 10.
+ */
+static unsigned int hang_ms = GPU2D_HANG_MS;
+module_param(hang_ms, uint, 0444);
+MODULE_PARM_DESC(hang_ms,
+		 "watchdog interval in ms (default 2000; a hang is found in one to two intervals)");
+
+static unsigned int gpu2d_hang_ms(void)
+{
+	return max(hang_ms, 10U);
+}
+
 /* The ring: 4 KiB, a power of two so that offsets wrap with a mask. */
 #define GPU2D_RING_BYTES	4096
 
@@ -863,7 +882,7 @@ static void gpu2d_recover(struct gpu2d *g)
 		return;
 	if (g->hung)
 		drm_warn(&g->drm, "engine stuck at ring offset 0x%x for %u ms; resetting\n",
-			 g->err_at & 0xFFF8, 2 * GPU2D_HANG_MS);
+			 g->err_at & 0xFFF8, 2 * gpu2d_hang_ms());
 	else if (code == 5)
 		drm_warn(&g->drm, "engine halted: error 5 at ring offset 0x%x, decoder %u refused its stream (status 0x%02x); resetting\n",
 			 g->err_at & 0xFFF8, (g->dec_err >> 8) & 3, g->dec_err & 0xFF);
@@ -887,7 +906,7 @@ static void gpu2d_recover(struct gpu2d *g)
 
 /*
  * The watchdog, armed by every submission: while a fence is outstanding
- * it looks at CMD_HEAD and FENCE every GPU2D_HANG_MS, and if neither has
+ * it looks at CMD_HEAD and FENCE every hang_ms, and if neither has
  * moved since its last look it halts the ring as an ERROR would, for the
  * next submitter or waiter to reset. The validator keeps a submission
  * from waiting on a decoder with no stream, but not every way a decoder
@@ -916,7 +935,7 @@ static void gpu2d_hang_check(struct work_struct *work)
 	g->hang_seen = true;
 	g->hang_head = head;
 	g->hang_fence = fence;
-	queue_delayed_work(system_dfl_wq, &g->hang_work, msecs_to_jiffies(GPU2D_HANG_MS));
+	queue_delayed_work(system_dfl_wq, &g->hang_work, msecs_to_jiffies(gpu2d_hang_ms()));
 out:
 	mutex_unlock(&g->ring_lock);
 }
@@ -963,7 +982,7 @@ static int gpu2d_submit_ioctl(struct drm_device *drm, void *data,
 	wr(g, GPU2D_REG_CMD_TAIL, g->tail);
 	args->fence = g->submitted;
 	/* Already queued: a no-op, and its next look still sees this work. */
-	queue_delayed_work(system_dfl_wq, &g->hang_work, msecs_to_jiffies(GPU2D_HANG_MS));
+	queue_delayed_work(system_dfl_wq, &g->hang_work, msecs_to_jiffies(gpu2d_hang_ms()));
 	mutex_unlock(&g->ring_lock);
 out:
 	kfree(cmds);

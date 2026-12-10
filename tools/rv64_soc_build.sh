@@ -201,6 +201,16 @@ build_linux_drm() {
     local list=$work/initramfs-$flavour.list
     cat "$sw/linux.config" "$gsw/gpu2d.config" > "$config"
     echo "CONFIG_INITRAMFS_SOURCE=\"$list\"" >> "$config"
+    if [ "$flavour" = gpu2d ]; then
+        # gpu2d_test.c hangs the engine on purpose and waits for the
+        # driver's watchdog: 100 ms here, not the driver's 2 s, which at
+        # the simulation's 10 MHz timebase is 20 to 40 million clocks to
+        # find a hang. Only this kernel: the album decodes larger pictures,
+        # and a command running longer than the interval is taken for a
+        # hang. Appended to the tree's bootargs (CMDLINE_EXTEND).
+        echo 'CONFIG_CMDLINE="gpu2d_drv.hang_ms=100"' >> "$config"
+        echo 'CONFIG_CMDLINE_EXTEND=y' >> "$config"
+    fi
     local args=(-C "$src" O="$dir" ARCH=riscv LLVM=1)
     KCONFIG_ALLCONFIG="$config" nice make "${args[@]}" allnoconfig
     taken "$config" "$dir/.config"
@@ -226,6 +236,11 @@ dir /dev/dri 0755 0 0
 nod /dev/dri/card0 0600 0 0 c 226 0
 file /init $init 0755 0 0
 EOF
+    if [ "$flavour" = gpu2d ]; then
+        # The picture gpu2d_test.c repeats into the Motion JPEG stream
+        # that hangs the decoder (48 x 32, fits the simulation's slots).
+        echo "file /hang.jpg $here/testdata/ip/jpeg/ff420_48x32_annexk.jpg 0644 0 0" >> "$list"
+    fi
     if [ "$flavour" = album ]; then
         # Two of the JPEG corpus's generated pictures (testdata/ip/jpeg/make.sh:
         # the Mandelbrot set), the ones sw/album.c is given.
