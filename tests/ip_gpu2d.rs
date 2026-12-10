@@ -5385,7 +5385,12 @@ struct OpReport {
 /// framebuffer and the memory shaped like the SDRAM (`mt`: its clock,
 /// `TICKS` for 100 MHz, 3 for 166.7 MHz; another master at a tenth),
 /// each timed in clocks and every byte compared after it.
-fn full_size(design: &Design, mt: u64, n_ops: usize) -> Result<Vec<OpReport>, String> {
+fn full_size(
+    design: &Design,
+    mt: u64,
+    n_ops: usize,
+    pick: Option<&[usize]>,
+) -> Result<Vec<OpReport>, String> {
     let cfg = full_cfg();
     let mut b = Bench::with_periods(design, cfg, Pace::Sdram { other: 10 }, 91, PANEL_PERIODS);
     b.mem.mt = mt;
@@ -5470,11 +5475,15 @@ fn full_size(design: &Design, mt: u64, n_ops: usize) -> Result<Vec<OpReport>, St
             },
         ),
     ];
-    if n_ops > 4 {
+    let picked = |k: usize| pick.is_none_or(|p| p.contains(&k));
+    if n_ops > 4 && picked(5) {
         drv.push(&mut b, &[Cmd::Src2(c)])?;
     }
     let mut out = Vec::new();
-    for (name, cmd) in ops.into_iter().take(n_ops) {
+    for (k, (name, cmd)) in ops.into_iter().take(n_ops).enumerate() {
+        if !picked(k) {
+            continue;
+        }
         let (c0, e0, s0) = (b.cyc, b.xfers[4], b.xfers[0]);
         let (m0, l0) = {
             let m = b.margin.as_ref().expect("the probe");
@@ -5503,9 +5512,11 @@ fn full_size(design: &Design, mt: u64, n_ops: usize) -> Result<Vec<OpReport>, St
 /// MHz memory: the README's *Throughput* table. Each command's every
 /// byte is compared too. Half an hour: ignored.
 ///
-/// `GPU2D_FULL_MEM` (100 or 166) runs one memory clock of the two, and
-/// `GPU2D_FULL_OPS` only the first so many commands: for measuring a
-/// past version of the engine, which has fewer.
+/// `GPU2D_FULL_MEM` (100 or 166) runs one memory clock of the two,
+/// `GPU2D_FULL_OPS` only the first so many commands (for measuring a
+/// past version of the engine, which has fewer), and `GPU2D_FULL_PICK`
+/// only the commands of the indices it lists, comma-separated (0 FILL
+/// to 5 BLEND).
 #[test]
 #[ignore = "full-size frames for the README's throughput table; half an hour"]
 fn full_size_frames_measured() {
@@ -5519,7 +5530,9 @@ fn full_size_frames_measured() {
     let n_ops = env("GPU2D_FULL_OPS")
         .and_then(|v| v.parse().ok())
         .unwrap_or(usize::MAX);
-    let reports = jobs::map(&runs, |&mt| full_size(&d, mt, n_ops));
+    let pick: Option<Vec<usize>> =
+        env("GPU2D_FULL_PICK").map(|v| v.split(',').filter_map(|k| k.parse().ok()).collect());
+    let reports = jobs::map(&runs, |&mt| full_size(&d, mt, n_ops, pick.as_deref()));
     for (mt, r) in runs.iter().zip(reports) {
         let r = r.unwrap_or_else(|e| panic!("{e}"));
         let mhz = if *mt == TICKS { "100" } else { "166.7" };
@@ -5593,7 +5606,11 @@ fn overlap_rows(design: &Design, fmt: u32) -> Result<Vec<(u64, u64)>, String> {
             h: 4,
         },
         src: Rect { x, y: 0, w, h: 4 },
-        bil: false,
+        // Bilinear at 1:1: rows 0 to 3 each loaded once, in S_YS and
+        // S_YL. (Nearest loads all but a blit's first row beside the run
+        // before it, out of these states: README.md, "A row's load beside
+        // the run before it".)
+        bil: true,
         mat: 0,
     };
     drv.push(
@@ -6795,6 +6812,8 @@ enum LCheck {
     Layers,
     FxScale,
     Album,
+    Nearest,
+    Beside,
 }
 
 const LFAULTS: &[(&str, Fault, LCheck)] = &[
@@ -6864,6 +6883,22 @@ const LFAULTS: &[(&str, Fault, LCheck)] = &[
         },
         LCheck::Album,
     ),
+    (
+        "the next row loaded into the row buffer the run reads",
+        Fault {
+            from: "if (t_ya == ya || t_ya[0] == ya[0]",
+            to: "if (t_ya == ya",
+        },
+        LCheck::Nearest,
+    ),
+    (
+        "the next row's load never started beside the run",
+        Fault {
+            from: "if (!m_bil && !m_blend && jj + 1'b1 != j1) begin",
+            to: "if (1'b0) begin",
+        },
+        LCheck::Beside,
+    ),
 ];
 
 /// Would catch: a check above that passes against its fault. The album's
@@ -6875,12 +6910,22 @@ fn the_layer_bench_catches_deliberate_faults() {
             LCheck::Layers => LAYERED,
             LCheck::FxScale => SMALL,
             LCheck::Album => ALBUM,
+            LCheck::Nearest => SMALL,
+            LCheck::Beside => overlap_cfg(1),
         };
         let d = design(cfg, Some(*fault));
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match check {
             LCheck::Layers => layers_seq(&d, 91, true).map(|_| ()),
             LCheck::FxScale => fx_scales(&d, Pace::Random { min: 0, stall: 0 }, 401).map(|_| ()),
             LCheck::Album => album(&d, 141).map(|_| ()),
+            LCheck::Nearest => scales(&d, Pace::Random { min: 0, stall: 0 }, 31, false).map(|_| ()),
+            LCheck::Beside => match rows_beside_runs(&d) {
+                Ok((3, shared)) if shared > 300 => Ok(()),
+                Ok((loads, shared)) => Err(format!(
+                    "{loads} rows loaded beside a run, {shared} clocks shared"
+                )),
+                Err(e) => Err(e),
+            },
         }));
         let said = match r {
             Ok(Ok(())) => None,
@@ -6902,4 +6947,93 @@ fn the_layer_bench_catches_deliberate_faults() {
         }
     }
     assert!(missed.is_empty(), "faults no check noticed: {missed:?}");
+}
+
+// ---------------------------------------------------------------------------
+// A row's load beside the run before it (README.md)
+// ---------------------------------------------------------------------------
+
+/// The engine's state beside a run while the next row loads (`P_LD`).
+const P_LD: u64 = 8;
+const S_RUN: u64 = 21;
+
+/// A nearest YUV_BLIT of 600 x 4 at 1:1: the rows a blit loads beside
+/// the run of the row before (each a rising `P_LD`), and the clocks that
+/// load and a run shared. Every byte compared afterwards.
+fn rows_beside_runs(design: &Design) -> Result<(u64, u64), String> {
+    let cfg = overlap_cfg(1);
+    let mut b = Bench::new(design, cfg, Pace::Random { min: 0, stall: 0 }, 78);
+    b.vid = Some(VidProbe {
+        layout: Layout::of(&cfg),
+        pics: Default::default(),
+        taken: Vec::new(),
+        nets: None,
+        fb: FB_REGION,
+    });
+    let d = surface(&mut b, 0x1_0000, 1280, 640, 8);
+    let mut drv = Driver::new(&mut b)?;
+    drv.defer = true;
+    b.wr(reg::FB_JPEG, RAM_BASE + FB_REGION[0])?;
+    let (lo, hi) = b.vid.as_ref().expect("a probe").region(0);
+    b.mem.allow(lo, hi - lo);
+    drv.skip.push((us(lo - RAM_BASE), us(hi - RAM_BASE)));
+    let r = Rect {
+        x: 0,
+        y: 0,
+        w: 600,
+        h: 4,
+    };
+    drv.push(
+        &mut b,
+        &[
+            Cmd::Dst(d),
+            Cmd::DecWait(JPEG),
+            Cmd::Yuv {
+                dec: JPEG,
+                slot: None,
+                dst: r,
+                src: r,
+                bil: false,
+                mat: 0,
+            },
+        ],
+    )?;
+    let (state, pf) = (b.n("u_engine.state"), b.n("u_engine.pf"));
+    let (mut loads, mut shared, mut was) = (0, 0, false);
+    let mut k = 0;
+    while b.rd(reg::CMD_HEAD)? != drv.tail || b.g(state) != 0 {
+        for _ in 0..50 {
+            let ld = b.g(pf) == P_LD;
+            if ld && !was {
+                loads += 1;
+            }
+            if ld && b.g(state) == S_RUN {
+                shared += 1;
+            }
+            was = ld;
+            b.sys_cycle()?;
+        }
+        k += 1;
+        if k > 2000 {
+            return Err("the blit never finished".into());
+        }
+    }
+    drv.finish(&mut b, 200_000)?;
+    Ok((loads, shared))
+}
+
+/// Would catch: the next row's load not started beside the run (no
+/// rising `P_LD`, or none while running), and, with every byte compared,
+/// a row loaded beside the run wrong. Would not catch: how much it gains
+/// (*Throughput, measured* reports that); bilinear, which does not do it.
+#[test]
+fn nearest_rows_load_beside_the_run_before() {
+    let design = design(overlap_cfg(1), None);
+    let (loads, shared) = rows_beside_runs(&design).unwrap_or_else(|e| panic!("{e}"));
+    eprintln!("rows beside runs: {loads} rows loaded beside a run, {shared} clocks shared");
+    assert_eq!(
+        loads, 3,
+        "rows 1 to 3 are loaded beside the run of the row before"
+    );
+    assert!(shared > 300, "{shared} clocks of a load beside a run");
 }

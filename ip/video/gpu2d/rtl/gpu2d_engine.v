@@ -209,7 +209,15 @@ module gpu2d_engine #(
                      S_TN    = 6'd36, S_W3    = 6'd37, S_W4    = 6'd38,
                      S_W5    = 6'd39, S_DS    = 6'd40, S_DW    = 6'd41,
                      S_YS    = 6'd42, S_YL    = 6'd43, S_OB0   = 6'd44,
-                     S_OB1   = 6'd45, S_OB2   = 6'd46;
+                     S_OB1   = 6'd45, S_OB2   = 6'd46, S_T3A   = 6'd47;
+
+    // ---- the next row's load, beside the run (README.md, "A row's load
+    // beside the run before it") ----
+    localparam [3:0] P_IDLE = 4'd0, P_M1 = 4'd1, P_M2 = 4'd2, P_M3 = 4'd3,
+                     P_M4   = 4'd4, P_M5 = 4'd5, P_SET = 4'd6, P_SET2 = 4'd7,
+                     P_LD   = 4'd8;
+    reg  [3:0]  pf;
+    reg  [15:0] pf_y;       // the row it loads
 
     reg  [5:0]  state;
     reg  [5:0]  ret;        // where LOAD and RUN return to
@@ -403,11 +411,11 @@ module gpu2d_engine #(
     assign fa_plane = f_nxt;
     assign fa_x = (f_nxt == 2'd0 || m_fmt == 2'd3) ? yl_x : {1'b0, yl_x[10:4], 3'b000};
     assign fa_y = (f_nxt != 2'd0 && m_fmt == 2'd1) ? {1'b0, yl_y[10:1]} : yl_y;
-    wire          f_done = (f_st == F_RUN) && e_ready && f_last && (f_pl == 2'd0);
+    wire          f_done = (f_st == F_RUN) && e_rd && f_last && (f_pl == 2'd0);
     // A chroma run of a row that reuses the kept chroma row reads it a
     // doubleword a clock instead of memory.
     wire          f_local = cr_use && (f_pl != 2'd0);
-    wire          f_step  = (f_st == F_RUN) && (f_local || e_ready);
+    wire          f_step  = (f_st == F_RUN) && (f_local || e_rd);
     wire [8:0]    cr_x   = {2'b00, yl_x[10:4]} - {2'b00, yl_x0[10:4]} + {7'd0, f_k};
     wire [LBA-4:0] cr_rel = cr_x[LBA-4:0];
     wire [LBA-3:0] cr_a   = {f_pl[1], cr_rel};
@@ -415,7 +423,7 @@ module gpu2d_engine #(
     generate
         if (ON) begin : g_crow
             ram_sdp #(.WIDTH(64), .DEPTH(LB_PIX / 4)) u_crow (
-                .wr_clk (clk), .wr_en (m_fmt == 2'd1 && !cr_use && f_st == F_RUN && e_ready
+                .wr_clk (clk), .wr_en (m_fmt == 2'd1 && !cr_use && f_st == F_RUN && e_rd
                                        && f_pl != 2'd0),
                 .wr_addr (cr_a), .wr_data (e_rdata),
                 .rd_clk (clk), .rd_en (1'b1), .rd_addr (cr_a), .rd_data (q_cr)
@@ -441,7 +449,7 @@ module gpu2d_engine #(
     // One write port a buffer, so that each stays distributed RAM: a
     // chroma doubleword comes from memory or from the kept row, never
     // both in a clock (a row reads its chroma from one or the other).
-    wire          m_wr   = (f_st == F_RUN) && e_ready && !f_local;
+    wire          m_wr   = (f_st == F_RUN) && e_rd && !f_local;
     wire [2:0]    cw_a   = lq_v ? {w_s, lq_k} : {w_s, f_k};
     wire [63:0]   cw_d   = lq_v ? q_cr : e_rdata;
     wire          cb_we  = (m_wr && f_pl == 2'd1) || (lq_v && lq_pl == 2'd1);
@@ -515,17 +523,26 @@ module gpu2d_engine #(
     // =================================================================
     // The port
     // =================================================================
+    // A row's load (S_LOAD, S_YL, or the next row's beside a run, pf)
+    // and the run's writes may both want the port in S_RUN: the write
+    // goes first, and a request, once out, keeps it to its answer.
     wire in_fetch = (state == S_FETCH) && (cmd_head != cmd_tail);
-    wire in_load  = (state == S_LOAD);
-    wire in_yreq  = (state == S_YL) && (f_st == F_RUN) && !f_local;
+    wire in_load  = (state == S_LOAD) || ((pf == P_LD) && !m_yuv);
+    wire in_yreq  = ((state == S_YL) || ((pf == P_LD) && m_yuv))
+                    && (f_st == F_RUN) && !f_local;
     wire in_write = (state == S_RUN) && wb_v;
-    assign e_req   = in_fetch || in_load || in_yreq || in_write;
-    assign e_we    = (state == S_RUN);
+    wire rd_any   = in_fetch || in_load || in_yreq;
+    reg  hold, hold_r;      // a request is out: a read's (or a write's)
+    wire g_r      = hold ? hold_r : !in_write;
+    wire e_rd     = e_ready && g_r;
+    wire e_wr     = e_ready && !g_r;
+    assign e_req   = g_r ? rd_any : in_write;
+    assign e_we    = !g_r;
     assign e_addr  = (state == S_FETCH) ? cmd_base + {{(AW-16){1'b0}}, cmd_head}
-                   : (in_load || in_yreq) ? ld_a : wb_a;
+                   : g_r ? ld_a : wb_a;
     assign e_wdata = wb_d;
     // Reads ask for the whole doubleword; a write for the lanes it fills.
-    assign e_be    = (state == S_RUN) ? wb_be : 8'hFF;
+    assign e_be    = g_r ? 8'hFF : wb_be;
 
     assign busy    = (state != S_IDLE) || (cmd_head != cmd_tail);
     assign waiting = (state == S_WFLIP) || (state == S_WVS);
@@ -533,7 +550,7 @@ module gpu2d_engine #(
     // =================================================================
     // The row buffers
     // =================================================================
-    wire        ld_we = in_load && e_ready;
+    wire        ld_we = in_load && e_rd;
     wire [31:0] ld_e  = {e_rdata[47:32], e_rdata[15:0]};
     wire [31:0] ld_o  = {e_rdata[63:48], e_rdata[31:16]};
     // A row buffer is written by a load or by the YUV loader.
@@ -957,6 +974,10 @@ module gpu2d_engine #(
             d_go_len  <= 32'd0;
             d_go_last <= 1'b0;
             d_go_scale <= 2'd0;
+            pf        <= P_IDLE;
+            pf_y      <= 16'd0;
+            hold      <= 1'b0;
+            hold_r    <= 1'b0;
             w3        <= 64'd0;
             w4        <= 64'd0;
             m_fx      <= 1'b0;
@@ -1002,6 +1023,8 @@ module gpu2d_engine #(
             tv1       <= 1'b0;
             m_yuv     <= 1'b0;
             ld_ob     <= 1'b0;
+            pf        <= P_IDLE;
+            hold      <= 1'b0;
             f_st      <= F_IDLE;
             w_s       <= 1'b0;
             r_s       <= 1'b0;
@@ -1140,13 +1163,13 @@ module gpu2d_engine #(
                     s1_v <= 1'b0;
                 end
             end
-            if (in_write && e_ready)
+            if (in_write && e_wr)
                 wb_v <= 1'b0;
             // FILL writes its colour a doubleword at a time, not through
             // the pipeline: the lanes from the next pixel's to the
             // doubleword's end or the line's, the next write ready in
             // the clock the last is answered.
-            if (state == S_RUN && m_fill && g_n != 16'd0 && (!wb_v || (in_write && e_ready))) begin
+            if (state == S_RUN && m_fill && g_n != 16'd0 && (!wb_v || (in_write && e_wr))) begin
                 wb_v   <= 1'b1;
                 wb_a   <= g_dptr[AW-1:3];
                 wb_d   <= {4{m_colour}};
@@ -1154,6 +1177,87 @@ module gpu2d_engine #(
                 g_n    <= g_n - {13'd0, fl_n};
                 g_dptr <= g_dptr + {{(AW-4){1'b0}}, fl_n, 1'b0};
             end
+
+            // ---- who has the port ----
+            if (e_req && !e_ready) begin
+                hold   <= 1'b1;
+                hold_r <= g_r;
+            end else begin
+                hold   <= 1'b0;
+            end
+
+            // ---- a row load's reads, in S_LOAD or beside a run ----
+            if (in_load && e_rd) begin
+                ld_a <= ld_a + 1'b1;
+                ld_k <= ld_k + 1'b1;
+                if (ld_k + 1'b1 == ld_words) begin
+                    if (state == S_LOAD) state <= ret;
+                    else                 pf    <= P_IDLE;
+                end
+            end
+
+            // ---- the next row's load beside the run: nearest only, the
+            // run then reading one row buffer and the load the other ----
+            case (pf)
+            P_M1: pf <= P_M2;
+            P_M2: pf <= P_M3;
+            P_M3: begin
+                // The next row: nothing to load if it is this one, in
+                // this one's buffer (left to S_T3B), or already there.
+                if (t_ya == ya || t_ya[0] == ya[0]
+                    || (t_ya[0] ? (tv1 && tag1 == t_ya) : (tv0 && tag0 == t_ya))) begin
+                    pf <= P_IDLE;
+                end else begin
+                    pf_y <= t_ya;
+                    if (t_ya[0]) begin tag1 <= t_ya; tv1 <= 1'b1; end
+                    else         begin tag0 <= t_ya; tv0 <= 1'b1; end
+                    pf <= P_M4;
+                end
+            end
+            P_M4: begin
+                mul_a <= qy[15:0] + pf_y;
+                mul_b <= {14'd0, s_stride};
+                pf    <= P_M5;
+            end
+            P_M5: pf <= P_SET;
+            P_SET: begin
+                ld_addr <= s_base + mul_p[AW-1:0] + qx2;
+                ld_n    <= {2'b00, sw};
+                ld_buf  <= pf_y[0];
+                ld_ob   <= 1'b0;
+                yl_y    <= qy[10:0] + pf_y[10:0];
+                pf      <= P_SET2;
+            end
+            P_SET2: begin
+                if (ON && m_yuv) begin
+                    // S_YS's
+                    yl_x   <= {qx[10:3], 3'b000};
+                    yl_n   <= yl_sum[LBW+2:3];
+                    yk     <= {(LBW+1){1'b0}};
+                    gk     <= 2'd0;
+                    if (ld_buf) bo1 <= qx[2:0];
+                    else        bo0 <= qx[2:0];
+                    yl_x0  <= {qx[10:3], 3'b000};
+                    cr_use <= (m_fmt == 2'd1) && cr_v && (cr_row == yl_y[10:1]);
+                    cr_v   <= (m_fmt == 2'd1);
+                    cr_row <= yl_y[10:1];
+                    f_st   <= F_SET;
+                end else begin
+                    // S_LDSET's
+                    ld_a     <= ld_addr[AW-1:3];
+                    ld_k     <= {(LBW+1){1'b0}};
+                    ld_words <= ld_sum[LBW+2:2];
+                    if (ld_buf) bo1 <= {1'b0, ld_addr[2:1]};
+                    else        bo0 <= {1'b0, ld_addr[2:1]};
+                end
+                pf <= P_LD;
+            end
+            P_LD: begin
+                if (ON && m_yuv && f_st == F_IDLE && !full0 && !full1 && y_empty)
+                    pf <= P_IDLE;
+            end
+            default: ;
+            endcase
 
             case (state)
             // ---- fetching ----
@@ -1165,7 +1269,7 @@ module gpu2d_engine #(
                 end
             end
             S_FETCH: begin
-                if (in_fetch && e_ready) begin
+                if (in_fetch && e_rd) begin
                     cmd_head <= head_n;
                     case (fk)
                     3'd0: w0 <= e_rdata;
@@ -1513,14 +1617,7 @@ module gpu2d_engine #(
                 if (f_st == F_IDLE && !full0 && !full1 && y_empty)
                     state <= ret;
             end
-            S_LOAD: begin
-                if (e_ready) begin
-                    ld_a <= ld_a + 1'b1;
-                    ld_k <= ld_k + 1'b1;
-                    if (ld_k + 1'b1 == ld_words)
-                        state <= ret;
-                end
-            end
+            S_LOAD: ;   // the reads are counted above
 
             // ---- a run ----
             S_RUN: begin
@@ -1618,7 +1715,12 @@ module gpu2d_engine #(
                 fy    <= m_bil ? t_v[15:8] : 8'd0;
                 fy0   <= 9'd256 - (m_bil ? {1'b0, t_v[15:8]} : 9'd0);
                 r_p   <= t_ya[0];
-                mul_a <= qy[15:0] + t_ya;
+                state <= S_T3A;
+            end
+            // The row's address from the register: t_ya's clamp and the
+            // sum into the multiplier are then two clocks, not one.
+            S_T3A: begin
+                mul_a <= qy[15:0] + ya;
                 mul_b <= {14'd0, s_stride};
                 state <= S_W3;
             end
@@ -1674,6 +1776,13 @@ module gpu2d_engine #(
                 g_step <= step_x;
                 g_dptr <= d_base + mul_p[AW-1:0] + cxi2;
                 state  <= m_blend ? S_OB0 : S_RUN;
+                // Nearest reads one row buffer: load the next row into
+                // the other while this row runs.
+                if (!m_bil && !m_blend && jj + 1'b1 != j1) begin
+                    mul_a <= jj + 1'b1;
+                    mul_b <= step_y;
+                    pf    <= P_M1;
+                end
             end
             // ---- the operand row of a blend: the destination's pixels
             // the run will write, or BLEND's second source ----
@@ -1702,7 +1811,9 @@ module gpu2d_engine #(
                 mul_b   <= {14'd0, s_stride};
             end
             S_TN: begin
-                if (jj + 1'b1 == j1) begin
+                if (pf != P_IDLE) begin
+                    state <= S_TN;   // the next row's load is still going
+                end else if (jj + 1'b1 == j1) begin
                     state <= S_IDLE;
                 end else begin
                     jj    <= jj + 1'b1;
