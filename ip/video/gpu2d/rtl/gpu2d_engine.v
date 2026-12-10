@@ -210,7 +210,7 @@ module gpu2d_engine #(
                      S_W5    = 6'd39, S_DS    = 6'd40, S_DW    = 6'd41,
                      S_YS    = 6'd42, S_YL    = 6'd43, S_OB0   = 6'd44,
                      S_OB1   = 6'd45, S_OB2   = 6'd46, S_T3A   = 6'd47,
-                     S_T3C   = 6'd48, S_C3B   = 6'd49;
+                     S_T3C   = 6'd48, S_C3B   = 6'd49, S_K3    = 6'd50;
 
     reg  [5:0]  state;
     reg  [5:0]  ret;        // where LOAD and RUN return to
@@ -569,9 +569,10 @@ module gpu2d_engine #(
     wire [31:0]    rb_o  = m_yuv ? yw_o : ld_o;
 
     // The generator's sample: nearest is the position's floor; bilinear
-    // the floor of half a pixel less, its fraction the weight, clamped
-    // to the row (README.md, "The arithmetic").
-    wire signed [31:0] g_v  = $signed(g_ux) - (m_bil ? 32'sd32768 : 32'sd0);
+    // the floor of half a pixel less (taken off g_ux when a row's run
+    // starts), its fraction the weight, clamped to the row (README.md,
+    // "The arithmetic").
+    wire signed [31:0] g_v  = $signed(g_ux);
     wire        g_neg = g_v[31];
     wire [15:0] g_x0  = g_v[31:16];
     // Clamped to the source's columns: with FX a position may be
@@ -584,11 +585,11 @@ module gpu2d_engine #(
     // In each row buffer: the pixel, its right-hand neighbour, and which
     // of the two is the even one.
     wire [LBA-1:0] g_i0  = {{(LBA-3){1'b0}}, bo0} + g_a;
-    wire [LBA-1:0] g_i0n = g_i0 + 1'b1;
+    wire [LBA-1:0] g_i0n = {{(LBA-3){1'b0}}, bo0} + g_a + 1'b1;
     wire [LBA-1:0] g_e0  = g_i0[0] ? g_i0n : g_i0;
     wire [LBA-1:0] g_o0  = g_i0[0] ? g_i0 : g_i0n;
     wire [LBA-1:0] g_i1  = {{(LBA-3){1'b0}}, bo1} + g_a;
-    wire [LBA-1:0] g_i1n = g_i1 + 1'b1;
+    wire [LBA-1:0] g_i1n = {{(LBA-3){1'b0}}, bo1} + g_a + 1'b1;
     wire [LBA-1:0] g_e1  = g_i1[0] ? g_i1n : g_i1;
     wire [LBA-1:0] g_o1  = g_i1[0] ? g_i1 : g_i1n;
 
@@ -1650,7 +1651,7 @@ module gpu2d_engine #(
                 end else if (m_fx) begin
                     step_x <= w4[29:0];
                     step_y <= w4[61:32];
-                    state  <= S_K4;
+                    state  <= S_K3;
                 end else begin
                     dv_q  <= {w2[47:32], 16'd0};
                     dv_r  <= 16'd0;
@@ -1680,17 +1681,25 @@ module gpu2d_engine #(
                     dv_c <= dv_c - 1'b1;
                 end else begin
                     step_y <= dv_q[29:0];
-                    state  <= S_K4;
+                    state  <= S_K3;
                 end
+            end
+            // The clip's right and bottom limits registered, then
+            // compared: as one clock, through the state's next value,
+            // they were a late routed path (10.25 ns).
+            S_K3: begin
+                ox    <= k_i1;
+                oy    <= k_j1;
+                state <= S_K4;
             end
             S_K4: begin
                 vy0 <= {2'b00, step_y[29:1]} + (m_fx ? w3[63:32] : 32'd0)
                        - (m_bil ? 32'd32768 : 32'd0);
                 i0 <= k_i0[15:0];
                 j0 <= k_j0[15:0];
-                i1 <= k_i1[15:0];
-                j1 <= k_j1[15:0];
-                if (k_i1 <= k_i0 || k_j1 <= k_j0) begin
+                i1 <= ox[15:0];
+                j1 <= oy[15:0];
+                if (ox <= k_i0 || oy <= k_j0) begin
                     state <= S_IDLE;
                 end else begin
                     mul_a <= k_i0[15:0];
@@ -1780,7 +1789,7 @@ module gpu2d_engine #(
             S_W5: state <= S_T6;
             S_T6: begin
                 g_n    <= i1 - i0;
-                g_ux   <= ux0;
+                g_ux   <= ux0 - (m_bil ? 32'd32768 : 32'd0);
                 g_step <= step_x;
                 g_dptr <= d_base + mul_p[AW-1:0] + cxi2;
                 state  <= m_blend ? S_OB0 : S_RUN;
