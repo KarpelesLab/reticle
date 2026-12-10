@@ -172,6 +172,7 @@ surface, a slot not held, a bad stream) costs every client what was
 queued after it: on the next submission or wait the driver resets the
 engine and the decoders (`CTRL` RESET), drops what was queued, and
 waiters for those fences get `EIO`.
+That path is exercised: *What was tested*, *The engine error*.
 
 ## What was tested
 
@@ -183,8 +184,8 @@ at once.
 
 | test | needs | what it shows |
 |---|---|---|
-| `the_driver_uses_the_registers_and_opcodes_the_gpu_documents` | — | every `GPU2D_REG_*` offset and `GPU2D_OP_*` opcode the driver defines is the one in gpu2d's README tables, every opcode the README lists has a define, and the `ID` is `GP2D`. It would catch an offset or opcode copied wrong; not a field within a register used wrongly |
-| `the_frame_check_refuses_what_it_should` | — | the frame check below on made-up frames: a torn frame between A and B, B never shown, A never shown, no console text before A, and A after B are each refused |
+| `the_driver_uses_the_registers_and_opcodes_the_gpu_documents` | — | every `GPU2D_REG_*` offset and `GPU2D_OP_*` opcode the driver defines is the one in gpu2d's README tables, every opcode the README lists has a define, and the `ID` is `GP2D`. It would catch an offset or opcode copied wrong; not a field within a register used wrongly. The layer registers are written through `GPU2D_LAYER_REG(n, off)`, which it does not read (only `GPU2D_REG_LAYER_BG`): the simulation run below is what checks them |
+| `the_frame_check_refuses_what_it_should` | — | the frame check below on made-up frames, A, B, C and D: a torn frame between A and B, D never shown, A never shown, no console text before A, B before A, C skipped, and D before C are each refused; and the four pictures all differ |
 | `the_driver_and_its_test_program_compile` | the `linux-gpu2d` build, `make`, clang | the driver as it is now compiles in that kernel tree with `W=1 KCFLAGS=-Werror`, and `gpu2d_test.c` against the kernel's installed uapi headers with `-Wall -Wextra -Werror`. Skips without the build |
 | `linux_shows_and_draws_through_the_gpu` (`#[ignore]`) | `tools/rv64_soc_build.sh linux-gpu2d` | below |
 
@@ -192,79 +193,134 @@ The last boots OpenSBI and the kernel with the driver on `rv64_soc_sim` —
 the GPU, its decoders and display in the simulation from reset, which
 the other Linux test leaves out — and runs `gpu2d_test.c` as `/init`.
 It requires, on the console decoded from `uart_tx`: the driver's probe
-line, DRM's `Initialized gpu2d 1.0.0 ... on minor 0`, the fbdev
-console's `fb0: gpu2ddrmfb frame buffer device`, no kernel warning, and
-the program's lines in order, which means: `/dev/tty1` written; the card
-named `gpu2d 1.0`; one CRTC, one connector, one mode, 64 x 48; two dumb
-buffers made, framebuffers of them, their GPU addresses; one submission
-drawing both pictures, its fence 1 reached through the FENCE interrupt;
-the two bad submissions refused; SETCRTC to A returned; a page flip to B
-whose event came back. The ring and both buffers must lie in the
-display region the driver reports, which must be the tree's
-`gpu-display`. And on the pixel stream decoded from the `vid_*` pins at
-every clock: a frame before A that is console text (black and one other
-colour, more of it than a cursor), then A whole for at least a frame,
-then B whole to the end, nothing else between, where A and B are
-rendered again from the program's script by the GPU's reference renderer
-(`tests/rv64_soc/gpu.rs`, included unchanged) and B carries the diagonal
-the CPU wrote through the mapping.
+line (with `2 overlay planes`), DRM's `Initialized gpu2d 1.0.0 ... on
+minor 0`, the fbdev console's `fb0: gpu2ddrmfb frame buffer device`,
+the driver's `engine halted: error 3 at ring offset 0xd8; resetting`, no
+kernel warning, and the program's lines in order, which means:
+`/dev/tty1` written; the card named `gpu2d 1.0`; one CRTC, one
+connector, one mode, 64 x 48; two dumb buffers made, framebuffers of
+them, their GPU addresses; one submission drawing both pictures, its
+fence 1 reached through the FENCE interrupt; the two bad submissions
+refused; **the engine error** (below); SETCRTC to A returned; a page
+flip to B whose event came back; **the planes** found, C and D committed
+with their events, and the two configurations the GPU cannot show
+refused. The ring and both buffers must lie in the display region the
+driver reports, which must be the tree's `gpu-display`. And on the pixel
+stream decoded from the `vid_*` pins at every clock: a frame before A
+that is console text (black and one other colour, more of it than a
+cursor), then A, B, C and D, each whole for at least a frame, D to the
+end, nothing else between. A and B are rendered again from the
+program's script by the GPU's reference renderer (`tests/rv64_soc/gpu.rs`,
+included unchanged), B with the diagonal the CPU wrote through the
+mapping and the FILL made after the reset; C and D by the reference's
+`Layers`, from layer registers the test works out by hand from the
+planes' rectangles (its comments show the arithmetic), not from the
+driver's code.
 
-**Run once, on 10 December 2026, and it passed** (release build, the
-device tree with the board's 32 MiB and the GPU's three regions,
-OpenSBI's tree at `0x80F0_0000`, load average 17 to 20; on `master` at
-`f0a62ac9`, before the gpu2d timing stages of `354e5d03` to `da94f079`,
-which it has not been run again since). The kernel's
-lines, decoded from `uart_tx`:
+**The engine error.** The driver's check does not look at SCALE's
+source rectangle, which the GPU checks itself (its README, *Errors*: error 3,
+the source rectangle not inside the source surface). So the program
+submits, through the ordinary SUBMIT, SET_SRC (A), SET_DST (B), a SCALE
+from `(60, 0)` 8 x 8 of the 64 x 48 A, and a FILL of all B in `0xF81F`
+after it; no debug path was needed. WAIT on that submission's fence
+must say `EIO`; WAIT on the fence before it, with no timeout, must say
+it was reached; and a FILL into B submitted after it must run and its
+fence be reached. The pixel check then holds B to the picture without
+the dropped FILL and with the later one.
+
+**C and D**, the planes (`planes()` in `gpu2d_test.c`):
+
+| | layer 0 | layer 1 |
+|---|---|---|
+| C | the primary, B at 1:1 | overlay 1: A's 32 x 24 from (0, 0) to 48 x 36 at (10, 6) — 1.5x — bilinear, alpha `0xC0` |
+| D | overlay 1: B at 1:1, alpha `0x80` over black (the primary off) | overlay 2: A from (2.5, 1.25), 32.5 x 24, to 48 x 36 at (-6, 20) — partly off the left and the bottom — nearest, opaque |
+
+and refused, with `DRM_MODE_ATOMIC_TEST_ONLY`: a third plane visible
+over C, and C's overlay with its source moved to x = 1.0 (a left edge on
+the screen not on a doubleword of the surface).
+
+### The runs
+
+**First run, 10 December 2026: passed**, with the program as it was
+then (no engine error, no planes) and the driver on the simple display
+pipe; release build, the device tree with the board's 32 MiB and the
+GPU's three regions, OpenSBI's tree at `0x80F0_0000`, load average 17 to
+20; on `master` at `f0a62ac9`, before the gpu2d timing stages of
+`354e5d03` to `da94f079`. **30 790 636 clocks and 21 784 038
+instructions** from reset to three frames after `done`, in 3 578 s:
+8 600 clocks a second; A for 10 frames, then B for 14, each equal to the
+reference's picture in every pixel; 12 distinct frames; `VmHWM` 77 MB.
+
+**Second run, the same day: passed**, the same program and driver on
+`master` at `a973eaa9`, after those timing stages, with every firmware
+rebuilt (`all` and `linux-gpu2d`). The same 30 790 636 clocks, 21 786 497
+instructions, in 3 610 s (8 530 clocks a second); A for 10 frames, B
+for 14, the same 12 distinct frames.
+
+**Third run, the same day: passed**, with the engine error and the
+planes, the driver on its own CRTC and planes, rebased onto gpu2d's
+interface version 5 (`master` at `9f47fcfb`: a frame layout per decoder,
+the tree's MPEG-2 region at `0x8135_8000`). The kernel's lines and the
+program's, decoded from `uart_tx`:
 
 ```text
+OF: reserved mem: 0x0000000081358000..0x00000000815dffff (2592 KiB) nomap non-reusable gpu-mpeg2@81358000
+OF: reserved mem: 0x00000000815e0000..0x00000000818affff (2880 KiB) nomap non-reusable gpu-jpeg@815e0000
 OF: reserved mem: 0x00000000818b0000..0x0000000081ffffff (7488 KiB) nomap non-reusable gpu-display@818b0000
-Memory: 10952K/32768K available (1933K kernel code, 630K rwdata, 678K rodata, 238K init, 243K bss, 20860K reserved, 0K cma-reserved)
-...
-[drm] Initialized gpu2d 1.0.0 for 10020000.gpu on minor 0
-gpu2d 10020000.gpu: gpu2d version 4, 64x48 RGB565, decoders 0x3, ring at 0x818b0000, display region 0x818b0000+0x750000, irq 2
-Console: switching to colour frame buffer device 8x6
+Memory: 14104K/32768K available (1935K kernel code, 633K rwdata, 679K rodata, 249K init, 243K bss, 17708K reserved, 0K cma-reserved)
+gpu2d 10020000.gpu: gpu2d version 5, 64x48 RGB565, decoders 0x3, ring at 0x818b0000, display region 0x818b0000+0x750000, irq 2, 2 overlay planes
 gpu2d 10020000.gpu: [drm] fb0: gpu2ddrmfb frame buffer device
-...
-Run /init as init process
 gpu2d-test: wrote to tty1
 gpu2d-test: card0 is gpu2d 1.0
-gpu2d-test: mode 64x48, crtc 38, connector 35
+gpu2d-test: mode 64x48, crtc 48, connector 50
 gpu2d-test: buffers at 0x818b4000 and 0x818b6000, pitch 128
 gpu2d-test: fence 1 reached
 gpu2d-test: bad submissions refused
+gpu2d-test: fence 2 lost to an engine error (EIO), fence 1 still reached, fence 3 reached after the resetgpu2d 10020000.gpu: [drm] engine halted: error 3 at ring offset 0xd8; resetting
 gpu2d-test: showing A
-gpu2d-test: flipped to B, event sequence 14
+gpu2d-test: flipped to B, event sequence 11
+gpu2d-test: planes 35 (primary), 38 and 43 (overlays, zpos 1 and 2)
+gpu2d-test: showing C, event sequence 15
+gpu2d-test: three planes and an unaligned window refused
+gpu2d-test: showing D, event sequence 20
 gpu2d-test: done
 ```
 
-and the pixel stream: 12 distinct frames in all — the border, the
-console's frames (the frame before A had 166 pixels of `0xAD55`, VGA
-grey, on black), then **A for 10 frames, then B for 14, each equal to
-the reference's picture in every pixel**, nothing between. No kernel
-warning, no framing error. **30 790 636 clocks and 21 784 038
-instructions** from reset to three frames after `done`, in 3 578 s:
-**8 600 clocks a second**, against 12 600 for the boot without the GPU
-in the simulation (the GPU, its decoders and the pixel stream decoded
-every clock cost the difference; not profiled). `VmHWM` 77 MB. The
-kernel with DRM, the driver and the framebuffer console is 3 573 760
-bytes against 3 122 176 without: the fallback to plain fbdev was not
-needed for the simulation's budget.
+(the driver's line about the error landed inside the program's on the
+shared serial line; the test finds its lines anywhere in a line since)
+and the pixel stream: 14 distinct frames — the console's frame before A
+with 166 pixels of `0xAD55` — then **A for 12 frames, B for 395, C for
+31, D for 12, each equal to the reference in every pixel**, nothing
+between. No kernel warning, no framing error. **33 919 305 clocks and
+23 616 905 instructions** in 4 166 s, 8 140 clocks a second; `VmRSS`
+74 MB. B stays up for 395 frames because the program finds each of
+fourteen properties of each plane by name, reading every property's
+name each time: some 40 OBJ_GETPROPERTIES and several hundred
+GETPROPERTY ioctls, on a core that runs about 4 500 instructions in a
+frame of 6 384 clocks (*inferred from the program and the counts, not
+profiled*).
 
 The ring was the pool's first allocation (`0x818b0000`, printed) and
 the two dumb buffers are 8 KiB apart (6 KiB each, rounded to the pool's
 power of two, printed); of the 12 KiB between the ring's page and A,
 the fbdev console's buffer is presumably the aligned 8 KiB at
-`0x818b2000` (*inferred, not printed*). The
-12 600 clocks a second is quoted from `examples/rv64_soc/README.md`,
-not measured beside this run.
+`0x818b2000` (*inferred, not printed*). The 12 600 clocks a second
+without the GPU is quoted from `examples/rv64_soc/README.md`, not
+measured beside these runs. The kernel with DRM, the driver and the
+framebuffer console was 3 573 760 bytes against 3 122 176 without, at
+the first run: the fallback to plain fbdev was not needed for the
+simulation's budget.
 
 What it would not catch: anything at the board's size or memory speed
 (an underrun, a mode at 720 x 1280, the pool's power-of-two allocations
-at 1.8 MB a framebuffer); the decoders through the driver; an engine
-error and the reset after it (not exercised: written, not run); two
+at 1.8 MB a framebuffer, two layers' traffic); the decoders through the
+driver; an engine error other than SCALE's error 3, or one with a
+decoder busy (RESET resets the decoders too: not exercised); two
 clients; FILL with the GPU's own scheduling under load; the fbdev
-console's glyphs (only that it drew in two colours); the vblank counter's
-accuracy.
+console's glyphs (only that it drew in two colours); the vblank
+counter's accuracy; a layer sample off by less than 1/256 of a pixel; a
+plane commit at the album's sizes; the overlays with a build that has
+no layers (the probe's detection is written, not run without them).
 
 ## Building
 
@@ -289,7 +345,10 @@ and builds `Image-gpu2d` and `opensbi_linux_gpu2d.bin` into
 The driver uses the `gpu@10020000` node as `sw/rv64_soc.dts` has it:
 `reg`, `interrupts`, and `memory-region` with `memory-region-names`
 `display` (required), `jpeg`, `mpeg2` (and `h264` for a build with that
-decoder). It needs no change to it.
+decoder). It needs no change to it. Each decoder's slots are sized from
+its own layout (`DEC_LAYOUT_JPEG`, `_MPEG2`, `_H264`) from interface
+version 5, where the decoders' layouts differ and `DEC_LAYOUT` reads the
+largest, and from `DEC_LAYOUT` before.
 
 **For the board's 720 x 1280** the display region must hold what DRM
 allocates from it at once, each allocation rounded up to a power of two
