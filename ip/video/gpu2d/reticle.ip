@@ -21,7 +21,7 @@
 # colour arithmetic, the pixel stream, the two clocks, and what was
 # checked.
 name gpu2d
-version 0.4.0
+version 0.3.1
 license MIT
 description "Basic 2D GPU: fill, overlap-safe copy with colour key, nearest and bilinear scale (integer or 16.16 sub-pixel) into RGB565 surfaces, each optionally alpha-blended, and a two-source BLEND for crossfades, from a command ring in memory; optional JPEG, MPEG-2 and H.264 decoders driven from the ring, their pictures converted and scaled into RGB565 (YUV_BLIT); a display with pan, wrap and vsync flip, or two layers with sub-pixel pan, zoom and alpha, as a timed pixel stream; 32/64-bit request/ready slave registers, one 64-bit master port, PLIC interrupt"
 
@@ -96,6 +96,7 @@ port m_be out 8
 port m_rdata in 64
 port m_ready in
 port irq out
+port urgent out
 port pix_clk in
 port pix_rst_n in
 port pix_ce in

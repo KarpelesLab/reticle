@@ -112,6 +112,10 @@ module gpu2d_scan #(
     output reg           a_en,
     output reg  [AW-1:1] a_base,
     output reg           a_lay,
+    // The display is short of lines: fewer than LINES / 2 wholly in their
+    // buffers beyond the one due (README.md, "Integration": a SoC may
+    // raise the GPU's priority only while this is high). Registered.
+    output reg           urgent,
 
     // The arbiter's client port: reads only.
     output wire          s_req,
@@ -364,7 +368,10 @@ module gpu2d_scan #(
             a_ly     <= 64'd0;
             a_ldx    <= 34'd0;
             a_ldy    <= 34'd0;
+            urgent   <= 1'b0;
         end else begin
+            urgent <= a_en && (fdone < V_ACT)
+                      && ({{(LMW-VW){1'b0}}, fdone} + LINES / 2 < lim);
             ev_s_q <= ev_s;
             ev_hit <= ev_s ^ ev_s_q;
             if (ev_s ^ ev_s_q)

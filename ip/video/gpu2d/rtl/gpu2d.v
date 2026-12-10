@@ -96,6 +96,9 @@ module gpu2d #(
     input  wire            m_ready,
 
     output reg             irq,
+    // The display is short of lines (gpu2d_scan's `urgent`): for a SoC
+    // arbiter that gives the GPU priority only when the display needs it.
+    output wire            urgent,
 
     // ---- the pixel stream, in the panel's clock ----
     input  wire            pix_clk,
@@ -651,7 +654,7 @@ module gpu2d #(
         .p_lw (p_lw), .p_lh (p_lh), .p_lx (p_lx), .p_ly (p_ly),
         .p_ldx (p_ldx), .p_ldy (p_ldy),
         .taken (sc_taken), .vsync (sc_vsync), .late (sc_late),
-        .a_en (sc_en), .a_base (sc_base), .a_lay (sc_lay),
+        .a_en (sc_en), .a_base (sc_base), .a_lay (sc_lay), .urgent (urgent),
         .s_req (sc_req), .s_addr (sc_addr), .s_ready (c_ready[0]), .s_rdata (c_rdata),
         .pix_clk (pix_clk), .pix_rst_n (pix_rst_n), .pix_ce (pix_ce),
         .vid_de (vid_de), .vid_hs (vid_hs), .vid_vs (vid_vs),
