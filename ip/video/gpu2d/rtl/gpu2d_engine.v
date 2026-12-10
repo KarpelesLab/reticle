@@ -210,7 +210,7 @@ module gpu2d_engine #(
                      S_W5    = 6'd39, S_DS    = 6'd40, S_DW    = 6'd41,
                      S_YS    = 6'd42, S_YL    = 6'd43, S_OB0   = 6'd44,
                      S_OB1   = 6'd45, S_OB2   = 6'd46, S_T3A   = 6'd47,
-                     S_T3C   = 6'd48;
+                     S_T3C   = 6'd48, S_C3B   = 6'd49;
 
     reg  [5:0]  state;
     reg  [5:0]  ret;        // where LOAD and RUN return to
@@ -247,7 +247,7 @@ module gpu2d_engine #(
     // the width and height (COPY / FILL), as they are clipped.
     reg  signed [17:0] cx, cy, cw, ch, qx, qy;
     reg  signed [17:0] lw_s, lh_s;
-    reg  signed [17:0] ox, oy;
+    reg  signed [17:0] ox, oy;  // the clip's offsets, then its limits
     reg           rev;          // COPY backwards
     reg  [15:0]   ro;           // the line of the rectangle in hand
     reg  [15:0]   rows;         // lines left
@@ -489,15 +489,21 @@ module gpu2d_engine #(
     reg  [AW-1:3] s1_da, s2_da, s3_da, s4_da;
     reg  [1:0]    s1_ln, s2_ln, s3_ln, s4_ln;
     reg           s2_kh, s3_kh, s4_kh;
-    reg  [15:0]   s2_c00, s2_c10, s2_c01, s2_c11;
+    reg  [15:0]   s2_c00, s2_c01;
+    reg  signed [5:0] s2_d0r, s2_d0b, s2_d1r, s2_d1b;  // c10 - c00, c11 - c01
+    reg  signed [6:0] s2_d0g, s2_d1g;
     reg  [12:0]   s3_h0r, s3_h1r, s3_h0b, s3_h1b;
     reg  [13:0]   s3_h0g, s3_h1g;
-    reg  [15:0]   s4_px;
+    // Stage 4's pixel, as the vertical pass makes it: each channel's
+    // whole sum is the register, so the flow can take it into the
+    // multiply-add's own output register (PREG).
+    reg  [21:0]   s4_vr, s4_vb;
+    reg  [22:0]   s4_vg;
+    wire [15:0]   s4_px = {s4_vr[20:16], s4_vg[21:16], s4_vb[20:16]};
     reg  [1:0]    s1_ol;
     reg  [15:0]   s2_op, s3_op;  // the operand pixel
     reg  [13:0]   s4_opr, s4_opb;  // and its weighted channels
     reg  [14:0]   s4_opg;
-    reg  [8:0]    s2_wx0;        // 256 - s2_fx
     // The packer, and the write it hands the port.
     reg  [63:0]   pk_d;
     reg  [7:0]    pk_be;
@@ -618,15 +624,25 @@ module gpu2d_engine #(
     wire [15:0] n11 = ysame ? n10 : (s1_xs ? paQ : pbQ);
     wire        n_kh = m_key && !m_bil && !m_fill && (paP == m_colour);
 
-    // Stage 2: across. Weights 256 - f and f.
-    wire [8:0]  wx1 = {1'b0, s2_fx};
-    wire [8:0]  wx0 = s2_wx0;
-    wire [12:0] h0r = s2_c00[15:11] * wx0 + s2_c10[15:11] * wx1;
-    wire [13:0] h0g = s2_c00[10:5]  * wx0 + s2_c10[10:5]  * wx1;
-    wire [12:0] h0b = s2_c00[4:0]   * wx0 + s2_c10[4:0]   * wx1;
-    wire [12:0] h1r = s2_c01[15:11] * wx0 + s2_c11[15:11] * wx1;
-    wire [13:0] h1g = s2_c01[10:5]  * wx0 + s2_c11[10:5]  * wx1;
-    wire [12:0] h1b = s2_c01[4:0]   * wx0 + s2_c11[4:0]   * wx1;
+    // Stage 2: across. Weights 256 - f and f: c0 (256 - fx) + c1 fx,
+    // as c0 * 256 + (c1 - c0) fx, one product a channel and the same
+    // integer (it fits its width, so the sum is taken modulo it), the
+    // layers' form. The differences are made in stage 1: as two
+    // products a channel and their sum, into the vertical pass's
+    // multipliers, this was a late routed path (10.10 ns).
+    wire signed [8:0]  wx1 = {1'b0, s2_fx};
+    wire signed [14:0] f0r = s2_d0r * wx1;
+    wire signed [15:0] f0g = s2_d0g * wx1;
+    wire signed [14:0] f0b = s2_d0b * wx1;
+    wire signed [14:0] f1r = s2_d1r * wx1;
+    wire signed [15:0] f1g = s2_d1g * wx1;
+    wire signed [14:0] f1b = s2_d1b * wx1;
+    wire [12:0] h0r = {s2_c00[15:11], 8'd0} + f0r[12:0];
+    wire [13:0] h0g = {s2_c00[10:5],  8'd0} + f0g[13:0];
+    wire [12:0] h0b = {s2_c00[4:0],   8'd0} + f0b[12:0];
+    wire [12:0] h1r = {s2_c01[15:11], 8'd0} + f1r[12:0];
+    wire [13:0] h1g = {s2_c01[10:5],  8'd0} + f1g[13:0];
+    wire [12:0] h1b = {s2_c01[4:0],   8'd0} + f1b[12:0];
 
     // Stage 3: down, and the rounding.
     wire [8:0]  wy1 = {1'b0, fy};
@@ -653,12 +669,16 @@ module gpu2d_engine #(
     always @(posedge clk) begin
         if (adv) begin
             // Stage 1, written by the generator below with s1_v.
-            s2_c00  <= m_fill ? m_colour : n00;
-            s2_c10  <= m_fill ? m_colour : n10;
-            s2_c01  <= m_fill ? m_colour : n01;
-            s2_c11  <= m_fill ? m_colour : n11;
+            // (FILL writes from the generator; no pixel of it is here.)
+            s2_c00  <= n00;
+            s2_c01  <= n01;
+            s2_d0r  <= $signed({1'b0, n10[15:11]}) - $signed({1'b0, n00[15:11]});
+            s2_d0g  <= $signed({1'b0, n10[10:5]})  - $signed({1'b0, n00[10:5]});
+            s2_d0b  <= $signed({1'b0, n10[4:0]})   - $signed({1'b0, n00[4:0]});
+            s2_d1r  <= $signed({1'b0, n11[15:11]}) - $signed({1'b0, n01[15:11]});
+            s2_d1g  <= $signed({1'b0, n11[10:5]})  - $signed({1'b0, n01[10:5]});
+            s2_d1b  <= $signed({1'b0, n11[4:0]})   - $signed({1'b0, n01[4:0]});
             s2_fx   <= s1_fx;
-            s2_wx0  <= 9'd256 - {1'b0, s1_fx};
             s2_kh   <= n_kh;
             s2_da   <= s1_da;
             s2_ln   <= s1_ln;
@@ -678,7 +698,9 @@ module gpu2d_engine #(
             s3_da   <= s2_da;
             s3_ln   <= s2_ln;
             s3_last <= s2_last;
-            s4_px   <= {vr[20:16], vg[21:16], vb[20:16]};
+            s4_vr   <= vr;
+            s4_vg   <= vg;
+            s4_vb   <= vb;
             s4_kh   <= s3_kh;
             s4_da   <= s3_da;
             s4_ln   <= s3_ln;
@@ -1379,9 +1401,17 @@ module gpu2d_engine #(
                 ch <= ch - oy;
                 state <= S_C3;
             end
+            // The limits registered, then compared: as one clock the
+            // differences, two minima and the comparison into cw and ch
+            // were a late routed path (10.32 ns).
             S_C3: begin
-                if (mw1 < cw) cw <= mw1;
-                if (mh1 < ch) ch <= mh1;
+                ox <= mw1;
+                oy <= mh1;
+                state <= S_C3B;
+            end
+            S_C3B: begin
+                if (ox < cw) cw <= ox;
+                if (oy < ch) ch <= oy;
                 state <= S_C4;
             end
             S_C4: begin
