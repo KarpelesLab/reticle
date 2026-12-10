@@ -72,7 +72,8 @@ enables: `jpeg_dec` and `mpeg2_dec` (both with `dct8_common`), and
 | `BORDER` | 0 | the RGB565 shown in the active area while the display is off |
 | `LAYERS` | 1 | 1 builds the display's layer mode (*Display layers*); 0 builds none of it, and its registers read zero |
 | `EN_JPEG`, `EN_MPEG2`, `EN_H264` | 0, 0, 0 | 1 builds the decoder (*The decoders*); 0 builds nothing of it |
-| `DEC_TW`, `DEC_TH` | 40, 23 | the decoders' frame layout: `frame_addr`'s luma tiles across and down, 32 samples each; 40 x 23 holds 1280 x 720, 23 x 40 720 x 1280. One layout for all three |
+| `DEC_TW`, `DEC_TH` | 40, 23 | the decoders' frame layout: `frame_addr`'s luma tiles across and down, 32 samples each; 40 x 23 holds 1280 x 720, 23 x 40 720 x 1280. The layout of every decoder whose own is not set |
+| `JPEG_TW`, `JPEG_TH`, `MPEG2_TW`, `MPEG2_TH`, `H264_TW`, `H264_TH` | `DEC_TW`, `DEC_TH` | each decoder's own layout (*Each decoder's layout*), 1 to 64 each. A build that sets none of them has one layout, as before 0.3.2 |
 | `JPEG_NSLOT`, `MPEG2_NSLOT`, `H264_NSLOT` | 3, 5, 6 | each decoder's frame slots (its README says how many it needs: JPEG 2 or more, MPEG-2 4 or more, H.264 the stream's references + 2) |
 | `H264_MAX_W_MBS`, `H264_REORDER`, `H264_EOS_WAIT` | 80, 16, 4096 | `h264_dec`'s, passed through |
 | `H264_EN_CABAC`, `H264_EN_B`, `H264_EN_8X8`, `H264_EN_WP`, `H264_EN_SCALING`, `H264_EN_POC1`; `H264_PPS_IDS` | 0; 1 | `h264_dec`'s tools, passed through: all six 0 and `PPS_IDS` 1, the default here, is its Constrained Baseline build (its README, *Builds without some tools*); its own default is every tool and 256 ids |
@@ -156,7 +157,7 @@ zero. Nothing has a read side effect.
 | offset | name | access | bits |
 |---|---|---|---|
 | `0x00` | `ID` | R | `0x4750_3244` ("GP2D") |
-| `0x04` | `VERSION` | R | `[15:0]` interface version, `0x0004` (4: display layers, sub-pixel scaling, JPEG's scale, in package 0.3.1; 3 was blending, 2 the decoders) |
+| `0x04` | `VERSION` | R | `[15:0]` interface version, `0x0005` (5: each decoder's layout, in package 0.3.2; 4 was display layers, sub-pixel scaling and JPEG's scale, in 0.3.1; 3 blending, 2 the decoders) |
 | `0x08` | `CTRL` | R/W | `[0]` RUN: the engine may fetch commands. Write `[1]` = 1: RESET the engine and the decoders (below); reads 1 until it is over |
 | `0x0C` | `STATUS` | R | `[0]` BUSY: a command is in hand or the ring is not empty; `[1]` HALTED on an error; `[2]` WAITING in FLIP or WAIT_VSYNC; `[3]` COMMIT pending (as `SCAN_CTRL[1]`); `[4]` the frame being shown is on; `[5]` it is in layer mode; `[10:8]` the error code |
 | `0x10` | `PEND` | R / W1C lanes | `[0]` CMD: a FENCE was reached; `[1]` VSYNC: a frame event; `[2]` FLIP: a commit was taken; `[3]` ERROR: the engine halted; `[4]` UNDERRUN: a line was not fetched in time; `[5]` PIC: a DEC_WAIT ended, with a picture or the stream's end; `[6]` DECERR: a decoder refused a picture or stream. Sticky; cleared by writing ones. An event in the clock of the write stays pending |
@@ -178,7 +179,7 @@ zero. Nothing has a read side effect.
 | `0x50` | `SIZE` | R | `[15:0]` `H_ACTIVE`, `[31:16]` `V_ACTIVE` |
 | `0x54` | `PARAMS` | R | `[7:0]` `AW`, `[11:8]` log2 `LB_PIX`, `[15:12]` log2 `LINES`, `[23:16]` `DW` |
 | `0x58` | `DEC_PARAMS` | R | `[2:0]` the decoders built (JPEG, MPEG-2, H.264); `[12:8]`, `[20:16]`, `[28:24]` their `NSLOT`s, 0 for one not built |
-| `0x5C` | `DEC_LAYOUT` | R | `[6:0]` `DEC_TW`, `[14:8]` `DEC_TH`, `[28:16]` `FRAME_ROWS`: a slot is `FRAME_ROWS` × 4 096 bytes |
+| `0x5C` | `DEC_LAYOUT` | R | the largest layout: `[6:0]` the most tiles across and `[14:8]` the most down of any decoder built (`DEC_TW`, `DEC_TH` if none is), `[28:16]` that layout's `FRAME_ROWS`, at least every built decoder's. For a program written before version 5, which sizes every region by it; one written for 5 reads each decoder's word below |
 | `0x60` | `FB_JPEG` | R/W lanes | `[AW-1:3]` where JPEG's frame region starts. Changed only while its decoder is idle or reset |
 | `0x64` | `FB_MPEG2` | R/W lanes | the same for MPEG-2 |
 | `0x68` | `FB_H264` | R/W lanes | the same for H.264 |
@@ -190,6 +191,9 @@ zero. Nothing has a read side effect.
 | `0x80` | `DEC_HELD0` | R | the slots the GPU holds: `[15:0]` JPEG's, `[31:16]` MPEG-2's |
 | `0x84` | `DEC_HELD1` | R | `[15:0]` H.264's |
 | `0x88` | `LAYER_BG` | R/W lanes | `[15:0]` pending: the layer mode's background, RGB565 |
+| `0x8C` | `DEC_LAYOUT_JPEG` | R | JPEG's own layout: `[6:0]` `JPEG_TW`, `[14:8]` `JPEG_TH`, `[28:16]` its `FRAME_ROWS`: its slot is `FRAME_ROWS` × 4 096 bytes. Zero if JPEG is not built |
+| `0x90` | `DEC_LAYOUT_MPEG2` | R | the same for MPEG-2 |
+| `0x94` | `DEC_LAYOUT_H264` | R | the same for H.264 |
 | `0xA0` to `0xBC` | `L0_CTRL` ... `L0_DY` | R/W lanes | layer 0, pending (*Display layers*) |
 | `0xC0` to `0xDC` | `L1_CTRL` ... `L1_DY` | R/W lanes | layer 1, pending |
 
@@ -1105,8 +1109,8 @@ README, "The master port" and "Ordering"; not an instance of it):
 The decoder's word address w (`frame_addr`'s `{row, bank, column}`) is
 the byte `FB_x + 2 w`: the decoder's **frame region** starts at its
 `FB_JPEG`, `FB_MPEG2` or `FB_H264` register, doubleword aligned, and is
-`NSLOT × FRAME_ROWS × 4 096` bytes (`DEC_LAYOUT` has `FRAME_ROWS`;
-`frame_addr`'s README the formula):
+`NSLOT × FRAME_ROWS × 4 096` bytes, `FRAME_ROWS` its own layout's (its
+`DEC_LAYOUT_x` word has it; `frame_addr`'s README the formula):
 
 | layout (`DEC_TW` x `DEC_TH`) | a slot | JPEG (3 slots) | MPEG-2 (5) | H.264 (6) |
 |---|---|---|---|---|
@@ -1114,9 +1118,45 @@ the byte `FB_x + 2 w`: the decoder's **frame region** starts at its
 | 23 x 40, 720 x 1280 | 1 440 KiB | 4.2 MiB | 7.0 MiB | 8.4 MiB |
 | 2 x 2, 64 x 64 (the tests) | 16 KiB | 48 KiB | 80 KiB | 96 KiB |
 
+| 23 x 18, 736 x 576 (MPEG-2 at Main Level) | 648 KiB | 1.9 MiB | 3.2 MiB | 3.8 MiB |
+
 *Arithmetic from `frame_addr`'s formula, not measured beyond the tests'
-layout.* All three decoders share the one layout, so it must hold the
-largest picture any of them will decode.
+layouts.* Each decoder's layout must hold the largest picture it will
+decode, and no more.
+
+### Each decoder's layout
+
+`JPEG_TW` x `JPEG_TH`, `MPEG2_TW` x `MPEG2_TH` and `H264_TW` x `H264_TH`
+(version 5, package 0.3.2) are each decoder's own; any not set is
+`DEC_TW` x `DEC_TH`. A system that shows photographs and plays video
+need not give its video slots the photographs' size: `examples/rv64_soc`
+has JPEG at 24 x 40 (768 x 1280, 1 440 KiB a slot) and MPEG-2 at 23 x 18
+(720 x 576 fits, 648 KiB), which gave its Linux 3.1 MiB.
+
+* Each decoder is built at its own layout (its `TW`, `TH`), and its slot
+  is its own `FRAME_ROWS` × 4 096 bytes. `DEC_LAYOUT_JPEG`,
+  `DEC_LAYOUT_MPEG2` and `DEC_LAYOUT_H264` say each; `DEC_LAYOUT` says
+  the largest, so a program that sized every region from it still sizes
+  each one large enough (more than needed, as it always did).
+* YUV_BLIT's row loader has a `frame_addr` for each built decoder whose
+  layout differs from another built one's, and takes the frame row from
+  the one the command names. Only the row depends on the layout; the
+  bank and the column (the low eleven bits of the word address) are
+  every layout's, and come from one instance. The choice is a one-hot
+  register (`m_dsel`) set in the command's first state, and the slot's
+  offset (`m_slot` × the decoder's `FRAME_ROWS`) is chosen by it as well
+  and still added once a command (`m_sb`). When every built decoder has
+  the same layout — every build that sets only `DEC_TW`, `DEC_TH` — the
+  loader is built exactly as before: one `frame_addr`, no choice.
+* A program blitting a picture needs nothing of the layout; one placing
+  slots needs each decoder's `FRAME_ROWS`.
+
+What it costs, where it costs: in a build with two layouts, a
+two-input AND-OR on the thirteen row bits between the `frame_addr`s and
+the adder that makes the row's address, and one on the slot offset's
+seventeen bits before `m_sb`; a `frame_addr` more for each layout
+(constant multiplies and adders, no DSP). *Routed timing* has what that
+measured.
 
 **The offer.** The engine sees a decoder's picture only once every
 write the decoder made before offering it has been answered: if the
@@ -1395,6 +1435,16 @@ to its decoder (`CTRL[1]` reads 1 until all of them are out of reset).
 
 ## Integration
 
+**For a driver written for 0.3 or 0.3.1**, in package 0.3.2 (version
+5): nothing it does changes. Three registers are new (`0x8C`, `0x90`,
+`0x94`, which read zero before), `VERSION` reads 5, and in a build that
+gives its decoders different layouts `DEC_LAYOUT` is the largest
+of them, so a driver sizing every decoder's region from it still sizes
+each one large enough; a build that sets only `DEC_TW`, `DEC_TH` reads
+exactly as before, but for `VERSION`. A minor feature, compatible, so
+0.3.2 and not 0.4.0, by the caret rule below; a project that uses the
+new parameters asks for `^0.3.2` (`examples/rv64_soc` does).
+
 **For a driver written for 0.3**: nothing it does changes. (Which is
 why the package is 0.3.1, not 0.4.0: by the caret rule a project asking
 for `^0.3.0`, as `examples/rv64_soc` does, takes 0.3.1 and would refuse
@@ -1465,8 +1515,9 @@ What a SoC needs to give it, `examples/rv64_soc` first:
   H.264 at the default 1280 x 720 layout) and room for the bitstreams;
   the frame bases and the bitstreams in RAM the GPU's master port
   reaches, uncached for the CPU or flushed before DEC_START.
-* A build choice: which decoders, the layout (`DEC_TW`, `DEC_TH`) for
-  the largest picture, and the slots. *Resources* says what fits the
+* A build choice: which decoders, each one's layout (`JPEG_TW` ...
+  `H264_TH`, or `DEC_TW`, `DEC_TH` for all) for the largest picture it
+  will decode, and the slots. *Resources* says what fits the
   XC7A100T beside the core.
 * For Linux: the framebuffers uncached or written through (the core has
   no cache today), and a device-tree node with `reg` and `interrupts`.
@@ -1840,6 +1891,8 @@ every other byte of memory.
 | a video played: each MPEG-2 picture blitted into the back buffer scaled to the panel, its slot given back, FLIP with WAIT; every frame shown from the first flip on is one of the pictures as the reference renders it, whole, in order, none skipped, and every pixel of the stream what memory held | `a_video_plays_with_flip_between_frames` | |
 | a refused stream halts with error 5, `DEC_ERR` the decoder and status, DECERR and ERROR pending, nothing after it drawn; RESET clears the decoder; the next image decodes | `a_refused_stream_halts_with_the_decoders_status`: a progressive JPEG, an MPEG-1 stream | a refusal after a picture of the same stream |
 | a decoder not built (error 4) — and with none built, opcode 0x10 — and a slot not held (error 6), through YUV_BLIT and DEC_RELEASE | `a_decoder_left_out_and_a_bad_slot_halt`, `bad_commands_halt_and_reset_recovers` | |
+| JPEG and MPEG-2 each at its own layout at once (JPEG 2 x 3, MPEG-2 5 x 2, `DEC_TW` x `DEC_TH` 2 x 2, all with different `FRAME_ROWS`): `ipb_64x48` beside the four-picture Motion JPEG, their YUV_BLITs interleaved, each picture read from its slot at its decoder's layout against ffmpeg's, every blit byte for byte, each decoder writing only inside its region at its own slot size, slots past the first used by both; `DEC_LAYOUT` the largest (5 x 3, from two decoders), the three words each decoder's, H.264's zero | `two_decoders_each_at_its_own_layout` | H.264's leg of the loader's choice (not built there); rows and tile quads beyond the second, which these pictures never reach; timing |
+| all three decoders built at three layouts: it elaborates and the four registers say them | `three_layouts_elaborate_and_say_so` | anything decoded |
 | the conversion's constants are the formulas; the narrowing's division and that it has no ties | `the_colour_constants_are_the_formulas` (no simulation) | |
 | the display's margin with JPEG and MPEG-2 built and MPEG-2 decoding and blitting beside the drawing | `scanout_margin_with_the_decoders_running` | a decoder's worst case at full size |
 | H.264, Constrained Baseline: I and P pictures and a cropped one (30 x 18 of 32 x 32), every frame's md5 ffmpeg's, PIC_SIZE the cropped size, the blits byte for byte | `h264_streams_decode_through_the_gpu` (ignored: 27.6 s in a release build), run on 10 December 2026: `intra_32x32_qp26`, `p_32x32_dump`, `crop_30x18`, **10 frames, every one ffmpeg's** | a crop with a left or top offset: no stream here has one; the rest of the Baseline corpus, which `h264_dec`'s own tests decode |
@@ -1884,19 +1937,27 @@ head 0 against the old tail, and fetched stale commands.
 the reset).
 
 `the_video_bench_catches_deliberate_faults` does the same for the
-decoders' part, on every run:
+decoders' part, on every run (the five "two layouts" faults on the
+build `two_decoders_each_at_its_own_layout` uses, JPEG and MPEG-2 each
+at its own layout, since the one-layout build has no choice to break;
+their messages are from the run of 10 December 2026, package 0.3.2):
 
 | fault | check | what said so |
 |---|---|---|
 | 4:2:0's kept chroma row taken for any luma row | JPEG | "4019 bytes of memory differ" |
 | 4:2:x chroma always from the first half of its doubleword | JPEG | "2200 bytes of memory differ" |
-| the 4:2:0 chroma row not halved | JPEG | "4499 bytes of memory differ" |
+| the 4:2:0 chroma row not halved | JPEG | "4391 bytes of memory differ" in the run of 0.3.2 (4499 when this table was first written, before the timing rounds moved the engine's clocks) |
 | full range converted with limited range's luma offset | JPEG | "3845 bytes of memory differ" |
 | green narrowed to six bits without rounding | JPEG | "1179 bytes of memory differ" |
-| a picture offered in the clock it rises, its last burst unwritten | the JPEG test as it stands (stalling memory) | "16 bytes of memory differ": the 4:4:4 image's last Cr row |
+| a picture offered in the clock it rises, its last burst unwritten | the JPEG test as it stands (stalling memory) | "16 bytes of memory differ": the 4:4:4 image's last Cr row (31 bytes in the run of 0.3.2) |
 | port 1 hands over the word in the next lane | MPEG-2 | "ipb_64x48 picture 1: 214 from ffmpeg's decode": the first P picture |
 | DEC_RELEASE never reaches the decoder | Motion JPEG | "no interrupt in 600000 clocks": the fourth picture never comes with three slots held |
 | the bitstream's bytes from the wrong end of each doubleword | JPEG | "PIC_INFO 0x200": the stream ended with no picture |
+| MPEG-2's rows read at JPEG's layout | two layouts | "10027 bytes of memory differ" |
+| MPEG-2's slot placed at JPEG's `FRAME_ROWS` | two layouts | "13557 bytes of memory differ" |
+| the layout chosen by the decoder of the command before (kept from the first) | two layouts | "13322 bytes of memory differ" |
+| every decoder built at `DEC_TW` x `DEC_TH` | two layouts | "14 bytes of memory differ": the pictures, decoded at the wrong layout and read at the right one, are the same garbage to the reference and to the engine, and only where the wrong layout's writes landed on what a blit reads does it show; a narrow catch |
+| `DEC_LAYOUT_MPEG2` reads JPEG's word | two layouts | "DEC_LAYOUT_MPEG2 reads 0x70302, not 0x60205" |
 
 The early-offer fault is the bug *The decoders* describes, put back. On
 the quick memory and three images it passed: whether the engine takes
