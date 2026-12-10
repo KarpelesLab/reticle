@@ -24,11 +24,14 @@
 //   is -2^63 remainder 0) come out of the datapath as they do in
 //   `rv32imac_muldiv`, for the same reasons.
 //
-//   With MUL_FAST the multiply is a signed 65 x 65 product in two
-//   clocks: four 33 x 33 partial products between two registers, then
-//   their sum into a third: `done` three clocks after `start`. One
-//   product in one clock was the core's longest path once the data TLB
-//   was registered (15.93 ns by the routed estimate). Without MUL_FAST the
+//   With MUL_FAST the multiply is a signed 65 x 65 product in three
+//   clocks: sixteen 18 x 18 partial products, one DSP48E1 each, between
+//   two registers, then each row's sum into a third and the rows' sum
+//   into a fourth: `done` four clocks after `start`. One product in one
+//   clock was the core's longest path once the data TLB was registered
+//   (15.93 ns by the routed estimate); four 33 x 33 products in one clock
+//   and their sum in the next was one of them again once the pipeline
+//   was shortened (2026-12-10). Without MUL_FAST the
 //   multiply shares the divider's registers: shift and add on
 //   magnitudes, a bit a clock, and a 128-bit negation at the end. With
 //   DIVIDER = 0 the divisions are not built (the core then reports them
@@ -40,7 +43,7 @@
 module rv64imac_muldiv #(
     // 1 builds the divisions.
     parameter DIVIDER  = 1,
-    // 1 multiplies with one registered product, 0 by shift and add.
+    // 1 multiplies with sixteen registered DSP products, 0 by shift and add.
     parameter MUL_FAST = 1
 ) (
     input  wire        clk,
@@ -54,12 +57,13 @@ module rv64imac_muldiv #(
     output wire        done,
     output wire [63:0] result
 );
-    localparam [1:0] S_IDLE = 2'd0;
-    localparam [1:0] S_RUN  = 2'd1;
-    localparam [1:0] S_DONE = 2'd2;
-    localparam [1:0] S_SUM  = 2'd3;
+    localparam [2:0] S_IDLE = 3'd0;
+    localparam [2:0] S_RUN  = 3'd1;
+    localparam [2:0] S_DONE = 3'd2;
+    localparam [2:0] S_SUM  = 3'd3;
+    localparam [2:0] S_ROW  = 3'd4;
 
-    reg [1:0]  state;
+    reg [2:0]  state;
     reg [5:0]  count;
     reg [63:0] hi;
     reg [63:0] lo;
@@ -94,26 +98,61 @@ module rv64imac_muldiv #(
     wire has_div  = (DIVIDER != 0);
 
     // fa * fb, with fa = {neg_r, dvs} and fb = {neg_q, lo} as 65-bit
-    // signed numbers, split at bit 32: a high part of 33 signed bits and a
-    // low part of 32 unsigned ones (a 33-bit signed number with a zero on
-    // top), so that fa * fb = hh << 64 + (hl + lh) << 32 + ll.
+    // signed numbers, each split into four pieces at bits 17, 34 and 51:
+    // three of 17 unsigned bits and a top one of 14 signed bits, each an
+    // 18-bit signed number, which one DSP48E1 multiplies on its own. So
+    // fa * fb = sum over i, j of a_i * b_j << 17 * (i + j). The sixteen
+    // products are registered (`r_pp`), each row's four are summed into a
+    // register (`r_row`, a clock), and the four rows into `product` (a
+    // clock). Four 33 x 33 partial products, each two cascaded DSP48E1 and
+    // a fabric adder in one clock, were among the core's longest paths
+    // once its pipeline was shortened (10.45 to 11.64 ns, by placement).
     reg [127:0] product;
-    wire signed [32:0] fa_h = {neg_r, dvs[63:32]};
-    wire signed [32:0] fa_l = {1'b0, dvs[31:0]};
-    wire signed [32:0] fb_h = {neg_q, lo[63:32]};
-    wire signed [32:0] fb_l = {1'b0, lo[31:0]};
-    wire signed [65:0] pp_hh = fa_h * fb_h;
-    wire signed [65:0] pp_hl = fa_h * fb_l;
-    wire signed [65:0] pp_lh = fa_l * fb_h;
-    wire signed [65:0] pp_ll = fa_l * fb_l;
-    reg  signed [65:0] r_hh;
-    reg  signed [65:0] r_hl;
-    reg  signed [65:0] r_lh;
-    reg  signed [65:0] r_ll;
-    wire [127:0] fp = ({{62{r_hh[65]}}, r_hh} << 64)
-                    + ({{62{r_hl[65]}}, r_hl} << 32)
-                    + ({{62{r_lh[65]}}, r_lh} << 32)
-                    + {{62{r_ll[65]}}, r_ll};
+    function signed [17:0] piece;
+        input [64:0] x;
+        input [1:0]  k;
+        begin
+            case (k)
+                2'd0:    piece = {1'b0, x[16:0]};
+                2'd1:    piece = {1'b0, x[33:17]};
+                2'd2:    piece = {1'b0, x[50:34]};
+                default: piece = {{4{x[64]}}, x[64:51]};
+            endcase
+        end
+    endfunction
+    wire [64:0] fa = {neg_r, dvs};
+    wire [64:0] fb = {neg_q, lo};
+    reg  [16*36-1:0] r_pp;     // a_i * b_j at (4 * i + j) * 36
+    reg  [4*92-1:0]  r_row;    // row i: sum over j of a_i * b_j << 17 * j
+    wire [16*36-1:0] pp;
+    wire [4*92-1:0]  row;
+    genvar gi, gj;
+    generate
+        for (gi = 0; gi < 4; gi = gi + 1) begin : g_row
+            for (gj = 0; gj < 4; gj = gj + 1) begin : g_col
+                wire signed [17:0] a_p = piece(fa, gi);
+                wire signed [17:0] b_p = piece(fb, gj);
+                wire signed [35:0] p   = a_p * b_p;
+                assign pp[(4*gi+gj)*36 +: 36] = p;
+            end
+            wire [35:0] t0 = r_pp[(4*gi+0)*36 +: 36];
+            wire [35:0] t1 = r_pp[(4*gi+1)*36 +: 36];
+            wire [35:0] t2 = r_pp[(4*gi+2)*36 +: 36];
+            wire [35:0] t3 = r_pp[(4*gi+3)*36 +: 36];
+            assign row[gi*92 +: 92] = {{56{t0[35]}}, t0}
+                                    + ({{56{t1[35]}}, t1} << 17)
+                                    + ({{56{t2[35]}}, t2} << 34)
+                                    + ({{56{t3[35]}}, t3} << 51);
+        end
+    endgenerate
+    wire [91:0] w0 = r_row[0*92 +: 92];
+    wire [91:0] w1 = r_row[1*92 +: 92];
+    wire [91:0] w2 = r_row[2*92 +: 92];
+    wire [91:0] w3 = r_row[3*92 +: 92];
+    wire [127:0] fp = {{36{w0[91]}}, w0}
+                    + ({{36{w1[91]}}, w1} << 17)
+                    + ({{36{w2[91]}}, w2} << 34)
+                    + ({{36{w3[91]}}, w3} << 51);
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -125,10 +164,8 @@ module rv64imac_muldiv #(
             neg_q   <= 1'b0;
             neg_r   <= 1'b0;
             product <= 128'd0;
-            r_hh    <= 66'd0;
-            r_hl    <= 66'd0;
-            r_lh    <= 66'd0;
-            r_ll    <= 66'd0;
+            r_pp    <= {(16*36){1'b0}};
+            r_row   <= {(4*92){1'b0}};
         end else if (clear) begin
             state <= S_IDLE;
         end else begin
@@ -160,11 +197,8 @@ module rv64imac_muldiv #(
                 end
                 S_RUN: begin
                     if (~is_div & fast_mul) begin
-                        r_hh  <= pp_hh;
-                        r_hl  <= pp_hl;
-                        r_lh  <= pp_lh;
-                        r_ll  <= pp_ll;
-                        state <= S_SUM;
+                        r_pp  <= pp;
+                        state <= S_ROW;
                     end else begin
                         if (is_div) begin
                             if (div_diff[65]) begin
@@ -181,6 +215,10 @@ module rv64imac_muldiv #(
                         if (count == 6'd0) state <= S_DONE;
                         else               count <= count - 6'd1;
                     end
+                end
+                S_ROW: begin
+                    r_row <= row;
+                    state <= S_SUM;
                 end
                 S_SUM: begin
                     product <= fp;
