@@ -130,19 +130,22 @@ which is bit 40.
 
 ## The optional joybus devices
 
-Three devices are built behind parameters that all default to **0**.
+Four devices are built behind parameters that all default to **0**.
 With every one off, this block is byte-for-byte the one above — the
 save-state vector, the reply path and every register are unchanged, and
 each existing test is untouched — so a console that leaves them off pays
-nothing. (The fabric proof of this is in the commit that added them:
-features-off places and routes to the same 501 LUT6, 199 flip-flops as
-master, and features-on to the figures below.)
+nothing. (The fabric proof: on the XC7A100T at grade 2, features-off
+synthesises to the same 502 LUT6, 199 flip-flops, 24 CARRY4 and 8
+RAM64X1S as master — the full mapping report is identical line for line —
+and its harness bitstream decodes with 0 bits unexplained, the arcs
+exactly the router's. `CPAK=1` is below.)
 
 | Parameter | |
 |---|---|
 | `PAD2` | 1: a second standard controller, on **channel 1** |
 | `EEPROM` | 1: a 4 Kbit EEPROM, 2: a 16 Kbit EEPROM, on **channel 4** |
 | `RTC` | 1: a joybus real-time clock, on **channel 4** |
+| `CPAK` | 1: a Controller Pak (32 KiB) in the first controller's slot |
 
 Each is a joybus device reached through the same copy / announce / copy
 path as the first controller. They are written from the n64brew wiki's
@@ -181,6 +184,49 @@ to it. The `00 10 00` identity is a **reading of the wiki, not measured**
 against a second source, unlike the EEPROM's and controller's identity
 words, which are widely attested.
 
+**The Controller Pak** (`CPAK`) is the 32 KiB memory accessory that
+plugs into a controller's slot, here the first controller's. When it is
+present the controller's identity reports an accessory: the third status
+byte is `01` (accessory present), not `02` (none). It is written from
+n64brew's *Joybus Protocol* / *Controller Pak* documentation; **no
+emulator's or other core's source was read.** It answers, on **channel 0**
+while that controller is plugged in:
+
+| Command | TX | RX | |
+|---|---|---|---|
+| `00`/`FF` | 1 | 3 | identity: `05 00 01` — a controller with an accessory present |
+| `02` | 3 | 33 | read: command + a two-byte address, then 32 data bytes and a data CRC |
+| `03` | 35 | 1 | write: command + address + 32 data bytes in; the data CRC out |
+
+The 16-bit address word carries the 32-byte sector in its top eleven bits
+and a **5-bit address CRC** (polynomial x⁵+x⁴+x²+1) in its low five. A
+real pak uses the address bits and leaves the CRC to the console to get
+right, so **this pak masks the low five bits off and never checks them** —
+the address CRC lives wholly on the console side and is exercised and
+cross-checked in the test, not in this block. Bit 15 (above 32 KiB, the
+probe/Rumble region) is not addressed and wraps.
+
+The **data CRC** is this block's: an 8-bit CRC (polynomial x⁸+x⁷+x²+1,
+`0x85`) over the 32 data bytes and a zero flush byte, computed in the
+fabric as the bytes are read out (a read) or written in (a write). It is
+the widely-attested Controller Pak data CRC.
+
+The 32 KiB live in an **inferred block RAM** (eight RAMB36E1 on the
+XC7A100T), read through a registered port so the memory infers as block
+RAM rather than distributed. **They are not battery-backed here** — like
+the EEPROM, persisting them across a power cycle is a board's or a
+save-state's job — and the pak's bytes are not on the save-state port.
+
+**The Rumble Pak is not built, by choice.** At the joybus identity level
+a Rumble Pak and a Controller Pak are indistinguishable — both report an
+accessory present (`01`). Software tells them apart only by probing the
+`0x8000` region, where a Controller Pak is RAM and a Rumble Pak is a
+register that reads back `0x80`; those probe values and the per-address
+semantics are a **single-source reading** this author could not
+cross-check, so modelling them record-for-record would enshrine exactly
+the kind of unverified reading this repository warns against. The motor
+is out of scope regardless. It is left as future work.
+
 ## What is not done
 
 * **The wires**, and so time. A copy takes as long as RDRAM takes (32
@@ -199,8 +245,10 @@ words, which are widely attested.
   parameters above; with them off, as they ship, channels 1 to 4 answer
   nothing. Channels 2 and 3 have no controller even with `PAD2`, and the
   EEPROM is not battery-backed ("The optional joybus devices").
-* **Accessories**: no Controller Pak, no Rumble Pak; commands 02 and
-  03 are not answered.
+* **Accessories, by default.** A Controller Pak (`CPAK`) is built behind
+  its parameter; with it off, commands 02 and 03 are not answered and the
+  controller reports no accessory. The Rumble Pak (and its motor) and the
+  Transfer Pak are not built ("The optional joybus devices").
 * **The CIC's challenge**, the reset button, the watchdog.
 * **`SI_PIF_AD_WR4B` and `SI_PIF_AD_RD4B`**, which the wiki calls
   "basically broken" and unneeded.
@@ -225,14 +273,20 @@ words, which are widely attested.
 | `a_second_controller_answers_on_channel_1` | the second controller's identity and state on channel 1, its own wires, and that channel 0 is unaffected | that the two share no code path by accident — both run the one controller block |
 | `eeprom_4k_holds_and_returns_its_blocks`, `eeprom_16k_…` | the EEPROM's type byte (asserted as the fixed `80`/`C0`), a block written and read back, several blocks kept independent (so a write to the wrong block is caught on read), an unwritten block, the highest block of the part | persistence across power — there is none here; whether a real part's unwritten bytes are `00` (they are `FF`) |
 | `rtc_status_and_blocks_hold_what_is_written` | the RTC's command framing (06/07/08 lengths), the three blocks held and read back, the status identity `00 10 00` | time advancing — it does not here; and the `00 10 00` word is the RTL's own reading (author-shared oracle), not independently attested as the EEPROM's and controller's are |
+| `a_controller_pak_identifies_reads_and_writes` | the accessory-present identity (`05 00 01`, asserted as a fixed constant), 32-byte sectors written and read back against a model, the data CRC on both (checked against an independent transcription), the address CRC cross-checked two ways over every address word, and that the RTL addresses on the top bits and ignores the 5-bit CRC | whether a real pak returns the CRC inverted on an error, or the freshly-inserted `03` status transient — the pak is modelled as always present; and the data CRC shares one published algorithm with the RTL (author-shared oracle), though the address CRC does not |
 
-**EEPROM and controller identity words are asserted as fixed, documented
-constants** (`05 00 02`, `00 80 00`, `00 C0 00`), independent of the
-model, since they are widely attested. The read/write round-trips are
-held to a Rust model record-for-record, but that model and the RTL were
-written by one reader from one wiki — the shared-oracle caveat this
-block's last paragraph already names. The RTC's `00 10 00` is weaker
-still: it is quoted, not measured.
+**EEPROM, controller and accessory-present identity words are asserted as
+fixed, documented constants** (`05 00 02`, `05 00 01`, `00 80 00`,
+`00 C0 00`), independent of the model, since they are widely attested. The
+read/write round-trips are held to a Rust model record-for-record, but
+that model and the RTL were written by one reader from one wiki — the
+shared-oracle caveat this block's last paragraph already names. The RTC's
+`00 10 00` is weaker still: it is quoted, not measured. The Controller
+Pak's **address CRC is independently cross-checked** (a libdragon xor
+table against a bit-serial shift of the polynomial, over all 65536 address
+words), and the RTL does not use it; its **data CRC** is held to the
+widely-attested libdragon algorithm, but that algorithm is transcribed
+once for both the RTL and the test, so it is an author-shared oracle.
 
 Broken on purpose, all nine caught: no no-device bit; a controller on
 every channel; RST not made and wires 7 and 6 passed through; the
@@ -245,5 +299,15 @@ both ways and compares the answer with the wires.
 
 ## Resources
 
-On the XC7A100T at grade 2, alone: 501 LUT6, 199 flip-flops, and the
-RAM in eight RAM64X1S.
+On the XC7A100T at grade 2, alone, with every optional device off: 502
+LUT6, 199 flip-flops, 24 CARRY4, and PIF RAM in eight RAM64X1S. No DSP,
+no block RAM.
+
+With `CPAK=1`: 664 LUT6, 234 flip-flops, 38 CARRY4, the same eight
+RAM64X1S, and the pak's 32 KiB in **8 RAMB36E1** block RAMs. (The
+`502`/`664` are mapping-report figures; a standalone bitstream is not
+possible — the block has more ports, ~719, than any reachable part has IO
+pins — so the "every bit decodes" check runs through a small IO-reduction
+harness that keeps all of the block's logic. Features-off decodes 44706
+set bits and features-on 62648, both with 0 unexplained and the arcs
+exactly the router's.)
