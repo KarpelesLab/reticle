@@ -137,22 +137,37 @@ module vr4300 #(
     // high and leaves the save ports unconnected pays nothing.
     parameter SS_ENABLE = 0,
     // 1 overlaps the fetch of the next instruction with the execution of
-    // this one: a simple EXEC-class instruction reads the word at `npc`
-    // onto the bus while it runs, and when it retires it enters EXEC on
-    // that word directly instead of spending a FETCH clock — the common
-    // case is one clock an instruction, a two-stage pipeline in effect.
-    // The hazards a FETCH clock stood between are kept: an interrupt or NMI
-    // is checked on entry to EXEC exactly as FETCH checked it, so it is
-    // taken at the same instruction boundary and preempts the instruction;
-    // and the prefetched word is used only when the next fetch really is
-    // `npc` with the mode and segment unchanged — not after an ERET, a
-    // nullified likely branch, a write to Status or Config, or an exception
-    // — which is the same `fs_good` the fetch pre-judges. A delay slot and
-    // a branch target are themselves `npc` in their turn, so a taken branch
-    // overlaps too. It is for the bus; with CACHE it folds away (the caches
-    // have their own lookahead and still spend the FETCH clock). At
-    // PREFETCH = 0 the core is the plain multi-cycle machine, bit for bit.
-    // It adds no flip-flop, so the save-state is unchanged whatever this is.
+    // this one, so the common case is one clock an instruction instead of
+    // two — a two-stage pipeline in effect. How the next word is obtained
+    // depends on whether the caches are in:
+    //
+    //   CACHE = 0 (the bus core): a simple EXEC-class instruction reads the
+    //   word at `npc` onto the bus while it runs, and when it retires enters
+    //   EXEC (`S_EXEC`) on that word directly, the bus having answered in
+    //   the cycle it was asked.
+    //
+    //   CACHE = 1 (the cached core): the instruction cache already reads
+    //   `npc`'s line during EXEC, but its data and tag land the edge after
+    //   the address, too late to capture at the retiring edge. So the core
+    //   enters the overlapped EXEC (`S_EXEC_FWD`) and decodes straight from
+    //   the cache output `ic_q` that next cycle, skipping the FETCH clock
+    //   the hit would have cost. A cache miss there is speculative and
+    //   costs nothing architectural: the cycle is discarded and the word is
+    //   fetched for real.
+    //
+    // The hazards a FETCH clock stood between are kept, both ways: an
+    // interrupt or NMI is checked on entry to EXEC exactly as FETCH checked
+    // it, so it is taken at the same instruction boundary and preempts the
+    // instruction; and the next instruction is overlapped only when its
+    // fetch really is `npc` with the mode and segment unchanged — not after
+    // an ERET, a nullified likely branch, a write to Status or Config, or an
+    // exception — which is the same `fs_good` the fetch pre-judges, and only
+    // in a direct (unmapped, so no TLB) segment. A delay slot and a branch
+    // target are themselves `npc` in their turn, so a taken branch overlaps
+    // too. At PREFETCH = 0 the core is the plain multi-cycle machine, bit
+    // for bit, cached or not. It adds no flip-flop (the overlapped EXEC is a
+    // spare `state` encoding), so the save-state is unchanged whatever this
+    // is.
     parameter PREFETCH = 1
 ) (
     input  wire        clk,
@@ -245,6 +260,14 @@ module vr4300 #(
     localparam [2:0] S_TLB   = 3'd4;
     localparam [2:0] S_MD    = 3'd5;
     localparam [2:0] S_FP    = 3'd6;
+    // The overlapped EXEC of the cached core: the same as S_EXEC but the
+    // instruction word comes from the instruction cache's lookahead output
+    // (`ic_q`) rather than `ir`, because the FETCH clock that would have
+    // latched it was folded away. It reuses the spare `state` encoding, so
+    // it adds no flip-flop — `state` is already in the save-state — and at
+    // the default encoding every comparison against it folds to a constant
+    // when the cached overlap is off.
+    localparam [2:0] S_EXEC_FWD = 3'd7;
 
     // Who asked for the TLB.
     localparam [1:0] T_FETCH = 2'd0;
@@ -292,11 +315,29 @@ module vr4300 #(
     // code and nothing it would write survives into the netlist.
     wire ss_load = (SS_ENABLE != 0) & ss_we;
 
-    // Fetch-during-execute is armed only for the bus core: with the caches
-    // the fetch is a cache lookup with its own lookahead, which this does
-    // not touch. At 0 everything guarded by it is a compile-time constant
-    // and folds away, leaving the plain multi-cycle machine.
-    localparam DO_PF = (PREFETCH != 0) && (CACHE == 0);
+    // Fetch-during-execute, two forms, both under PREFETCH.
+    //
+    //   DO_PF   the bus core: the next word is read onto the bus during
+    //           EXEC and captured into `ir` at the retiring edge, because
+    //           the bus answers in the cycle it is asked.
+    //   DO_CPF  the cached core: the instruction cache's lookahead already
+    //           reads `npc` during EXEC, but its data and tag land on the
+    //           edge *after* the address, so the word cannot be captured at
+    //           the retiring edge. Instead the core enters the overlapped
+    //           EXEC (`S_EXEC_FWD`) and decodes straight from `ic_q` that
+    //           next cycle, skipping the FETCH clock the hit would have
+    //           cost. The two never coexist (one needs CACHE == 0, the
+    //           other CACHE != 0).
+    //
+    // At PREFETCH = 0 both are a compile-time constant 0 and everything
+    // guarded by them folds away, leaving the plain multi-cycle machine
+    // (cached or not) bit for bit.
+    localparam DO_PF  = (PREFETCH != 0) && (CACHE == 0);
+    localparam DO_CPF = (PREFETCH != 0) && (CACHE != 0);
+    // The interrupt/NMI gate on entry to EXEC is shared by both: whenever a
+    // fetch is overlapped, EXEC is the instruction boundary the FETCH clock
+    // used to be.
+    localparam DO_ANYPF = DO_PF || DO_CPF;
 
     // -----------------------------------------------------------------
     // State.
@@ -395,16 +436,42 @@ module vr4300 #(
                          cause_code, 2'b00};
     wire        irq_now = st_ie & ~st_exl & ~st_erl & ((cause_ip & st_im) != 8'd0);
 
+    // The instruction cache's registered outputs, declared here because the
+    // decode below reads `ic_q` directly in the overlapped EXEC; the caches
+    // drive them in the generate block near the bottom.
+    wire [31:0] ic_q;
+    wire [20:0] ic_tq;      // valid, the frame
+    wire [31:0] dc_q;
+    wire [21:0] dt_q;       // valid, dirty, the frame
+
     // -----------------------------------------------------------------
     // Decode.
     // -----------------------------------------------------------------
-    wire [5:0]  op  = ir[31:26];
-    wire [4:0]  rs  = ir[25:21];
-    wire [4:0]  rt  = ir[20:16];
-    wire [4:0]  rd  = ir[15:11];
-    wire [4:0]  sa  = ir[10:6];
-    wire [5:0]  fn  = ir[5:0];
-    wire [15:0] imm = ir[15:0];
+    // In the overlapped EXEC (`S_EXEC_FWD`, the cached core's folded fetch)
+    // the instruction word has not been latched into `ir`; it is the cache
+    // lookahead output `ic_q`, stable this cycle. `ir_use` selects it there
+    // and `ir` everywhere else, so every state but the one overlapped cycle
+    // is unchanged. Constant `ir` when the cached overlap is off.
+    wire        cfwd   = DO_CPF && (state == S_EXEC_FWD);
+    wire [31:0] ir_use = cfwd ? ic_q : ir;
+    // EXEC is both the plain S_EXEC and the overlapped S_EXEC_FWD; every
+    // signal that keyed off S_EXEC keys off `in_exec` instead, so the one
+    // extra encoding runs the same decode and commit. `cf_squash` is high
+    // in an overlapped cycle whose word missed the instruction cache — the
+    // speculative fetch was not there — and is assigned once `ic_vld` and
+    // `ic_tq` are in scope; it suppresses the whole cycle (no commit, no
+    // unit start, no exception) and sends the core to FETCH to read the
+    // word for real. Constant 0 when the cached overlap is off.
+    wire        in_exec = (state == S_EXEC) | cfwd;
+    wire        cf_squash;
+
+    wire [5:0]  op  = ir_use[31:26];
+    wire [4:0]  rs  = ir_use[25:21];
+    wire [4:0]  rt  = ir_use[20:16];
+    wire [4:0]  rd  = ir_use[15:11];
+    wire [4:0]  sa  = ir_use[10:6];
+    wire [5:0]  fn  = ir_use[5:0];
+    wire [15:0] imm = ir_use[15:0];
     wire [63:0] simm = {{48{imm[15]}}, imm};
 
     // What the result is.
@@ -847,7 +914,7 @@ module vr4300 #(
     wire [63:0] npc4     = npc + 64'd4;
     wire [63:0] npc8     = npc + 64'd8;
     wire [63:0] rel_tgt  = npc + {simm[61:0], 2'b00};
-    wire [63:0] abs_tgt  = {npc[63:28], ir[25:0], 2'b00};
+    wire [63:0] abs_tgt  = {npc[63:28], ir_use[25:0], 2'b00};
     wire [63:0] br_tgt   = d_jreg ? a : d_jabs ? abs_tgt : rel_tgt;
     wire        taken    = d_branch & cond;
     wire        nullify  = d_branch & d_likely & ~cond;
@@ -903,7 +970,7 @@ module vr4300 #(
     // The TLB is searched for the address in hand, or for EntryHi, in
     // the state before TLB — FETCH or MEM finding it needs a
     // translation, EXEC decoding TLBP — and answers in TLB.
-    wire        probing  = (state == S_EXEC) & d_tlbp;
+    wire        probing  = in_exec & d_tlbp;
     wire        tlb_we;
     wire [4:0]  tlb_widx;
     wire        tlb_hit;
@@ -1002,7 +1069,6 @@ module vr4300 #(
     // -----------------------------------------------------------------
     // EXEC: the exceptions an instruction raises by itself.
     // -----------------------------------------------------------------
-    wire in_exec = (state == S_EXEC);
     wire e_ri    = d_ri | (d_wide & ~wide_ok);
     wire e_tr    = d_trap & cond;
     wire e_ov    = (d_ovf & ov32) | (d_ovf64 & ov64);
@@ -1012,7 +1078,10 @@ module vr4300 #(
     // or overflow, so what starts it does not wait for the adder either.
     wire e_early = d_cpu | e_ri | d_sys | d_brk;
     wire e_any   = e_early | e_tr | e_ov;
-    wire e_fault = in_exec & e_any;
+    // A missed overlapped word decodes to garbage, so none of its
+    // exceptions are real: `cf_squash` takes them out (constant 0 off the
+    // cached overlap, where `e_fault` is its old self).
+    wire e_fault = in_exec & e_any & ~cf_squash;
     wire [4:0] e_code = d_cpu ? X_CPU : e_ri ? X_RI : d_sys ? X_SYS
                       : d_brk ? X_BP  : e_tr ? X_TR : X_OV;
     wire [1:0] e_ce   = d_cpu ? d_cpu_ce : e_ri ? d_ri_ce : 2'd0;
@@ -1028,9 +1097,13 @@ module vr4300 #(
     // the execute that follows it — `irq` is held across an instruction,
     // Count and Status move only on a step — so this fires only for one
     // that did not, which is what the corpus on a bus that makes it wait
-    // holds. Dead (constant 0) when prefetch is off.
-    wire e_nmi = DO_PF & in_exec & (nmi_pend | (nmi & ~nmi_q));
-    wire e_int = DO_PF & in_exec & ~e_nmi & irq_now;
+    // holds. Dead (constant 0) when prefetch is off; armed for both the bus
+    // overlap and the cached one (`DO_ANYPF`). An overlapped word that
+    // missed (`cf_squash`) is not a boundary to take an interrupt at — the
+    // interrupt stays pending and is taken at the refetch — so it is held
+    // off there too.
+    wire e_nmi = DO_ANYPF & in_exec & ~cf_squash & (nmi_pend | (nmi & ~nmi_q));
+    wire e_int = DO_ANYPF & in_exec & ~cf_squash & ~e_nmi & irq_now;
     wire exec_intr = e_int | e_nmi;
     // A preempted instruction commits nothing and starts no unit, exactly
     // as one the decode faults early (`e_early`) does. Folding `exec_intr`
@@ -1225,8 +1298,11 @@ module vr4300 #(
     // starts a unit: the interrupt or NMI is taken in its place. It rides
     // `e_early_pf` into the enables below; `exec_ok` carries it beside
     // `~e_any` for `commit_exec` and the retire.
-    wire        exec_ok = in_exec & ~e_any & ~exec_intr;
-    wire        exec_go = in_exec & ~e_early_pf;
+    // `cf_squash` rides beside `~exec_intr` and `~e_early_pf`: a missed
+    // overlapped word retires nothing and starts no unit, the same as a
+    // preempted one, and folds to the old signal off the cached overlap.
+    wire        exec_ok = in_exec & ~e_any & ~exec_intr & ~cf_squash;
+    wire        exec_go = in_exec & ~e_early_pf & ~cf_squash;
 
     wire [SS_MD_W-1:0] md_ss_o;
 
@@ -1351,7 +1427,8 @@ module vr4300 #(
     // the COP0 and COP2 writes below, none of which is ADD/SUB/DADD/DSUB
     // or a trap — `d_ovf`, `d_ovf64` and `d_trap` are all zero, so
     // `e_any == e_early` and this is bit-identical to `commit_exec`.
-    wire commit_exec_ne = in_exec & ~e_early_pf & ~d_mem & ~d_md & ~d_tlbp & ~d_fp;
+    wire commit_exec_ne = in_exec & ~e_early_pf & ~cf_squash
+                        & ~d_mem & ~d_md & ~d_tlbp & ~d_fp;
     wire commit_fp    = in_fp & fp_done & ~fp_fault;
     wire commit_md    = (state == S_MD) & md_done;
     wire commit_probe = (state == S_TLB) & (tlb_for == T_PROBE);
@@ -1407,7 +1484,7 @@ module vr4300 #(
     // endpoint (`wired_late` and `random`; examples/n64/README.md).
     // `retire` and `take_exc` keep their exact values for the data paths
     // that select on them.
-    wire exec_step = in_exec & (e_any | (~d_mem & ~d_md & ~d_tlbp & ~d_fp));
+    wire exec_step = in_exec & ~cf_squash & (e_any | (~d_mem & ~d_md & ~d_tlbp & ~d_fp));
     wire step = exec_step
               | commit_md | commit_probe | commit_mem | commit_fp | commit_cop
               | f_int | e_int | f_fault | m_fault | pk_take | f_nmi | e_nmi;
@@ -1437,7 +1514,8 @@ module vr4300 #(
     // exception cone — e_ov | e_tr | e_early, then exec_ok and
     // commit_exec — off the register file's write enable, which was the
     // latest endpoint once the TLB and CP0 enables came off it.
-    wire gpr_commit = in_exec & ~e_early_pf & ~d_mem & ~d_md & ~d_tlbp & ~d_fp
+    wire gpr_commit = in_exec & ~e_early_pf & ~cf_squash
+                    & ~d_mem & ~d_md & ~d_tlbp & ~d_fp
                     & (ex_dest != 5'd0);
     assign rf_we = (gpr_commit & ~e_ov)
                  | (commit_mem & mem_writes_reg & (rt != 5'd0));
@@ -1481,11 +1559,6 @@ module vr4300 #(
     reg [10:0] dc_ra_q;
     reg        dc_vld;
 
-    wire [31:0] ic_q;
-    wire [20:0] ic_tq;      // valid, the frame
-    wire [31:0] dc_q;
-    wire [21:0] dt_q;       // valid, dirty, the frame
-
     // Without the caches the sequencer is said outright never to run, so
     // that nothing of it is built.
     assign c_idle = (CACHE == 0) | (cs == C_IDLE);
@@ -1517,6 +1590,36 @@ module vr4300 #(
     // estimate was 15.77 ns with it and 15.77 without, so it is not here.)
     wire i_hit  = ic_tq[20] & (ic_tq[19:0] == x_pa[31:12]);
     wire d_hit  = dt_q[21] & (dt_q[19:0] == x_pa[31:12]);
+
+    // -----------------------------------------------------------------
+    // The cached fetch overlap (`DO_CPF`).
+    //
+    // The instruction cache already reads the next instruction's line
+    // during this EXEC (`ahead`, `ic_ra = npc`), but its data and tag land
+    // the edge after. So instead of spending a FETCH clock to latch them,
+    // the core enters the overlapped EXEC (`S_EXEC_FWD`) and decodes
+    // straight from `ic_q`. `cf_enter` is the decision, taken at a retiring
+    // EXEC: the next fetch must be `npc`, in a direct (unmapped, so no TLB)
+    // segment, aligned, and not redirected — exactly the conditions the bus
+    // overlap's `pf_issue`/`pf_use` demand, so a delay slot and a branch
+    // target overlap too, and an ERET, a nullified likely branch, a Status
+    // or Config write, or an exception all fall back to FETCH.
+    //
+    // Whether that word is actually in the cache is not known until its tag
+    // is out — this cycle, not the retiring one — so entry is speculative.
+    // `cf_pa` is the fetched address's frame (the segment was judged a
+    // state early into `fs_k`, as `pc`'s), and `cf_hit` compares the tag the
+    // lookahead produced. A miss (`cf_squash`) discards the cycle and the
+    // core fetches for real; the speculative cache read altered nothing.
+    wire [31:0] cf_pa  = fs_k ? {3'b000, pc[28:0]} : pc[31:0];
+    wire        cf_hit = ic_vld & ic_tq[20] & (ic_tq[19:0] == cf_pa[31:12]);
+    assign      cf_squash = cfwd & ~cf_hit;
+    // `fs_c_d` as well: an uncached fetch (kseg1, the boot ROM and the
+    // console's I/O) is never in the instruction cache, so overlapping it
+    // would only speculate a certain miss and pay for the recovery. Those
+    // take the ordinary FETCH onto the bus, as they did.
+    wire        cf_enter = DO_CPF & commit_exec & fs_direct_d & ~fs_bad_d
+                         & fs_c_d & (npc[1:0] == 2'b00) & ~fs_redirect;
 
     wire f_hit   = acc_hit & in_fetch & ic_ok & i_hit;
     wire f_cmiss = acc_hit & in_fetch & ic_ok & ~i_hit;
@@ -1701,7 +1804,7 @@ module vr4300 #(
                 .clk      (clk),
                 .rst_n    (rst_n),
                 .ce       (ce),
-                .ir       (ir),
+                .ir       (ir_use),
                 .gpr      (b),
                 .fr       (st_fr),
                 .start    (exec_go & d_fp),
@@ -1876,8 +1979,15 @@ module vr4300 #(
                         end
                     end
                 end
-                S_EXEC: begin
-                    if (~e_any) begin
+                S_EXEC, S_EXEC_FWD: begin
+                    if (cf_squash) begin
+                        // The overlapped word was not in the cache: discard
+                        // this speculative cycle and fetch `pc` for real.
+                        // `fs_good` is cleared below so FETCH re-presents the
+                        // address and waits a clock for the right line, the
+                        // same recovery a misprediction takes.
+                        state <= S_FETCH;
+                    end else if (~e_any) begin
                         if (d_mem) begin
                             maddr <= sum;
                             state <= S_MEM;
@@ -1890,6 +2000,12 @@ module vr4300 #(
                             state <= S_FP;
                         end
                     end
+                    // Latch the overlapped word so the states after EXEC —
+                    // MEM, MD, FP, TLB — read it from `ir` as usual. Harmless
+                    // when the instruction retires in EXEC: the next one
+                    // either overlaps from `ic_q` again or FETCH overwrites
+                    // `ir` first.
+                    if (cfwd & cf_hit) ir <= ic_q;
                 end
                 S_FP: begin
                     if (fp_done & fp_fault) begin
@@ -1935,8 +2051,11 @@ module vr4300 #(
             // Not what the fetch will want when the program counter does
             // not go on to `npc`, or Status or Config.K0 is written. The
             // prefetch reads the same condition combinationally as
-            // `fs_redirect`.
-            fs_good   <= ~fs_redirect;
+            // `fs_redirect`. A squashed overlap (`cf_squash`) is a
+            // misprediction of the same kind: the lookahead the next FETCH
+            // would trust was for the wrong address, so clear `fs_good` to
+            // make it re-present `pc` and wait a clock.
+            fs_good   <= ~fs_redirect & ~cf_squash;
             if (in_exec) begin
                 ms_bad    <= ms_bad_d;
                 ms_direct <= ms_direct_d;
@@ -2014,7 +2133,13 @@ module vr4300 #(
                 // `pf_use` the `else` branch below runs (an ERET or a
                 // nullify redirects and so clears `pf_use`), setting `pc`
                 // to `npc` — the address the prefetched word was read from.
-                state <= pf_use ? S_EXEC : S_FETCH;
+                // The cached overlap (`cf_enter`) goes to `S_EXEC_FWD`,
+                // which decodes the cache lookahead directly; the bus
+                // overlap (`pf_use`) to the plain `S_EXEC`, its word already
+                // in `ir`. The two never both hold (one needs CACHE == 0,
+                // the other CACHE != 0). The `else` branch below sets `pc`
+                // to `npc` for both, the address each read from.
+                state <= cf_enter ? S_EXEC_FWD : pf_use ? S_EXEC : S_FETCH;
                 if (commit_exec & d_eret) begin
                     pc    <= eret_tgt;
                     npc   <= eret_tgt + 64'd4;

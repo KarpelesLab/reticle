@@ -186,6 +186,13 @@ fn fpu_no_prefetch_design() -> &'static Design {
     DESIGN.get_or_init(|| design_full(&sources(), true, true, false, false))
 }
 
+/// The cached core with the overlap off (`CACHE = 1`, `PREFETCH = 0`): the
+/// plain multi-cycle cached machine the cached win is measured against.
+fn cache_no_prefetch_design() -> &'static Design {
+    static DESIGN: OnceLock<Design> = OnceLock::new();
+    DESIGN.get_or_init(|| design_full(&sources(), true, false, true, false))
+}
+
 // ---------------------------------------------------------------------------
 // The corpus
 // ---------------------------------------------------------------------------
@@ -1064,7 +1071,7 @@ fn a_broken_cache_does_not_pass() {
         ),
         (
             "a fetch does not wait when its segment and its line were another address's",
-            "fs_good   <= ~fs_redirect;",
+            "fs_good   <= ~fs_redirect & ~cf_squash;",
             "fs_good   <= 1'b1;",
             "cache_random_001",
         ),
@@ -1113,9 +1120,12 @@ fn a_broken_cache_does_not_pass() {
 /// one line of data — on the core without caches and with them, against a
 /// memory that answers at once and one that takes eight more cycles a
 /// word. Work is counted, never time: with the caches, once the loop's
-/// lines are in, **no transfer is made at all**, and an instruction takes
-/// the clocks the header says whatever the memory is; without, every
-/// instruction is a transfer and every load and store another.
+/// lines are in, **no transfer is made at all**, so the loop costs the
+/// same clocks whatever the memory; without, every instruction is a
+/// transfer and every load and store another. With the cached fetch
+/// overlap on (the default), a hit's fetch is folded into the execute
+/// before it, so the loop is faster still than the clocks the header's
+/// per-instruction table gives.
 ///
 /// This is the test a cache that never hit would fail; the corpus cannot
 /// see that.
@@ -1168,10 +1178,19 @@ fn the_caches_make_a_loop_faster() {
         assert_eq!(plain_transfers, ROUNDS * 8);
         // With: nothing, and so the same clocks on either memory.
         assert_eq!(cached_transfers, 0, "the loop runs out of the caches");
+        // Ten clocks a round of six (1.67 an instruction), the cached fetch
+        // overlap folding each simple fetch into the execute before it.
+        // The round is LW, ADDU, SW, ADDIU, BEQ, NOP: the load and the store
+        // are two clocks each (the overlapped EXEC and their MEM); the two
+        // that follow them — ADDU after LW, ADDIU after SW — pay a FETCH,
+        // because an instruction overlaps only after an EXEC-class retire,
+        // not after a memory one; BEQ and its delay-slot NOP are one clock
+        // each. 2 + 2 + 2 + 2 + 1 + 1 = 10. (With `PREFETCH = 0` it was
+        // fourteen, two an instruction and three for the load and store.)
         assert_eq!(
             cached,
-            ROUNDS * 14,
-            "two clocks an instruction, three for the load and the store"
+            ROUNDS * 10,
+            "the cached overlap folds the simple fetches away"
         );
         rows.push((name, plain, cached));
     }
@@ -1182,6 +1201,85 @@ fn the_caches_make_a_loop_faster() {
             cached as f64 / steps as f64
         );
     }
+}
+
+/// The cached fetch overlap proved on the console's own configuration
+/// (`CACHE = 1`): clocks and retired instructions counted over a fixed
+/// directed loop that runs out of the instruction cache, with the overlap
+/// off and on, compared in one process. This is the cached twin of
+/// `prefetch_overlaps_the_fetch_of_the_next_instruction`, which measures
+/// the bus core.
+///
+/// The loop is in kseg0 — direct and cached, as the console's code is —
+/// reached from the reset vector in kseg1. After a warm-up pass brings the
+/// line in, every instruction hits, so no transfer is made and the clocks
+/// are the pipeline's alone: two an instruction with the overlap off (a
+/// FETCH and an EXEC), one with it on (the FETCH folded into the EXEC
+/// before it), for the common straight-line case this loop is.
+///
+/// It counts clocks only; that the overlapped cached core computes the
+/// same results as the model is the cache corpus's and the lockstep's job
+/// (they run with the overlap on).
+#[test]
+fn the_cached_overlap_folds_the_fetch_on_the_console_config() {
+    // Boot in kseg1: point r8 at the loop in kseg0 (0x8000_1000) and jump.
+    let boot: [u32; 4] = [
+        0x3C08_8000, // LUI   r8, 0x8000
+        0x3508_1000, // ORI   r8, r8, 0x1000
+        0x0100_0008, // JR    r8
+        0x0000_0000, // NOP (delay slot)
+    ];
+    // Eight back-to-back ALU ops, then a branch back and its delay slot:
+    // ten instructions, all simple, all cached, all overlapping once warm.
+    let mut body: Vec<u32> = (0..8u32).map(|i| 0x2529_0001 + (i << 16)).collect();
+    body.push(0x1000_FFF7); // BEQ r0, r0, the loop top (delay slot - 9 words)
+    body.push(0x0000_0000); // NOP, the delay slot
+    let body_len = u32::try_from(body.len()).expect("fits");
+
+    let mut image = BTreeMap::new();
+    for (i, word) in boot.iter().enumerate() {
+        image.insert(0x1FC0_0000 + 4 * u32::try_from(i).expect("fits"), *word);
+    }
+    for (i, word) in body.iter().enumerate() {
+        image.insert(0x1000 + 4 * u32::try_from(i).expect("fits"), *word);
+    }
+
+    const ROUNDS: u64 = 40;
+    let steps = ROUNDS * u64::from(body_len);
+    let measure = |design: &Design| {
+        let mut core = Core::new(design, &image, Bus::Prompt);
+        // Boot, then one round to fill the loop's line.
+        let warm = u64::try_from(boot.len()).expect("fits") + u64::from(body_len);
+        for _ in 0..warm {
+            assert!(!core.step().trap, "the warm-up trapped");
+        }
+        let (clocks, transfers) = (core.clocks, core.transfers);
+        for _ in 0..steps {
+            assert!(!core.step().trap, "the loop trapped");
+        }
+        (core.clocks - clocks, core.transfers - transfers)
+    };
+
+    let (off, off_transfers) = measure(cache_no_prefetch_design());
+    let (on, on_transfers) = measure(cache_design());
+    println!(
+        "the console-config loop of {body_len} cached instructions: \
+         overlap off {off} clocks ({:.3} an instruction), on {on} ({:.3})",
+        off as f64 / steps as f64,
+        on as f64 / steps as f64,
+    );
+    // Warm: no transfer either way, so the clocks are the pipeline's.
+    assert_eq!(off_transfers, 0, "the loop runs out of the caches");
+    assert_eq!(on_transfers, 0, "the loop runs out of the caches");
+    assert_eq!(
+        off,
+        2 * steps,
+        "the overlap off is two clocks an instruction"
+    );
+    assert_eq!(
+        on, steps,
+        "the overlap on is one clock an instruction on a warm straight-line loop"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1478,7 +1576,7 @@ fn a_broken_core_does_not_pass() {
         ),
         (
             "a fetch does not wait when its segment was judged for another address",
-            "fs_good   <= ~fs_redirect;",
+            "fs_good   <= ~fs_redirect & ~cf_squash;",
             "fs_good   <= 1'b1;",
             "user_supervisor",
         ),
