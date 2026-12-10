@@ -1,19 +1,24 @@
-# n64_vi — the Nintendo 64's Video Interface, without its filter
+# n64_vi — the Nintendo 64's Video Interface
 
 The sixteen VI registers, the raster they describe, the interrupt, and
 the framebuffer in RDRAM sampled onto that raster through the X and Y
 scale registers. It is step 4 of [`docs/n64.md`](../../../docs/n64.md).
 
-**There is no filter.** A console's VI anti-aliases, resamples with
-interpolation, removes divots, de-dithers and gamma-corrects, each as
-`VI_CTRL` asks. None of that is here: every screen pixel is the one
-framebuffer pixel nearest below it, which on a console is the picture
-with `AA_MODE` set to `REPLICATE` and the other filters off. Software
-that sets other modes gets this picture, not the console's.
+**The filter is gated behind the `FILTER` parameter and off by
+default.** With `FILTER` zero the block is as the rest of this document
+describes it: every screen pixel is the one framebuffer pixel nearest
+below it, which on a console is the picture with `AA_MODE` set to
+`REPLICATE` and the other filters off. With `FILTER` nonzero a
+coverage-reading post-filter is built — anti-aliasing, de-dither and
+divot, reading the ninth (coverage) bits of RDRAM — see [The
+filter](#the-filter). A console also resamples with interpolation and
+gamma-corrects; those are **not** built either way.
 
 It was written from the n64brew wiki's *Video Interface* page. **No
 emulator's source and no other core's source was read.** Nothing here
-has been on a board or seen on a display.
+has been on a board or seen on a display, **and the filter above all is
+a reading: there is no public capture of the N64 filter this project has
+found to hold it to.**
 
 ## What it gives a board
 
@@ -148,14 +153,58 @@ figures an RDP writing sixteen words with their ninth bits each time
 would not leave room for the 16-bit row; that is arithmetic on two
 measurements, not a run.
 
+## The filter
+
+**Gated behind `FILTER`, off by default.** With `FILTER` zero every line
+of it folds away: the ninth bits are ignored, the line buffer keeps its
+24-bit colour and its block-RAM inference, and the block is byte-for-byte
+the one the rest of this document describes — proved below. With `FILTER`
+nonzero, as each framebuffer pixel of a row streams in from RDRAM the
+row-fetch engine reads that pixel's three-bit coverage — a sixteen-bit
+pixel's from the two ninth bits (`rd_data[17:16]`, which `cmd_nine`
+already asks for) over the colour's low bit, a thirty-two-bit pixel's
+from the top three bits of its alpha — and runs a **horizontal three-tap
+filter** over the pixel and its two row neighbours, writing the
+*filtered* colour into the line buffer. The scan-out path and its timing
+are untouched; only the stored colour changes. The three taps, each
+gated by its `VI_CTRL` bit, applied in this order:
+
+| Tap | `VI_CTRL` | What |
+|---|---|---|
+| de-dither | `[16]` | a 1-2-1 horizontal mean, to undo the RDP's ordered dither |
+| anti-alias | `[9:8]` (`AA_MODE` 0 or 1) | an edge pixel (0 < coverage < 7) blended toward the mean of its two neighbours, weight `(coverage+1)/8` |
+| divot | `[4]` | an edge pixel (coverage < 7) replaced by the per-channel median of itself and its neighbours |
+
+The edges of a row's fetched run take the pixel itself for the missing
+neighbour.
+
+**What this is held to.** `tests/ip_n64_vi.rs`'s
+`the_filter_reworks_the_picture_by_coverage`: the block with `FILTER` on,
+against a dedicated RDRAM-port model that supplies the ninth bits (the
+shared bench model does not) and a **self-authored** reference that
+recomputes the same three taps in the same integer widths. So it proves
+the RTL computes *that* filter — and that it reads the ninth bits, lags
+and flushes the row correctly, and gates each tap — **not that the filter
+is a console's.** The de-dither kernel, the anti-alias background and the
+whole horizontal restriction are a reading of the n64brew page and of
+what such a filter does, not a measurement; there is no witness. Two
+deliberate faults were caught checking it sharp: the ninth bits dropped
+from the coverage, and the row's last pixel never flushed.
+
+**What is not done in the filter:** vertical (two-dimensional) filtering
+— the real console AA and de-dither span a 2D neighbourhood; this is
+horizontal only; bilinear **resampling** — the sample is still the
+nearest pixel; **gamma** and its dither; and the save-state of the
+filter's own in-flight pipeline registers (`FILTER` with `SS_ENABLE`
+saves the registers and the raster but not the two-pixel filter window,
+which rebuilds within a row).
+
 ## What is not done
 
-* **The filter**, as above, and so RDRAM's ninth bits, which only it
-  reads. `cmd_nine` asks `n64_rdram` for them while the pixels are
-  sixteen bits — a 32-bit pixel carries its coverage itself — and in
-  the console they then arrive on bits 17:16 of every word this block
-  is sent; it does not look at them yet. Asking costs a second SDRAM
-  command a read: `examples/n64/README.md` has what a row takes.
+* **The filter's resample, gamma and vertical extent**, as above, and
+  their remaining `VI_CTRL` bits, which are held and ignored. Asking for
+  the ninth bits costs a second SDRAM command a read:
+  `examples/n64/README.md` has what a row takes.
 * **More than 1 024 framebuffer pixels a line.** The line buffers hold
   that many; an `X_SCALE` above 1.6 on a 640-pixel line shows the first
   1 024.
@@ -192,6 +241,7 @@ the right colour.
 | `sync_is_as_long_as_vi_burst_says` | both syncs, counted | whether a display wants these |
 | `the_registers_hold_what_the_wiki_says` | widths, reset values, the mirror, `TYPE` 0 | |
 | `late_says_when_rdram_did_not_keep_up` | `late`, and recovery | |
+| `the_filter_reworks_the_picture_by_coverage` | `FILTER` on: the coverage read from the ninth bits, each of the three taps and its enable, the row edges, the one-pixel lag and its flush — held to a self-authored reference | that the filter is a console's; anything vertical; resample or gamma; the 32-bit coverage path |
 
 Broken on purpose, each caught: green a bit low; `VI_V_INTR`'s bit 0
 not ignored; `Y_SCALE`, `X_OFFSET` and `Y_OFFSET` ignored; the early

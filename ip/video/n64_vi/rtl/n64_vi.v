@@ -1,6 +1,9 @@
 // n64_vi — the Nintendo 64's Video Interface: its registers, the raster
-// they describe, and the framebuffer scanned out of RDRAM onto it. No
-// filter.
+// they describe, and the framebuffer scanned out of RDRAM onto it. With
+// `FILTER` zero (the default) there is no filter and the block is
+// byte-identical to the one the README describes; with it nonzero a
+// gated post-filter reads the ninth (coverage) bits and reworks the
+// picture — see "The filter" below.
 //
 // What it does
 //   Written from the n64brew wiki's "Video Interface" page; README.md
@@ -49,11 +52,39 @@
 //   start of the line. `late` pulses when a row had not all arrived by
 //   then.
 //
+// The filter (FILTER != 0)
+//   A parameter-gated post-filter, off by default. When FILTER is zero
+//   every line below folds away: the ninth bits are ignored, the line
+//   buffer keeps its 24-bit colour and its RAM inference, and the block
+//   is byte-identical to the unfiltered one. When it is nonzero the
+//   row-fetch engine, as each framebuffer pixel of a row streams in,
+//   reads that pixel's three-bit coverage — a sixteen-bit pixel's from
+//   the two ninth bits of RDRAM (`rd_data[17:16]`) and the colour's low
+//   bit, a thirty-two-bit pixel's from the top three bits of its alpha
+//   — and runs a three-tap filter over the pixel and its two row
+//   neighbours before writing the *filtered* colour into the line
+//   buffer. So the scan-out path and its timing are untouched: only the
+//   stored colour changes. The three taps, each gated by its VI_CTRL
+//   bit and applied in this order, are
+//     de-dither  (VI_CTRL[16]): a 1-2-1 horizontal mean, to undo the
+//                RDP's ordered dither;
+//     anti-alias (VI_CTRL[9:8] = AA_MODE 0 or 1): an edge pixel (0 <
+//                coverage < 7) is blended toward the mean of its two
+//                neighbours, weight (coverage+1)/8;
+//     divot      (VI_CTRL[4]): an edge pixel (coverage < 7) is replaced
+//                by the per-channel median of itself and its neighbours.
+//   The filter is *horizontal only* and its anti-alias background and
+//   de-dither are a reading of the n64brew page, not a console's: see
+//   README.md, which says what is and is not held. The edges of the
+//   fetched run take the pixel itself for the missing neighbour. What is
+//   still not done: vertical (two-dimensional) filtering, bilinear
+//   resampling — the sample is still the nearest pixel — gamma and its
+//   dither, and the save-state of the filter's own in-flight pipeline
+//   registers (they rebuild within a row).
+//
 // What it does not do
-//   The filter: anti-aliasing, resampling (interpolation), divot,
-//   de-dither, gamma and its dither. Their bits of VI_CTRL are held and
-//   ignored, and the ninth bits of RDRAM, which the filter reads, are
-//   not looked at.
+//   The filter's resample, gamma and vertical extent, as above. Their
+//   remaining bits of VI_CTRL are held and ignored.
 //
 //   More than 1024 framebuffer pixels in a line: the line buffers hold
 //   that many, and a scale that asks for more shows the first 1024.
@@ -64,7 +95,10 @@
 //   effect. An active region that begins on a field's very first line
 //   shows that line from a buffer nothing filled.
 module n64_vi #(
-    parameter SS_ENABLE = 0
+    parameter SS_ENABLE = 0,
+    // The coverage-reading post-filter. Zero (the default) leaves the
+    // block byte-identical to the unfiltered one; see the header.
+    parameter FILTER = 0
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -212,11 +246,12 @@ module n64_vi #(
     // ------------------------------------------------------------------
     // Fetching a row
     // ------------------------------------------------------------------
-    localparam [2:0] F_IDLE = 3'd0,
-                     F_ROW  = 3'd1,   // step to the row wanted
-                     F_SIZE = 3'd2,   // how many pixels of it
-                     F_CMD  = 3'd3,   // a burst's command
-                     F_DATA = 3'd4;   // its words
+    localparam [2:0] F_IDLE  = 3'd0,
+                     F_ROW   = 3'd1,   // step to the row wanted
+                     F_SIZE  = 3'd2,   // how many pixels of it
+                     F_CMD   = 3'd3,   // a burst's command
+                     F_DATA  = 3'd4,   // its words
+                     F_FLUSH = 3'd5;   // FILTER: the row's last pixel
 
     reg [2:0]  fs;
     reg        disp_sel;       // the buffer being shown
@@ -284,15 +319,95 @@ module n64_vi #(
     wire [23:0] px32 = {hold, rd_data[15:8]};
     wire        lwe  = (fs == F_DATA) && rd_valid && (!type32 || half);
 
+    // ------------------------------------------------------------------
+    // The filter (FILTER != 0). Everything here is behind the literal
+    // parameter, so at FILTER zero `filt` is constant and the whole thing
+    // folds: the registers below are never written and vanish, and the
+    // write mux reduces to exactly the unfiltered one above it.
+    // ------------------------------------------------------------------
+    wire filt = (FILTER != 0);
+
+    // The framebuffer pixel streaming in, and its three-bit coverage: a
+    // sixteen-bit pixel's from the colour's low bit over the two ninth
+    // bits, a thirty-two-bit pixel's from the top of its alpha.
+    wire [23:0] pcol = type32 ? px32 : px16;
+    wire [2:0]  pcvg = type32 ? rd_data[7:5] : {rd_data[0], rd_data[17:16]};
+
+    // The three VI_CTRL enables, read where the filter is applied.
+    wire        f_de = ctrl[16];          // de-dither
+    wire        f_aa = ~ctrl[9];           // AA_MODE 0 or 1
+    wire        f_dv = ctrl[4];           // divot
+
+    // The in-flight three-tap window: `f_l` the left neighbour, `f_c` the
+    // pixel being filtered, with its coverage `f_cv`; `f_have` once the
+    // first pixel of a row has arrived; `fwi` the buffer index the
+    // filtered pixel goes to, a pixel behind `wi`.
+    reg [23:0] f_l, f_c;
+    reg [2:0]  f_cv;
+    reg        f_have;
+    reg [9:0]  fwi;
+
+    // The per-channel median of three bytes.
+    function [7:0] med8;
+        input [7:0] a, b, c;
+        med8 = (a > b) ? ((b > c) ? b : (a > c) ? c : a)
+                       : ((a > c) ? a : (b > c) ? c : b);
+    endfunction
+
+    // One channel of the three-tap filter: left `l`, centre `m`, right
+    // `r`, the centre's coverage `cvg`, and the three enables. De-dither
+    // is a 1-2-1 mean; anti-alias blends the (de-dithered) centre toward
+    // the neighbours' mean by the coverage on an edge pixel; divot takes
+    // the median of the three on an edge pixel. A full pixel (coverage 7)
+    // skips the last two.
+    function [7:0] filt_ch;
+        input [7:0] l, m, r;
+        input [2:0] cvg;
+        input de, aa, dv;
+        reg  [7:0]  x, bg;
+        reg  [9:0]  ds;
+        reg  [8:0]  bs;
+        reg  [11:0] ap;
+        begin
+            x = m;
+            if (de) begin
+                ds = {2'd0, l} + {1'b0, m, 1'b0} + {2'd0, r} + 10'd2;
+                x  = ds[9:2];
+            end
+            if (aa && cvg != 3'd7 && cvg != 3'd0) begin
+                bs = {1'b0, l} + {1'b0, r} + 9'd1;
+                bg = bs[8:1];
+                ap = x * ({1'b0, cvg} + 4'd1) + bg * (4'd7 - {1'b0, cvg});
+                x  = ap[10:3];
+            end
+            if (dv && cvg != 3'd7)
+                x = med8(l, x, r);
+            filt_ch = x;
+        end
+    endfunction
+
+    // The right neighbour: the arriving pixel while words stream, the
+    // pixel itself at the end of the row (an edge takes itself).
+    wire [23:0] f_r = (fs == F_FLUSH) ? f_c : pcol;
+    wire [23:0] filt_out = {
+        filt_ch(f_l[23:16], f_c[23:16], f_r[23:16], f_cv, f_de, f_aa, f_dv),
+        filt_ch(f_l[15:8],  f_c[15:8],  f_r[15:8],  f_cv, f_de, f_aa, f_dv),
+        filt_ch(f_l[7:0],   f_c[7:0],   f_r[7:0],   f_cv, f_de, f_aa, f_dv)};
+
     // The line buffer's one write port is shared with the save port: a
     // single muxed write, the save side behind the literal-parameter gate
     // so it folds away at SS_ENABLE zero and the memory keeps its one
     // clocked write and one clocked read, inferring as block RAM. The core's
-    // own write is held off while a restore streams.
+    // own write is held off while a restore streams. With FILTER the core
+    // write is the filtered pixel, a pixel behind, plus the row's last on
+    // F_FLUSH; without it, each pixel as it arrives.
+    wire        core_we = filt ? ((lwe && f_have) || (fs == F_FLUSH)) : lwe;
+    wire [10:0] core_aw = filt ? {~disp_sel, fwi} : {~disp_sel, wi};
+    wire [23:0] core_wd = filt ? filt_out : (type32 ? px32 : px16);
     wire        lb_ss_wr = (SS_ENABLE != 0) & ss_lbuf_we;
-    wire        lb_we_mx = lb_ss_wr | (lwe & ~ss_load);
-    wire [10:0] lb_aw_mx = lb_ss_wr ? ss_lbuf_addr : {~disp_sel, wi};
-    wire [23:0] lb_wd_mx = lb_ss_wr ? ss_lbuf_wd : (type32 ? px32 : px16);
+    wire        lb_we_mx = lb_ss_wr | (core_we & ~ss_load);
+    wire [10:0] lb_aw_mx = lb_ss_wr ? ss_lbuf_addr : core_aw;
+    wire [23:0] lb_wd_mx = lb_ss_wr ? ss_lbuf_wd : core_wd;
     always @(posedge clk) begin
         if (lb_we_mx)
             lbuf[lb_aw_mx] <= lb_wd_mx;
@@ -341,6 +456,8 @@ module n64_vi #(
             left <= 12'd0; wi <= 10'd0; half <= 1'b0; hold <= 16'd0;
             late_q <= 1'b0; xacc <= 20'd0; show <= 1'b0;
             npix_m1_q <= 10'd0; prod_q <= 23'd0;
+            f_l <= 24'd0; f_c <= 24'd0; f_cv <= 3'd0; f_have <= 1'b0;
+            fwi <= 10'd0;
         end else if (ss_load) begin
             // ---- a save-state restore ----
             // Load every flip-flop but `lq` from `ss_i`, in the order
@@ -421,6 +538,10 @@ module n64_vi #(
                         wi   <= 10'd0;
                         half <= 1'b0;
                         fs   <= F_CMD;
+                        if (FILTER != 0) begin
+                            f_have <= 1'b0;
+                            fwi    <= 10'd0;
+                        end
                     end
                     F_CMD: begin
                         if (cmd_ready)
@@ -436,11 +557,34 @@ module n64_vi #(
                             end else begin
                                 half <= 1'b0;
                                 wi   <= wi + 10'd1;
+                                // The three-tap window: buffer the first
+                                // pixel of a row (left neighbour is
+                                // itself), then step it on a pixel at a
+                                // time, writing the one behind.
+                                if (FILTER != 0) begin
+                                    if (!f_have) begin
+                                        f_have <= 1'b1;
+                                        f_l    <= pcol;
+                                        f_c    <= pcol;
+                                        f_cv   <= pcvg;
+                                    end else begin
+                                        f_l  <= f_c;
+                                        f_c  <= pcol;
+                                        f_cv <= pcvg;
+                                        fwi  <= fwi + 10'd1;
+                                    end
+                                end
                             end
                             if (rd_last)
-                                fs <= (left == 12'd1) ? F_IDLE : F_CMD;
+                                fs <= (left == 12'd1)
+                                    ? ((FILTER != 0) ? F_FLUSH : F_IDLE)
+                                    : F_CMD;
                         end
                     end
+                    F_FLUSH:
+                        // FILTER: the row's last pixel, its right
+                        // neighbour itself, written on the way to idle.
+                        fs <= F_IDLE;
                     default: ;
                 endcase
             end

@@ -45,6 +45,7 @@ use std::sync::OnceLock;
 use reticle::ir::Design;
 use reticle::logic::Logic;
 use reticle::sim::NetHandle;
+use reticle::sim::compiled::{CompileOptions, CompiledSim};
 
 use n64_bench::unit::Unit;
 
@@ -766,4 +767,384 @@ fn a_saved_state_restores_and_the_vi_retraces_itself() {
          retraced them exactly",
         snapshot.scalar.width()
     );
+}
+
+// ---------------------------------------------------------------------------
+// The coverage-reading filter (FILTER != 0)
+// ---------------------------------------------------------------------------
+//
+// The block alone with FILTER on, driven here against a dedicated model
+// of the RDRAM read port that supplies the ninth (coverage) bits — which
+// the shared `n64_bench::unit` port model does not, so this test owns its
+// own. The framebuffer is a pure function of the word address
+// ([`fbword`]); both the port model and the reference below read it, so
+// the reference recomputes the three-tap filter the RTL applies and the
+// field is held to it pixel for pixel.
+//
+// **The reference is self-authored.** It is the same reader's reading of
+// the filter as the RTL's — a 1-2-1 de-dither, a coverage blend toward
+// the horizontal neighbours' mean, and a median-of-three divot, all in
+// the integer widths the RTL uses — so it proves the RTL computes *that*
+// filter, not that the filter is a console's. There is no public capture
+// of the N64 filter this project has found; see README.md. What this
+// catches: the coverage read from the ninth bits (a dropped or swapped
+// ninth bit changes the blend and the median gate), each tap's arithmetic
+// and its enable, the edge pixels taking themselves as the missing
+// neighbour, and the one-pixel lag and its flush (a pixel written to the
+// wrong column, or the last pixel dropped, fails). What it does not: that
+// the filter matches a console, anything vertical (the reference is
+// horizontal, as is the RTL), bilinear resampling or gamma (neither is
+// built), or the 32-bit coverage path (this drives 16-bit, the ninth-bit
+// case).
+
+/// `n64_vi` with `FILTER` on.
+fn design_filter() -> &'static Design {
+    static DESIGN: OnceLock<Design> = OnceLock::new();
+    DESIGN.get_or_init(|| {
+        n64_bench::elaborate_top(
+            &n64_bench::package("ip/video/n64_vi"),
+            "n64_vi",
+            &[("FILTER", "1".to_owned())],
+        )
+    })
+}
+
+/// The framebuffer: a sixteen-bit pixel and a three-bit coverage, a pure
+/// function of the word address so the model and the reference agree. The
+/// colour's low bit carries coverage bit 2, the two ninth bits the low
+/// two, which is how `n64_vi` reads a sixteen-bit pixel's coverage.
+fn fbword(wa: u32) -> (u16, u8) {
+    let h = wa.wrapping_mul(0x9E37_79B1);
+    let cvg = ((h >> 11) & 7) as u8;
+    let color = ((h & 0xFFFF) as u16 & !1) | u16::from((cvg >> 2) & 1);
+    (color, cvg)
+}
+
+/// Five bits to eight, the top three repeated, as the RTL widens them.
+fn wide5(c: u16) -> u32 {
+    let c = u32::from(c & 31);
+    c << 3 | c >> 2
+}
+
+/// One channel of the reference filter, in the RTL's integer widths and
+/// order: de-dither, then the coverage blend on an edge pixel, then the
+/// median-of-three divot on an edge pixel. `l`, `m`, `r` are the raw
+/// widened neighbours; `cvg` the centre's coverage.
+fn ref_ch(l: u32, m: u32, r: u32, cvg: u32, de: bool, aa: bool, dv: bool) -> u32 {
+    let mut x = m;
+    if de {
+        x = (l + 2 * m + r + 2) >> 2;
+    }
+    if aa && cvg != 7 && cvg != 0 {
+        let bg = (l + r + 1) >> 1;
+        x = (x * (cvg + 1) + bg * (7 - cvg)) >> 3;
+    }
+    if dv && cvg != 7 {
+        let mut v = [l, x, r];
+        v.sort_unstable();
+        x = v[1];
+    }
+    x
+}
+
+/// The registers for a filter run: a 1:1 scale so a screen pixel is a
+/// framebuffer pixel, the row wide enough that the fetched run stays
+/// inside one row, and progressive timing.
+#[derive(Clone, Copy)]
+struct FMode {
+    origin: u32,
+    width: u32,
+    h_total: u32,
+    v_total: u32,
+    h: (u32, u32),
+    v: (u32, u32),
+    hsync: u32,
+    vsync: u32,
+    ctrl: u32,
+}
+
+impl FMode {
+    fn base() -> FMode {
+        FMode {
+            origin: 0x0002_0000,
+            width: 128,
+            h_total: 4 * 140 - 1,
+            v_total: 41,
+            h: (20, 100),
+            v: (6, 30),
+            hsync: 4,
+            vsync: 3,
+            ctrl: 2, // TYPE 2, every filter bit clear
+        }
+    }
+
+    fn enables(&self) -> (bool, bool, bool) {
+        (
+            self.ctrl & 1 << 16 != 0, // de-dither
+            self.ctrl & 1 << 9 == 0,  // AA_MODE 0 or 1
+            self.ctrl & 1 << 4 != 0,  // divot
+        )
+    }
+
+    /// `n_src`, the framebuffer pixels fetched for a row, as the RTL sizes
+    /// it.
+    fn n_src(&self) -> u32 {
+        let npix = self.h.1 - self.h.0;
+        let want = ((npix - 1) * 0x400) >> 10; // X_SCALE 1.0, X_OFFSET 0
+        (want + 1).min(1024)
+    }
+
+    /// The expected field: every active pixel filtered from the
+    /// framebuffer, keyed by (line, screen pixel) as the capture is.
+    fn expect(&self) -> BTreeMap<(u32, u32), [u32; 3]> {
+        let (de, aa, dv) = self.enables();
+        let n_src = self.n_src();
+        let mut out = BTreeMap::new();
+        let mut line = 0u32;
+        let mut shown = 0u32;
+        let mut v = 0u32;
+        while v <= self.v_total {
+            if v >= self.v.0 && v < self.v.1 {
+                let row = shown; // Y_SCALE 1.0, Y_OFFSET 0
+                let base = self.origin / 2 + row * self.width;
+                for x in self.h.0..self.h.1 {
+                    let col = x - self.h.0; // X_SCALE 1.0, X_OFFSET 0
+                    let lcol = col.saturating_sub(1);
+                    let rcol = if col == n_src - 1 { col } else { col + 1 };
+                    let (cc, cvg) = fbword(base + col);
+                    let (lc, _) = fbword(base + lcol);
+                    let (rc, _) = fbword(base + rcol);
+                    let chan = |sh: u32| {
+                        let l = wide5(lc >> sh);
+                        let m = wide5(cc >> sh);
+                        let r = wide5(rc >> sh);
+                        ref_ch(l, m, r, u32::from(cvg), de, aa, dv)
+                    };
+                    out.insert((line, x), [chan(11), chan(6), chan(1)]);
+                }
+                shown += 1;
+            }
+            line += 1;
+            v += 2;
+        }
+        out
+    }
+}
+
+/// `n64_vi` alone, driven by the test, with a read-only RDRAM-port model
+/// that supplies the ninth bits.
+struct Filt<'d> {
+    sim: CompiledSim<'d>,
+    cycle: u64,
+    port: PortState,
+    /// The frame-pulse cycles seen.
+    frames: Vec<u64>,
+    /// The captured field, (line, screen pixel) -> colour.
+    pixels: BTreeMap<(u32, u32), [u32; 3]>,
+    line_cycles: u64,
+    field_start: Option<u64>,
+}
+
+#[derive(Clone, Copy)]
+enum PortState {
+    Idle,
+    Granted(u32, u32),
+    Reading(u32, u32),
+}
+
+impl<'d> Filt<'d> {
+    fn new(design: &'d Design, line_cycles: u64) -> Filt<'d> {
+        let options = CompileOptions {
+            zero_init: true,
+            ..CompileOptions::default()
+        };
+        let sim = CompiledSim::new(design, options).expect("the block qualifies");
+        let mut f = Filt {
+            sim,
+            cycle: 0,
+            port: PortState::Idle,
+            frames: Vec::new(),
+            pixels: BTreeMap::new(),
+            line_cycles,
+            field_start: None,
+        };
+        for (name, _) in f.sim.nets() {
+            if let Some(h) = f.sim.net(&name)
+                && name.matches('.').count() == 1
+                && f.sim.is_settable(h)
+            {
+                let w = f.sim.get(h).width();
+                f.sim.set(h, Logic::zero(w));
+            }
+        }
+        f.sim.step();
+        f.sim.step();
+        f.put("rst_n", 1);
+        f.put("vclk_en", 1);
+        f
+    }
+
+    fn net(&self, name: &str) -> NetHandle {
+        let path = format!("{}.{name}", self.sim.top_name());
+        self.sim
+            .net(&path)
+            .unwrap_or_else(|| panic!("no net `{path}`"))
+    }
+
+    fn put(&mut self, name: &str, value: u64) {
+        let n = self.net(name);
+        let w = self.sim.get(n).width();
+        self.sim.set(n, Logic::from_u64(value, w));
+    }
+
+    fn get(&mut self, name: &str) -> u64 {
+        let n = self.net(name);
+        self.sim.get(n).to_u64().expect("no x")
+    }
+
+    /// One clock: the read-port model, then the step, then the capture.
+    fn clock(&mut self) {
+        let cmd_valid = self.get("cmd_valid") == 1;
+        let mut next_cmd_ready = false;
+        let mut next_rd: Option<(u64, bool)> = None;
+        self.port = match self.port {
+            PortState::Idle => {
+                if cmd_valid {
+                    let addr: u32 = n64_bench::cast(self.get("cmd_addr"));
+                    let words: u32 = n64_bench::cast::<u32>(self.get("cmd_len")) + 1;
+                    next_cmd_ready = true;
+                    PortState::Granted(addr, words)
+                } else {
+                    PortState::Idle
+                }
+            }
+            PortState::Granted(addr, words) => PortState::Reading(addr, words),
+            PortState::Reading(addr, left) => {
+                let (color, cvg) = fbword(addr);
+                next_rd = Some((u64::from(color) | u64::from(cvg & 3) << 16, left == 1));
+                if left == 1 {
+                    PortState::Idle
+                } else {
+                    PortState::Reading(addr + 1, left - 1)
+                }
+            }
+        };
+
+        self.sim.step();
+        self.cycle += 1;
+        self.put("cmd_ready", u64::from(next_cmd_ready));
+        match next_rd {
+            Some((data, last)) => {
+                self.put("rd_valid", 1);
+                self.put("rd_data", data);
+                self.put("rd_last", u64::from(last));
+            }
+            None => {
+                self.put("rd_valid", 0);
+                self.put("rd_data", 0);
+                self.put("rd_last", 0);
+            }
+        }
+
+        // Capture, as `capture()` above does: a frame pulse is the field's
+        // cycle 0, a pixel comes the clock after its quarter-pixel.
+        if self.get("vid_frame") == 1 {
+            self.frames.push(self.cycle);
+            if self.field_start.is_none() && self.frames.len() == 2 {
+                self.field_start = Some(self.cycle);
+                self.pixels.clear();
+            }
+        }
+        if self.get("vid_valid") == 1
+            && let Some(start) = self.field_start
+            && self.cycle > start
+            && self.frames.len() < 3
+        {
+            let d = self.cycle - start - 1;
+            assert_eq!(d % self.line_cycles % 4, 0, "a pixel off its grid");
+            let key = (
+                u32::try_from(d / self.line_cycles).expect("line"),
+                u32::try_from(d % self.line_cycles / 4).expect("pixel"),
+            );
+            let colour: [u32; 3] = [
+                n64_bench::cast(self.get("vid_r")),
+                n64_bench::cast(self.get("vid_g")),
+                n64_bench::cast(self.get("vid_b")),
+            ];
+            assert!(self.pixels.insert(key, colour).is_none(), "two at {key:?}");
+        }
+    }
+
+    fn write_reg(&mut self, offset: u32, value: u32) {
+        self.put("reg_req", 1);
+        self.put("reg_we", 1);
+        self.put("reg_addr", u64::from(offset >> 2) & 0x3_FFFF);
+        self.put("reg_wdata", u64::from(value));
+        for _ in 0..20 {
+            if self.get("reg_ready") == 1 {
+                self.clock();
+                self.put("reg_req", 0);
+                return;
+            }
+            self.clock();
+        }
+        panic!("register write at {offset:#x} not answered");
+    }
+
+    fn program(&mut self, m: &FMode) {
+        self.write_reg(ORIGIN, m.origin);
+        self.write_reg(WIDTH, m.width);
+        self.write_reg(BURST, m.vsync << 16 | m.hsync);
+        self.write_reg(V_TOTAL, m.v_total);
+        self.write_reg(H_TOTAL, m.h_total);
+        self.write_reg(H_VIDEO, m.h.0 << 16 | m.h.1);
+        self.write_reg(V_VIDEO, m.v.0 << 16 | m.v.1);
+        self.write_reg(X_SCALE, 0x400);
+        self.write_reg(Y_SCALE, 0x400);
+        self.write_reg(CTRL, m.ctrl);
+    }
+}
+
+/// Runs a filter mode and holds the scanned-out field to the reference.
+fn hold_filter(seed_ctrl: u32, what: &str) {
+    let mode = FMode {
+        ctrl: seed_ctrl,
+        ..FMode::base()
+    };
+    let line = u64::from(mode.h_total) + 1;
+    let mut f = Filt::new(design_filter(), line);
+    f.program(&mode);
+    // Run until the second field after the mode has fully come out: the
+    // first is skipped (its first row was not asked for a line early).
+    let limit = f.cycle + line * (u64::from(mode.v_total) / 2 + 2) * 5;
+    while f.frames.len() < 3 {
+        assert!(f.cycle < limit, "{what}: only {} frames", f.frames.len());
+        f.clock();
+    }
+    let want = mode.expect();
+    assert_eq!(f.pixels.len(), want.len(), "{what}: pixel count");
+    for (key, colour) in &want {
+        assert_eq!(
+            f.pixels.get(key),
+            Some(colour),
+            "{what}: line {} pixel {}",
+            key.0,
+            key.1
+        );
+    }
+    assert!(f.get("late") == 0, "{what}: a row was late");
+}
+
+#[test]
+fn the_filter_reworks_the_picture_by_coverage() {
+    // De-dither, anti-alias and divot together, then each on its own, so
+    // that a tap wrongly enabled or disabled shows.
+    hold_filter(2 | 1 << 16 | 1 << 4, "all three taps");
+    hold_filter(2 | 1 << 16, "de-dither alone");
+    hold_filter(2 | 1 << 4, "divot alone");
+    hold_filter(2, "anti-alias alone (AA_MODE 0)");
+    // AA_MODE 3 (REPLICATE) with every other tap clear is the unfiltered
+    // picture again: the reference then does nothing and the field is the
+    // nearest framebuffer pixel.
+    hold_filter(2 | 3 << 8, "replicate, no tap");
 }
