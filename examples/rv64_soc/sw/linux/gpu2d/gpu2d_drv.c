@@ -12,8 +12,9 @@
  * one CRTC with a primary plane and, when the GPU has display layers,
  * two overlay planes that scale and blend (*The display* below), with
  * the GEM DMA helpers. Every buffer object comes from the device tree's
- * "display" reserved region, made the device's coherent DMA pool, so
- * scanout and drawing stay in it. A commit writes the pending scanout or
+ * "display" reserved region, all but its last page made the device's
+ * coherent DMA pool, so scanout and drawing stay in it; that last page is
+ * the command ring. A commit writes the pending scanout or
  * layer registers and COMMIT; its event is sent from the GPU's FLIP
  * interrupt, raised when the commit is taken at vertical blanking. VSYNC
  * is the vblank interrupt. fbdev emulation gives the console.
@@ -1204,7 +1205,20 @@ static int gpu2d_probe(struct platform_device *pdev)
 	}
 	g->region = res.start;
 	g->region_size = resource_size(&res);
-	ret = dma_declare_coherent_memory(dev, res.start, res.start, resource_size(&res));
+	/*
+	 * The ring is the region's last page, and the pool the rest. The
+	 * pool hands out power-of-two runs of pages, each aligned to its size
+	 * from the pool's start; a ring allocated from it first took page 0
+	 * and so spoiled the first block of every larger size (README.md,
+	 * "Device tree").
+	 */
+	if (g->region_size <= 2 * PAGE_ALIGN(GPU2D_RING_BYTES)) {
+		dev_err(dev, "the \"display\" region is too small\n");
+		return -EINVAL;
+	}
+	g->ring_dma = res.start + g->region_size - PAGE_ALIGN(GPU2D_RING_BYTES);
+	ret = dma_declare_coherent_memory(dev, res.start, res.start,
+					  g->region_size - PAGE_ALIGN(GPU2D_RING_BYTES));
 	if (ret) {
 		dev_err(dev, "the display region cannot be the DMA pool: %d\n", ret);
 		return ret;
@@ -1219,9 +1233,11 @@ static int gpu2d_probe(struct platform_device *pdev)
 		return ret;
 	gpu2d_place_slots(g, dev);
 
-	g->ring = dmam_alloc_coherent(dev, GPU2D_RING_BYTES, &g->ring_dma, GFP_KERNEL);
-	if (!g->ring)
-		return -ENOMEM;
+	/* Mapped as the pool maps its memory (dma_declare_coherent_memory). */
+	g->ring = devm_memremap(dev, g->ring_dma, GPU2D_RING_BYTES, MEMREMAP_WC);
+	if (IS_ERR(g->ring))
+		return PTR_ERR(g->ring);
+	memset(g->ring, 0, GPU2D_RING_BYTES);
 	wr(g, GPU2D_REG_CMD_BASE, (u32)g->ring_dma);
 	wr(g, GPU2D_REG_CMD_SIZE, GPU2D_RING_BYTES);
 	g->completed = rd(g, GPU2D_REG_FENCE);
