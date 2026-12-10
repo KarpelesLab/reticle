@@ -657,10 +657,37 @@ module h264_parse #(
     wire last_mb  = ({5'd0, mbx_q} == a_w - 12'd1) && (mby_q == a_h - 12'd1);
 
     // The current macroblock's context, in raster order of its 4x4 blocks.
-    reg [79:0] tcy_v;
-    reg [19:0] tcb_v;
-    reg [19:0] tcr_v;
-    reg [63:0] md_v;
+    // Each block's field is an element of its own (`tcy_a` and so on),
+    // written by its own condition; the vectors are the elements side by
+    // side. Written in part, one vector was one enable for all of it and
+    // a choice per bit between the bit and its new value (until 10
+    // December 2026).
+    reg [4:0] tcy_a [0:15];
+    reg [3:0] md_a  [0:15];
+    reg [4:0] tcb_a [0:3];
+    reg [4:0] tcr_a [0:3];
+    wire [79:0] tcy_v = {tcy_a[15], tcy_a[14], tcy_a[13], tcy_a[12], tcy_a[11], tcy_a[10],
+                         tcy_a[9], tcy_a[8], tcy_a[7], tcy_a[6], tcy_a[5], tcy_a[4],
+                         tcy_a[3], tcy_a[2], tcy_a[1], tcy_a[0]};
+    wire [63:0] md_v  = {md_a[15], md_a[14], md_a[13], md_a[12], md_a[11], md_a[10],
+                         md_a[9], md_a[8], md_a[7], md_a[6], md_a[5], md_a[4],
+                         md_a[3], md_a[2], md_a[1], md_a[0]};
+    wire [19:0] tcb_v = {tcb_a[3], tcb_a[2], tcb_a[1], tcb_a[0]};
+    wire [19:0] tcr_v = {tcr_a[3], tcr_a[2], tcr_a[1], tcr_a[0]};
+    // Not reset: every macroblock, skipped and I_PCM ones included, starts
+    // (or for I_PCM ends) with `clear_mb`, which writes every element
+    // before anything reads one. They start as reset left them before.
+    integer cxi;
+    initial begin
+        for (cxi = 0; cxi < 16; cxi = cxi + 1) begin
+            tcy_a[cxi] = 5'd0;
+            md_a[cxi]  = 4'd2;
+        end
+        for (cxi = 0; cxi < 4; cxi = cxi + 1) begin
+            tcb_a[cxi] = 5'd0;
+            tcr_a[cxi] = 5'd0;
+        end
+    end
     // The macroblock to the left: its right column.
     reg [19:0] ltcy_v;
     reg [9:0]  ltcb_v;
@@ -1552,10 +1579,6 @@ module h264_parse #(
             subp_q <= 2'd0; comp_q <= 1'b0; ip_q <= 5'd0; pcm_q <= 7'd0;
             res_q <= 5'd0;
             linter_q <= 1'b0;
-            tcy_v  <= 80'd0;
-            md_v   <= {16{4'd2}};
-            tcb_v  <= 20'd0;
-            tcr_v  <= 20'd0;
             ltcy_v <= 20'd0;
             lmd_v  <= {4{4'd2}};
             ltcb_v <= 10'd0;
@@ -2625,19 +2648,19 @@ module h264_parse #(
             // The context's one write (above, `cx_*`).
             for (cxk = 0; cxk < 16; cxk = cxk + 1) begin
                 if (cx_fill || (cx_puty && rr == cxk))
-                    tcy_v[5 * cxk +: 5] <= cx_fill ? cx_tc : cav_tc;
+                    tcy_a[cxk] <= cx_fill ? cx_tc : cav_tc;
                 if (cx_fill || (cx_md1 && lr == cxk) ||
                     (cx_md4 && cxk[3:2] == ly && cxk[1:0] == lx) ||
                     (cx_md4 && cxk[3:2] == ly && cxk[1:0] == lx + 2'd1) ||
                     (cx_md4 && cxk[3:2] == ly + 2'd1 && cxk[1:0] == lx) ||
                     (cx_md4 && cxk[3:2] == ly + 2'd1 && cxk[1:0] == lx + 2'd1))
-                    md_v[4 * cxk +: 4] <= cx_fill ? 4'd2 : mfinal;
+                    md_a[cxk] <= cx_fill ? 4'd2 : mfinal;
             end
             for (cxk = 0; cxk < 4; cxk = cxk + 1) begin
                 if (cx_fill || (cx_putb && cidx == cxk))
-                    tcb_v[5 * cxk +: 5] <= cx_fill ? cx_tc : cav_tc;
+                    tcb_a[cxk] <= cx_fill ? cx_tc : cav_tc;
                 if (cx_fill || (cx_putr && cidx == cxk))
-                    tcr_v[5 * cxk +: 5] <= cx_fill ? cx_tc : cav_tc;
+                    tcr_a[cxk] <= cx_fill ? cx_tc : cav_tc;
             end
         end
     end
