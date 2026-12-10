@@ -3471,8 +3471,8 @@ fn margin_run(
             // Surfaces big enough for the step: the source a line reads
             // is 720 steps across, a frame's 24 down, and a little more.
             let (w, h) = (
-                (720 * u64::from(step) >> 16) + 8,
-                (24 * u64::from(step) >> 16) + 4,
+                ((720 * u64::from(step)) >> 16) + 8,
+                ((24 * u64::from(step)) >> 16) + 4,
             );
             let (w, h) = (
                 u32::try_from(w).expect("small"),
