@@ -77,9 +77,15 @@ module mpeg2_dec #(
     output wire [1:0]  disp_fmt,
     input  wire        rel_valid,
     input  wire [3:0]  rel_frame,
-    output reg  [7:0]  status
+    output wire [7:0]  status
 );
     assign disp_fmt = 2'd1;
+    // The five bits there are; the three above are 0, wires rather than
+    // registers held at 0 (which the flow kept, placed apart, at the end
+    // of the asynchronous reset's net: 9.85 ns in `gpu2d`'s build with
+    // 9 ns asked, from its soft reset).
+    reg  [4:0]  stat;
+    assign status = {3'd0, stat};
 
     // ------------------------------------------------------------------
     // The bitstream window
@@ -671,7 +677,7 @@ module mpeg2_dec #(
             npic <= 32'd0;
             disp_valid <= 1'b0; disp_frame <= 4'd0; disp_poc <= 32'd0;
             disp_w <= 12'd0; disp_h <= 12'd0;
-            status <= 8'd0;
+            stat <= 5'd0;
             sset <= 5'd0;
             ac_far <= 1'b0;
             qsc <= 5'd0; mb_row <= 8'd0; mx <= 8'd0; my <= 8'd0;
@@ -695,7 +701,7 @@ module mpeg2_dec #(
             m_we <= 1'b0;
             lv_valid <= 1'b0;
             sset <= 5'd0;
-            status <= status | {3'd0, sset};
+            stat <= stat | sset;
             c_done <= 1'b0;
             if (take & in_last) ended <= 1'b1;
             else if (take) ended <= 1'b0;
