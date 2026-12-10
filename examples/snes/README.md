@@ -133,6 +133,55 @@ machine, and the console divides it by `MCLK_DIV` (4) itself.
   MMCM of its own is the exact console, and then the ROM port needs a
   crossing to the controller's clock that is not written.
 
+### The ROM port's two clocks, and how `reticle fpga` times them
+
+"No clock crossing" means no synchroniser: the console's 12 ns clock and
+the adapter's 6 ns clock are two outputs of one PLL with their edges
+together, and `rom_addr` and `rom_rd` go from console registers to
+adapter registers, `rom_data` and `rom_ready` back, register to register
+or through logic, with **6 ns from an edge of one clock to the next edge
+of the other**, either way. Those are still paths between two clocks, and
+they must make their 6 ns like any other path.
+
+- **Since 2026-12-10 `reticle fpga --timing-driven` times them** (issue
+  #20). Two outputs of one clock manager are related, and a path from a
+  register on one to a register on the other is timed against the least
+  time from a launching edge to the next capturing edge: here 6 ns from
+  the console's clock to the adapter's and 6 ns back. The crossing counts
+  in the capturing clock's line of the placement and routed estimates,
+  the placement weighs it, and after the route the log lists each
+  direction with its endpoints, its latest path and its slack ("routed
+  paths between clocks of one clock manager, timed"). `docs/timing.md`
+  has the rule.
+- **What it says of this console** (*run*, 10 December 2026, not a test
+  in the repository): `testdata/snes/timing_harness.v` changed to take
+  its clock from a `PLLE2_BASE` making 12 and 6 ns from a 20 ns pad,
+  with `rtl/snes_rom_sdram.v` on the 6 ns clock and its controller side
+  from registers, both multicycle exceptions, seed 2, XC7A100T-FGG484
+  grade 2. The ROM port's crossings: console to adapter 100 endpoints,
+  latest 2.39 ns of 6.00, slack 3.61 ns; adapter to console 18
+  endpoints, latest 2.43 ns, slack 3.57 ns. The console's clock routed
+  at 11.33 ns of 12; every bit decoded and the arcs were the router's.
+  One placement, by the flow's own model: what the board saw varied
+  between placements, and this says only that this one is in time.
+- **That holds only if the board's top lets the flow see the relation**:
+  both clocks from `CLKOUTn` outputs of the same `PLLE2` or `MMCME2`
+  instance, each through a `BUFG` (or `BUFGCE`, `BUFHCE`) and not a
+  `BUFGMUX` or a `BUFR`. Anything else — two managers, or the console on
+  the manager's input clock — leaves the crossing untimed, and the log
+  then lists it among the paths "not known to be related, not timed".
+  Before 2026-12-10 it was untimed in every case, and a board found that
+  whether it made 6 ns changed with the placement: one build read bit 4
+  of every ROM byte as 1.
+- **A board can also make the adapter tolerant of it**, as the first
+  board now does whatever the flow times: the address and data buses
+  cross directly but are only used a whole console clock after their
+  single-bit strobes (`rom_rd`, `rom_ready`), which each pass through a
+  register on the receiving clock first, so no bus has to cross within
+  one fast period. By the board's account it costs no latency against
+  registering the buses. That is not what `rtl/snes_rom_sdram.v` does
+  today, and it has not been built or simulated in this repository.
+
 ## The cartridge in SDRAM
 
 `ROM_INTERNAL = 0` takes the ROM out of block RAM and puts it behind

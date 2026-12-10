@@ -7390,7 +7390,11 @@ other; the placement's first round put the 6 ns clock at 17.22 ns of 6 and
 its second at 11.52 — it sees the crossing and pulls it in — and the route
 left it at 11.80 ns, the 0.98 ns crossing at −0.48 ns of slack: no
 register-to-register path makes 0.5 ns. Both builds' bits all decode and
-their arcs are the router's. **Not checked**: that a manager's outputs share
+their arcs are the router's. On the whole console (`examples/snes/README.md`,
+"The ROM port's two clocks"), its harness on a PLL with the ROM adapter on the
+6 ns clock, one build at seed 2: console to adapter 100 endpoints, latest
+2.39 ns of 6, adapter to console 18, latest 2.43 ns, the console's clock 11.33
+ns of 12. **Not checked**: that a manager's outputs share
 an edge at zero phase is UG472's account, quoted; the relation takes the
 parameter's phase, not the eighth of a VCO cycle the bitstream rounds it
 to; there is no hold check; and nothing here has run on a part.
