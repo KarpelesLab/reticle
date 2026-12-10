@@ -649,25 +649,32 @@ reticle fpga ip/cpu/rv64imac/fpga/rv64imac_harness.v \
     --timing-endpoints endpoints.txt
 ```
 
-The full build (every default, `MUL_FAST=1`, `TLB_BITS=2`), as the
-package is now, measured 2026-12-10 after branches were resolved a
-stage later (below):
+The full build (every default — so `SVADU=0`, Svadu's logic present but
+idle — `MUL_FAST=1`, `TLB_BITS=2`), as the package is now with Svinval,
+Svnapot, Svpbmt, Svadu and ASIDs, measured 2026-12-10:
 
 | Device | LUTs | Flip-flops | Block RAM | DSP | Carry | Wide muxes | Routed estimate |
 |---|---|---|---|---|---|---|---|
-| XC7A100T-FGG484, grade 2 | 9206 LUT6 in the written netlist; 9786 tables placed, the difference being the 497 buffer and 84 constant tables the carry mapping adds | 3936 (3930 FDCE, 6 FDPE), 469 of them the harness | 2 RAMB36E1 | 16 DSP48E1 | 486 CARRY4 | 278 MUXF7, 52 MUXF8 | **11.93 ns** against the 10 ns asked |
+| XC7A100T-FGG484, grade 2 | 9942 LUT6 in the written netlist; 10 539 tables placed, the difference being the 497 buffer and 101 constant tables the carry mapping adds | 4122 (4118 FDCE, 4 FDPE), 469 of them the harness | 2 RAMB36E1 | 16 DSP48E1 | 522 CARRY4 | 264 MUXF7, 84 MUXF8 | **12.02 ns** against the 10 ns asked |
 
-Before that change it was 9496 LUT6 (10 076 tables), 3935 flip-flops
-and 13.74 ns, the rest the same; that build was repeated on 2026-12-10
-and gave the same figures.
+Before these five features it was 9206 LUT6 (9786 tables), 3936
+flip-flops and **11.93 ns**, the rest but for the carry and the muxes the
+same. They cost 736 LUT6 and 186 flip-flops — the ASID tag and global bit
+on each of the eight TLB entries (16 + 1 bits ×8), the Svadu writeback
+state in the walker, Svnapot's NAPOT bit per entry, and the Svpbmt and
+Svinval decode — and 0.09 ns: the latest path moved off the data TLB and
+onto the walker's PTE-address register (`wk_a`), which the Svadu writeback
+and the ASID walk feed. Block RAM and DSP are unchanged: the register file
+and the counter RAM stay inferred as RAMB36E1, the TLBs stay flip-flop
+associative, and the 65 x 65 product stays four DSP48E1 pairs.
 
 The cell counts were read from the structural netlist the flow wrote
 (`rv64imac_harness.v` in the output directory); the table count, the
-estimate and the rest from its log. The bitstream's 649 592 bits (675 688
-before) all
-decode back through the database, 0 unexplained, and the arcs they
-select are exactly the ones the router chose. **It was not loaded into a
-part.** `rv32imac`'s full build is 3841 LUT6, 1448 flip-flops and 4
+estimate and the rest from its log. The bitstream's 732 886 bits (649 592
+before these features) all
+decode back through the database, 0 unexplained, 0 tiles with no segbits,
+and the arcs they select are exactly the ones the router chose and the
+block RAM ties added. **It was not loaded into a part.** `rv32imac`'s full build is 3841 LUT6, 1448 flip-flops and 4
 DSP48E1 by the same flow, so this core is about two and a half times its
 size: the datapath doubled, the 65 x 65 product (four times the DSP
 blocks of the 33 x 33 one), two TLBs of four entries, the walker, and the
@@ -683,7 +690,8 @@ bits unexplained and the arcs exactly the router's.
 | `b446af61`, before any timing change | 17.49 ns | out of `m_result` (the virtual address), through the **data TLB's comparators**, the physical address, SC's reservation comparison (`sc_ok`), the decision that M is done, and the redirect into the 63-bit adder that advances the fetch queue's head |
 | `2182b197` + `39237751`: the data TLB looked up in X and registered into M; SC's comparison registered (SC spends one more clock in M); the queue head's next addresses added early | 15.93 ns | the **single-clock 65 x 65 product**, through four cascaded DSP48E1 and a three-term sum. The pipeline's own latest path was 14.66 ns: register file, forwarding, the branch comparison, the redirect, and the queue head's adder, which synthesis had put back by sharing the two early adders behind a multiplexer |
 | `517a79dc`: the product as four 33 x 33 partial products, registered, summed a clock later (a multiply takes one clock more); the two adders written so they are not shared | 13.74 ns | out of the register file's block RAM, through forwarding, the 64-bit adder / branch comparison in X, the redirect, and into the fetch queue's half-word shift. The multiplier's latest path is now 11.52 ns |
-| branches resolved a stage later: X registers whether the fetch went the wrong way (`x_misp`) into M with the instruction, and M redirects to its next pc a clock later, flushing what D sent into X meanwhile (`m_do_br`) | **11.93 ns** | out of the register file's block RAM, through forwarding, the 64-bit adder (the data address), the **data TLB's comparators** in X, and into the registered TLB answer (`dt_ppn`). The redirect is off the path |
+| branches resolved a stage later: X registers whether the fetch went the wrong way (`x_misp`) into M with the instruction, and M redirects to its next pc a clock later, flushing what D sent into X meanwhile (`m_do_br`) | 11.93 ns | out of the register file's block RAM, through forwarding, the 64-bit adder (the data address), the **data TLB's comparators** in X, and into the registered TLB answer (`dt_ppn`). The redirect is off the path |
+| Svinval, Svnapot, Svpbmt, Svadu and ASIDs added | **12.02 ns** | into the walker's **PTE-address register** (`wk_a`), which both the Svadu A/D writeback (which reuses `wk_a` for the write-back address) and the ASID walk now feed. The data TLB comparators (the prior path) gained the ASID and global comparison but stayed below it |
 
 What the TLB move rests on is said where it is made (`rv64imac.v`, at
 `xt_hit`): nothing can change the data TLB between X's lookup and M's
@@ -718,12 +726,13 @@ programs, the architecture tests, compiled C and
 `a_long_random_run_agrees_with_the_model` (300 programs, 2 660 514
 records, the `irq` kind among them) agree on it.
 
-**11.93 ns is not a clock rate to plan with either.** The latest path is
-now the data TLB's lookup in X, after the address adder; the next
-candidates are the same adder feeding the queue's redirect from D's
-prediction and M's decision that it is done. What the routed estimate
-is, and is not, is as `rv32imac`'s README says: a delay model fitted to
-Vivado's timer, not a measurement. *Before this change this paragraph
+**12.02 ns is not a clock rate to plan with either.** The latest path is
+now the walker's PTE-address register, which the Svadu writeback and the
+ASID walk feed; the data TLB's lookup in X (the prior path, now carrying
+the ASID and global comparison) and the address adder feeding the queue's
+redirect are the next candidates. What the routed estimate is, and is
+not, is as `rv32imac`'s README says: a delay model fitted to Vivado's
+timer, not a measurement. *Before this change this paragraph
 said "13.74 ns ... Breaking it means resolving branches a stage later";
 that is what was done.*
 
