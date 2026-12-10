@@ -3325,10 +3325,10 @@ exactly what this table is for.
 | `cpu5a22` | `cpu5a22` | (defaults) | LUT6 | 100 x dff, 4987 x lut, 12 x memory 8x8, 12 x memrd, 12 x memwr | 22 |
 | `cpu5a22` | `cpu5a22` | (defaults) | iCE40 HX1K | 502 x SB_CARRY, 488 x SB_DFFER, 71 x SB_DFFES, 42 x SB_DFFR, 4 x SB_DFFS, 1 x SB_GB, 1540 x SB_IO, 5963 x SB_LUT4, 12 x memory 8x8, 12 x memrd, 12 x memwr | 15 |
 | `cpu5a22` | `cpu5a22` | (defaults) | ECP5 45F | 345 x CCU2C, 1 x DCCA, 5405 x LUT4, 605 x TRELLIS_FF, 1540 x TRELLIS_IO, 12 x memory 8x8, 12 x memrd, 12 x memwr | 14 |
-| `sd_host` | `sd_host` | (defaults) | LUT4 | 44 x dff, 980 x lut | 8 |
-| `sd_host` | `sd_host` | (defaults) | LUT6 | 44 x dff, 894 x lut | 9 |
-| `sd_host` | `sd_host` | (defaults) | iCE40 HX1K | 306 x SB_DFFER, 6 x SB_DFFES, 4 x SB_DFFR, 5 x SB_DFFS, 1 x SB_GB, 119 x SB_IO, 949 x SB_LUT4 | 8 |
-| `sd_host` | `sd_host` | (defaults) | ECP5 45F | 1 x DCCA, 948 x LUT4, 321 x TRELLIS_FF, 119 x TRELLIS_IO | 8 |
+| `sd_host` | `sd_host` | (defaults) | LUT4 | 47 x dff, 1163 x lut | 9 |
+| `sd_host` | `sd_host` | (defaults) | LUT6 | 47 x dff, 965 x lut | 10 |
+| `sd_host` | `sd_host` | (defaults) | iCE40 HX1K | 314 x SB_DFFER, 6 x SB_DFFES, 4 x SB_DFFR, 5 x SB_DFFS, 1 x SB_GB, 135 x SB_IO, 1166 x SB_LUT4 | 9 |
+| `sd_host` | `sd_host` | (defaults) | ECP5 45F | 1 x DCCA, 1164 x LUT4, 329 x TRELLIS_FF, 135 x TRELLIS_IO | 9 |
 | `eth_mac_rmii` | `eth_mac_rmii` | IFG_CYCLES=48 | LUT4 | 26 x dff, 314 x lut | 3 |
 | `eth_mac_rmii` | `eth_mac_rmii` | IFG_CYCLES=48 | LUT6 | 26 x dff, 278 x lut | 3 |
 | `eth_mac_rmii` | `eth_mac_rmii` | IFG_CYCLES=48 | iCE40 HX1K | 10 x SB_CARRY, 127 x SB_DFFER, 64 x SB_DFFES, 3 x SB_DFFR, 1 x SB_GB, 34 x SB_IO, 313 x SB_LUT4 | 3 |
