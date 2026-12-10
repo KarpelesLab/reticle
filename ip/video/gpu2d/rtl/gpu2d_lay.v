@@ -27,7 +27,7 @@
 // What it does not do
 //   Withdraw a request: `start` is given only when none is out, or in
 //   the clock its answer comes (which is then dropped). Wait: a line
-//   takes H_ACTIVE + 10 clocks to compose whatever memory does, so `clk`
+//   takes H_ACTIVE + 11 clocks to compose whatever memory does, so `clk`
 //   must make that within a line period.
 module gpu2d_lay #(
     parameter AW       = 32,
@@ -237,8 +237,8 @@ module gpu2d_lay #(
     localparam [1:0] C_IDLE = 2'd0, C_SET = 2'd1, C_RUN = 2'd2, C_DRAIN = 2'd3;
     reg  [1:0]   cs;
     reg  [15:0]  cn;               // pixels left to start
-    reg  [6:1]   dv;               // a pixel in each stage after the generator
-    reg  [6:1]   dl;               // and it is the line's last
+    reg  [7:1]   dv;               // a pixel in each stage after the generator
+    reg  [7:1]   dl;               // and it is the line's last
     reg  [1:0]   lane;             // the next pixel's lane of its doubleword
     reg  [LBW-1:0] ow;             // the next doubleword of the line
     reg  [63:0]  pk;
@@ -278,15 +278,18 @@ module gpu2d_lay #(
     wire [14:0]  m1g = {1'b0, t_bot[10:5],  8'd0} + f1g[14:0] + 15'd128;
     wire [13:0]  m1b = {1'b0, t_bot[4:0],   8'd0} + f1b[13:0] + 14'd128;
     wire [15:0]  t_out = t_cov ? {m1r[12:8], m1g[13:8], m1b[12:8]} : t_bot;
-    wire [63:0]  pk_n  = (pk & ~(64'hFFFF << {lane, 4'b0})) | ({48'd0, t_out} << {lane, 4'b0});
+    // Stage 8 packs what stage 7 made: the blend and the lane's merge
+    // are then two clocks, not one.
+    reg  [15:0]  t_px;
+    wire [63:0]  pk_n  = (pk & ~(64'hFFFF << {lane, 4'b0})) | ({48'd0, t_px} << {lane, 4'b0});
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             cs      <= C_IDLE;
             cl      <= {VW{1'b0}};
             cn      <= 16'd0;
-            dv      <= 6'd0;
-            dl      <= 6'd0;
+            dv      <= 7'd0;
+            dl      <= 7'd0;
             lane    <= 2'd0;
             ow      <= {LBW{1'b0}};
             pk      <= 64'd0;
@@ -299,6 +302,7 @@ module gpu2d_lay #(
             t_bot   <= 16'd0;
             t_top   <= 16'd0;
             t_cov   <= 1'b0;
+            t_px    <= 16'd0;
             k_a0    <= 9'd0;
             k_a1    <= 9'd0;
         end else begin
@@ -307,19 +311,21 @@ module gpu2d_lay #(
             c_set <= 1'b0;
             c_adv <= 2'd0;
             ob_we <= 1'b0;
-            dv    <= {dv[5:1], c_px};
-            dl    <= {dl[5:1], c_px && (cn == 16'd1)};
+            dv    <= {dv[6:1], c_px};
+            dl    <= {dl[6:1], c_px && (cn == 16'd1)};
             if (c_px)
                 cn <= cn - 1'b1;
             // Stage 6 takes the layers' pixels of stage 5.
             t_bot <= cov[0] ? {m0r[12:8], m0g[13:8], m0b[12:8]} : bg;
             t_top <= pix[31:16];
             t_cov <= cov[1];
-            // Stage 7 packs what stage 6 holds.
-            if (dv[6]) begin
+            // Stage 7 blends layer 1 over what stage 6 holds.
+            t_px  <= t_out;
+            // Stage 8 packs it.
+            if (dv[7]) begin
                 pk   <= pk_n;
                 lane <= lane + 1'b1;
-                if (lane == 2'd3 || dl[6]) begin
+                if (lane == 2'd3 || dl[7]) begin
                     ob_we   <= 1'b1;
                     ob_addr <= {cl[SLW-1:0], ow};
                     ob_data <= pk_n;
@@ -330,7 +336,7 @@ module gpu2d_lay #(
                 cs   <= C_IDLE;
                 cl   <= {VW{1'b0}};
                 c_px <= 1'b0;
-                dv   <= 6'd0;
+                dv   <= 7'd0;
             end else begin
                 case (cs)
                 C_IDLE: begin
@@ -353,7 +359,7 @@ module gpu2d_lay #(
                     end
                 end
                 default: begin   // C_DRAIN: the line's last write made
-                    if (dv == 6'd0 && !c_px && !ob_we) begin
+                    if (dv == 7'd0 && !c_px && !ob_we) begin
                         cl    <= cl + 1'b1;
                         c_adv <= 2'b11;
                         cs    <= C_IDLE;
