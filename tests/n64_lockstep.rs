@@ -727,6 +727,293 @@ fn the_boot_stub_leaves_what_the_executor_starts_from() {
 }
 
 // ---------------------------------------------------------------------------
+// The RSP, and the FPU, running in the console
+// ---------------------------------------------------------------------------
+
+/// Boots `program` on a console, runs it until it has printed `text` (and
+/// nothing after), then compares every instruction it retired from
+/// [`ENTRY`] to its `done` loop with the executor's, booted the
+/// historical way. Returns the comparison and the clocks it took.
+///
+/// It is the body of [`small_program_in_lockstep`] without that program's
+/// own extra checks: a divergence, a value given that is not time, or a
+/// difference in the printed text fails here.
+fn program_in_lockstep(program: &Image, text: &str, limit: u64) -> (Outcome, u64) {
+    let rom = rom_image(ENTRY, program);
+    let stub = boot_stub(u32::try_from(program.words.len() * 4).expect("small"));
+    let mut console = Console::new(design(), sdram(), &stub, &rom, Setup::default());
+    console.trace = Some(Vec::new());
+    console.run_until(limit, "the program's text", |c| c.text.len() >= text.len());
+    for _ in 0..200 {
+        console.clock();
+    }
+    console.check_sdram();
+    assert_eq!(console.text(), text);
+
+    let trace = console.trace.take().expect("a trace");
+    let rtl = after_stub(&trace, sext(ENTRY));
+    let done = sext(program.symbol("done"));
+    let end = rtl.iter().position(|s| s.pc == done).expect("it finished");
+    let rtl = &rtl[..end];
+
+    let mut m = Machine::new(&rom);
+    m.boot_direct();
+    let out = lockstep(&mut m, &rom, rtl);
+    assert!(
+        out.divergence.is_none(),
+        "after {} of {} events: {}",
+        out.agreed,
+        rtl.len(),
+        out.divergence.as_deref().unwrap_or_default()
+    );
+    assert_eq!(out.agreed, rtl.len());
+    assert!(out.untimely().is_empty(), "{:?}", out.untimely());
+    (out, console.cycle)
+}
+
+/// A program that starts the RSP, lets it run a scalar task, sees it halt
+/// and reads back what it computed.
+///
+/// The microcode sums the eight words the program writes into DMEM — the
+/// numbers 1 to 8 — and stores the total at DMEM `0x40`, then `BREAK`s.
+/// The program copies the microcode into IMEM, fills DMEM, points SP_PC at
+/// the start of IMEM and clears SP_STATUS's halt bit, which is the one
+/// thing nothing here did before: it makes the RSP *run*.
+///
+/// **Why it waits before it polls.** The executor runs one RSP
+/// instruction for each instruction the processor runs
+/// (`Console::tick`), so the microcode is not finished until the
+/// processor has stepped at least as many times as it is long. The RTL's
+/// RSP runs at the clock and is done far sooner. The delay loop lets
+/// enough processor steps pass that the executor's RSP has halted too
+/// before SP_STATUS is read; without it the poll could exit — on the
+/// executor it is given the RTL's halted value for a timed register —
+/// while the executor's RSP still had instructions to run, and the read
+/// of the sum would then differ. With the wait, both have halted and the
+/// sum read agrees exactly.
+fn rsp_program() -> Image {
+    // The microcode, assembled on its own to start at IMEM address 0.
+    // Its branch is PC-relative and stays inside the 4 KiB, so it needs
+    // no fixed address. The registers are the RSP's own scalar ones.
+    let microcode = assemble(
+        "
+        addiu t0, zero, 0           # the running sum
+        addiu t1, zero, 0           # the DMEM pointer
+        addiu t2, zero, 8           # how many words
+loop:   lw    t3, 0(t1)
+        addu  t0, t0, t3
+        addiu t1, t1, 4
+        addiu t2, t2, -1
+        bnez  t2, loop
+        nop
+        sw    t0, 0x40(zero)        # the total, where the processor looks
+        break
+",
+        0,
+        &[],
+    )
+    .expect("the RSP microcode assembles");
+    let words: Vec<String> = microcode
+        .words
+        .iter()
+        .map(|w| format!("{w:#010x}"))
+        .collect();
+
+    // 1 + 2 + … + 8, worked out by hand: an independent check that the
+    // RSP computed something and did not merely agree with the executor.
+    const SUM: u64 = 36;
+
+    let body = format!(
+        "
+main:
+# Copy the microcode into the RSP's instruction memory.
+        la    t0, ucode
+        li    t1, 0xA4001000
+        li    t2, {nwords}
+uc:     lw    t3, 0(t0)
+        sw    t3, 0(t1)
+        addiu t0, t0, 4
+        addiu t1, t1, 4
+        addiu t2, t2, -1
+        bnez  t2, uc
+        nop
+
+# Fill DMEM words 0..8 with the numbers 1 to 8.
+        li    t0, 0xA4000000
+        li    t1, 1
+        li    t2, 8
+fill:   sw    t1, 0(t0)
+        addiu t0, t0, 4
+        addiu t1, t1, 1
+        addiu t2, t2, -1
+        bnez  t2, fill
+        nop
+
+# Point the RSP at the start of IMEM, then clear its halt bit: run it.
+        li    t0, 0xA4080000          # SP_PC
+        sw    zero, 0(t0)
+        li    t0, 0xA4040010          # SP_STATUS
+        li    t1, 1                    # bit 0 set, bit 1 clear: clear HALT
+        sw    t1, 0(t0)
+
+# Let enough processor steps pass for the executor's RSP to finish.
+        li    t2, 64
+wait:   addiu t2, t2, -1
+        bnez  t2, wait
+        nop
+
+# See it halted, and read the sum it left.
+poll:   lw    t1, 0(t0)                # SP_STATUS
+        andi  t1, t1, 1                # the HALT bit
+        beqz  t1, poll
+        nop
+        li    t0, 0xA4000040
+        lw    v0, 0(t0)                # the total the RSP stored
+        li    t1, {SUM}
+        bne   v0, t1, bad
+        nop
+        la    a0, ok
+        b     show
+        nop
+bad:    la    a0, no
+show:   li    a1, 7
+        jal   print
+        nop
+done:   b     done
+        nop
+ok:     .ascii \"RSP ok\\n\"
+no:     .ascii \"RSP no\\n\"
+ucode:  .word {ucode}
+",
+        nwords = words.len(),
+        ucode = words.join(", "),
+    );
+    assemble(&format!("{PRELUDE}\n{body}"), ENTRY, &[])
+        .unwrap_or_else(|e| panic!("the RSP program: {e}"))
+}
+
+#[test]
+fn a_program_starts_the_rsp_and_it_runs() {
+    if !example() {
+        return;
+    }
+    let program = rsp_program();
+    let (out, clocks) = program_in_lockstep(&program, "RSP ok\n", 400_000);
+    // The program only prints "RSP ok" if the sum the RSP left equalled
+    // 36, so the agreement above is of a real computation and not of an
+    // empty one. What it does not cover: the vector unit, the RSP's DMA
+    // (the microcode is copied by the processor, not DMAed), single-step
+    // mode, the RSP's interrupt, and any scalar opcode the microcode does
+    // not use. And the RTL RSP and the executor's share one reading of
+    // the RSP (the Python model), so a fault in both alike would show
+    // here only where the hand-computed sum pins it.
+    println!(
+        "the RSP ran and halted: {} events agreed in {clocks} clocks",
+        out.agreed
+    );
+}
+
+/// A program that runs CP1 instructions through the console's memory.
+///
+/// It loads two single-precision constants from RDRAM with `LWC1`, does
+/// the four arithmetic operations, stores a result back with `SWC1` and
+/// reads it as an integer, compares and branches on the flag, and
+/// converts a float to an integer. Every value it checks is an exact
+/// single-precision number worked out by hand, so a wrong result — in the
+/// RTL's FPU or in both it and the executor's shared model — shows as
+/// "FPU no" and fails, not merely as a disagreement between the two.
+fn fpu_program() -> Image {
+    // Single-precision bit patterns (IEEE 754), all exact, no rounding:
+    //   3.0 = 0x4040_0000   5.0 = 0x40A0_0000   8.0 = 0x4100_0000
+    //  15.0 = 0x4170_0000   2.0 = 0x4000_0000   4.0 = 0x4080_0000
+    let body = "
+main:
+# Two operands, loaded into CP1 through the console's memory.
+        la    t0, consts
+        lwc1  f0, 0(t0)                # 3.0
+        lwc1  f1, 4(t0)                # 5.0
+
+        add.s f2, f0, f1               # 8.0
+        mul.s f4, f0, f1               # 15.0
+        sub.s f6, f1, f0               # 2.0
+        div.s f8, f2, f6               # 8.0 / 2.0 = 4.0
+
+# Read the results out through general registers and check the bits.
+        mfc1  t1, f2
+        li    t2, 0x41000000           # 8.0
+        bne   t1, t2, bad
+        nop
+        mfc1  t1, f4
+        li    t2, 0x41700000           # 15.0
+        bne   t1, t2, bad
+        nop
+        mfc1  t1, f6
+        li    t2, 0x40000000           # 2.0
+        bne   t1, t2, bad
+        nop
+
+# Store a result with SWC1 and read it back with an ordinary load.
+        la    t0, out
+        swc1  f8, 0(t0)
+        lw    t1, 0(t0)
+        li    t2, 0x40800000           # 4.0
+        bne   t1, t2, bad
+        nop
+
+# A compare and a conditional branch each way: 3 < 5 holds, 5 < 3 does not.
+        c.lt.s f0, f1
+        bc1f  bad                      # must not be taken
+        nop
+        c.lt.s f1, f0
+        bc1t  bad                      # must not be taken
+        nop
+
+# A float-to-integer conversion: 8.0 becomes 8.
+        cvt.w.s f10, f2
+        mfc1  t1, f10
+        li    t2, 8
+        bne   t1, t2, bad
+        nop
+
+        la    a0, ok
+        b     show
+        nop
+bad:    la    a0, no
+show:   li    a1, 7
+        jal   print
+        nop
+done:   b     done
+        nop
+ok:     .ascii \"FPU ok\\n\"
+no:     .ascii \"FPU no\\n\"
+consts: .word 0x40400000, 0x40A00000   # 3.0, 5.0
+out:    .word 0
+";
+    assemble(&format!("{PRELUDE}\n{body}"), ENTRY, &[])
+        .unwrap_or_else(|e| panic!("the FPU program: {e}"))
+}
+
+#[test]
+fn a_program_exercises_the_fpu() {
+    if !example() {
+        return;
+    }
+    let program = fpu_program();
+    let (out, clocks) = program_in_lockstep(&program, "FPU ok\n", 400_000);
+    // The arithmetic, the moves, the loads and stores, a compare with a
+    // branch each way, and a conversion, all through the console's memory
+    // path. What it does not cover: double precision, the rounding modes,
+    // the exceptions (every operand is a plain finite number), denormals
+    // and NaNs, and the long formats. And, as with the RSP, the RTL's FPU
+    // and the executor's are one reading of the model; the hand-computed
+    // bit patterns are what make the check independent of that reading.
+    println!(
+        "the FPU ran {} CP1-bearing events in {clocks} clocks",
+        out.agreed
+    );
+}
+
+// ---------------------------------------------------------------------------
 // The fetched ROM
 // ---------------------------------------------------------------------------
 
