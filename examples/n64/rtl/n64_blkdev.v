@@ -6,9 +6,9 @@
 // It follows the same philosophy as `n64_cart_sd`'s ROM-on-a-card: the
 // console RTL stays storage-agnostic, and the board decides what the blocks
 // live on. Where `n64_cart_sd` only reads (a ROM image), this reads AND
-// writes; the write side needs a writable backing, which `sd_host` is not
-// (it has no CMD24/CMD25), so writes are the board's to serve — see "What
-// it does not do".
+// writes. The board wires the generic block port to its storage; an SD card
+// serves both directions through `ip/memory/sd_host`'s `sd_block` adapter
+// (`sd_host` with `WRITE = 1`), or a RAM or other flash controller may.
 //
 // Why it is where it is
 //   This is a register+buffer device on the cartridge bus, in the same mould
@@ -72,12 +72,11 @@
 // What it does not do
 //   No file system and no placement: the LBA is handed to the board as-is,
 //   which decides where the block lives, exactly as `rom_base_lba` does for
-//   the ROM. The write path needs a writable backing; `sd_host` is
-//   read-only (no CMD24/CMD25), so writing to an SD card is future work —
-//   what makes writes possible today is this generic port and a board that
-//   serves it (a RAM, a different flash controller). Up to BLOCKS blocks a
-//   transfer, 512 bytes each; a longer run is several transfers. It is
-//   simulation-only and has not run on a part.
+//   the ROM. Both directions reach whatever the board wires to the generic
+//   port — an SD card through `sd_block`/`sd_host` (CMD24/CMD25), a RAM, a
+//   different flash controller. Up to BLOCKS blocks a transfer, 512 bytes
+//   each; a longer run is several transfers. It is simulation-only and has
+//   not run on a part.
 module n64_blkdev #(
     // Blocks the data buffer holds, and the most a single transfer moves.
     parameter BLOCKS = 2
@@ -95,8 +94,9 @@ module n64_blkdev #(
     output wire        cart_ready,
     output wire [15:0] cart_rdata,
 
-    // The generic block port. The board wires storage to it: reads can come
-    // from `sd_host`, writes from a writable backing. 512-byte blocks.
+    // The generic block port. The board wires storage to it, both
+    // directions: an SD card through `sd_block`/`sd_host`, or a RAM or
+    // other flash controller. 512-byte blocks.
     output reg         blk_req,
     output wire [31:0] blk_lba,
     output wire [7:0]  blk_count,

@@ -1,10 +1,12 @@
 # `sd_host`
 
 An SD memory card host for a board whose microSD socket is wired for the
-four-bit SD bus -- CLK, CMD, DAT[3:0], 3.3 V -- and whose design wants
-to **read**: a media file for a player, a ROM image for a console. It
-brings the card from power-up to the transfer state and then gives out
-blocks as a stream of bytes, a start block and a count at a time.
+four-bit SD bus -- CLK, CMD, DAT[3:0], 3.3 V. It brings the card from
+power-up to the transfer state and then gives out blocks as a stream of
+bytes, a start block and a count at a time; with `WRITE = 1` it also
+takes blocks in on a byte stream and writes them to the card. A read
+serves a media file for a player or a ROM image for a console; a write
+serves a save or a log back to the card.
 
 **Nothing in this package has been run on a board, and no card has been
 tried.** What is proved is what `tests/ip_sd_host.rs` checks in
@@ -16,8 +18,9 @@ statement is which, and *Open* says what only a card can settle.
 
 | module | what it is |
 |---|---|
-| `sd_host` | the package's `top`: identification, the read commands, the two CRCs, the card clock, the limits |
+| `sd_host` | the package's `top`: identification, the read and (with `WRITE`) write commands, the two CRCs, the card clock, the limits |
 | `sd_extent_reader` | a byte address and a length in front of it -- the read port `mp4_demux` has -- for one contiguous run of blocks, with a block cache |
+| `sd_block` | a plain 512-byte block port (a request, then a byte stream each way) on `sd_host` with `WRITE = 1`, read and write; what a board puts between a generic block client and a card |
 
 The source is the SD Association's *Physical Layer Simplified
 Specification* (public, from sdcard.org behind a licence page). **The
@@ -41,10 +44,13 @@ card_hc, card_hs            the card is block addressed; high speed is on
 cmd_valid, cmd_ready        a request, taken when both are high
 cmd_lba[31:0]               its first block, of 512 bytes, whatever the card
 cmd_count[CNT_W-1:0]        how many, at least one
+cmd_write                   its direction (WRITE only): 0 read, 1 write
 
-rd_data[7:0], rd_valid,     the bytes, 512 * cmd_count of them in order,
+rd_data[7:0], rd_valid,     a read's bytes, 512 * cmd_count of them in order,
 rd_ready, rd_last           rd_last with the last; all four registers but
                             rd_ready
+wr_data[7:0], wr_valid,     a write's bytes (WRITE only), taken when both are
+wr_ready                    high; a byte held back stops the card clock
 done                        one cycle: the request is over
 err_code[3:0]               0 if it went well; holds until the next request
 err_cmd[5:0], err_resp      the command the error was raised on, and the
@@ -53,8 +59,15 @@ err_cmd[5:0], err_resp      the command the error was raised on, and the
 sd_clk                      to the card
 sd_cmd_o, sd_cmd_oe,        CMD, through a three-state buffer the design
 sd_cmd_i                    supplies
-sd_dat_i[3:0]               DAT, inputs only
+sd_dat_i[3:0]               DAT in
+sd_dat_o[3:0], sd_dat_oe    DAT out for a write (WRITE only), through the
+                            design's three-state buffers; sd_dat_oe is 0 and
+                            the lines stay inputs at WRITE 0 and for a read
 ```
+
+`WRITE` defaults to 0, where the write ports are ignored, `sd_dat_oe`
+never rises, and the module is the read-only host it was before, FSM for
+FSM. The read path and its 24 tests are unchanged by the addition.
 
 `rd_ready` low with `rd_valid` high **stops the card clock**; that is
 all the back-pressure there is, and the specification allows it (4.4: a
@@ -85,6 +98,7 @@ on.
 | `CLK_HZ` | 50 000 000 | the system clock |
 | `INIT_HZ`, `DS_HZ`, `HS_HZ` | 400 000, 25 000 000, 50 000 000 | the most the card clock may be in identification, at default speed and at high speed |
 | `HIGH_SPEED` | 0 | 1 asks for high speed with CMD6 |
+| `WRITE` | 0 | 1 builds the write path (CMD24/CMD25); 0 is read-only |
 | `SAMPLE_DS`, `SAMPLE_HS` | 1, 0 | the sample point, below |
 | `PWRUP_US` | 1 000 | clocks before CMD0, as a time; 74 at least |
 | `ACMD41_MS`, `READ_MS`, `BUSY_MS` | 1 000, 100, 500 | the limits |
@@ -152,6 +166,8 @@ consistent stream of bits.
 | CMD6 | with `HIGH_SPEED`: set function 1 of group 1. The 512-bit status comes back as a data block; bits 379-376 say 1 if it was taken. Eight clocks, then `HS_HZ` and the high-speed sample point, then a CMD13 as the first command at the new timing | 4.3.10 |
 | CMD17 | one block. The argument is the block number for a high-capacity card and the byte offset for a standard-capacity one | 4.3.3, 4.3.14 |
 | CMD18, CMD12 | several: the card sends until it is stopped. Busy may follow CMD12 | 4.3.3 |
+| CMD24 | one block written (`WRITE`). After the response the host drives the block on DAT, then reads the CRC-status token and waits out busy | 4.3.4 |
+| CMD25, CMD12 | several written (`WRITE`): block after block, then CMD12 stops it. Busy follows each block and CMD12 | 4.3.4 |
 | CMD13 | the card status, after a failed request and after CMD6 | 4.10.1 |
 
 A command is 48 bits, changed on the falling edge: start, direction,
@@ -171,6 +187,18 @@ every line, 1 024 nibbles high first with DAT3 the high bit, sixteen CRC
 bits a line, an end bit (3.6.1, 4.5). All four CRC16s and all four end
 bits are checked.
 
+Writing a block (`WRITE`) is the same shape the other way. After the
+card answers CMD24 or CMD25 the host drives the block out on DAT in that
+shape -- a start bit, the 1 024 nibbles, the CRC16 of each line built
+from the nibbles with the same generator the read path checks with, an
+end bit -- then lets go of the lines and reads the card's **CRC-status
+token** on DAT0: a start bit, three status bits, an end bit, where
+`010` accepts the block and `101` is a CRC error (4.3.4, 4.6.2.2). The
+card then holds DAT0 low while it programs the block; the host waits that
+out, bounded by `BUSY_MS`. A write client's `wr_ready` is held low -- and
+the card clock stopped -- whenever the host owes a byte it has not been
+given, the mirror of a read client's back-pressure.
+
 ### What ends a request
 
 | `err_code` | | raised on |
@@ -186,9 +214,15 @@ bits are checked.
 | 8 | no start bit of a data block within `READ_MS` | CMD17, CMD18, CMD6 |
 | 9 | a data block's CRC16 is wrong on some line | the same |
 | 10 | a data block's end bit is low on some line | the same |
-| 11 | DAT0 held low for `BUSY_MS` | CMD7, CMD12 |
+| 11 | DAT0 held low for `BUSY_MS` | CMD7, CMD12, CMD24, CMD25 |
 | 12 | the request is for no blocks, or for a block past 2^23 of a standard-capacity card; nothing was sent | |
 | 13 | the card answered CMD13 from another state than transfer | CMD13 |
+| 14 | a written block's CRC-status token was not `010` (a CRC error or a write error) | CMD24, CMD25 |
+| 15 | no CRC-status token within `BUSY_MS` after a written block | CMD24, CMD25 |
+
+A write that ends with 14 or 15, or whose busy never clears (11), is
+recovered exactly as a read's error is: CMD12 then CMD13, and `ready`
+again if the card is found in the transfer state, else `failed`.
 
 Two things that look like errors and are not. CMD55's status is not
 looked at during identification, because a card that did not know CMD8
@@ -250,11 +284,33 @@ What it is not:
 * **A bound.** It does not know the file's length; `mp4_demux` never
   asks past `cfg_size`.
 
+## `sd_block`
+
+A board that wants to hang a plain block device off an SD card -- a
+client that says "read (or write) these blocks" and streams the bytes --
+puts `sd_block` between the two. Its slave side is the generic block
+port: `blk_req` with `blk_lba`, `blk_count` and `blk_write` held until
+`blk_ack`, then a byte stream each way (`blk_rdata`/`blk_rvalid`/
+`blk_rready` for a read, `blk_wdata`/`blk_wvalid`/`blk_wready` for a
+write), and `blk_done` one cycle at the end with `blk_err`. Its other
+side is an `sd_host` with `WRITE = 1` and the card pins out for the
+board's pads. It does the identification by itself after reset (`ready`)
+and maps a request straight onto `cmd_*`, the byte streams onto the
+host's, and `blk_err` onto a non-zero `err_code` or `failed`; the
+clock-stopping back-pressure reaches the client unchanged. It does not
+retry, place a block or parse a file system -- the LBA is the card's.
+This is what backs `examples/n64`'s `n64_blkdev` block device with a
+real card; `tests/n64_blkdev.rs` drives the whole stack and round-trips
+a DIR=1 write through it.
+
 ## What is not provided
 
-* **Writing.** No CMD24, CMD25, no erase. The data lines are inputs.
-  The command and CRC machinery would serve; a transmit path for DAT,
-  the CRC status token and the busy that follows are not there.
+* **Writing beyond single and multiple block.** `WRITE = 1` gives CMD24
+  and CMD25 (closed by CMD12), the DAT transmit path, the CRC16 of each
+  line, the CRC-status token and the busy wait. There is still no
+  **erase** (CMD32-38), no **pre-erase** count (ACMD23), no
+  **reliable-write** or write-protect, and **no partial-block write**:
+  a block is 512 bytes, whole. At `WRITE = 0` none of it is built.
 * **SPI mode.** Not cheap enough to be a fallback: other framing, other
   responses, tokens in place of start bits, and a second set of pins'
   meanings. A socket wired for SPI only cannot use this host.
@@ -283,6 +339,9 @@ author, in both places.
 | a card that does not know CMD8 is a version 1 card, and reports ILLEGAL_COMMAND one command late | 4.2.2, 4.10.1 | checked by the model |
 | byte addresses for standard capacity, block numbers for high | 4.3.14 | checked by the model, and by a host with the shift taken out |
 | the data block's shape on four lines, and one CRC16 a line | 3.6.1, 4.5 | checked by the model; **the nibble order and which line is the high bit are one reading** |
+| a written block has the same shape, the host building the CRC16 of each line | 4.3.4, 4.5 | **checked**: the model receives the block the host drives and holds its CRC16 to zero, then the bytes are read back and compared |
+| the CRC-status token is a start bit, three bits, an end bit, `010` accepting | 4.3.4, 4.6.2.2 | checked by the model; **the token bits and that `010` is the accept code are one reading** |
+| the card holds DAT0 low (busy) while it programs a written block | 4.6.2 | checked by the model; the limit is `BUSY_MS` |
 | data may start before the response ends | 4.12.2 | the host tolerates both; quoted |
 | R2's CRC7 covers the 120 bits of content only | 4.9.3 | quoted; model and host agree |
 | R6 carries status bits 23, 22, 19 in bits 15-13 | 4.9.5 | quoted; model and host agree |
@@ -296,7 +355,9 @@ author, in both places.
 
 ## The tests
 
-`cargo test --test ip_sd_host`: 24 tests, some ten seconds.
+`cargo test --test ip_sd_host`: 31 tests, some ten seconds. The first
+24 are the read-only host and are unchanged; the seven below exercise
+the write path (`WRITE = 1`).
 
 | test | asserts | would not catch |
 |---|---|---|
@@ -322,6 +383,13 @@ author, in both places.
 | `the_reader_asks_the_card_for_what_a_request_needs_and_no_more` | which reads cost a card command and which block each asks for: hits, misses, a replaced set, long reads, `invalidate` | |
 | `the_reader_says_rd_err_before_the_last_byte_of_a_bad_read` | a bad block is not cached and not given; a streamed read's error comes in place of its last byte; no card is `rd_err` at once | |
 | `mp4_demux_reads_a_file_off_the_card` | the demultiplexer, this reader and this host, on two files of its corpus: every sample as its model has it | a file in more than one piece |
+| `the_model_takes_a_write` | the model, by hand, accepts a good written block with `010` and reports a wrong CRC with `101` | a rule the model does not have |
+| `a_single_block_write_lands_and_reads_back` | CMD24, no CMD12; the bytes land on the model card and a read returns them | |
+| `a_multi_block_write_is_cmd25_closed_by_cmd12` | three blocks are CMD25 then CMD12; all three land and read back | |
+| `a_standard_capacity_card_is_written_in_bytes` | CMD25's argument is the byte address on an SDSC card, as a read's is | |
+| `a_rejected_write_is_reported_and_the_host_recovers` | a `101` token is error 14, the host recovers to the transfer state, and the next write works | |
+| `write_busy_is_waited_out_and_a_stuck_card_is_bounded` | a long busy is waited out; one that never clears is error 11, bounded by `BUSY_MS` | the limit in seconds: it is in clocks |
+| `a_write_client_that_stalls_the_stream_loses_nothing` | a client that withholds its bytes stops the card clock; every byte still lands | whether a real card minds its clock stopping mid-block |
 
 What none of them catches: a misreading the model and the host share; a
 card that departs from the specification, as cards do; anything
@@ -391,4 +459,7 @@ Only a card can settle these, and none has been tried:
 * cards that need longer than the specification's limits, which are
   said to exist;
 * whether any card minds a clock that stops in the middle of a block for
-  as long as a client likes.
+  as long as a client likes;
+* for the write path, whether the CRC-status token's bits and its `010`
+  accept code are as read here, and whether real cards' busy stays inside
+  `BUSY_MS` -- nothing on a part has written a block.

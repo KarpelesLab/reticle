@@ -299,24 +299,27 @@ stream (`blk_wdata`/`blk_wvalid`/`blk_wready`), a read-data byte stream
 (`blk_rdata`/`blk_rvalid`/`blk_rready`) and `blk_done` one cycle at the end
 with `blk_err`. 512-byte blocks, in LBA order. Every handshake waits on a
 slow backing, so storage as slow as a card drops nothing. The board wires
-reads to `sd_host` and writes to a writable backing; the LBA is handed over
-as-is, so where the block lives is the board's to decide, like
-`rom_base_lba`.
+storage to it both ways; the LBA is handed over as-is, so where the block
+lives is the board's to decide, like `rom_base_lba`.
 
-**Writes are the board's, not `sd_host`'s.** `sd_host` is read-only (no
-CMD24/CMD25), so writing to an SD card is future work; what makes writes
-possible today is this generic port and a board that serves it (a RAM, a
-different flash controller). There is no file system and no placement in
-hardware, and a transfer moves up to `BLK_BLOCKS` blocks — a longer run is
-several transfers.
+**An SD card serves both directions.** `ip/memory/sd_host` now writes
+(`WRITE = 1`, CMD24/CMD25) as well as reads, and its `sd_block` adapter
+presents exactly this generic block port on top of it — so a board backs
+`n64_blkdev` with a card for reads *and* writes. A RAM or a different flash
+controller is equally a backing. There is no file system and no placement
+in hardware, and a transfer moves up to `BLK_BLOCKS` blocks — a longer run
+is several transfers.
 
-This is **checked in simulation only** (`tests/n64_blkdev.rs`), against a
+This is **checked in simulation only** (`tests/n64_blkdev.rs`): against a
 RAM-backed block device modelled in Rust with a slow request and stalled
-data streams: a read puts the backing's bytes in the buffer, a write lands
-in the backing and reads back — both directions round-tripped through the
-port — the BUSY/DONE/ERR handshake behaves, a block past the backing raises
+data streams — a read puts the backing's bytes in the buffer, a write lands
+in the backing and reads back (both directions round-tripped through the
+port), the BUSY/DONE/ERR handshake behaves, a block past the backing raises
 ERR without hanging the bus, and an address the device does not own is open
-bus. No real image is used and it has not run on a part.
+bus — and, the whole way down, against `sd_block` on `sd_host` (`WRITE = 1`)
+on a model SD card, where a DIR=1 transfer writes through to the card and a
+DIR=0 read brings it back. No real image is used and it has not run on a
+part.
 
 ### What a board supplies, and what it gets
 
@@ -332,7 +335,7 @@ bus. No real image is used and it has not run on a part.
 | `sdram_ready`, `sdram_cal_ok` | the controller's `init_done` and whether calibration found a window |
 | `ld_valid`, `ld_ready`, `ld_addr[23:0]`, `ld_data[15:0]` | the loader |
 | `rom_base_lba[31:0]`, `sd_clk`, `sd_cmd_o`, `sd_cmd_oe`, `sd_cmd_i`, `sd_dat_i[3:0]` | the SD card, only when `ROM_SOURCE = 1` ("ROM on an SD card", above); the board drives `rom_base_lba` with the ROM file's first block and wraps `sd_cmd_o`/`sd_cmd_oe` into the CMD pad with `sd_dat_i` from the four DAT pads (DAT3 pulled up). Tied off at the default `ROM_SOURCE = 0` |
-| `blk_req`, `blk_lba[31:0]`, `blk_count[7:0]`, `blk_write`, `blk_ack`, `blk_wdata[7:0]`, `blk_wvalid`, `blk_wready`, `blk_rdata[7:0]`, `blk_rvalid`, `blk_rready`, `blk_done`, `blk_err` | the external block device, only when `BLKDEV = 1` ("A block device on the cartridge bus", above); the board connects storage to it — reads from `sd_host`, writes to a writable backing. 512-byte blocks by LBA. Tied off at the default `BLKDEV = 0` |
+| `blk_req`, `blk_lba[31:0]`, `blk_count[7:0]`, `blk_write`, `blk_ack`, `blk_wdata[7:0]`, `blk_wvalid`, `blk_wready`, `blk_rdata[7:0]`, `blk_rvalid`, `blk_rready`, `blk_done`, `blk_err` | the external block device, only when `BLKDEV = 1` ("A block device on the cartridge bus", above); the board connects storage to it, both directions — an SD card through `sd_block`/`sd_host`, or a RAM or other flash controller. 512-byte blocks by LBA. Tied off at the default `BLKDEV = 0` |
 | `text_valid`, `text_data[7:0]`, `text_ready` | IS-Viewer's text, a byte per handshake; a board puts a UART here |
 | `vid_valid`, `vid_r`, `vid_g`, `vid_b` | **the picture**: one `clk`-cycle strobe with eight bits a channel for each active pixel of the console's own raster |
 | `vid_hsync`, `vid_vsync` | levels, as long as the program's `VI_BURST` makes them, from the start of each line and field |
