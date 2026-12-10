@@ -38,6 +38,11 @@ examples/rv64_soc/
   sw/linux.config      the kernel configuration, over allnoconfig
   sw/gpu_demo.c        a bare-metal program: drawing, a JPEG and MPEG-2
                        video through the GPU's command ring
+  sw/album.c           a bare-metal program: a photo album, JPEGs decoded
+                       at a reduced scale, panned, zoomed and crossfaded
+                       on the GPU's display layers
+  sw/gpu.h             what those two share: the console, the device
+                       tree walk, the GPU's registers, ring and interrupt
   sw/h264_bare.c       a bare-metal program: H.264 through h264_accel,
                        an MD5 a frame on the console
   sw/bare.S            the bare-metal programs' entry
@@ -58,10 +63,14 @@ Neither the sources nor anything built from them is committed.
 | `0x1000_0000` | 16550 UART | registers a byte apart (`reg-shift` 0) |
 | `0x1001_0000` | H.264 decoder, 4 KiB window | `h264_accel`'s registers when `EN_H264_ACCEL` builds it; otherwise it reads zero ([The H.264 decoder](#the-h264-decoder)) |
 | `0x1002_0000` | GPU, 4 KiB window | `gpu2d`'s registers ([The GPU](#the-gpu)) |
-| `0x8000_0000` | RAM, 64 MiB (`RAM_ABITS` = 26) | the `ram_i_*` and `ram_d_*` ports |
-| `0x8270_0000` | of which 20 MiB reserved | the GPU's decoders' frames (`reserved-memory`, `no-map`) |
-| `0x83B0_0000` | of which 4 MiB reserved | the GPU's framebuffers and command ring (`no-map`) |
-| `0x83F0_0000` | of which 1 MiB, `disabled` | `h264_accel`'s frames, reserved only by a build with it |
+| `0x8000_0000` | RAM: the RTL decodes 64 MiB (`RAM_ABITS` = 26), and the simulations answer all of it; the device tree says the target board's 32 MiB | the `ram_i_*` and `ram_d_*` ports |
+| `0x80F4_0000` | of which 1 MiB, `disabled` | `h264_accel`'s frames, reserved only by a build with it |
+| `0x8104_0000` | of which 5.6 MiB reserved | the GPU's MPEG-2 slots (`reserved-memory`, `no-map`) |
+| `0x815E_0000` | of which 2.8 MiB reserved | the GPU's JPEG slots (`no-map`) |
+| `0x818B_0000` | of which 7.3 MiB reserved | the GPU's framebuffers, photo surfaces and command ring (`no-map`) |
+
+[The board's memory](#the-boards-memory) has the arithmetic, and what
+Linux is left: 16.25 MiB.
 
 The addresses are QEMU `virt`'s, chosen because they cost nothing and a
 reader who knows that machine then knows this one. Only the addresses
@@ -119,11 +128,16 @@ the committed file to be exactly that; `UPDATE_EXPECT=1` rewrites it.
 | `clint@2000000` | `"sifive,clint0", "riscv,clint0"` | the single-window SiFive layout `riscv_clint` implements. OpenSBI v1.9's `fdt_timer_mtimer` (the timer) and `fdt_ipi_mswi` (the software interrupt) match both strings (read in the source). Linux's `timer-clint` matches both strings but is built only for an M-mode kernel; this kernel runs in S and its timer is the SBI |
 | `interrupt-controller@c000000` | `"sifive,plic-1.0.0", "riscv,plic0"` | the register map `riscv_plic` implements, under the specific name first and the generic one second, as the binding asks. Both strings are in the match tables of OpenSBI v1.9's `fdt_irqchip_plic` and Linux 7.3.8's `irq-sifive-plic` (read in the source). Contexts: `<&cpu0_intc 11>` (M), `<&cpu0_intc 9>` (S) |
 | `serial@10000000` | `"ns16550a"` | the part `uart16550` imitates: FIFOs that work, which `ns16550` (no `a`) would tell a driver not to trust. In the match tables of OpenSBI v1.9's `uart8250` and Linux 7.3.8's `8250_of`, where it selects `PORT_16550A` (read in the source) |
-| `gpu@10020000` | `"reticle,gpu2d"` | `gpu2d` and nothing else claims to be it (`gpu` is in the Devicetree Specification's list of generic node names: quoted, not checked). `reg` is the 4 KiB window, `interrupts` = `<12>` on the PLIC, `memory-region` the two reserved nodes below with `memory-region-names` `"display"` and `"frames"`. Nothing in OpenSBI or Linux matches it; a Linux driver for it is not written. `sw/gpu_demo.c` finds the device and both regions through this node, and the GPU test checks what it found |
-| `reserved-memory/gpu-display@83b00000` | none | 4 MiB, `no-map`: two 720 x 1280 RGB565 framebuffers (1 843 200 bytes each) and the command ring after them, which the kernel must neither use nor map cacheable (the GPU reads them behind any cache). No `compatible`: it is not a `shared-dma-pool` until a driver wants `dma_alloc_coherent` from it |
-| `reserved-memory/gpu-frames@82700000` | none | 20 MiB, `no-map`: the decoders' slots at the board build's 40 x 23 layout, 1 400 KiB a slot: JPEG's 3 and MPEG-2's 5 (10.9 MiB) and the H.264 option's 6 (8.2 MiB more), so that one tree serves every build |
+| `gpu@10020000` | `"reticle,gpu2d"` | `gpu2d` and nothing else claims to be it (`gpu` is in the Devicetree Specification's list of generic node names: quoted, not checked). `reg` is the 4 KiB window, `interrupts` = `<12>` on the PLIC, `memory-region` the three reserved nodes below with `memory-region-names` `"display"`, `"jpeg"` and `"mpeg2"`. Nothing in OpenSBI or Linux matches it; a Linux driver for it is not written. `sw/gpu_demo.c` and `sw/album.c` find the device and its regions, by name, through this node, and the GPU tests check what they found |
+| `reserved-memory/gpu-display@818b0000` | none | 7.3 MiB, `no-map`: two 720 x 1280 RGB565 framebuffers (1 843 200 bytes each), two photo surfaces of 768 x 1280 (1 966 080 bytes each) and the 4 KiB command ring, which the kernel must neither use nor map cacheable (the GPU reads them behind any cache). No `compatible`: it is not a `shared-dma-pool` until a driver wants `dma_alloc_coherent` from it |
+| `reserved-memory/gpu-jpeg@815e0000` | none | 2.8 MiB, `no-map`: JPEG's 2 slots at the board build's 24 x 40 layout, 1 440 KiB a slot |
+| `reserved-memory/gpu-mpeg2@81040000` | none | 5.6 MiB, `no-map`: MPEG-2's 4 slots at the same layout. No region for H.264: the board's build has none in the GPU ([The board's memory](#the-boards-memory)) |
 | `video-codec@10010000` | `"reticle,h264-accel"` | `h264_accel` and nothing else claims to be it. `reg` is the 4 KiB window, `interrupts` = `<11>` on the PLIC, `memory-region` the reserved node below. **`status = "disabled"`**: the default build has no such device. A build with `EN_H264_ACCEL` would say `"okay"`; `sw/h264_bare.c`, written for that build, finds the node whatever its status, and the decoding test checks what it found. Nothing in OpenSBI or Linux matches it, and nothing will: the decoders belong to the GPU |
-| `reserved-memory/h264-frames@83f00000` | none | 1 MiB at the top of RAM, `no-map`, **`status = "disabled"`**: `h264_accel`'s frame memory (960 KiB, its `REGION`). Linux 7.3.8 skips a reserved-memory child that is not available (`of_fdt_device_is_available` in `drivers/of/of_reserved_mem.c`: read in the source), so the default build does not lose the megabyte |
+| `reserved-memory/h264-frames@80f40000` | none | 1 MiB just below the GPU's regions, `no-map`, **`status = "disabled"`**: `h264_accel`'s frame memory (960 KiB, its `REGION`). Linux 7.3.8 skips a reserved-memory child that is not available (`of_fdt_device_is_available` in `drivers/of/of_reserved_mem.c`: read in the source), so the default build does not lose the megabyte. (It was at `0x83F0_0000`, the top of the 64 MiB, until the tree took the board's 32 MiB) |
+
+The memory node is the target board's 32 MiB, `0x8000_0000` to
+`0x8200_0000`; the simulations answer 64 MiB, and nothing uses the
+upper half but OpenSBI, which copies the tree to `0x8220_0000` (below).
 
 Two numbers in it describe the simulation, not a board, and the file
 says so: `timebase-frequency` is 10 MHz (with `mtime` counting every
@@ -314,8 +328,38 @@ retired 12 649 247 instructions against 12 947 692, so it was already
 behind there, retiring fewer instructions a clock; the cause was not
 traced).
 
-**Not yet run to the end with the GPU's node and regions in the tree.**
-A run was started on 10 December 2026 (release build, `rv64_soc_base`,
+**Run to the end with the board's memory map** (10 December 2026,
+release build, `rv64_soc_base`, the tree as committed in `ba375235`:
+memory 32 MiB, the GPU's node and its three regions, `h264_accel`'s node
+and megabyte disabled; at a load average of about 22): `/init`'s line
+came out right after `Run /init as init process`, no framing error, in
+**26 136 478 clocks and 20 177 237 instructions** (0.772 instructions a
+clock), **2 226 s** (37 minutes), 11 700 clocks a second, `VmHWM` 73 MB.
+The kernel took the regions as the tree says, and OpenSBI's own two:
+
+```text
+OF: reserved mem: 0x0000000080000000..0x000000008003ffff (256 KiB) nomap non-reusable mmode_resv1@80000000
+OF: reserved mem: 0x0000000080040000..0x000000008005ffff (128 KiB) nomap non-reusable mmode_resv0@80040000
+OF: reserved mem: 0x0000000081040000..0x00000000815dffff (5760 KiB) nomap non-reusable gpu-mpeg2@81040000
+OF: reserved mem: 0x00000000815e0000..0x00000000818affff (2880 KiB) nomap non-reusable gpu-jpeg@815e0000
+OF: reserved mem: 0x00000000818b0000..0x0000000081ffffff (7488 KiB) nomap non-reusable gpu-display@818b0000
+Memory: 11440K/32768K available (1649K kernel code, 624K rwdata, 536K rodata, 231K init, 234K bss, 20404K reserved, 0K cma-reserved)
+```
+
+So of the 16.25 MiB the GPU leaves, OpenSBI holds 384 KiB and the
+kernel's image and early allocations most of the rest of the 4.2 MiB
+that `reserved` counts beyond the GPU's 15.75 MiB; **11 440 KiB is free
+for the kernel to allocate at `/init`**, against 58 724 KiB with 64 MiB
+and only `h264_accel`'s region. The disabled `h264-frames` was skipped,
+as before. The tree was read at `0x8220_0000`, above the 32 MiB it
+describes, where OpenSBI put it ([The board's
+memory](#the-boards-memory)). The boot took 0.86 million clocks more
+than the run with 64 MiB and the decoder's region (25 278 299); where,
+not traced.
+
+**Not yet run to the end with the GPU's node and regions in the tree**
+(the section's previous state, before the run just above). A run was
+started on 10 December 2026 (release build, `rv64_soc_base`,
 the tree with `gpu@10020000`, its two reserved regions and `h264_accel`'s
 node and region disabled) and stopped from outside after 22 000 000
 clocks and 17 081 192 instructions (1 891 s, 11 600 clocks a second,
@@ -446,7 +490,8 @@ The GPU's build, `rv64_soc`'s parameters, gpu2d's passed through:
 | `V_ACTIVE`, `V_FP`, `V_SYNC`, `V_BP` | 1280, 8, 4, 8 | 48, 2, 2, 4 | the board's 720 x 1280 portrait panel with gpu2d's **assumed** blanking (800 x 1300, 62.4 MHz for 60 frames a second; the panel's real timing is its DSI client's to state); the simulations' 64 x 48 in 114 x 56, 6 384 clocks a frame |
 | `pix_clk`, `pix_ce` | the panel's clock, from the DSI client | the system clock, `pix_ce` high: a pixel a clock | the compiled simulator runs one clock, so the simulations do not exercise gpu2d's clock crossings; gpu2d's own tests run two clocks |
 | `LINES` | 4 | 4 | display lines buffered ahead |
-| `DEC_TW`, `DEC_TH` | 40, 23 | 2, 2 | the decoders' frame layout: 1280 x 720 (1 400 KiB a slot), or 64 x 64 (16 KiB) |
+| `DEC_TW`, `DEC_TH` | 24, 40 | 2, 2 | the decoders' frame layout, one for all of them: 768 x 1280 (1 440 KiB a slot; 40 x 23, 1280 x 720 at 1 400 KiB, before [The board's memory](#the-boards-memory)), or 64 x 64 (16 KiB) |
+| `GPU_JPEG_NSLOT`, `GPU_MPEG2_NSLOT` | 2, 4 | 2, 4 | each decoder's slots (gpu2d's `JPEG_NSLOT`, `MPEG2_NSLOT`, whose defaults are 3 and 5): the fewest each decoder allows |
 | `GPU_RUN` | 16 | 16 | the arbiter's run ([The arbiter](#the-arbiter)) |
 | `EN_H264_ACCEL` | 0 | 0 (`rv64_soc_sim_h264`: 1) | [The H.264 decoder](#the-h264-decoder) |
 
@@ -455,31 +500,92 @@ clocks a doubleword the board's SDRAM takes, 56 % of the memory's time,
 the board panel's own share (gpu2d's README: 724 of 1 282 clocks), so
 that the margin measurement below loads the arbiter as the board would.
 
-### Memory
+### The board's memory
 
-The device tree reserves two regions for the GPU, `no-map`, which its
-node names with `memory-region` (`memory-region-names` `"display"`,
-`"frames"`):
+The target board has 32 MiB of SDRAM (a W9825G6KH), and the device tree
+describes exactly that: memory from `0x8000_0000` to `0x8200_0000`, the
+GPU's three regions at the top of it, `no-map`, which its node names
+with `memory-region` (`memory-region-names` `"display"`, `"jpeg"`,
+`"mpeg2"`), and Linux the rest:
 
 | region | at | size | holds |
 |---|---|---|---|
-| `gpu-display` | `0x83B0_0000` | 4 MiB | two framebuffers (720 x 1280 x 2 = 1 843 200 bytes each, 4 KiB aligned) and the 4 KiB command ring after them: 3.5 MiB |
-| `gpu-frames` | `0x8270_0000` | 20 MiB | each built decoder's slots in turn, JPEG, MPEG-2, H.264: at 40 x 23, 3 + 5 slots are 10.9 MiB, and the H.264 option's 6 make 19.1 MiB |
+| Linux | `0x8000_0000` | **16.25 MiB** | OpenSBI (its first 512 KiB), the kernel, everything else |
+| (`h264-frames`, `disabled`) | `0x80F4_0000` | 1 MiB | `h264_accel`'s frames in a build with it; the default build gives it to Linux |
+| `gpu-mpeg2` | `0x8104_0000` | 5.625 MiB | MPEG-2's 4 slots of 1 440 KiB |
+| `gpu-jpeg` | `0x815E_0000` | 2.8125 MiB | JPEG's 2 slots of 1 440 KiB |
+| `gpu-display` | `0x818B_0000` | 7.3125 MiB | two framebuffers of 720 x 1280 RGB565 (1 843 200 bytes each), two photo surfaces of 768 x 1280 (1 966 080 bytes each), the 4 KiB ring: 7 622 656 bytes, rounded up to 64 KiB |
 
-Sized for the board's build so that one tree serves every build, at the
-cost of 8 MiB the default build does not use (*arithmetic from
-`frame_addr`'s formula*). The simulations use the start of each: two
-8 KiB framebuffers and the ring, then 48 KiB of JPEG slots and 80 KiB of
-MPEG-2 slots. The program places all of it from what the GPU's registers
-say (`SIZE`, `DEC_PARAMS`, `DEC_LAYOUT`) and refuses to start if it does
-not fit. The streams themselves are in ordinary RAM (the GPU reads any
-of it); they are the program's, not the tree's.
+15.75 MiB for the GPU, 16.25 MiB for Linux (*arithmetic from
+`frame_addr`'s formula and the sizes above*;
+`the_board_memory_map_holds_the_board_build` checks the tree against
+the board build's parameters in `rtl/rv64_soc.v` and against these
+figures). Booted with this tree, this configuration's kernel had
+**11 440 KiB free** at `/init` (*measured*:
+[Linux](#linux-boots-to-init)), the rest of the 16.25 MiB being
+OpenSBI's 384 KiB and the kernel's own. How each was sized:
 
-On the board: the W9825G6KH is 32 MiB, not this system's 64 MiB. The two
-regions as reserved here, 24 MiB, would leave 8 MiB of it to everything
-else; sized to the default build's need (3.5 MiB and 10.9 MiB) they
-would leave about 17.6 MiB (*arithmetic*). A board's tree would size
-them to its build. The addresses here are the simulation's.
+- **One frame layout for every decoder**, because gpu2d has one
+  (`DEC_TW`, `DEC_TH`): **24 x 40 tiles, 768 x 1280**, 1 440 KiB a slot.
+  It holds a photograph at about the panel's size once JPEG's reduced
+  decode has chosen the scale (below), upright or not, and MPEG-2 at
+  Main Level, 720 x 576. 24 tiles across cost what 23 do (both are six
+  tile quads), and buy room for a 3000 x 4000 photograph at 1/4, 750 x
+  1000, which 23 (736) would refuse. A 4000 x 3000 one is 1000 x 750 at
+  1/4, wider than 768, so it is decoded at 1/8, 500 x 375, and shown
+  zoomed in; a layout of 32 x 40 (1 920 KiB a slot) would take it at
+  1/4, for 2.8 MiB more over the six slots and 1 MiB more of surfaces.
+- **The fewest slots each decoder allows**: JPEG 2 (it has no
+  references, and the GPU gives a picture back once it is blitted),
+  MPEG-2 4 (two references, one to decode into, the one being blitted;
+  its README's default of 5 lets it decode a B picture while one is
+  offered and one held, a slot of 1.4 MiB more for throughput this
+  build does not ask for).
+- **MPEG-2 at the target video size, 720 x 576** (Main Level, the size
+  its README is written for), would need only 23 x 18 tiles, 648 KiB a
+  slot, 2.53 MiB for four, if gpu2d let each decoder have its own layout
+  ([What gpu2d would need](#what-gpu2d-would-need)): Linux would then have
+  19.3 MiB. With one layout, MPEG-2's slots are the photographs' size.
+- **H.264 only when built**: the board's default build has no H.264 in
+  the GPU (gpu2d's README: all three decoders do not fit the
+  XC7A100T), so the tree has no region for it. A build with it needs one
+  of its 6 slots at the layout, 8.4 MiB, and would leave Linux 7.8 MiB
+  beside the rest, or 13.4 MiB built instead of MPEG-2.
+- **The display region** holds the two framebuffers the scanout flips
+  between (what `sw/gpu_demo.c` draws in) and, beside them, the two
+  photo surfaces the layers show (what `sw/album.c` decodes into), each
+  as large as a slot holds, since a photograph's decoded size is
+  bounded by the slot. In layer mode the framebuffers are not scanned,
+  so a program that never uses both at once could share their memory;
+  the region does not assume it.
+
+**OpenSBI's copy of the tree** is at `0x8220_0000`, its generic
+platform's `FW_PAYLOAD_FDT_OFFSET` of 34 MiB (read in
+`platform/generic/objects.mk`), above the board's memory. The
+simulations answer 64 MiB, so OpenSBI writes it and Linux reads it there
+(through its fixmap, which does not need the address inside the memory
+node: `arch/riscv/mm/init.c`, read in the source; and the run below
+boots). **A board's OpenSBI must be built with `FW_PAYLOAD_FDT_ADDR`
+inside the 32 MiB**, for instance at `0x80F0_0000`, below the GPU's
+regions and above the kernel; `tools/rv64_soc_build.sh` does not do
+that yet.
+
+The simulations use the start of each region: two 8 KiB framebuffers,
+then (the album's) two 8 KiB photo surfaces and the ring; 32 KiB of JPEG
+slots; 64 KiB of MPEG-2 slots. The programs place all of it from what
+the GPU's registers say (`SIZE`, `DEC_PARAMS`, `DEC_LAYOUT`) and refuse
+to start if it does not fit. The streams themselves are in ordinary RAM
+at `0x8080_0000` (the GPU reads any of it); they are the programs', not
+the tree's.
+
+**What this section said before**, with the tree's memory at 64 MiB: two
+regions, 4 MiB of display at `0x83B0_0000` and 20 MiB of frames at
+`0x8270_0000` holding every decoder's slots at a 40 x 23 layout (JPEG 3,
+MPEG-2 5, the H.264 option 6), "sized for the board's build so that one
+tree serves every build, at the cost of 8 MiB the default build does not
+use", and "the two regions as reserved here, 24 MiB, would leave 8 MiB"
+of the board's 32 to everything else. That was the arithmetic then; the
+regions above replace it.
 
 ### The arbiter
 
@@ -591,16 +697,17 @@ the core's alone.
 mode, no library, built by the test as `sw/h264_bare.c` is
 (`riscv64-unknown-elf-gcc` 16.2.1 here, else clang with `ld.lld`; `-O2
 -Wall -Wextra -Werror`). The test puts a JPEG image and an MPEG-2 stream
-at `0x8100_0000` behind a doubleword `"GPUDEMO1"` and the number of
-pictures to show. Through the GPU's command ring only, it:
+at `0x8080_0000` (`0x8100_0000` before the tree took the board's 32 MiB)
+behind a doubleword `"GPUDEMO1"` and the number of pictures to show.
+Through the GPU's command ring only, it:
 
 1. finds the GPU **through the device tree**: the node compatible with
-   `reticle,gpu2d`, its `reg`, its `interrupts` and its two
-   `memory-region`s;
+   `reticle,gpu2d`, its `reg`, its `interrupts` and its `memory-region`s
+   by their `memory-region-names` (`"display"`, `"jpeg"`, `"mpeg2"`);
 2. reads `ID`, `VERSION`, `SIZE`, `PARAMS`, `DEC_PARAMS` and `DEC_LAYOUT`,
    checks that JPEG and MPEG-2 are built, places two framebuffers and the
-   ring in the display region and each decoder's slots in the frames
-   region, and sets `FB_JPEG` and `FB_MPEG2`;
+   ring in the display region and each decoder's slots at the start of
+   its own region, and sets `FB_JPEG` and `FB_MPEG2`;
 3. reads the pictures' sizes from the streams' own headers (the JPEG's
    SOF, the MPEG-2 sequence header), because the commands that blit a
    picture are queued before it is decoded;
@@ -705,6 +812,150 @@ player would queue the next picture before the FENCE of this one.
 12 800 to 15 200 a second; `VmHWM` 111 MB for the two runs in one
 process.
 
+**Run again with JPEG's 2 slots and MPEG-2's 4** ([The board's
+memory](#the-boards-memory); the table above is from 3 and 5), on 10
+December 2026, the whole stream, both runs (RAM at once / stalling):
+all ten pictures and the JPEG within tolerance, every frame the border
+or the picture due, no underrun; stage 1 18 793 / 17 978 clocks, stage
+2 12 860 / 12 852, stage 3 14 139 / 14 143; MPEG-2 pictures 0 to 2
+26 344, 31 708, 12 520 / 26 359, 31 676, 18 904, and from picture 3 on
+12 491 to 18 936 at once, 12 520 to 18 906 stalling: a frame either
+two or three of the raster's, as the FLIP's blanking falls. One slot
+fewer did not slow the stream, which this program paces by its prints
+and flips anyway.
+
+## The photo album
+
+`sw/album.c` (bare metal in M mode, no library, built as `gpu_demo.c` is,
+and sharing `sw/gpu.h` with it) is the use gpu2d's display layers were
+written for (gpu2d's README, "Display layers"): pictures that zoom, pan
+and crossfade a frame at a time with no pixel copied per frame. The
+test puts two JPEGs at `0x8080_0000` behind a doubleword `"ALBUM001"`,
+the frames a phase (P) and their number. Through the ring and the
+layers' registers only, it:
+
+1. finds the GPU and its regions through the device tree, by name, and
+   checks that JPEG and the layer mode are built (`SCAN_CTRL[2]` reads
+   back);
+2. places in the display's region two framebuffers (this program draws
+   none), two photo surfaces as large as a decoder slot holds
+   (`DEC_LAYOUT`'s tiles, 32 samples each: 768 x 1280 on the board, 64 x
+   64 in the simulations) and the ring;
+3. for each photograph reads its size from its frame header and
+   **chooses the reduced scale** (DEC_START's `[14:13]`): the smallest
+   picture that still covers the screen across or down at 1:1, then
+   smaller still while the slot cannot hold it. Covering the screen at
+   1:1 means the picture is never shown below 1x, which is all the
+   board's memory allows (gpu2d's README, "What fits": a zoom below 1x
+   does not fit at either memory clock), and never decoded larger than
+   the screen can show. On the board a 3000 x 4000 photograph is decoded
+   at 1/4, 750 x 1000; a 4000 x 3000 one would be 1000 x 750 at 1/4,
+   wider than the slot, so 1/8, 500 x 375 (*arithmetic, from the rule*);
+4. queues for each DEC_START at its scale, DEC_WAIT, a YUV_BLIT of the
+   whole picture 1:1 into its surface (BT.601 full range, JFIF's),
+   DEC_RELEASE and FENCE, and sleeps until the FENCE's interrupt; checks
+   `PIC_SIZE` is the size the scale gives;
+5. shows the album, **one configuration a frame**: it writes what
+   changed of the layers' registers and COMMIT, and sleeps until the
+   FLIP interrupt (`PEND[2]`, the commit taken at the frame event); the
+   first commit also turns the display on in layer mode. The script,
+   P frames a phase, positions in 16.16 and steps in 1.16, every value
+   an integer the test computes the same way:
+
+   | frames | layer 0 | layer 1 |
+   |---|---|---|
+   | 0 | photo A, 1:1, its centre at the screen's | off |
+   | 1 to P | A zoomed from 1x to 2x (step `0x10000` to `0x8000`) while the point at the screen's centre moves from A's centre to (5/8, 3/8) of it | off |
+   | P + 1 to 2P | A at 2x, panned to (3/8, 5/8), a sub-pixel step a frame | off |
+   | 2P + 1 to 3P | A as it was left | photo B at 2x, its alpha 0 to 255: **the crossfade** |
+   | 3P + 1 to 4P | off | B zoomed out from 2x to 1x while it pans down |
+
+   Both layers bilinear, over a dark grey background. Two layers are
+   shown together only at 2x: gpu2d's README measured two layers at 2x
+   to fit the board's memory at 100 MHz and two at 1x not to;
+6. prints the frames' cost and halts.
+
+### How every frame of the album is checked
+
+`the_core_shows_a_photo_album_through_the_gpu` runs it on `rv64_soc_sim`
+with two of the JPEG corpus's generated pictures (the Mandelbrot set,
+`testdata/ip/jpeg/make.sh`; no photograph of anything): 128 x 96, which
+the program decodes at 1/2 (64 x 48, the screen), and an upright 192 x
+256 made for this, at 1/4 (48 x 64). P = 4: 17 configurations. Checked,
+every clock and at the end:
+
+- **every frame of the pixel stream**: after the border (the display
+  off), frame k must be configuration k exactly as the reference
+  renders it, for every k, and every frame after the last must be the
+  last. So every configuration is shown, whole, for **exactly one
+  frame**, in order, none missed, none shown twice. The reference is the
+  script written again in the test and the layers' arithmetic written
+  again from gpu2d's README (`tests/rv64_soc/gpu.rs`: sampling, the
+  bilinear filter, the blend, the background), sampling surfaces the
+  reference fills by its own YUV_BLIT of the decoded pictures;
+- **the decoded pictures**, copied out of RAM in the clock the GPU takes
+  each: the scaled size and 4:2:0, and every sample within 6 of
+  ffmpeg's whole picture (committed beside the JPEG) averaged over the
+  same squares, which is what a reduced decode stands for (jpeg_dec's
+  README, "A fraction of the size"). **3 measured** for both, at 1/2 and
+  at 1/4; 6 is `tests/ip_gpu2d.rs`'s bound for its own album;
+- **the surfaces in RAM** at the end against the reference's blits,
+  pixel for pixel;
+- **every write on the RAM data port**: the GPU only into the photo
+  surfaces and JPEG's slots, the core never there;
+- **the console**: the GPU, its interrupt and its regions as found, its
+  registers, where it placed everything, each photograph's size, scale
+  and decoded size (the test chooses the scale again and requires 1/2
+  and 1/4), and at the end the configurations, no underrun, `STATUS`
+  0x30 (the display on, in layer mode, nothing else) and the
+  interrupts (two FENCEs and a FLIP a configuration).
+
+It runs twice, two at a time: the RAM answering in the clock and
+refusing three clocks in ten (the arbiter's bounds checked at every
+transfer). `the_core_shows_a_longer_photo_album_through_the_gpu`
+(ignored) is the same with P = 24, 97 configurations.
+
+**Against planted faults** (each made once in the C, the test run, the
+change undone): the vertical step 1/256 of a pixel too large — "frame
+44 is not configuration 0's picture (first pixel differing (27, 9)); it
+is no configuration's picture"; a commit made a frame late at frame 5
+(a busy wait of 8 000 clocks) — "frame 49 is not configuration 5's
+picture ...; it is configuration 4's picture: a frame missed or shown
+twice"; DEC_START's scale one bit too high — A decoded at 1/4, and the
+GPU halted on its YUV_BLIT (error 3, the source outside the picture),
+which the program reports. **And one it did not catch**: the vertical
+step one 65 536th too large passed, since over 48 lines no sample moves
+by the 1/256 of a pixel the filter's weights resolve. A bigger screen
+would see a smaller error; this one does not.
+
+### What the album costs
+
+Measured on 10 December 2026, release build, both runs side by side at
+a load average of about 20; clocks from the program's `mcycle`:
+
+| | RAM at once | RAM stalling |
+|---|---|---|
+| photo A, 128 x 96 at 1/2: DEC_START to FENCE | 40 294 | 40 622 |
+| photo B, 192 x 256 at 1/4 | 116 060 | 116 416 |
+| a frame, FLIP interrupt to FLIP interrupt (the raster's is 6 384) | 6 316 to 6 436 | 6 298 to 6 441 |
+| the core awake, P = 4 (17 configurations) | 11 423 of 103 850 clocks, **11.0 %**; 671 a frame on average, 871 at most | 12 464 of 108 682, 11.5 %; 733 and 927 |
+| the core awake, P = 24 (97 configurations) | 65 796 of 614 570, **10.7 %**; 678 a frame on average, 884 at most | 71 547 of 619 397, 11.6 %; 737 and 982 |
+
+"Awake" is every clock not inside `wfi`: the trap handler, reading and
+clearing `PEND`, the frame's integer arithmetic and the register
+writes (what changed of the two layers' control, origin and steps, and
+`SCAN_CTRL`: eleven at most, a store each with a wait state). **A
+frame costs the core about 680 clocks whatever the screen's size**,
+since it writes the same registers: 11 % of the simulations' 6 384-clock
+frame, and on the board, whose frame is 1 300 lines of 1 282 clocks at
+100 MHz (1.67 million clocks, gpu2d's assumed timing), **0.04 %**
+(*arithmetic: the board's frame was not run*). The frame period varies
+by a hundred clocks around 6 384 because the wake-up's own latency
+does; every configuration was still shown for exactly one frame.
+Simulated: 428 000 clocks for the default test at 14 000 to 15 700 a
+second (27 to 31 s), 939 000 for the longer one at 16 900 (56 s);
+`VmHWM` 118 MB for a test's two runs.
+
 ### What gpu2d would need
 
 Nothing to work in the SoC as it is; what this integration found, for
@@ -720,16 +971,37 @@ gpu2d's owners to weigh:
   holds the core to one access in 17. An output saying "the display is
   behind or about to be" (its fetch busy with fewer than `LINES` - 1
   lines ahead, say) would let a system give priority only then and round
-  robin otherwise. Not measured: a suggestion.
+  robin otherwise. Not measured: a suggestion. (gpu2d's interface
+  version 4 has such an output, `urgent`; this system does not use it
+  yet.)
 - **The test depends on gpu2d's internal names**: `u_engine.d_pop`,
   `pic_dec`, `pic_slot`, `pic_w`, `pic_h`, `pic_fmt`, `pic_poc` (to copy a
   picture out as the GPU takes it) and `u_scan.fl`, `ev_hit`, `ev_line`,
   `busy`, `a_en` and `unders` (to time each line). A rename breaks
   `tests/rv64_soc.rs` loudly ("no net ..."), as it would
   `tests/ip_gpu2d.rs`.
-- **`DEC_TW` x `DEC_TH` is one layout for all three decoders**, sized for
-  the largest picture: the board's 20 MiB of slots for 1280 x 720 is most
-  of a 32 MiB SDRAM with H.264 built.
+- **A frame layout for each decoder.** `DEC_TW` x `DEC_TH` is one layout
+  for all three, so every decoder's slot is as large as the largest
+  picture any of them takes: on the board, MPEG-2's four slots are the
+  photographs' 1 440 KiB (24 x 40 tiles) where Main Level's 720 x 576
+  needs 648 KiB (23 x 18), 3.1 MiB that Linux would otherwise have
+  (19.3 MiB rather than 16.25; [The board's memory](#the-boards-memory)).
+  What would do it, exactly: parameters `JPEG_TW`, `JPEG_TH`,
+  `MPEG2_TW`, `MPEG2_TH`, `H264_TW`, `H264_TH` (defaulting to `DEC_TW`
+  and `DEC_TH`, so that a build that sets only those is unchanged),
+  each passed to that decoder's `TW`/`TH` and to the `frame_addr` the
+  YUV_BLIT row loader uses for that decoder's pictures (the loader
+  would pick the layout by the decoder the command names); each
+  decoder's `FRAME_ROWS` and slot size from its own layout; and
+  registers that say them: a word a decoder laid out as `DEC_LAYOUT`
+  is (`[6:0]` TW, `[14:8]` TH, `[28:16]` `FRAME_ROWS`, which a 64 x 64
+  layout's 1 536 rows needs), for instance `DEC_LAYOUT` (`0x5C`) for
+  JPEG and the free `0x8C` and `0x90` for MPEG-2 and H.264, or
+  `DEC_LAYOUT` left the largest for old programs and the three words
+  beside it. A program placing slots needs only each decoder's rows; one
+  blitting a picture needs nothing of the layout. The programs here
+  would then size each region from its decoder's own rows, as they
+  already place each decoder in its own region.
 
 ## The H.264 decoder
 
@@ -802,7 +1074,7 @@ prints them and the test compares them with the figures here.
 mode, no library: built by the test with `riscv64-unknown-elf-gcc` (16.2.1
 here) or, failing that, clang with `ld.lld`, as the core's own tests
 find them; `-O2`, `-Wall -Wextra -Werror`. Loaded at `0x8000_0000`,
-where the ROM's stub jumps; the test puts the stream at `0x8100_0000`
+where the ROM's stub jumps; the test puts the stream at `0x8080_0000`
 behind a doubleword `"H264STRM"` and its length. It:
 
 1. finds the decoder **through the device tree** the stub hands over:
@@ -929,9 +1201,10 @@ comparison) is the next thing to try; not tried.
 
 None for this device: the CPU is not to drive the decoders, and the
 driver will be the GPU's. What that one needs is in the tree: the GPU's
-node with `reg`, `interrupts` on the PLIC and two `memory-region`s, the
-framebuffers' and ring's and the decoders' slots, which the kernel must
-neither use nor map cacheable. The driver itself is not written.
+node with `reg`, `interrupts` on the PLIC and three named
+`memory-region`s, the framebuffers', photo surfaces' and ring's and
+each decoder's slots, which the kernel must neither use nor map
+cacheable. The driver itself is not written.
 
 ## Testing
 
@@ -947,6 +1220,8 @@ cargo test --features ip,verilog,sim --test rv64_soc
 | `the_gpu_h264_option_builds` | — | `rv64_soc_sim` with `GPU_H264` = 1: it elaborates, the compiled engine takes it, and `DEC_PARAMS` read by the core says JPEG, MPEG-2 and H.264 with 3, 5 and 6 slots. H.264 through the GPU is not decoded in this system (`tests/ip_gpu2d.rs` decodes it through the GPU alone) |
 | `the_two_engines_agree_on_the_whole_system` | — | `rv64_soc_sim_h264`, every device inside, on the event-driven and the compiled engine side by side for 126 clocks, every one of its 9 348 nets and every element of its 129 memories compared before every edge (15 million values, a second): the core reads the GPU's `ID` at `0x1002_0000` and the decoder's `ID` and `PARAMS` at `0x1001_0000`; the decoder, started on 8 bytes in RAM, fetches them through the arbiter (`BS_ADDR` advances by 8); `FETCHED` reaches `mip.MEIP` and a claim through context 0 returns 11; then `CTRL.RESET` resets the decoder through its reset out of logic and PEND reads 0. With the compiled engine's reset polarity planted wrong, it failed at clock 89, in that reset (before the GPU was added; not planted again) |
 | `the_core_draws_and_plays_video_through_the_gpu` | a RISC-V GCC, or clang with `ld.lld` | [The GPU](#how-every-frame-is-checked): `sw/gpu_demo.c`, three MPEG-2 pictures, twice (RAM at once and stalling), 18 s; `RETICLE_RV64_SOC_PICTURES` for more. `the_core_plays_the_whole_mpeg2_stream_through_the_gpu` (`#[ignore]`, 30 s) shows all ten |
+| `the_core_shows_a_photo_album_through_the_gpu` | the same | [The photo album](#how-every-frame-of-the-album-is-checked): `sw/album.c`, two JPEGs at the scales it chooses, 17 configurations of the layers, each shown for exactly one frame, twice (RAM at once and stalling), 30 s. `the_core_shows_a_longer_photo_album_through_the_gpu` (`#[ignore]`, a minute) shows 97 |
+| `the_board_memory_map_holds_the_board_build` | — | [The board's memory](#the-boards-memory): the device tree's memory is 32 MiB; its GPU regions hold the board build's framebuffers, photo surfaces, ring and each decoder's slots (from `rtl/rv64_soc.v`'s defaults), apart, inside the memory; the GPU's node names them; Linux is left 16.25 MiB |
 | `the_core_decodes_h264_through_the_device` | the same | `rv64_soc_sim_h264`: `p_32x32_dump` (I, P, P) decoded under `sw/h264_bare.c`, every frame's MD5 equal to ffmpeg's, status 0, with the RAM refusing three clocks in ten and the arbiter's rules checked every clock; the device's address, interrupt, frame region and registers as the program found and printed them |
 | `the_core_decodes_more_baseline_h264` (`#[ignore]`: twelve minutes, two at a time) | the same | seven more streams, [above](#what-decodes-and-what-it-costs); `RETICLE_RV64_SOC_H264=name,name` plays only those, and `RETICLE_RV64_SOC_CYCLES` caps each (default 20 million) |
 | `bootrom_hex_is_the_stub_and_the_device_tree` | clang, `ld.lld`, `llvm-objcopy`, `dtc` | `sw/bootrom.hex` is what the sources build to, with no warning from `dtc` |
@@ -987,4 +1262,9 @@ What the GPU test would catch, and what it would not, is with it
 test's own comment): in short, the GPU, its interrupt, its regions or
 its commands wrong anywhere between the device tree, the program, the
 RTL and the screen; not gpu2d's own corner cases, nor its two clocks,
-nor anything on a part.
+nor anything on a part. The album's test adds the layers: a layer
+register wrong, a commit a frame early or late, a frame the program
+missed, a scale chosen or encoded wrong; not an error too small to move
+a sample by 1/256 of a pixel on the 64 x 48 screen, nor whether the
+layers keep up with the board's memory at its size (gpu2d's own margin
+tests measure that).

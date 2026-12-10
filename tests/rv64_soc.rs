@@ -3310,7 +3310,7 @@ fn the_core_shows_a_photo_album_through_the_gpu() {
 
 /// The same with 24 frames a phase: 97 configurations, finer steps.
 #[test]
-#[ignore = "a few minutes: a longer album, twice"]
+#[ignore = "a minute: a longer album, twice"]
 fn the_core_shows_a_longer_photo_album_through_the_gpu() {
     show_album(24);
 }
