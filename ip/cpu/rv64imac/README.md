@@ -1072,6 +1072,53 @@ core's second path — the access-fault logic is off it — with the reset
 net's fanout the tail. The features-on 22.52 ns is the PMP matchers on the
 fetch and data paths; a real part would pipeline them.
 
+**Triggers and the debug module, in the fabric.** Measured the same way
+(XC7A100T-FGG484, grade 2, timing-driven), a features-off build (`TRIGGERS =
+0`, `DEBUG = 0`, every other default, caches off) against a build with both
+on (`--param TRIGGERS=2 --param DEBUG=1`). The harness now carries the DMI
+too (a DEBUG=1 build would fold the DM away without it), so the features-off
+row is the pre-feature core plus that plumbing — the DMI shift-register and
+output-register flip-flops — not the bare core. Counts are from the routed
+structural netlist; the estimate and bits from the log:
+
+| Build | LUT6 | Flip-flops | RAMB36E1 | DSP48E1 | CARRY4 | MUXF7 / F8 | Routed estimate | Bits set (all decode) |
+|---|---|---|---|---|---|---|---|---|
+| features off (default, harness DMI present) | 10 286 | 4203 (4199 FDCE, 4 FDPE) | 2 | 16 | 522 | 388 / 51 | 14.94 ns | 699 652 |
+| **TRIGGERS=2, DEBUG=1** | 14 296 | 5133 (4519 FDCE, 608 FDRE, 6 FDPE) | **0** | 16 | 594 | 512 / 114 | 15.06 ns | 981 570 |
+
+Both pass the two sacred checks: every configuration bit decodes back
+through the database (699 652 and 981 570 bits, **0 unexplained, 0 tiles with
+no segbits** in each), and the interconnect arcs those bits select are
+exactly the ones the router chose and the block RAM ties added; `--verify`
+proves every lookup table and carry cell equivalent to the logic it was
+mapped from (10 157 and 14 137 table cells, every idle table included).
+**Neither was loaded into a part.**
+
+The **features-off** core is behaviour-identical to before — the whole model
+corpus retires record for record and every directed program passes — so the
+only fabric difference from the pre-feature "caches off" row (9851 LUT6, 4114
+flip-flops) is the harness DMI plumbing: ~79 flip-flops of shift and output
+register (in 243 and 306 bits now) and the LUTs that XOR them into `dout`.
+With `TRIGGERS = 0` and `DEBUG = 0` the core's own trigger and debug logic
+all folds away: the register file still infers as block RAM (2 RAMB36E1), and
+carry, DSP and the wide muxes are the core's. The routed estimate is
+placement-sensitive (as the rows above note, the identical netlist has come
+out 12 to 15 ns on different runs).
+
+**Features on** cost about 4000 LUT6, 930 flip-flops and 72 CARRY4. The
+flip-flops are the two triggers' `tdata1` / `tdata2`, the debug-mode state
+(`dmode` / `dpc` / `dcsr` / `dscratch0` / `dscratch1`), and the DM's own
+`dmcontrol`, data and program-buffer registers; the CARRY4 and most LUTs are
+the two triggers' 64-bit address comparators and the debug servicing and
+program-buffer-fetch logic. **The register file leaves block RAM (2 → 0
+RAMB36E1), which is the abstract Access Register read's doing**: it is an
+asynchronous read of `regs`, which a block RAM (synchronous read only) cannot
+serve, so the file falls to distributed RAM and flip-flops. Muxing that read
+onto one of the pipeline's two registered read ports while halted would keep
+it in block RAM; this straightforward integration does not, and the cost is
+paid only by a `DEBUG = 1` build. DSP is unchanged — neither feature has a
+multiplier.
+
 No ECP5 or iCE40 build was made.
 
 ## What is not done

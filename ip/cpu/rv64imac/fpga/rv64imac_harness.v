@@ -8,10 +8,13 @@
 // core's own register-to-register paths plus the one level of registers
 // a real neighbour would also present.
 //
-// What the harness itself adds to the figures: 200 flip-flops of input
+// What the harness itself adds to the figures: 243 flip-flops of input
 // shift register (both read buses, both readies, both bus-error lines,
-// four interrupt lines and `mtime`), 270 of output register and one for
-// `dout`, and the XOR tree.
+// four interrupt lines, `mtime`, and the DMI request and resp_ready), 306
+// of output register (the bus, the debug pins, and the DMI response) and
+// one for `dout`, and the XOR tree. The DMI is carried so that a DEBUG=1
+// build keeps the DM — unconnected DMI inputs would let synthesis fold it
+// and the hart-side debug logic away.
 //
 // The parameters are the core's, passed through, for `--param`.
 module rv64imac_harness #(
