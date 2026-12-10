@@ -523,6 +523,7 @@ The readings most worth a second opinion, and where they now stand:
 | N12 | the trace record of an instruction page fault has `insn` 0 | a trace convention; Spike logs no bits either |
 | N9 | WFI in U is always illegal, because S exists | agreed |
 | N17 | Svinval: SINVAL.VMA is SFENCE.VMA; the two ordering fences are no-ops; all three share SFENCE.VMA's privilege (U and TVM). The last point — TVM on the ordering fences — is the reading worth a second opinion | model's reading (the RTL core shares it; the directed programs check it) |
+| N18 | Svnapot: the 64 KiB encoding (N, level-0 leaf, ppn[3:0]=1000) maps sixteen contiguous pages; any other N is a reserved-bit fault. No `menvcfg` gate, advertised by presence | model's reading (RTL core and directed programs check it; `selftest` has three hand-worked cases) |
 | N4 | `mip.SEIP` reads the software bit OR the line; CSRRS/CSRRC start from the software bit | agreed, line included, since 2026-12-10 (a planted fault is caught by 3 programs) |
 | N2, N3 | the writable bits of `medeleg` and `mideleg` | agreed but for `medeleg` bit 0 with C (WARL) |
 | C3 | misalignment is checked before translation, so a misaligned access never page-faults | agreed |

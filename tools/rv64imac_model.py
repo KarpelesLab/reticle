@@ -122,11 +122,12 @@ New with RV64, S mode and Sv39:
                 raises the page fault of the access instead.
       The RTL author picks one and documents it; the corpus has programs
       for each (mostly `hw`) and the generator can write either.
-  N11. A non-leaf PTE with D, A or U set, or any PTE with a bit of 63:54
-      set (N, PBMT and the reserved bits: neither Svnapot nor Svpbmt is
-      implemented), raises a page fault: the manual's step 3, "any bits
-      ... reserved for future standard use". Generated programs never
-      make such a PTE, so the corpus does not depend on this reading.
+  N11. A non-leaf PTE with D, A or U set, or any PTE with a reserved bit
+      of 62:54 set (PBMT when Svpbmt is off, and bits 60:54), raises a
+      page fault: the manual's step 3, "any bits ... reserved for future
+      standard use". Bit 63 (N) is Svnapot (N18); bits 62:61 (PBMT) are
+      Svpbmt (N19). Generated programs make such PTEs only in the Svnapot
+      and Svpbmt directed pieces.
   N12. Instruction fetch is translated a 16-bit parcel at a time. A
       32-bit instruction whose second parcel is on another page
       translates that page separately; if that faults, `xepc` is the
@@ -161,6 +162,13 @@ New with RV64, S mode and Sv39:
       the same privilege rules: this single in-order hart reorders nothing
       for them to order. Advertised to software by its presence alone, as
       the base ISA has no discovery mechanism for it.
+  N18. Svnapot (always present; no misa bit, no `menvcfg` gate). PTE bit 63
+      (N) on a leaf marks a NAPOT range. Only the 64 KiB encoding is
+      ratified: a level-0 (4 KiB) leaf whose ppn[3:0] = 1000. Such a PTE
+      maps a naturally aligned 64 KiB region; the translated ppn[3:0] come
+      from the virtual address (va bits 15:12), ppn[43:4] from the PTE. N
+      on a superpage, a non-leaf, or with any other ppn[3:0] is a
+      reserved-bit page fault. Advertised by presence.
 
 THE TRACE
 =========
@@ -651,6 +659,7 @@ FETCH, LOAD, STORE = "fetch", "load", "store"
 PAGE_FAULT = {FETCH: EXC_IPAGE, LOAD: EXC_LPAGE, STORE: EXC_SPAGE}
 
 PTE_V, PTE_R, PTE_W, PTE_X, PTE_U, PTE_G, PTE_A, PTE_D = (1 << n for n in range(8))
+PTE_N = 1 << 63                        # Svnapot (N18)
 
 
 class Hart:
@@ -926,10 +935,15 @@ class Hart:
         while True:
             pte_addr = a + vpn[i] * 8                       # step 2
             pte = self.plat.read(pte_addr, 8)
-            # step 3
-            if not pte & PTE_V or (not pte & PTE_R and pte & PTE_W) or pte >> 54:
+            # step 3. Bits 62:54 are reserved; Svnapot's N (bit 63) is a
+            # reserved-bit fault unless it names the only defined encoding:
+            # a 64 KiB leaf (ppn[3:0]=1000) at the 4 KiB level (N18).
+            leaf = bool(pte & (PTE_R | PTE_X))
+            napot = bool(pte & PTE_N and leaf and i == 0 and bits(pte, 13, 10) == 0b1000)
+            if (not pte & PTE_V or (not pte & PTE_R and pte & PTE_W)
+                    or bits(pte, 62, 54) or (pte & PTE_N and not napot)):
                 raise fault
-            if pte & (PTE_R | PTE_X):
+            if leaf:
                 break                                       # step 4: a leaf
             if pte & (PTE_D | PTE_A | PTE_U):               # N11
                 raise fault
@@ -952,6 +966,8 @@ class Hart:
         if not ok:
             raise fault
         ppn = bits(pte, 53, 10)
+        if napot:                                          # Svnapot: ppn[3:0] from the VA
+            ppn = (ppn & ~0xF) | bits(va, 15, 12)
         # step 6: a misaligned superpage.
         if i > 0 and ppn & ((1 << (9 * i)) - 1):
             raise fault
@@ -1592,6 +1608,27 @@ def selftest():
     case("M mode is physical", lambda: hart.translate(0x10, LOAD, PRV_M), 0x10)
     hart.mstatus = hart.mstatus & ~(3 << ST_MPP_SHIFT) | ST_MPRV | PRV_S << ST_MPP_SHIFT
     case("MPRV with MPP=S", lambda: hart.translate(0x10, LOAD, hart.data_privilege()), 0x55010)
+
+    # 25-27. Svnapot: a 64 KiB NAPOT leaf (N set, ppn[3:0]=1000) at level 0.
+    # ppn base 0x330 (64 KiB aligned). va vpn0 = 5 -> translated ppn[3:0] =
+    # 5, so pa = 0x335234. A wrong encoding, or N on a superpage, faults.
+    def napot(level_entry, ppn):
+        hart, plat = fresh()
+        plat.write(0x10_0008, 8, pte(0x101, PTE_V))
+        plat.write(0x10_1000, 8, pte(0x102, PTE_V))
+        plat.write(0x10_2000 + 8 * 5, 8, pte(ppn, level_entry))
+        return hart
+    # va 0x4000_5234: vpn2=1, vpn1=0, vpn0=5, offset 0x234.
+    hart = napot(leaf | PTE_N, 0x338)
+    case("napot 64 KiB leaf", lambda: hart.translate(0x4000_5234, LOAD, PRV_S), 0x33_5234)
+    hart = napot(leaf | PTE_N, 0x330)                   # ppn[3:0]=0, not 1000
+    case("napot wrong encoding", lambda: hart.translate(0x4000_5234, LOAD, PRV_S),
+         ("fault", 13, 0x4000_5234))
+    # N on a gigapage leaf at the root: reserved, a fault.
+    hart, plat = fresh()
+    plat.write(0x10_0010, 8, pte(0x4_0008, leaf | PTE_N))
+    case("napot on a gigapage", lambda: hart.translate(0x8765_4321, LOAD, PRV_S),
+         ("fault", 13, 0x8765_4321))
 
     return failures
 

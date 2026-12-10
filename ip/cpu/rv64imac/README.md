@@ -169,10 +169,19 @@ is MEI, MSI, MTI, SEI, SSI, STI.
   current mode otherwise — is S or U; both only with `satp.MODE` Sv39.
 - **The walk** reads one PTE a step through the data port: three levels,
   the manual's algorithm. A PTE that is not valid, has W without R, has
-  any of bits 63:54 set (Svnapot and Svpbmt are not implemented, so those
-  bits are reserved), or is a pointer at level 0, is a page fault. So is
-  a superpage whose low PPN fields are not zero, and a virtual address
-  whose bits 63:39 are not all equal to bit 38 (checked before any read).
+  any of bits 62:54 set (PBMT — Svpbmt is not implemented — and the
+  reserved bits), has bit 63 (N) set other than as a valid Svnapot leaf
+  (below), or is a pointer at level 0, is a page fault. So is a superpage
+  whose low PPN fields are not zero, and a virtual address whose bits
+  63:39 are not all equal to bit 38 (checked before any read).
+- **Svnapot** (PTE bit 63, N; no `menvcfg` gate, always on, advertised by
+  presence). A leaf with N set names a NAPOT range. The only ratified
+  encoding is 64 KiB — a level-0 (4 KiB) leaf whose ppn[3:0] = 1000. Such
+  a leaf maps a naturally aligned 64 KiB region: the translated ppn[3:0]
+  come from the virtual address, ppn[43:4] from the PTE. One TLB entry
+  covers all sixteen 4 KiB pages (the entry carries a NAPOT bit and takes
+  the low four index bits as don't-cares). N on a superpage, a non-leaf,
+  or with any other ppn[3:0] is a reserved-bit fault.
 - **Permissions.** R, W and X as the manual has them, MXR making an
   execute-only page readable; a U page is reachable from U, from S for
   loads and stores only with SUM, and **never executed from S**; an S page
@@ -321,7 +330,7 @@ check that failed, or 0. `tests/ip_rv64imac_sv39.rs`.
 |---|---|---|
 | `deleg.S` | 37 + 3 (and 38–43) | `misa`; the writable bits of `medeleg` and `mideleg`; `sstatus` as a view; MPP's WARL; where each trap lands with and without delegation, a delegated cause raised in M staying in M; `sepc`, `stval`, SPP; SRET into U; in U, SRET, `sstatus`, WFI, SFENCE.VMA and counters illegal; TSR, TW and TVM in S; `mcounteren` and `scounteren` for `cycle`, `time` and `instret`; the three Svinval instructions illegal in U (38–40) and in S under TVM (41–43) |
 | `irq.S` | 26 + 3 | `sie` / `sip` through `mideleg`; a delegated interrupt not taken in M, nor in S with SIE clear; SSIP and STIP from software, STIP not clearable through `sip`; SEIP from `irq_s_external`; a machine interrupt in S taken in M with MIE clear; M-level before S-level, shown by where M's interrupt was taken; vectored `stvec` for interrupts and not exceptions; WFI in S waking with SIE clear |
-| `sv39.S` | 64 + 3 | a page table built in memory: a 4 KiB page through three levels; a 1 GiB identity page the S code runs from; a 2 MiB page with data and code through it; a misaligned 2 MiB and 1 GiB page; an invalid PTE, a read-only page, A clear, D clear for a store, an AMO and (not) for LR; W without R, a level-0 pointer, a reserved bit; SFENCE.VMA after software sets D and after a page is moved; SUM for loads and stores, and S never executing a U page under SUM; MXR; a fetch from a page without X; an instruction straddling into an unmapped page (`xepc` the instruction, `xtval` the second half); non-canonical load, store and fetch; page faults delegated to S; U running code through a U mapping and faulting on its return to an S page; MPRV with MPP = S and with MPP = U; back to Bare; SINVAL.VMA flushing a stale entry and the two ordering fences as no-ops (65, 66) |
+| `sv39.S` | 64 + 3 | a page table built in memory: a 4 KiB page through three levels; a 1 GiB identity page the S code runs from; a 2 MiB page with data and code through it; a misaligned 2 MiB and 1 GiB page; an invalid PTE, a read-only page, A clear, D clear for a store, an AMO and (not) for LR; W without R, a level-0 pointer, a reserved bit; SFENCE.VMA after software sets D and after a page is moved; SUM for loads and stores, and S never executing a U page under SUM; MXR; a fetch from a page without X; an instruction straddling into an unmapped page (`xepc` the instruction, `xtval` the second half); non-canonical load, store and fetch; page faults delegated to S; U running code through a U mapping and faulting on its return to an S page; MPRV with MPP = S and with MPP = U; back to Bare; SINVAL.VMA flushing a stale entry and the two ordering fences as no-ops (65, 66); a 64 KiB Svnapot leaf mapping sixteen pages, the TLB entry covering the block, and a wrong NAPOT encoding faulting (67–69) |
 
 The "+ 3" is the same three narrow loads at the start of each (checks
 90 to 92: a word, a half-word and a byte at known offsets), which give
@@ -364,6 +373,9 @@ each — after requiring the unmodified core to pass the same procedure:
 | SINVAL.VMA does not flush (dropped from the SFENCE path) | `deleg.S` check 38 (its privilege goes with the flush; `sv39.S` check 65 checks the flush itself) |
 | a Svinval ordering fence is not a legal instruction | `sv39.S` check 66 |
 | a Svinval ordering fence ignores U and TVM | `deleg.S` check 39 |
+| a NAPOT leaf is not recognized | `sv39.S` check 66 (the faulting store resumes there) |
+| a NAPOT TLB entry maps every sub-page to the first | `sv39.S` check 68 |
+| a wrong NAPOT encoding is accepted | `sv39.S` check 69 |
 
 One of them was **not** caught by the first version of `irq.S`, and
 that is the useful result: with the priority reversed, S's handler is
@@ -675,7 +687,7 @@ No ECP5 or iCE40 build was made.
 - **PMP**: zero regions; `pmpcfg*` and `pmpaddr*` do not exist, which an
   SBI probing them must tolerate (OpenSBI probes with a trap handler).
 - **No access faults** (there is no bus error input), **no Sstc**, **no
-  Svnapot or Svpbmt**, **no ASIDs**, no hardware A/D update. Svinval is
+  Svpbmt**, **no ASIDs**, no hardware A/D update. Svinval and Svnapot are
   implemented (above).
 - **No F or D.**
 - **No debug module, no triggers.**

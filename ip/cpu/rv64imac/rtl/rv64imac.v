@@ -82,8 +82,10 @@
 // What it does not do
 //   No F or D, no PMP (zero regions; `pmpcfg*` and `pmpaddr*` do not
 //   exist), no access faults (there is no bus error input), no Sstc, no
-//   Svnapot or Svpbmt (PTE bits 63:54 must be zero, else a page fault),
-//   no hardware A/D update, no ASIDs, no debug module, no hypervisor.
+//   Svpbmt (PTE bits 62:54 must be zero, else a page fault), no hardware
+//   A/D update, no ASIDs, no debug module, no hypervisor. Svnapot (bit
+//   63, N) is implemented: the 64 KiB encoding is a NAPOT leaf; any other
+//   N is a reserved-bit fault.
 //   Misaligned loads and stores trap. `x1`..`x31` are undefined until
 //   written. The interrupt inputs and `mtime` must be synchronous to
 //   `clk`.
@@ -1184,8 +1186,16 @@ module rv64imac #(
 
     wire [63:0] pte      = dmem_rdata;
     wire [5:0]  pte_perm = {pte[7:6], pte[4:1]};
-    wire        pte_bad  = ~pte[0] | (~pte[1] & pte[2]) | (pte[63:54] != 10'd0);
     wire        pte_leaf = pte[1] | pte[3];
+    // Svnapot: bit 63 (N) names a NAPOT leaf. The only ratified encoding
+    // is 64 KiB — a level-0 leaf with ppn[3:0] (pte[13:10]) = 1000. Any
+    // other N (a superpage, a pointer, or a different encoding) is a
+    // reserved-bit fault. Svnapot has no `menvcfg` gate; it is always on.
+    wire        pte_napot = pte[63] & pte_leaf & (wk_lvl == 2'd0) & (pte[13:10] == 4'b1000);
+    // Reserved: bits 62:54 always (PBMT is handled below), and N when it
+    // is not a valid NAPOT leaf.
+    wire        pte_bad  = ~pte[0] | (~pte[1] & pte[2]) | (pte[62:54] != 9'd0)
+                         | (pte[63] & ~pte_napot);
     wire        pte_mis  = (wk_lvl == 2'd2) ? (pte[27:10] != 18'd0)
                          : (wk_lvl == 2'd1) ? (pte[18:10] != 9'd0)
                          :                    1'b0;
@@ -1203,9 +1213,12 @@ module rv64imac #(
     assign wk_ifault = wk_fault & wk_src & ~(wk_busy & wk_stale) & ~redirect;
     wire        wk_dfault = wk_fault & ~wk_src;
 
-    // The leaf a walk fills, as the 4 KiB page of the address walked.
+    // The leaf a walk fills, as the 4 KiB page of the address walked. A
+    // NAPOT leaf takes its low four PPN bits from the address, not from
+    // the PTE's encoding field (pte[13:10] = 1000).
     wire [43:0] wk_leaf_ppn = (wk_lvl == 2'd2) ? {pte[53:28], wk_vpn[17:0]}
                             : (wk_lvl == 2'd1) ? {pte[53:19], wk_vpn[8:0]}
+                            : pte_napot        ? {pte[53:14], wk_vpn[3:0]}
                             :                    pte[53:10];
 
     wire [8:0]  wk_next_idx = (wk_lvl == 2'd2) ? wk_vpn[17:9] : wk_vpn[8:0];
@@ -1253,6 +1266,7 @@ module rv64imac #(
         .we    (wk_fill & wk_src_i),
         .wvpn  (wk_vpn),
         .wlvl  (wk_lvl),
+        .wnapot(pte_napot),
         .wppn  (pte[53:10]),
         .wperm (pte_perm)
     );
@@ -1268,6 +1282,7 @@ module rv64imac #(
         .we    (wk_fill & ~wk_src_i),
         .wvpn  (wk_vpn),
         .wlvl  (wk_lvl),
+        .wnapot(pte_napot),
         .wppn  (pte[53:10]),
         .wperm (pte_perm)
     );

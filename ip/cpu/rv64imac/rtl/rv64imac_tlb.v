@@ -3,9 +3,10 @@
 // What it does
 //   Holds 2^BITS leaf translations, each a virtual page number (VA bits
 //   38:12), the level the walk found the leaf at (0 a 4 KiB page, 1 a
-//   2 MiB megapage, 2 a 1 GiB gigapage), the leaf's physical page number
-//   and its permission bits D, A, U, X, W, R. `rv64imac` keeps two, one
-//   in front of the fetch and one in front of the data port.
+//   2 MiB megapage, 2 a 1 GiB gigapage), a NAPOT bit (a 64 KiB Svnapot
+//   leaf, sixteen pages), the leaf's physical page number and its
+//   permission bits D, A, U, X, W, R. `rv64imac` keeps two, one in front
+//   of the fetch and one in front of the data port.
 //
 //   lookup   combinational: `hit` when a valid entry covers `vpn` at its
 //            level, and then `ppn` is the physical page number of the
@@ -48,6 +49,7 @@ module rv64imac_tlb #(
     input  wire        we,
     input  wire [26:0] wvpn,
     input  wire [1:0]  wlvl,
+    input  wire        wnapot,   // a 64 KiB Svnapot leaf (16 contiguous pages)
     input  wire [43:0] wppn,
     input  wire [5:0]  wperm
 );
@@ -65,43 +67,54 @@ module rv64imac_tlb #(
             reg        v;
             reg [26:0] e_vpn;
             reg [1:0]  e_lvl;
+            reg        e_napot;
             reg [43:0] e_ppn;
             reg [5:0]  e_perm;
 
             // Covers `vpn`: the level-2 index always, the level-1 index
-            // below a gigapage, the level-0 index below a megapage.
+            // below a gigapage, the level-0 index below a megapage. A
+            // Svnapot leaf (64 KiB, level 0) covers sixteen pages: the low
+            // four bits of the level-0 index are don't-cares, and the
+            // physical page takes them from `vpn`.
             assign match[gi] = v & (e_vpn[26:18] == vpn[26:18])
                              & ((e_lvl == 2'd2) | (e_vpn[17:9] == vpn[17:9]))
-                             & ((e_lvl != 2'd0) | (e_vpn[8:0] == vpn[8:0]));
+                             & ((e_lvl != 2'd0) | (e_napot ? (e_vpn[8:4] == vpn[8:4])
+                                                           : (e_vpn[8:0] == vpn[8:0])));
             assign ppns[gi*44 +: 44] = (e_lvl == 2'd2) ? {e_ppn[43:18], vpn[17:0]}
                                      : (e_lvl == 2'd1) ? {e_ppn[43:9], vpn[8:0]}
+                                     : e_napot         ? {e_ppn[43:4], vpn[3:0]}
                                      :                   e_ppn;
             assign perms[gi*6 +: 6] = e_perm;
 
             // Overlaps the entry being filled: compared at the coarser of
-            // the two levels.
+            // the two levels, and with a NAPOT entry's low four index bits
+            // taken as don't-cares on either side.
             wire big = (e_lvl == 2'd2) | (wlvl == 2'd2);
             wire mid = (e_lvl != 2'd0) | (wlvl != 2'd0);
+            wire nap = e_napot | wnapot;
             wire overlap = (e_vpn[26:18] == wvpn[26:18])
                          & (big | (e_vpn[17:9] == wvpn[17:9]))
-                         & (mid | (e_vpn[8:0] == wvpn[8:0]));
+                         & (mid | (nap ? (e_vpn[8:4] == wvpn[8:4])
+                                       : (e_vpn[8:0] == wvpn[8:0])));
 
             always @(posedge clk or negedge rst_n) begin
                 if (!rst_n) begin
-                    v      <= 1'b0;
-                    e_vpn  <= 27'd0;
-                    e_lvl  <= 2'd0;
-                    e_ppn  <= 44'd0;
-                    e_perm <= 6'd0;
+                    v       <= 1'b0;
+                    e_vpn   <= 27'd0;
+                    e_lvl   <= 2'd0;
+                    e_napot <= 1'b0;
+                    e_ppn   <= 44'd0;
+                    e_perm  <= 6'd0;
                 end else if (flush) begin
                     v <= 1'b0;
                 end else if (we) begin
                     if (victim == gi) begin
-                        v      <= 1'b1;
-                        e_vpn  <= wvpn;
-                        e_lvl  <= wlvl;
-                        e_ppn  <= wppn;
-                        e_perm <= wperm;
+                        v       <= 1'b1;
+                        e_vpn   <= wvpn;
+                        e_lvl   <= wlvl;
+                        e_napot <= wnapot;
+                        e_ppn   <= wppn;
+                        e_perm  <= wperm;
                     end else if (overlap) begin
                         v <= 1'b0;
                     end

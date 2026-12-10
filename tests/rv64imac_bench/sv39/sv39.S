@@ -59,7 +59,7 @@ _start:
     PTE(l0, 14, page_a, PTE_V | PTE_R | PTE_A)
     la t1, l0
     ld t0, 14 * 8(t1)
-    li t2, 1 << 63                                                  // N, reserved
+    li t2, 1 << 60                                                  // a reserved bit (60:54)
     or t0, t0, t2
     sd t0, 14 * 8(t1)
 
@@ -199,6 +199,57 @@ s_1:
     .word 0x18000073            // sfence.w.inval
     .word 0x18100073            // sfence.inval.ir
 1:  NOTRAP(66)
+
+    // ---- Svnapot: a 64 KiB NAPOT leaf over sixteen pages ----------------
+    // l0[16..31] all hold one NAPOT PTE (N set, ppn[3:0]=1000) for the
+    // 64 KiB napot_region. PAGE(16+k) maps to its k-th 4 KiB sub-page.
+    la t0, napot_region
+    srli t0, t0, 12
+    ori t0, t0, 0x8             // ppn[3:0] = 1000, the only ratified encoding
+    slli t0, t0, 10
+    li t1, PTE_V | PTE_R | PTE_W | PTE_A | PTE_D
+    or t0, t0, t1
+    li t2, 1 << 63             // N
+    or t0, t0, t2
+    la t1, l0
+    addi t1, t1, 16 * 8
+    li t5, 16
+3:  sd t0, 0(t1)
+    addi t1, t1, 8
+    addi t5, t5, -1
+    bnez t5, 3b
+    sfence.vma
+    // 67: sub-page 0 reaches napot_region + 0.
+    li t3, PAGE(16)
+    li t2, 0x6060
+    sd t2, 0(t3)
+    la t4, napot_region
+    ld t1, 0(t4)
+    CHECKI(t1, 0x6060, 67)
+    // 68: sub-page 5 reaches napot_region + 5*0x1000 — the TLB entry that
+    // sub-page 0 filled covers the whole 64 KiB block and takes ppn[3:0]
+    // from the VA, so the store lands a page further on, not at offset 0.
+    li t3, PAGE(16 + 5)
+    li t2, 0x5555
+    sd t2, 0(t3)
+    la t4, napot_region
+    li t5, 5 * 0x1000
+    add t4, t4, t5
+    ld t1, 0(t4)
+    CHECKI(t1, 0x5555, 68)
+    // 69: a wrong NAPOT encoding (N set, ppn[3:0] != 1000) is reserved.
+    la t0, napot_region
+    srli t0, t0, 12
+    slli t0, t0, 10            // ppn[3:0] = 0
+    li t1, PTE_V | PTE_R | PTE_W | PTE_A | PTE_D
+    or t0, t0, t1
+    li t2, 1 << 63
+    or t0, t0, t2
+    la t1, l0
+    sd t0, 32 * 8(t1)
+    sfence.vma
+    li t3, PAGE(32)
+    TRAP(1, 13, 69, ld t1, 0(t3))
 
     // ---- SUM ------------------------------------------------------------
     li t3, PAGE(7)
@@ -373,3 +424,7 @@ page_a:
 page_b:
     .dword 0xBBBB
     .zero 4088
+    // A 64 KiB naturally aligned region for the Svnapot leaf (ppn[3:0]=0).
+    .balign 65536
+napot_region:
+    .zero 65536

@@ -250,8 +250,8 @@ const FAULTS: &[Fault] = &[
     Fault {
         name: "a reserved PTE bit is ignored",
         file: "rv64imac.v",
-        find: "| (pte[63:54] != 10'd0);",
-        replace: ";",
+        find: " | (pte[62:54] != 9'd0)",
+        replace: "",
     },
     Fault {
         name: "a load asks for every byte lane",
@@ -283,6 +283,25 @@ const FAULTS: &[Fault] = &[
         file: "rv64imac.v",
         find: "| ((m_sfence | m_svfence) & ((priv == PRV_U) | ((priv == PRV_S) & mstatus_tvm)));",
         replace: "| ((m_sfence) & ((priv == PRV_U) | ((priv == PRV_S) & mstatus_tvm)));",
+    },
+    // Svnapot.
+    Fault {
+        name: "a NAPOT leaf is not recognized",
+        file: "rv64imac.v",
+        find: "pte[63] & pte_leaf & (wk_lvl == 2'd0) & (pte[13:10] == 4'b1000)",
+        replace: "1'b0",
+    },
+    Fault {
+        name: "a NAPOT TLB entry maps every sub-page to the first",
+        file: "rv64imac_tlb.v",
+        find: ": e_napot         ? {e_ppn[43:4], vpn[3:0]}",
+        replace: ": e_napot         ? e_ppn",
+    },
+    Fault {
+        name: "a wrong NAPOT encoding is accepted",
+        file: "rv64imac.v",
+        find: " & (pte[13:10] == 4'b1000)",
+        replace: "",
     },
 ];
 
