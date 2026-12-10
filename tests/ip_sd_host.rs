@@ -175,6 +175,14 @@ fn crc16(bits: &[bool]) -> u16 {
     c
 }
 
+/// One bit through the CRC16, for building it up as the card receives a
+/// written block (section 4.5); `crc16` is this folded over a slice.
+fn crc16_step(c: u16, b: bool) -> u16 {
+    let top = c & 0x8000 != 0;
+    let c = c << 1;
+    if top != b { c ^ 0x1021 } else { c }
+}
+
 /// The low `n` bits of `v`, most significant first.
 fn bits_of(v: u64, n: u32) -> Vec<bool> {
     (0..n).rev().map(|i| v >> i & 1 == 1).collect()
@@ -289,9 +297,31 @@ enum Fault {
     Data { block: u32, at: usize, mask: u8 },
     /// The `block`th data block never starts.
     NoData { block: u32 },
+    /// The `n`th block the card is *written* is answered with a CRC-error
+    /// CRC-status token ("101") instead of "010", though the bytes
+    /// arrived whole: a card that rejects a good write.
+    WriteBad { nth: u32 },
+    /// The card never leaves busy after the `n`th block it is written.
+    WriteStuck { nth: u32 },
 }
 
 const OCR_33V: u32 = 0x00FF_8000;
+
+/// A block the card is being written: which phase of the data packet it
+/// is in, and the bytes and CRCs as they arrive on the four lines.
+struct WrRecv {
+    block: u32,
+    multi: bool,
+    /// 0 awaiting the start bit, 1 the 1024 data nibbles, 2 the 16 CRC
+    /// nibbles, 3 the end bit.
+    phase: u8,
+    nib: u32,
+    hi: Option<u8>,
+    bytes: Vec<u8>,
+    /// The CRC16 of each line, fed the data nibbles then the CRC ones, so
+    /// a whole packet leaves it zero -- the same check the host makes.
+    crc: [u16; 4],
+}
 
 struct Card {
     // What kind of card.
@@ -339,6 +369,15 @@ struct Card {
     past_end: bool,
     /// The next block of a read, and whether it is CMD18's.
     reading: Option<(u32, bool)>,
+    /// A block being written, if one is.
+    wr: Option<WrRecv>,
+    /// Blocks the card has been written, by block number, read back by a
+    /// later read.
+    written: HashMap<u32, Vec<u8>>,
+    /// Blocks the card has received, for `WriteBad`/`WriteStuck`.
+    blocks_recv: u32,
+    /// Nibbles of busy the card holds DAT0 low for after a written block.
+    wbusy: u32,
     rx: Vec<bool>,
     cmd_q: VecDeque<bool>,
     cmd_wait: u32,
@@ -394,6 +433,10 @@ impl Card {
             crc_err: false,
             past_end: false,
             reading: None,
+            wr: None,
+            written: HashMap::new(),
+            blocks_recv: 0,
+            wbusy: 6,
             rx: Vec::new(),
             cmd_q: VecDeque::new(),
             cmd_wait: 0,
@@ -432,8 +475,12 @@ impl Card {
         }
     }
 
-    /// What block `n` holds.
+    /// What block `n` holds. A block the card was written reads back as
+    /// written; otherwise the image, else the fresh hash.
     fn block(&self, n: u32) -> Vec<u8> {
+        if let Some(bytes) = self.written.get(&n) {
+            return bytes.clone();
+        }
         let mut bytes = blocks_of(n, 1);
         if let Some((base, image)) = &self.image
             && n >= *base
@@ -456,8 +503,10 @@ impl Card {
     }
 
     /// The card clock rises: `line` is the command line, `host` whether
-    /// the host drives it, `cycle` the system cycle for the frequency.
-    fn rise(&mut self, cycle: u64, line: bool, host: bool) {
+    /// the host drives it, `cycle` the system cycle for the frequency,
+    /// `dat_host` the nibble the host drives on the four data lines for a
+    /// write (`None` when it is not driving them).
+    fn rise(&mut self, cycle: u64, line: bool, host: bool, dat_host: Option<u8>) {
         if !self.present {
             return;
         }
@@ -482,6 +531,15 @@ impl Card {
         self.last_rise = Some(cycle);
         if host && self.cmd_out.is_some() {
             self.violation("the host drives the command line while the card does");
+        }
+        if dat_host.is_some() && self.dat_out.is_some() {
+            self.violation("the host drives the data lines while the card does");
+        }
+        // The host's data, sampled while the card is receiving a write.
+        if let Some(nib) = dat_host
+            && self.wr.is_some()
+        {
+            self.recv_dat(nib);
         }
         if self.cmd_out.is_none() && self.cmd_q.is_empty() {
             if !self.rx.is_empty() {
@@ -594,6 +652,101 @@ impl Card {
         }
         self.dat_q = nibs.into();
         self.dat_wait = wait;
+    }
+
+    /// A nibble the host drove on the four lines, while the card receives
+    /// a written block: a start bit, 1024 data nibbles (high first, DAT3
+    /// the high bit), 16 CRC nibbles, an end bit (sections 4.5, 3.6.1).
+    fn recv_dat(&mut self, nib: u8) {
+        let phase = self.wr.as_ref().expect("a write in progress").phase;
+        if phase == 3 {
+            self.finish_write();
+            return;
+        }
+        let w = self.wr.as_mut().expect("a write in progress");
+        match phase {
+            // Await the start bit on DAT0.
+            0 => {
+                if nib & 1 == 0 {
+                    w.phase = 1;
+                    w.nib = 0;
+                    w.hi = None;
+                    w.bytes.clear();
+                    w.crc = [0; 4];
+                }
+            }
+            // The data nibbles, folded into the per-line CRC.
+            1 => {
+                for (l, c) in w.crc.iter_mut().enumerate() {
+                    *c = crc16_step(*c, nib >> l & 1 == 1);
+                }
+                match w.hi {
+                    None => w.hi = Some(nib),
+                    Some(h) => {
+                        w.bytes.push(h << 4 | nib);
+                        w.hi = None;
+                    }
+                }
+                w.nib += 1;
+                if w.nib == 1024 {
+                    w.phase = 2;
+                    w.nib = 0;
+                }
+            }
+            // The 16 CRC nibbles: fed through too, so a whole packet
+            // leaves each line's register zero.
+            _ => {
+                for (l, c) in w.crc.iter_mut().enumerate() {
+                    *c = crc16_step(*c, nib >> l & 1 == 1);
+                }
+                w.nib += 1;
+                if w.nib == 16 {
+                    w.phase = 3;
+                }
+            }
+        }
+    }
+
+    /// The end bit has come: judge the block, store it if its CRC is
+    /// right, and send the CRC-status token and the busy (section
+    /// 4.6.2.2). "010" accepts; "101" is a CRC error.
+    fn finish_write(&mut self) {
+        let w = self.wr.take().expect("a write in progress");
+        let n = self.blocks_recv;
+        self.blocks_recv += 1;
+        let crc_ok = w.crc.iter().all(|&c| c == 0) && w.bytes.len() == 512;
+        let stuck = self.has(Fault::WriteStuck { nth: n });
+        let accepted = crc_ok && !self.has(Fault::WriteBad { nth: n });
+        if crc_ok {
+            self.written.insert(w.block, w.bytes);
+        }
+        let token = if accepted { [0u8, 1, 0] } else { [1, 0, 1] };
+        let mut nibs = vec![0xEu8]; // the start bit, DAT0 low
+        for b in token {
+            nibs.push(if b == 1 { 0xF } else { 0xE });
+        }
+        nibs.push(0xF); // the end bit
+        // Busy: DAT0 held low. A stuck card never lets go.
+        let busy = if stuck { 200_000 } else { self.wbusy as usize };
+        nibs.resize(nibs.len() + busy, 0xE);
+        self.dat_q = nibs.into();
+        self.dat_wait = 2;
+        if !stuck && w.multi {
+            // Keep receiving: the next block of the CMD25, or a CMD12.
+            self.wr = Some(WrRecv {
+                block: w.block + 1,
+                multi: true,
+                phase: 0,
+                nib: 0,
+                hi: None,
+                bytes: Vec::new(),
+                crc: [0; 4],
+            });
+        } else if !stuck {
+            self.state = State::Tran;
+        }
+        // A stuck card stays in the data state, so the recovery CMD12
+        // is taken and clears the busy.
     }
 
     /// The card status (section 4.10.1), for a response at `at`. The two
@@ -812,11 +965,48 @@ impl Card {
                     self.send_block(&self.block(block), self.nac);
                 }
             }
+            // A write: CMD24 one block, CMD25 many. The address is
+            // checked as a read's is (section 4.3.14); the bytes then come
+            // in on the four lines, which ACMD6 must have set.
+            (false, 24 | 25, State::Tran) => {
+                let mut flags = 0u32;
+                let block = if self.hc {
+                    arg
+                } else {
+                    if !arg.is_multiple_of(512) {
+                        self.violation(&format!(
+                            "a write at byte {arg} of a standard-capacity card"
+                        ));
+                        flags |= 1 << 30;
+                    }
+                    arg / 512
+                };
+                if block >= self.blocks {
+                    flags |= 1 << 31;
+                }
+                if !self.wide {
+                    self.violation("a write asked for before ACMD6 set four lines");
+                }
+                self.r1(at, flags);
+                if flags == 0 {
+                    self.state = State::Data;
+                    self.wr = Some(WrRecv {
+                        block,
+                        multi: idx == 25,
+                        phase: 0,
+                        nib: 0,
+                        hi: None,
+                        bytes: Vec::new(),
+                        crc: [0; 4],
+                    });
+                }
+            }
             (false, 12, State::Data) => {
                 let past = self.quirk_last
                     && (self.past_end || self.reading.is_some_and(|(n, _)| n + 1 >= self.blocks));
                 self.r1(at, u32::from(past) << 31);
                 self.reading = None;
+                self.wr = None;
                 self.dat_q.clear();
                 self.state = State::Tran;
                 self.busy_after(at);
@@ -849,6 +1039,11 @@ impl Hand {
 
     /// One clock; what the host would sample on its rising edge.
     fn clock(&mut self, bit: Option<bool>) -> (bool, u8) {
+        self.clock_dat(bit, None)
+    }
+
+    /// As `clock`, also driving `dat` on the four data lines for a write.
+    fn clock_dat(&mut self, bit: Option<bool>, dat: Option<u8>) -> (bool, u8) {
         self.cycle += self.period / 2;
         self.card.fall();
         let seen = (
@@ -857,8 +1052,16 @@ impl Hand {
         );
         self.cycle += self.period - self.period / 2;
         self.card
-            .rise(self.cycle, bit.unwrap_or(true), bit.is_some());
+            .rise(self.cycle, bit.unwrap_or(true), bit.is_some(), dat);
         seen
+    }
+
+    /// Drive a block's nibbles out, start bit to end bit, as the host
+    /// does for a write.
+    fn send_block(&mut self, nibs: &[u8]) {
+        for &n in nibs {
+            self.clock_dat(None, Some(n));
+        }
     }
 
     fn idle(&mut self, n: u32) {
@@ -928,6 +1131,31 @@ impl Hand {
             }
         }
         None
+    }
+
+    /// The CRC-status token the card drives on DAT0 after a written block:
+    /// its three bits, if one starts within 50 clocks (section 4.6.2.2).
+    fn token(&mut self) -> Option<u8> {
+        for _ in 0..50 {
+            if self.clock(None).1 & 1 == 0 {
+                let mut s = 0u8;
+                for _ in 0..3 {
+                    s = (s << 1) | (self.clock(None).1 & 1);
+                }
+                self.clock(None); // the end bit
+                return Some(s);
+            }
+        }
+        None
+    }
+
+    /// Clock until the card lets go of DAT0 (leaves busy).
+    fn wait_busy(&mut self) {
+        for _ in 0..5000 {
+            if self.clock(None).1 & 1 == 1 {
+                return;
+            }
+        }
     }
 }
 
@@ -1193,6 +1421,13 @@ impl Params {
     fn design(&self) -> Design {
         design_of(&sources(PACKAGE), "sd_host", &self.list())
     }
+
+    /// The host with its write path built (WRITE = 1).
+    fn design_write(&self) -> Design {
+        let mut params = self.list();
+        params.push(("WRITE", "1".to_string()));
+        design_of(&sources(PACKAGE), "sd_host", &params)
+    }
 }
 
 const HALF: u64 = 5;
@@ -1221,6 +1456,11 @@ impl<'d> Sim<'d> {
             .unwrap_or_else(|| panic!("no net {path}"))
     }
 
+    /// The net if the top has it; `None` if not (an optional port).
+    fn try_net(&self, name: &str) -> Option<NetHandle> {
+        self.sim.net(&format!("{}.{name}", self.sim.top_name()))
+    }
+
     fn set(&mut self, h: NetHandle, width: u32, v: u64) {
         self.sim.set(h, Logic::from_u64(v, width));
     }
@@ -1238,7 +1478,18 @@ impl<'d> Sim<'d> {
 
     /// One rising edge, the inputs held across it.
     fn step(&mut self) {
+        self.settle();
+        self.edge();
+    }
+
+    /// Let the inputs settle with the clock still low: afterwards a
+    /// combinational output reads as the value the next edge will act on.
+    fn settle(&mut self) {
         self.sim.run_for(HALF);
+    }
+
+    /// The rising edge and the fall after it, the inputs held across both.
+    fn edge(&mut self) {
         self.sim.set(self.clk, Logic::from_bool(true));
         self.sim.run_for(HALF);
         self.sim.set(self.clk, Logic::from_bool(false));
@@ -1252,6 +1503,10 @@ struct Pins {
     cmd_oe: NetHandle,
     cmd_i: NetHandle,
     dat_i: NetHandle,
+    /// The host's DAT drivers, present only on a top that exposes them
+    /// (the write-capable host). A read-only top has neither.
+    dat_o: Option<NetHandle>,
+    dat_oe: Option<NetHandle>,
     card: Card,
     /// Cycles between the card driving a line and the host's pin seeing
     /// it.
@@ -1271,6 +1526,8 @@ impl Pins {
             cmd_oe: s.net("sd_cmd_oe"),
             cmd_i: s.net("sd_cmd_i"),
             dat_i: s.net("sd_dat_i"),
+            dat_o: s.try_net("sd_dat_o"),
+            dat_oe: s.try_net("sd_dat_oe"),
             card,
             trip,
             pipe: VecDeque::new(),
@@ -1308,7 +1565,13 @@ impl Pins {
         self.o = s.high(self.cmd_o);
         let rose = clk && !self.clk_was;
         if rose {
-            self.card.rise(self.cycle, !self.oe || self.o, self.oe);
+            // The nibble the host drives out for a write, if it drives.
+            let dat_host = match (self.dat_o, self.dat_oe) {
+                (Some(d), Some(oe)) if s.high(oe) => Some(cast::<u8>(s.get(d))),
+                _ => None,
+            };
+            self.card
+                .rise(self.cycle, !self.oe || self.o, self.oe, dat_host);
         } else if !clk && self.clk_was {
             self.card.fall();
         }
@@ -1340,10 +1603,14 @@ struct Bench<'d> {
     cmd_ready: NetHandle,
     cmd_lba: NetHandle,
     cmd_count: NetHandle,
+    cmd_write: NetHandle,
     rd_data: NetHandle,
     rd_valid: NetHandle,
     rd_last: NetHandle,
     rd_ready: NetHandle,
+    wr_data: NetHandle,
+    wr_valid: NetHandle,
+    wr_ready: NetHandle,
     done: NetHandle,
     err_code: NetHandle,
     err_cmd: NetHandle,
@@ -1351,8 +1618,12 @@ struct Bench<'d> {
     cnt_w: u32,
     /// Per cent of cycles the client is ready.
     ready_pct: u64,
+    /// Per cent of cycles the write client offers its next byte.
+    wr_pct: u64,
     rng: Rng,
     pending: VecDeque<(u32, u32)>,
+    /// Bytes still to put on the write stream.
+    wq: VecDeque<u8>,
     open: Done,
     dones: Vec<Done>,
     /// The longest the card clock stood still inside a request, in
@@ -1377,18 +1648,24 @@ impl<'d> Bench<'d> {
             cmd_ready: s.net("cmd_ready"),
             cmd_lba: s.net("cmd_lba"),
             cmd_count: s.net("cmd_count"),
+            cmd_write: s.net("cmd_write"),
             rd_data: s.net("rd_data"),
             rd_valid: s.net("rd_valid"),
             rd_last: s.net("rd_last"),
             rd_ready: s.net("rd_ready"),
+            wr_data: s.net("wr_data"),
+            wr_valid: s.net("wr_valid"),
+            wr_ready: s.net("wr_ready"),
             done: s.net("done"),
             err_code: s.net("err_code"),
             err_cmd: s.net("err_cmd"),
             err_resp: s.net("err_resp"),
             cnt_w: p.cnt_w,
             ready_pct: 100,
+            wr_pct: 100,
             rng: Rng(0x5D_C0DE),
             pending: VecDeque::new(),
+            wq: VecDeque::new(),
             open: Done::default(),
             dones: Vec::new(),
             longest_stop: 0,
@@ -1404,7 +1681,10 @@ impl<'d> Bench<'d> {
             (b.cmd_valid, 1),
             (b.cmd_lba, 32),
             (b.cmd_count, b.cnt_w),
+            (b.cmd_write, 1),
             (b.rd_ready, 1),
+            (b.wr_data, 8),
+            (b.wr_valid, 1),
             (b.pins.cmd_i, 1),
         ] {
             b.s.set(h, w, 0);
@@ -1522,6 +1802,70 @@ impl<'d> Bench<'d> {
             Some(want.len() - 1),
             "rd_last on the last byte only"
         );
+    }
+
+    /// One write request of `bytes` (512 * count of them) to its `done`.
+    fn write(&mut self, lba: u32, count: u32, bytes: &[u8]) -> Done {
+        assert_eq!(bytes.len(), 512 * count as usize, "a block's worth a block");
+        let n = self.dones.len();
+        self.wq = bytes.iter().copied().collect();
+        let mut offered = true;
+        let limit = 40_000 + 20_000 * u64::from(count) * 100 / self.wr_pct.max(1);
+        for _ in 0..limit {
+            if self.dones.len() > n {
+                break;
+            }
+            self.wcycle(lba, count, &mut offered);
+        }
+        // Leave the write ports idle for whatever comes next.
+        self.s.set(self.cmd_write, 1, 0);
+        self.s.set(self.cmd_valid, 1, 0);
+        self.s.set(self.wr_valid, 1, 0);
+        assert!(
+            self.dones.len() > n,
+            "no done {limit} cycles into a write of {count} block(s) at {lba}: the host hangs"
+        );
+        self.dones[n].clone()
+    }
+
+    /// One cycle of a write: offer the command until taken, feed the byte
+    /// stream when the host is ready for a byte (its ready is a pulse on a
+    /// card-clock edge, so it is read after the inputs settle and before
+    /// the edge), drive the card, and watch for `done`.
+    fn wcycle(&mut self, lba: u32, count: u32, offered: &mut bool) {
+        let ready_was = self.s.high(self.cmd_ready);
+        self.s.set(self.cmd_valid, 1, u64::from(*offered));
+        self.s.set(self.cmd_write, 1, 1);
+        self.s.set(self.cmd_lba, 32, u64::from(lba));
+        self.s.set(self.cmd_count, self.cnt_w, u64::from(count));
+        // Hold a byte unless this is one of the cycles the client withholds
+        // it, which stops the card clock -- the write back-pressure.
+        let supply = self.rng.below(100) < self.wr_pct;
+        let feed = if supply {
+            self.wq.front().copied()
+        } else {
+            None
+        };
+        self.s.set(self.wr_valid, 1, u64::from(feed.is_some()));
+        self.s.set(self.wr_data, 8, u64::from(feed.unwrap_or(0)));
+        self.pins.drive(&mut self.s);
+        self.s.settle();
+        let consume = feed.is_some() && self.s.high(self.wr_ready);
+        self.s.edge();
+        if *offered && ready_was {
+            *offered = false;
+        }
+        if consume {
+            self.wq.pop_front();
+        }
+        self.pins.watch(&self.s);
+        if self.s.high(self.done) {
+            let mut d = std::mem::take(&mut self.open);
+            d.code = self.s.get(self.err_code);
+            d.cmd = self.s.get(self.err_cmd);
+            d.resp = self.s.get(self.err_resp);
+            self.dones.push(d);
+        }
     }
 
     /// The commands the card heard, as `CMD17` and `ACMD41`.
@@ -1995,6 +2339,178 @@ fn a_card_that_stays_busy_or_goes_away_does_not_hang_the_host() {
     assert!(!b.s.high(b.card_hc), "and it is another kind of card");
     b.read_ok(60, 3);
     b.clean();
+}
+
+// ---------------------------------------------------------------------------
+// Writes
+// ---------------------------------------------------------------------------
+
+/// Some bytes nothing like a fresh block's, so a write landing is plain.
+fn to_write(lba: u32, count: u32) -> Vec<u8> {
+    (0..512 * count)
+        .map(|i| {
+            let x = (u64::from(lba) << 20 ^ u64::from(i)).wrapping_mul(0xD1B5_4A32_D192_ED03);
+            cast((x >> 27) & 0xFF)
+        })
+        .collect()
+}
+
+#[test]
+fn the_model_takes_a_write() {
+    // The model, driven by hand through a legal write and a wrong one, so a
+    // model that accepted anything would be caught. Accepted is "010"; a
+    // block whose CRC the host got wrong is a CRC error, "101".
+    let mut h = Hand::new(Card::sdhc());
+    h.bring_up();
+    let bytes = to_write(5, 1);
+    h.send(&frame(true, 24, 5));
+    h.response(48).expect("R1 to CMD24");
+    h.idle(2);
+    h.send_block(&data_nibbles(&bytes));
+    assert_eq!(h.token(), Some(0b010), "a good block is accepted");
+    h.wait_busy();
+    assert_eq!(h.card.block(5), bytes, "the bytes landed on the card");
+
+    // The same block with one CRC bit wrong: a CRC error.
+    let mut nibs = data_nibbles(&bytes);
+    nibs[1030] ^= 1;
+    h.send(&frame(true, 24, 6));
+    h.response(48).expect("R1");
+    h.idle(2);
+    h.send_block(&nibs);
+    assert_eq!(h.token(), Some(0b101), "a bad CRC is rejected");
+    h.wait_busy();
+    assert_eq!(h.card.violations, Vec::<String>::new());
+}
+
+#[test]
+fn a_single_block_write_lands_and_reads_back() {
+    let p = Params::sim();
+    let d = p.design_write();
+    let mut b = up(&d, &p, Card::sdhc());
+    let n = b.pins.card.log.len();
+    let bytes = to_write(1234, 1);
+    let done = b.write(1234, 1, &bytes);
+    assert_eq!(done.code, 0, "a clean CMD24, error {}", done.code);
+    assert_eq!(b.heard()[n..], ["CMD24"], "one block is CMD24, no CMD12");
+    assert_eq!(b.pins.card.block(1234), bytes, "the bytes are on the card");
+    // And the host reads back what it wrote.
+    let rd = b.read(1234, 1);
+    assert_eq!(rd.code, 0);
+    assert_eq!(rd.bytes, bytes, "a read returns the written block");
+    b.clean();
+}
+
+#[test]
+fn a_multi_block_write_is_cmd25_closed_by_cmd12() {
+    let p = Params::sim();
+    let d = p.design_write();
+    let mut b = up(&d, &p, Card::sdhc());
+    let n = b.pins.card.log.len();
+    let bytes = to_write(40, 3);
+    let done = b.write(40, 3, &bytes);
+    assert_eq!(done.code, 0, "no error, got {}", done.code);
+    assert_eq!(
+        b.heard()[n..],
+        ["CMD25", "CMD12"],
+        "several blocks are CMD25 closed by CMD12"
+    );
+    for k in 0..3usize {
+        assert_eq!(
+            b.pins.card.block(40 + cast::<u32>(k as u64)),
+            bytes[k * 512..(k + 1) * 512],
+            "block {k} landed"
+        );
+    }
+    let rd = b.read(40, 3);
+    assert_eq!(rd.code, 0);
+    assert_eq!(rd.bytes, bytes, "the three blocks read back");
+    b.clean();
+}
+
+#[test]
+fn a_standard_capacity_card_is_written_in_bytes() {
+    // The write address is a byte offset on an SDSC card, a block number on
+    // an SDHC one -- the same rule reads follow (section 4.3.14).
+    let p = Params::sim();
+    let d = p.design_write();
+    let mut b = up(&d, &p, Card::sdsc());
+    let bytes = to_write(300, 2);
+    assert_eq!(b.write(300, 2, &bytes).code, 0);
+    let reads: Vec<u32> = b
+        .pins
+        .card
+        .log
+        .iter()
+        .filter(|c| !c.0 && (c.1 == 24 || c.1 == 25))
+        .map(|c| c.2)
+        .collect();
+    assert_eq!(reads, [300 * 512], "CMD25 argument is the byte address");
+    assert_eq!(b.read(300, 2).bytes, bytes);
+    b.clean();
+}
+
+#[test]
+fn a_rejected_write_is_reported_and_the_host_recovers() {
+    let p = Params::sim();
+    let d = p.design_write();
+    let mut b = up(&d, &p, Card::sdhc());
+    b.pins.card.faults.push(Fault::WriteBad { nth: 0 });
+    let done = b.write(7, 1, &to_write(7, 1));
+    assert_eq!(
+        (done.code, done.cmd),
+        (14, 24),
+        "a CRC-error token is error 14 on CMD24"
+    );
+    assert!(b.s.high(b.ready), "the host is ready again");
+    assert_eq!(b.pins.card.state, State::Tran, "the card is in transfer");
+    // A good write after the rejection goes through.
+    b.pins.card.faults.clear();
+    let bytes = to_write(7, 1);
+    assert_eq!(b.write(7, 1, &bytes).code, 0);
+    assert_eq!(b.pins.card.block(7), bytes);
+    b.clean();
+}
+
+#[test]
+fn write_busy_is_waited_out_and_a_stuck_card_is_bounded() {
+    let p = Params::sim();
+    let d = p.design_write();
+
+    // A card busy a long but finite time after each block: the write waits
+    // it out and completes, every byte landing.
+    let mut b = up(&d, &p, Card::sdhc());
+    b.pins.card.wbusy = 1_200;
+    let bytes = to_write(50, 2);
+    assert_eq!(b.write(50, 2, &bytes).code, 0);
+    assert_eq!(b.pins.card.block(51), bytes[512..]);
+    b.clean();
+
+    // A card that never leaves busy after the block it wrote: error 11,
+    // bounded by BUSY_MS, and the host recovers to ready.
+    let mut b = up(&d, &p, Card::sdhc());
+    b.pins.card.faults.push(Fault::WriteStuck { nth: 0 });
+    let done = b.write(9, 1, &to_write(9, 1));
+    assert_eq!((done.code, done.cmd), (11, 24), "busy for ever is error 11");
+    assert!(b.s.high(b.ready));
+    b.clean();
+}
+
+#[test]
+fn a_write_client_that_stalls_the_stream_loses_nothing() {
+    // The client holds its bytes back some of the time, which stops the
+    // card clock (the write back-pressure); every byte still lands.
+    let p = Params::sim();
+    let d = p.design_write();
+    for pct in [80u64, 40, 15] {
+        let mut b = up(&d, &p, Card::sdhc());
+        b.wr_pct = pct;
+        b.rng = Rng(0x0DD5_B175u64.wrapping_add(pct));
+        let bytes = to_write(60, 2);
+        assert_eq!(b.write(60, 2, &bytes).code, 0, "at {pct}%");
+        assert_eq!(b.read(60, 2).bytes, bytes, "at {pct}%");
+        b.clean();
+    }
 }
 
 // ---------------------------------------------------------------------------

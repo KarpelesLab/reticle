@@ -33,21 +33,27 @@
 //!   raises ERR in STATUS and still completes (the bus is never hung).
 //! - `outside_the_window_is_open_bus`: an address the device does not own
 //!   is `cart_none` with a zero word, and one it owns is not.
+//! - `a_dir1_transfer_writes_through_sd_host_and_reads_back`: the generic
+//!   port backed by `ip/memory/sd_host`'s `sd_block` adapter on a real
+//!   `sd_host` (`WRITE = 1`) on a model of an SD card at the four-bit bus.
+//!   A DIR=1 transfer writes the buffer to the card the whole way through
+//!   (CMD24/CMD25 and the DAT transmit path), and a DIR=0 read brings it
+//!   back. The SD card model here is independent of `ip_sd_host`'s.
 //!
 //! # What these would not catch
 //!
-//! The write path's backing is this model, not a real device: `sd_host` is
-//! read-only (no CMD24/CMD25), so writing to an SD card is future work —
-//! what makes writes possible today is the generic port and a board that
-//! serves it. Nothing here runs on a part, uses a real block image, or
-//! drives the processor: the device is exercised through its bus port, not
-//! by a game moving the buffer with PI DMA (that path is `n64_pi`'s and is
-//! only described in the module header). A misreading shared between the
-//! device and this model would pass; the model is this file's, written from
-//! the module's documented port.
+//! Most tests back the port with a simple RAM model; the SD round trip
+//! backs it with `sd_host` and a card model, so writing to a card is now
+//! exercised end to end in simulation. Nothing here runs on a part, uses a
+//! real block image, or drives the processor: the device is exercised
+//! through its bus port, not by a game moving the buffer with PI DMA (that
+//! path is `n64_pi`'s and is only described in the module header). A
+//! misreading shared between the device and a model would pass; the models
+//! are this file's, written from the documented ports.
 
 #![cfg(all(feature = "verilog", feature = "sim"))]
 
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -770,4 +776,764 @@ fn outside_the_window_is_open_bus() {
     // A register inside the window is owned, not open bus.
     let w = b.read(Bench::reg(5));
     assert!(!w.none, "the status register is the device's");
+}
+
+// ---------------------------------------------------------------------------
+// The block device backed by `sd_host`, through the `sd_block` adapter
+// ---------------------------------------------------------------------------
+//
+// `n64_blkdev`'s generic `blk_*` port, on `sd_block`, on `sd_host`, on a
+// model of an SD card at the four-bit bus. A DIR=1 transfer therefore goes
+// the whole way: the N64 fills the buffer, the device streams it out the
+// block port, `sd_host` issues CMD24/CMD25 and drives the bytes onto DAT,
+// and the card stores them -- then a DIR=0 read brings them back. The card
+// model here is this file's, written from the SD Physical Layer Simplified
+// Specification and independent of `ip_sd_host`'s, so the two agreeing is a
+// second reading, not the same one twice.
+
+/// The test top: `n64_blkdev` on `sd_block` on `sd_host`, with the same
+/// cartridge-bus mux `n64_core` carries and an open-bus stand-in for the
+/// ROM cartridge. The SD pins come out for the card model.
+const SD_TOP: &str = r#"
+module blk_sd_tb #(
+    parameter BLOCKS = 2
+) (
+    input  wire        clk,
+    input  wire        rst_n,
+    input  wire        cart_req,
+    input  wire        cart_we,
+    input  wire [31:1] cart_addr,
+    input  wire [15:0] cart_wdata,
+    output wire        cart_ready,
+    output wire        cart_none,
+    output wire [15:0] cart_rdata,
+    output wire        sd_ready,
+    output wire        sd_clk,
+    output wire        sd_cmd_o,
+    output wire        sd_cmd_oe,
+    input  wire        sd_cmd_i,
+    input  wire [3:0]  sd_dat_i,
+    output wire [3:0]  sd_dat_o,
+    output wire        sd_dat_oe
+);
+    wire        in_blk = (cart_addr[31:16] == 16'h13FE);
+    wire        blk_cready;
+    wire [15:0] blk_crdata;
+
+    reg other_ready;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) other_ready <= 1'b0;
+        else        other_ready <= cart_req && !in_blk && !other_ready;
+    end
+
+    wire        blk_req, blk_write, blk_ack, blk_wvalid, blk_wready;
+    wire        blk_rvalid, blk_rready, blk_done, blk_err;
+    wire [31:0] blk_lba;
+    wire [7:0]  blk_count, blk_wdata, blk_rdata;
+
+    n64_blkdev #(.BLOCKS(BLOCKS)) dut (
+        .clk(clk), .rst_n(rst_n),
+        .cart_req(cart_req && in_blk), .cart_we(cart_we),
+        .cart_addr(cart_addr), .cart_wdata(cart_wdata),
+        .cart_ready(blk_cready), .cart_rdata(blk_crdata),
+        .blk_req(blk_req), .blk_lba(blk_lba), .blk_count(blk_count),
+        .blk_write(blk_write), .blk_ack(blk_ack),
+        .blk_wdata(blk_wdata), .blk_wvalid(blk_wvalid), .blk_wready(blk_wready),
+        .blk_rdata(blk_rdata), .blk_rvalid(blk_rvalid), .blk_rready(blk_rready),
+        .blk_done(blk_done), .blk_err(blk_err)
+    );
+
+    // A fast sim clock: identification is eight cycles a card clock and the
+    // limits are short enough to wait out, as in `ip_sd_host`.
+    sd_block #(
+        .CLK_HZ(3200000), .INIT_HZ(400000), .DS_HZ(800000), .HS_HZ(1600000),
+        .HIGH_SPEED(0), .SAMPLE_DS(1), .SAMPLE_HS(0),
+        .PWRUP_US(100), .ACMD41_MS(20), .READ_MS(2), .BUSY_MS(2)
+    ) back (
+        .clk(clk), .rst_n(rst_n), .ready(sd_ready), .failed(),
+        .blk_req(blk_req), .blk_lba(blk_lba), .blk_count(blk_count),
+        .blk_write(blk_write), .blk_ack(blk_ack),
+        .blk_wdata(blk_wdata), .blk_wvalid(blk_wvalid), .blk_wready(blk_wready),
+        .blk_rdata(blk_rdata), .blk_rvalid(blk_rvalid), .blk_rready(blk_rready),
+        .blk_done(blk_done), .blk_err(blk_err),
+        .sd_clk(sd_clk), .sd_cmd_o(sd_cmd_o), .sd_cmd_oe(sd_cmd_oe),
+        .sd_cmd_i(sd_cmd_i), .sd_dat_i(sd_dat_i),
+        .sd_dat_o(sd_dat_o), .sd_dat_oe(sd_dat_oe)
+    );
+
+    assign cart_ready = in_blk ? blk_cready : other_ready;
+    assign cart_none  = in_blk ? 1'b0       : other_ready;
+    assign cart_rdata = in_blk ? blk_crdata : 16'd0;
+endmodule
+"#;
+
+fn sd_design() -> Design {
+    let sd = |rel: &str| read(&format!("ip/memory/sd_host/rtl/{rel}"));
+    let all = [
+        read("examples/n64/rtl/n64_blkdev.v"),
+        sd("sd_host.v"),
+        sd("sd_block.v"),
+        ("blk_sd_tb.v".to_owned(), SD_TOP.to_owned()),
+    ];
+    let mut map = SourceMap::new();
+    let mut diags = Diagnostics::new();
+    let mut files = Vec::new();
+    for (path, text) in &all {
+        let id = map.add(path.clone(), text).expect("source fits");
+        files.push(parse_source(
+            &mut map,
+            id,
+            Dialect::Verilog2005,
+            &mut NoIncludes,
+            &mut diags,
+        ));
+    }
+    assert!(!diags.has_errors(), "{}", diags.render(&map));
+    let options = ElabOptions::new(Dialect::Verilog2005).with_top("blk_sd_tb");
+    let refs: Vec<_> = files.iter().collect();
+    let design = elaborate(&refs, &options, &mut diags);
+    assert!(!diags.has_errors(), "{}", diags.render(&map));
+    design.expect("a design")
+}
+
+// --- the SD card's two CRCs and its frames (section 4.5) -------------------
+
+fn crc7(bits: &[bool]) -> u8 {
+    let mut c = 0u8;
+    for &b in bits {
+        let top = c & 0x40 != 0;
+        c = (c << 1) & 0x7F;
+        if top != b {
+            c ^= 0x09;
+        }
+    }
+    c
+}
+
+fn crc16_step(c: u16, b: bool) -> u16 {
+    let top = c & 0x8000 != 0;
+    let c = c << 1;
+    if top != b { c ^ 0x1021 } else { c }
+}
+
+fn bits_of(v: u64, n: u32) -> Vec<bool> {
+    (0..n).rev().map(|i| v >> i & 1 == 1).collect()
+}
+
+fn num(bits: &[bool]) -> u64 {
+    bits.iter().fold(0, |a, &b| a << 1 | u64::from(b))
+}
+
+fn sd_frame(idx: u8, payload: u32) -> Vec<bool> {
+    let mut f = vec![false, false];
+    f.extend(bits_of(u64::from(idx), 6));
+    f.extend(bits_of(u64::from(payload), 32));
+    let c = crc7(&f);
+    f.extend(bits_of(u64::from(c), 7));
+    f.push(true);
+    f
+}
+
+/// A block's 1042 nibbles for sending: a start nibble, two nibbles a byte
+/// (high first, DAT3 the high bit), the 16-nibble CRC of each line, an end.
+fn sd_nibbles(bytes: &[u8]) -> Vec<u8> {
+    let mut nibs = vec![0u8];
+    for b in bytes {
+        nibs.push(b >> 4);
+        nibs.push(b & 0xF);
+    }
+    let mut crc = [0u16; 4];
+    for &n in &nibs[1..] {
+        for (l, c) in crc.iter_mut().enumerate() {
+            *c = crc16_step(*c, n >> l & 1 == 1);
+        }
+    }
+    for k in (0..16).rev() {
+        let mut n = 0u8;
+        for (l, c) in crc.iter().enumerate() {
+            n |= u8::from(c >> k & 1 == 1) << l;
+        }
+        nibs.push(n);
+    }
+    nibs.push(0xF);
+    nibs
+}
+
+/// A fresh block's byte, for a block never written.
+fn sd_fresh(block: u32, i: usize) -> u8 {
+    let mut x = (u64::from(block) << 9 | i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    x ^= x >> 29;
+    (x & 0xFF) as u8
+}
+
+/// A block being written in: its phase, bytes and per-line CRC.
+struct WrRecv {
+    block: u32,
+    multi: bool,
+    phase: u8,
+    nib: u32,
+    hi: Option<u8>,
+    bytes: Vec<u8>,
+    crc: [u16; 4],
+}
+
+const IDLE: u8 = 0;
+const READY: u8 = 1;
+const IDENT: u8 = 2;
+const STBY: u8 = 3;
+const TRAN: u8 = 4;
+const DATA: u8 = 5;
+
+/// A high-capacity SD card at the four-bit bus: enough of the specification
+/// to be identified, read and written. It is independent of the model in
+/// `ip_sd_host`.
+struct SdCard {
+    blocks: u32,
+    rca: u16,
+    state: u8,
+    app: bool,
+    wide: bool,
+    store: HashMap<u32, Vec<u8>>,
+    reading: Option<(u32, bool)>,
+    wr: Option<WrRecv>,
+    ncr: u32,
+    nac: u32,
+    gap: u32,
+    wbusy: u32,
+    rx: Vec<bool>,
+    cmd_q: VecDeque<bool>,
+    cmd_wait: u32,
+    dat_q: VecDeque<u8>,
+    dat_wait: u32,
+    cmd_out: Option<bool>,
+    dat_out: Option<u8>,
+    violations: Vec<String>,
+}
+
+impl SdCard {
+    fn new() -> SdCard {
+        SdCard {
+            blocks: 1 << 20,
+            rca: 0xC3A5,
+            state: IDLE,
+            app: false,
+            wide: false,
+            store: HashMap::new(),
+            reading: None,
+            wr: None,
+            ncr: 4,
+            nac: 20,
+            gap: 12,
+            wbusy: 6,
+            rx: Vec::new(),
+            cmd_q: VecDeque::new(),
+            cmd_wait: 0,
+            dat_q: VecDeque::new(),
+            dat_wait: 0,
+            cmd_out: None,
+            dat_out: None,
+            violations: Vec::new(),
+        }
+    }
+
+    fn block(&self, n: u32) -> Vec<u8> {
+        self.store
+            .get(&n)
+            .cloned()
+            .unwrap_or_else(|| (0..512).map(|i| sd_fresh(n, i)).collect())
+    }
+
+    /// A rising card-clock edge: the host's command line, whether it drives
+    /// it, and the nibble it drives on the data lines for a write.
+    fn rise(&mut self, line: bool, host: bool, dat_host: Option<u8>) {
+        if host && self.cmd_out.is_some() {
+            self.violations.push("host drives CMD over the card".into());
+        }
+        if dat_host.is_some() && self.dat_out.is_some() {
+            self.violations.push("host drives DAT over the card".into());
+        }
+        if let Some(nib) = dat_host
+            && self.wr.is_some()
+        {
+            self.recv_dat(nib);
+        }
+        if self.cmd_out.is_none() && self.cmd_q.is_empty() {
+            if !self.rx.is_empty() {
+                self.rx.push(line);
+                if self.rx.len() == 48 {
+                    self.command();
+                }
+            } else if !line {
+                self.rx.push(false);
+            }
+        }
+    }
+
+    fn fall(&mut self) {
+        self.launch();
+    }
+
+    fn launch(&mut self) {
+        self.cmd_out = if self.cmd_wait > 0 {
+            self.cmd_wait -= 1;
+            None
+        } else {
+            self.cmd_q.pop_front()
+        };
+        if self.dat_wait > 0 {
+            self.dat_wait -= 1;
+            self.dat_out = None;
+        } else {
+            self.dat_out = self.dat_q.pop_front();
+            if self.dat_out.is_some() && self.dat_q.is_empty() {
+                self.block_sent();
+            }
+        }
+    }
+
+    /// A read block has just gone out: send the next of a CMD18, or end.
+    fn block_sent(&mut self) {
+        match self.reading {
+            Some((next, true)) => {
+                let next = next + 1;
+                self.reading = Some((next, true));
+                if next < self.blocks {
+                    let b = self.block(next);
+                    self.send_block(&b, self.gap);
+                }
+            }
+            Some((_, false)) => {
+                self.reading = None;
+                self.state = TRAN;
+            }
+            None => {}
+        }
+    }
+
+    fn send_block(&mut self, bytes: &[u8], wait: u32) {
+        self.dat_q = sd_nibbles(bytes).into();
+        self.dat_wait = wait;
+    }
+
+    fn answer(&mut self, bits: Vec<bool>) {
+        self.cmd_q = bits.into();
+        self.cmd_wait = self.ncr;
+    }
+
+    fn status(&self) -> u32 {
+        (u32::from(self.state) << 9) | (1 << 8) | (u32::from(self.app) << 5)
+    }
+
+    fn r1(&mut self, idx: u8) {
+        let s = self.status();
+        self.answer(sd_frame(idx, s));
+    }
+
+    fn command(&mut self) {
+        let bits = std::mem::take(&mut self.rx);
+        let idx: u8 = cast(num(&bits[2..8]));
+        let arg: u32 = cast(num(&bits[8..40]));
+        if u64::from(crc7(&bits[..40])) != num(&bits[40..47]) {
+            self.violations.push(format!("CMD{idx} with a wrong CRC7"));
+            return;
+        }
+        let app = std::mem::take(&mut self.app);
+        match (app, idx, self.state) {
+            (_, 0, _) => {
+                self.state = IDLE;
+                self.wide = false;
+                self.reading = None;
+                self.wr = None;
+                self.dat_q.clear();
+            }
+            (false, 8, IDLE) => self.answer(sd_frame(8, 0x1AA)),
+            (_, 55, _) => {
+                self.app = true;
+                self.r1(55);
+            }
+            (true, 41, IDLE) => {
+                // Ready at once, high capacity.
+                let ocr = 0x00FF_8000u32 | (1 << 31) | (1 << 30);
+                self.state = READY;
+                let mut f = vec![false, false];
+                f.extend(bits_of(0x3F, 6));
+                f.extend(bits_of(u64::from(ocr), 32));
+                f.extend(bits_of(0xFF, 8));
+                self.answer(f);
+            }
+            (false, 2, READY) => {
+                let cid: Vec<bool> = (0..120).map(|i| i * 7 % 5 < 2).collect();
+                let mut f = vec![false, false];
+                f.extend(bits_of(0x3F, 6));
+                f.extend(&cid);
+                f.extend(bits_of(u64::from(crc7(&cid)), 7));
+                f.push(true);
+                self.state = IDENT;
+                self.answer(f);
+            }
+            (false, 3, IDENT) | (false, 3, STBY) => {
+                self.state = STBY;
+                self.answer(sd_frame(3, u32::from(self.rca) << 16));
+            }
+            (false, 7, STBY) => {
+                self.r1(7);
+                self.state = TRAN;
+            }
+            (false, 13, _) => self.r1(13),
+            (true, 6, TRAN) => {
+                self.wide = arg & 3 == 2;
+                self.r1(6);
+            }
+            (false, 17, TRAN) | (false, 18, TRAN) => {
+                self.r1(idx);
+                self.state = DATA;
+                self.reading = Some((arg, idx == 18));
+                let b = self.block(arg);
+                self.send_block(&b, self.nac);
+            }
+            (false, 24, TRAN) | (false, 25, TRAN) => {
+                if !self.wide {
+                    self.violations
+                        .push("a write before ACMD6 set four lines".into());
+                }
+                self.r1(idx);
+                self.state = DATA;
+                self.wr = Some(WrRecv {
+                    block: arg,
+                    multi: idx == 25,
+                    phase: 0,
+                    nib: 0,
+                    hi: None,
+                    bytes: Vec::new(),
+                    crc: [0; 4],
+                });
+            }
+            (false, 12, DATA) => {
+                self.r1(12);
+                self.reading = None;
+                self.wr = None;
+                self.dat_q.clear();
+                self.state = TRAN;
+            }
+            _ => {} // an illegal command: no answer
+        }
+    }
+
+    fn recv_dat(&mut self, nib: u8) {
+        let phase = self.wr.as_ref().expect("a write").phase;
+        if phase == 3 {
+            self.finish_write();
+            return;
+        }
+        let w = self.wr.as_mut().expect("a write");
+        match phase {
+            0 => {
+                if nib & 1 == 0 {
+                    w.phase = 1;
+                    w.nib = 0;
+                    w.hi = None;
+                    w.bytes.clear();
+                    w.crc = [0; 4];
+                }
+            }
+            1 => {
+                for (l, c) in w.crc.iter_mut().enumerate() {
+                    *c = crc16_step(*c, nib >> l & 1 == 1);
+                }
+                match w.hi {
+                    None => w.hi = Some(nib),
+                    Some(h) => {
+                        w.bytes.push(h << 4 | nib);
+                        w.hi = None;
+                    }
+                }
+                w.nib += 1;
+                if w.nib == 1024 {
+                    w.phase = 2;
+                    w.nib = 0;
+                }
+            }
+            _ => {
+                for (l, c) in w.crc.iter_mut().enumerate() {
+                    *c = crc16_step(*c, nib >> l & 1 == 1);
+                }
+                w.nib += 1;
+                if w.nib == 16 {
+                    w.phase = 3;
+                }
+            }
+        }
+    }
+
+    fn finish_write(&mut self) {
+        let w = self.wr.take().expect("a write");
+        let crc_ok = w.crc.iter().all(|&c| c == 0) && w.bytes.len() == 512;
+        let token = if crc_ok { [0u8, 1, 0] } else { [1, 0, 1] };
+        if crc_ok {
+            self.store.insert(w.block, w.bytes);
+        }
+        let mut nibs = vec![0xEu8];
+        for b in token {
+            nibs.push(if b == 1 { 0xF } else { 0xE });
+        }
+        nibs.push(0xF);
+        nibs.resize(nibs.len() + self.wbusy as usize, 0xE);
+        self.dat_q = nibs.into();
+        self.dat_wait = 2;
+        if w.multi {
+            self.wr = Some(WrRecv {
+                block: w.block + 1,
+                multi: true,
+                phase: 0,
+                nib: 0,
+                hi: None,
+                bytes: Vec::new(),
+                crc: [0; 4],
+            });
+        } else {
+            self.state = TRAN;
+        }
+    }
+}
+
+/// The cartridge bench with the card at the SD pins.
+struct SdBench<'d> {
+    sim: Simulator<'d>,
+    clk: NetHandle,
+    cart_req: NetHandle,
+    cart_we: NetHandle,
+    cart_addr: NetHandle,
+    cart_wdata: NetHandle,
+    cart_ready: NetHandle,
+    cart_rdata: NetHandle,
+    sd_ready: NetHandle,
+    sd_clk: NetHandle,
+    cmd_o: NetHandle,
+    cmd_oe: NetHandle,
+    cmd_i: NetHandle,
+    dat_i: NetHandle,
+    dat_o: NetHandle,
+    dat_oe: NetHandle,
+    card: SdCard,
+    clk_was: bool,
+    oe: bool,
+    o: bool,
+}
+
+impl<'d> SdBench<'d> {
+    fn new(design: &'d Design) -> SdBench<'d> {
+        let mut sim = Simulator::new(design, SimOptions::default())
+            .unwrap_or_else(|e| panic!("cannot simulate: {} problem(s)", e.len()));
+        let net = |sim: &Simulator<'d>, name: &str| {
+            let path = format!("{}.{name}", sim.top_name());
+            sim.net(&path).unwrap_or_else(|| panic!("no net {path}"))
+        };
+        let clk = net(&sim, "clk");
+        sim.set(clk, Logic::from_bool(false));
+        let mut b = SdBench {
+            cart_req: net(&sim, "cart_req"),
+            cart_we: net(&sim, "cart_we"),
+            cart_addr: net(&sim, "cart_addr"),
+            cart_wdata: net(&sim, "cart_wdata"),
+            cart_ready: net(&sim, "cart_ready"),
+            cart_rdata: net(&sim, "cart_rdata"),
+            sd_ready: net(&sim, "sd_ready"),
+            sd_clk: net(&sim, "sd_clk"),
+            cmd_o: net(&sim, "sd_cmd_o"),
+            cmd_oe: net(&sim, "sd_cmd_oe"),
+            cmd_i: net(&sim, "sd_cmd_i"),
+            dat_i: net(&sim, "sd_dat_i"),
+            dat_o: net(&sim, "sd_dat_o"),
+            dat_oe: net(&sim, "sd_dat_oe"),
+            card: SdCard::new(),
+            clk_was: false,
+            oe: false,
+            o: true,
+            clk,
+            sim,
+        };
+        let rst_n = net(&b.sim, "rst_n");
+        for (h, w) in [
+            (rst_n, 1),
+            (b.cart_req, 1),
+            (b.cart_we, 1),
+            (b.cart_addr, 31),
+            (b.cart_wdata, 16),
+        ] {
+            b.sim.set(h, Logic::from_u64(0, w));
+        }
+        b.sim.set(b.cmd_i, Logic::from_bool(true));
+        b.sim.set(b.dat_i, Logic::from_u64(0xF, 4));
+        b.step();
+        b.step();
+        b.sim.set(rst_n, Logic::from_bool(true));
+        b
+    }
+
+    fn set(&mut self, h: NetHandle, width: u32, v: u64) {
+        self.sim.set(h, Logic::from_u64(v, width));
+    }
+
+    fn getx(&self, h: NetHandle) -> u64 {
+        self.sim.get(h).to_u64().unwrap_or(0)
+    }
+
+    fn high(&self, h: NetHandle) -> bool {
+        self.sim.get(h).to_u64() == Some(1)
+    }
+
+    /// One cycle: present the card's drive to the design, apply the edge,
+    /// then let the card see the card-clock edge.
+    fn step(&mut self) {
+        let line = if self.oe {
+            self.o
+        } else {
+            self.card.cmd_out.unwrap_or(true)
+        };
+        self.set(self.cmd_i, 1, u64::from(line));
+        self.set(self.dat_i, 4, u64::from(self.card.dat_out.unwrap_or(0xF)));
+        self.sim.run_for(HALF);
+        self.sim.set(self.clk, Logic::from_bool(true));
+        self.sim.run_for(HALF);
+        self.sim.set(self.clk, Logic::from_bool(false));
+
+        let clk = self.high(self.sd_clk);
+        self.oe = self.high(self.cmd_oe);
+        self.o = self.high(self.cmd_o);
+        if clk && !self.clk_was {
+            let dat_host = if self.high(self.dat_oe) {
+                Some(cast::<u8>(self.getx(self.dat_o)))
+            } else {
+                None
+            };
+            self.card.rise(!self.oe || self.o, self.oe, dat_host);
+        } else if !clk && self.clk_was {
+            self.card.fall();
+        }
+        self.clk_was = clk;
+    }
+
+    fn until(&mut self, limit: u64, who: &str, f: impl Fn(&SdBench<'d>) -> bool) {
+        for _ in 0..limit {
+            if f(self) {
+                return;
+            }
+            self.step();
+        }
+        assert!(f(self), "{who}: nothing within {limit} cycles");
+    }
+
+    fn net_of(byte: u64) -> u64 {
+        byte >> 1
+    }
+    fn reg(word: u64) -> u64 {
+        Self::net_of(0x13FE_0000 + word * 2)
+    }
+    fn buf(word: u64) -> u64 {
+        Self::net_of(0x13FE_0000 + 0x1000 + word * 2)
+    }
+
+    fn read(&mut self, net: u64) -> u16 {
+        self.set(self.cart_addr, 31, net);
+        self.set(self.cart_we, 1, 0);
+        self.set(self.cart_req, 1, 1);
+        self.until(200_000, "a cart read completes", |c| c.high(c.cart_ready));
+        let w = cast(self.getx(self.cart_rdata));
+        self.set(self.cart_req, 1, 0);
+        self.step();
+        w
+    }
+
+    fn write(&mut self, net: u64, v: u16) {
+        self.set(self.cart_addr, 31, net);
+        self.set(self.cart_wdata, 16, u64::from(v));
+        self.set(self.cart_we, 1, 1);
+        self.set(self.cart_req, 1, 1);
+        self.until(200_000, "a cart write completes", |c| c.high(c.cart_ready));
+        self.set(self.cart_req, 1, 0);
+        self.set(self.cart_we, 1, 0);
+        self.step();
+    }
+
+    fn status(&mut self) -> Status {
+        let s = self.read(Self::reg(5));
+        Status {
+            busy: s & 1 != 0,
+            done: s & 2 != 0,
+            err: s & 4 != 0,
+        }
+    }
+
+    fn run(&mut self, lba: u32, count: u16, write: bool) -> Status {
+        self.write(Self::reg(0), cast(u64::from(lba) & 0xFFFF));
+        self.write(Self::reg(1), cast(u64::from(lba) >> 16));
+        self.write(Self::reg(2), count);
+        self.write(Self::reg(3), u16::from(write));
+        self.write(Self::reg(4), 1); // GO
+        let s = self.status();
+        assert!(s.busy, "BUSY right after GO");
+        for _ in 0..200_000 {
+            let s = self.status();
+            if !s.busy {
+                assert!(s.done, "DONE when the transfer ends");
+                return s;
+            }
+        }
+        panic!("the transfer did not finish");
+    }
+}
+
+/// The pattern the N64 writes into the buffer, nothing like a fresh card.
+fn sd_wpattern(k: usize) -> u16 {
+    let v = (k as u64).wrapping_mul(0x2545_F491_4F6C_DD1D) ^ 0x1234;
+    (v & 0xFFFF) as u16
+}
+
+#[test]
+fn a_dir1_transfer_writes_through_sd_host_and_reads_back() {
+    let d = sd_design();
+    let mut b = SdBench::new(&d);
+    // Identification, which `sd_host` does by itself after reset.
+    b.until(400_000, "the card comes up", |c| c.high(c.sd_ready));
+
+    let lba = 0x20u32;
+    let words = BLOCKS as usize * 256;
+
+    // The N64 fills the data buffer, then a DIR=1 transfer streams it out
+    // the block port and `sd_host` writes it to the card.
+    for k in 0..words {
+        b.write(SdBench::buf(k as u64), sd_wpattern(k));
+    }
+    let st = b.run(lba, BLOCKS, true);
+    assert!(!st.err, "a good write has no error");
+
+    // It landed on the card, big-endian, the byte at the lower address high.
+    for k in 0..words {
+        let blk = lba + cast::<u32>((k / 256) as u64);
+        let off = (k % 256) * 2;
+        let stored = b.card.store.get(&blk).expect("the block was written");
+        assert_eq!(
+            u16::from(stored[off]) << 8 | u16::from(stored[off + 1]),
+            sd_wpattern(k),
+            "card block {blk} word {}",
+            k % 256
+        );
+    }
+
+    // A DIR=0 read of the same blocks brings it back through `sd_host`.
+    let st = b.run(lba, BLOCKS, false);
+    assert!(!st.err, "a good read has no error");
+    for k in 0..words {
+        assert_eq!(
+            b.read(SdBench::buf(k as u64)),
+            sd_wpattern(k),
+            "read-back word {k}"
+        );
+    }
+
+    assert!(
+        b.card.violations.is_empty(),
+        "the card objected: {:?}",
+        b.card.violations
+    );
 }
