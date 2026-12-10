@@ -6,14 +6,15 @@ source and built into the kernel by `tools/rv64_soc_build.sh linux-gpu2d`.
 Nothing of the kernel is committed.
 
 **Licence.** `gpu2d_drv.c`, `Kconfig` and `Makefile` are
-**GPL-2.0-only**, because they are built into Linux; each says so in its
-SPDX line. `gpu2d_drm.h`, the user-space interface, is
-`(GPL-2.0-only WITH Linux-syscall-note) OR MIT`, as the kernel's own
-uapi headers are, so that a program of any licence can include it.
-`gpu2d_test.c` (a user program) and this README are MIT, like the rest of
-the repository. Nothing else in the repository changes licence, and
-nothing here is in the published crate (`/examples` is excluded from it
-in `Cargo.toml`).
+**`GPL-2.0-only OR MIT`** (`MODULE_LICENSE("Dual MIT/GPL")`): the kernel
+needs GPL-compatible terms for the DRM helpers it exports to GPL modules
+only, and the MIT alternative keeps them under the repository's own
+licence. Each says so in its SPDX line. `gpu2d_drm.h`, the user-space
+interface, is `(GPL-2.0-only WITH Linux-syscall-note) OR MIT`, as the
+kernel's own uapi headers are, so that a program of any licence can
+include it. `gpu2d_test.c` (a user program) and this README are MIT, like
+the rest of the repository. Nothing here is in the published crate
+(`/examples` is excluded from it in `Cargo.toml`).
 
 | file | |
 |---|---|

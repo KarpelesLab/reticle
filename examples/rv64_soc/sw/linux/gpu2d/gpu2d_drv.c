@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only OR MIT
 /*
  * gpu2d_drv.c -- a DRM driver for Reticle's 2D GPU, gpu2d
  * (ip/video/gpu2d in the Reticle repository), as examples/rv64_soc
@@ -830,4 +830,4 @@ static struct platform_driver gpu2d_platform_driver = {
 module_platform_driver(gpu2d_platform_driver);
 
 MODULE_DESCRIPTION("DRM driver for Reticle's 2D GPU, gpu2d");
-MODULE_LICENSE("GPL");
+MODULE_LICENSE("Dual MIT/GPL");

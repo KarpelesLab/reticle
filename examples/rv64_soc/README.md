@@ -1272,8 +1272,8 @@ tests measure that).
 ## The Linux driver for the GPU
 
 A DRM driver for gpu2d is in [`sw/linux/gpu2d`](sw/linux/gpu2d/README.md),
-**GPL-2.0-only** (it is built into the kernel; its uapi header is
-dual-licensed with MIT, and nothing else here changes licence):
+**GPL-2.0-only OR MIT** (GPL terms for the kernel it is built into, MIT
+for the repository's own; its uapi header is dual-licensed the same way):
 one fixed RGB565 mode at the size `SIZE` reads, buffers and the ring in
 the `display` region made the device's DMA pool, flips through COMMIT
 completed from the FLIP interrupt, VSYNC as vblank, the fbdev console,
