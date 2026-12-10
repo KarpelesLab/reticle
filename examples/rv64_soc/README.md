@@ -4,32 +4,44 @@ An RV64 system on chip built to run the software a Linux machine boots
 with: [`rv64imac`](../../ip/cpu/rv64imac) (RV64IMAC, M/S/U, Sv39),
 [`riscv_clint`](../../ip/bus/riscv_clint),
 [`riscv_plic`](../../ip/bus/riscv_plic) and
-[`uart16550`](../../ip/bus/uart16550) from Reticle's IP library, the
-H.264 decoder [`h264_accel`](../../ip/video/h264_accel) as a device beside
-them, a boot ROM holding a reset stub and the device tree, and main
-memory behind two ports. `rtl/rv64_soc.v` is the only HDL written for it.
+[`uart16550`](../../ip/bus/uart16550) from Reticle's IP library, the 2D
+GPU [`gpu2d`](../../ip/video/gpu2d), which owns the display and the video
+decoders (JPEG and MPEG-2 by default, H.264 Baseline as an option), a
+boot ROM holding a reset stub and the device tree, and main memory behind
+two ports. The CPU never talks to a decoder: it writes commands into the
+GPU's ring, and the GPU feeds the decoders, waits for their pictures and
+blits them into the framebuffer. `rtl/rv64_soc.v` is the only HDL written
+for it. The H.264 decoder [`h264_accel`](../../ip/video/h264_accel) as a
+device of the core, the arrangement that came first, is a build option,
+off by default ([The H.264 decoder](#the-h264-decoder) says why it is
+kept).
 
 [`tests/rv64_soc.rs`](../../tests/rv64_soc.rs) simulates it on Reticle's
-compiled simulator, decoder and all.
+compiled simulator, GPU, decoders and all.
 **What runs, what was measured and what is left is in
-[How far it gets](#how-far-it-gets)**; the decoder, and the program on
-the core that drives it, are in [The H.264 decoder](#the-h264-decoder).
+[How far it gets](#how-far-it-gets)**; the GPU, the arbiter policy it
+needed and the program on the core that drives it are in
+[The GPU](#the-gpu).
 
 ## What is here
 
 ```text
 examples/rv64_soc/
-  reticle.proj         the project: five library packages by name
+  reticle.proj         the project: six library packages by name
   rtl/rv64_soc.v       the SoC: core, boot ROM, decoders, CLINT, PLIC, UART,
-                       the H.264 decoder and the arbiter in front of RAM
+                       the GPU, the optional H.264 decoder and the arbiter
+                       in front of RAM; the simulations' builds of it
   sw/rv64_soc.dts      the device tree
   sw/bootrom.S         the reset stub; the compiled tree follows it
   sw/bootrom.hex       the two built, for $readmemh (generated, checked)
   sw/init.c            the whole user space: a static /init
   sw/linux.config      the kernel configuration, over allnoconfig
-  sw/h264_bare.c       a bare-metal program: H.264 through the decoder,
-  sw/h264_bare.S       an MD5 a frame on the console; its entry
-  sw/h264_bare.ld      and its link script
+  sw/gpu_demo.c        a bare-metal program: drawing, a JPEG and MPEG-2
+                       video through the GPU's command ring
+  sw/h264_bare.c       a bare-metal program: H.264 through h264_accel,
+                       an MD5 a frame on the console
+  sw/bare.S            the bare-metal programs' entry
+  sw/bare.ld           and their link script
 ```
 
 and, outside it, `tools/rv64_soc_fetch.sh` and `tools/rv64_soc_build.sh`,
@@ -44,10 +56,12 @@ Neither the sources nor anything built from them is committed.
 | `0x0200_0000` | CLINT, 64 KiB window | `msip`, `mtimecmp` at +0x4000, `mtime` at +0xBFF8 |
 | `0x0C00_0000` | PLIC, 64 MiB window | 31 sources, 2 contexts |
 | `0x1000_0000` | 16550 UART | registers a byte apart (`reg-shift` 0) |
-| `0x1001_0000` | H.264 decoder, 4 KiB window | `h264_accel`'s registers: an interim arrangement ([The H.264 decoder](#the-h264-decoder)) |
-| `0x1002_0000` | reserved, 4 KiB | for a 2D GPU (not written); nothing decodes it yet, so it reads zero |
+| `0x1001_0000` | H.264 decoder, 4 KiB window | `h264_accel`'s registers when `EN_H264_ACCEL` builds it; otherwise it reads zero ([The H.264 decoder](#the-h264-decoder)) |
+| `0x1002_0000` | GPU, 4 KiB window | `gpu2d`'s registers ([The GPU](#the-gpu)) |
 | `0x8000_0000` | RAM, 64 MiB (`RAM_ABITS` = 26) | the `ram_i_*` and `ram_d_*` ports |
-| `0x83F0_0000` | of which 1 MiB reserved | the decoder's frames (`reserved-memory`, `no-map`) |
+| `0x8270_0000` | of which 20 MiB reserved | the GPU's decoders' frames (`reserved-memory`, `no-map`) |
+| `0x83B0_0000` | of which 4 MiB reserved | the GPU's framebuffers and command ring (`no-map`) |
+| `0x83F0_0000` | of which 1 MiB, `disabled` | `h264_accel`'s frames, reserved only by a build with it |
 
 The addresses are QEMU `virt`'s, chosen because they cost nothing and a
 reader who knows that machine then knows this one. Only the addresses
@@ -57,17 +71,18 @@ flash) is here, and the root node does not claim to be `virt`.
 Interrupts: `msip[0]` and `mtip[0]` are the core's `irq_software` and
 `irq_timer`; PLIC context 0 (hart 0 in M) is `irq_external` and context
 1 (hart 0 in S) is `irq_s_external`; the UART's `irq` is PLIC source 10,
-which is UART0's line on `virt` too, and the decoder's is source 11, a
-level. Source 12 is reserved for the GPU. The core's `mtime` input is the
-CLINT's counter, which counts every clock (`TICK_DIV` = 1).
+which is UART0's line on `virt` too, `h264_accel`'s is source 11 (held
+low when it is not built), and the GPU's is source 12, a level. The
+core's `mtime` input is the CLINT's counter, which counts every clock
+(`TICK_DIV` = 1).
 
 **Main memory is not in the RTL.** The SoC has two memory ports, one for
 fetches and one for data, each with the core's request/ready handshake;
 `tests/rv64_soc.rs` answers both from a 64 MiB vector in the clock they
 ask. Two ports because both of the core's buses are busy in the same
 clock. The fetch port is the core's alone; the data port is shared by
-the core's data port and the decoder's master port through an arbiter
-([below](#the-arbiter)). A board whose memory has one port needs a
+the core's data port and the devices' master ports through an arbiter,
+the GPU first ([The arbiter](#the-arbiter)). A board whose memory has one port needs a
 second arbiter, between fetches and data, which is not written; a board
 also needs a memory controller, which the library has for SDRAM and
 HyperRAM but not wired here. So this is a system to simulate, and
@@ -104,8 +119,11 @@ the committed file to be exactly that; `UPDATE_EXPECT=1` rewrites it.
 | `clint@2000000` | `"sifive,clint0", "riscv,clint0"` | the single-window SiFive layout `riscv_clint` implements. OpenSBI v1.9's `fdt_timer_mtimer` (the timer) and `fdt_ipi_mswi` (the software interrupt) match both strings (read in the source). Linux's `timer-clint` matches both strings but is built only for an M-mode kernel; this kernel runs in S and its timer is the SBI |
 | `interrupt-controller@c000000` | `"sifive,plic-1.0.0", "riscv,plic0"` | the register map `riscv_plic` implements, under the specific name first and the generic one second, as the binding asks. Both strings are in the match tables of OpenSBI v1.9's `fdt_irqchip_plic` and Linux 7.3.8's `irq-sifive-plic` (read in the source). Contexts: `<&cpu0_intc 11>` (M), `<&cpu0_intc 9>` (S) |
 | `serial@10000000` | `"ns16550a"` | the part `uart16550` imitates: FIFOs that work, which `ns16550` (no `a`) would tell a driver not to trust. In the match tables of OpenSBI v1.9's `uart8250` and Linux 7.3.8's `8250_of`, where it selects `PORT_16550A` (read in the source) |
-| `video-codec@10010000` | `"reticle,h264-accel"` | `h264_accel` and nothing else claims to be it. `reg` is the 4 KiB window, `interrupts` = `<11>` on the PLIC, `memory-region` the reserved node below. Nothing in OpenSBI or Linux matches it, and nothing will: the decoder is to be driven by the GPU, not by the CPU, so the Linux driver will be the GPU's. `sw/h264_bare.c` finds the device through this node, and the decoding test checks what it found |
-| `reserved-memory/h264-frames@83f00000` | none | 1 MiB at the top of RAM, `no-map`: the decoder's frame memory (960 KiB, its `REGION`), which the kernel must neither use nor map cacheable. No `compatible`: it is not a `shared-dma-pool` until a driver wants `dma_alloc_coherent` from it |
+| `gpu@10020000` | `"reticle,gpu2d"` | `gpu2d` and nothing else claims to be it (`gpu` is in the Devicetree Specification's list of generic node names: quoted, not checked). `reg` is the 4 KiB window, `interrupts` = `<12>` on the PLIC, `memory-region` the two reserved nodes below with `memory-region-names` `"display"` and `"frames"`. Nothing in OpenSBI or Linux matches it; a Linux driver for it is not written. `sw/gpu_demo.c` finds the device and both regions through this node, and the GPU test checks what it found |
+| `reserved-memory/gpu-display@83b00000` | none | 4 MiB, `no-map`: two 720 x 1280 RGB565 framebuffers (1 843 200 bytes each) and the command ring after them, which the kernel must neither use nor map cacheable (the GPU reads them behind any cache). No `compatible`: it is not a `shared-dma-pool` until a driver wants `dma_alloc_coherent` from it |
+| `reserved-memory/gpu-frames@82700000` | none | 20 MiB, `no-map`: the decoders' slots at the board build's 40 x 23 layout, 1 400 KiB a slot: JPEG's 3 and MPEG-2's 5 (10.9 MiB) and the H.264 option's 6 (8.2 MiB more), so that one tree serves every build |
+| `video-codec@10010000` | `"reticle,h264-accel"` | `h264_accel` and nothing else claims to be it. `reg` is the 4 KiB window, `interrupts` = `<11>` on the PLIC, `memory-region` the reserved node below. **`status = "disabled"`**: the default build has no such device. A build with `EN_H264_ACCEL` would say `"okay"`; `sw/h264_bare.c`, written for that build, finds the node whatever its status, and the decoding test checks what it found. Nothing in OpenSBI or Linux matches it, and nothing will: the decoders belong to the GPU |
+| `reserved-memory/h264-frames@83f00000` | none | 1 MiB at the top of RAM, `no-map`, **`status = "disabled"`**: `h264_accel`'s frame memory (960 KiB, its `REGION`). Linux 7.3.8 skips a reserved-memory child that is not available (`of_fdt_device_is_available` in `drivers/of/of_reserved_mem.c`: read in the source), so the default build does not lose the megabyte |
 
 Two numbers in it describe the simulation, not a board, and the file
 says so: `timebase-frequency` is 10 MHz (with `mtime` counting every
@@ -376,39 +394,354 @@ probably matter (none of them tried or measured):
    OpenSBI and Linux together printed about 6 000 characters up to the
    handover, a million clocks.
 
-## The H.264 decoder
+## The GPU
 
-**This is an interim arrangement, a test vehicle.** The decoders are not
-meant to stay devices of the CPU: a 2D GPU, a later package, is to own
-the display and the video decoders, with the CPU talking to the GPU and
-the GPU driving the decoders and blitting their frames into an RGB565
-framebuffer. Attaching `h264_accel` straight to the core's bus now
-proves three things that arrangement needs too — the decoder working
-out of the system's RAM, the RAM arbiter with a second master on it, and
-memory shared between a device and the core — with a program on the
-core standing in for the GPU. The arbiter, the address decode and the
-device-tree work stay; the GPU will be a master on the same arbiter, at
-the window and PLIC source reserved for it above.
+[`gpu2d`](../../ip/video/gpu2d/README.md) owns the display and the video
+decoders. The core writes commands into a ring in RAM and moves the
+GPU's `CMD_TAIL`; the GPU fetches them through its master port and
+fills, copies and scales RGB565 rectangles, feeds a decoder a stream
+from RAM (DEC_START), waits for its picture (DEC_WAIT), converts and
+scales it into a rectangle (YUV_BLIT), gives the slot back
+(DEC_RELEASE), and flips the display at vertical blanking (FLIP). The
+CPU never touches a decoder; it sets the decoders' frame bases once.
+gpu2d is instantiated as it stands on `master`, unchanged.
 
 ### What is built
 
-`rtl/rv64_soc.v` has three modules for the system and two helpers:
+`rtl/rv64_soc.v`:
 
 | module | |
 |---|---|
-| `rv64_soc` | the system: `rv64_soc_base` and `rv64_soc_h264` joined by the decoder's register port, master port and `irq` |
-| `rv64_soc_base` | everything but the decoder: core, ROM, CLINT, PLIC, UART, decoders, the arbiter |
+| `rv64_soc` | the system: `rv64_soc_base`, the GPU, and `rv64_soc_h264` or its absence, joined by their register ports, master ports and interrupt lines; the pixel stream out. Its parameters' defaults are the target board's build |
+| `rv64_soc_sim` | `rv64_soc` as the simulations build it (below): one clock, a small raster, a small frame layout |
+| `rv64_soc_sim_h264` | the same with `h264_accel` built too |
+| `rv64_soc_base` | everything but the devices with master ports: core, ROM, CLINT, PLIC, UART, decoders, the arbiter |
 | `rv64_soc_h264` | `h264_accel` at this system's parameters, and nothing else |
-| `rv64_soc_ram_arbiter` | N masters onto the RAM data port, round robin |
+| `rv64_soc_ram_arbiter` | N masters onto the RAM data port: one first, within a bound, the rest round robin ([The arbiter](#the-arbiter)) |
 | `rv64_soc_or_columns` | the arbiter's AND-OR mux, a column at a time |
 
-The split was made for simulation, and is kept because the firmware
-tests run `rv64_soc_base` alone (below). **What this section said
-before**, and why it no longer holds: "`h264_recon` is not eligible for
-the compiled engine (it has asynchronous-reset logic and `x` constants
-the engine refuses — checked, by asking the engine), so the test runs
-`rv64_soc_base` on the compiled engine and `rv64_soc_h264` on the
-event-driven one, and passes the join's wires between them every
+The GPU's build, `rv64_soc`'s parameters, gpu2d's passed through:
+
+| parameter | the board (`rv64_soc`'s default) | the simulations (`rv64_soc_sim`) | |
+|---|---|---|---|
+| `GPU_JPEG`, `GPU_MPEG2`, `GPU_H264` | 1, 1, 0 | 1, 1, 0 | JPEG and MPEG-2: the build meant to fit the XC7A100T beside the core. gpu2d's README estimates it at ~32 800 LUT6 of 63 400 with the core (figures mapped apart, never placed together: *quoted*); all three decoders, ~65 000, do not fit; H.264 alone, ~52 100, would. `GPU_H264` = 1 is the option |
+| `H_ACTIVE`, `H_FP`, `H_SYNC`, `H_BP` | 720, 24, 16, 40 | 64, 8, 8, 34 | |
+| `V_ACTIVE`, `V_FP`, `V_SYNC`, `V_BP` | 1280, 8, 4, 8 | 48, 2, 2, 4 | the board's 720 x 1280 portrait panel with gpu2d's **assumed** blanking (800 x 1300, 62.4 MHz for 60 frames a second; the panel's real timing is its DSI client's to state); the simulations' 64 x 48 in 114 x 56, 6 384 clocks a frame |
+| `pix_clk`, `pix_ce` | the panel's clock, from the DSI client | the system clock, `pix_ce` high: a pixel a clock | the compiled simulator runs one clock, so the simulations do not exercise gpu2d's clock crossings; gpu2d's own tests run two clocks |
+| `LINES` | 4 | 4 | display lines buffered ahead |
+| `DEC_TW`, `DEC_TH` | 40, 23 | 2, 2 | the decoders' frame layout: 1280 x 720 (1 400 KiB a slot), or 64 x 64 (16 KiB) |
+| `GPU_RUN` | 16 | 16 | the arbiter's run ([The arbiter](#the-arbiter)) |
+| `EN_H264_ACCEL` | 0 | 0 (`rv64_soc_sim_h264`: 1) | [The H.264 decoder](#the-h264-decoder) |
+
+The simulations' line is 16 doublewords in 114 clocks: at the four
+clocks a doubleword the board's SDRAM takes, 56 % of the memory's time,
+the board panel's own share (gpu2d's README: 724 of 1 282 clocks), so
+that the margin measurement below loads the arbiter as the board would.
+
+### Memory
+
+The device tree reserves two regions for the GPU, `no-map`, which its
+node names with `memory-region` (`memory-region-names` `"display"`,
+`"frames"`):
+
+| region | at | size | holds |
+|---|---|---|---|
+| `gpu-display` | `0x83B0_0000` | 4 MiB | two framebuffers (720 x 1280 x 2 = 1 843 200 bytes each, 4 KiB aligned) and the 4 KiB command ring after them: 3.5 MiB |
+| `gpu-frames` | `0x8270_0000` | 20 MiB | each built decoder's slots in turn, JPEG, MPEG-2, H.264: at 40 x 23, 3 + 5 slots are 10.9 MiB, and the H.264 option's 6 make 19.1 MiB |
+
+Sized for the board's build so that one tree serves every build, at the
+cost of 8 MiB the default build does not use (*arithmetic from
+`frame_addr`'s formula*). The simulations use the start of each: two
+8 KiB framebuffers and the ring, then 48 KiB of JPEG slots and 80 KiB of
+MPEG-2 slots. The program places all of it from what the GPU's registers
+say (`SIZE`, `DEC_PARAMS`, `DEC_LAYOUT`) and refuses to start if it does
+not fit. The streams themselves are in ordinary RAM (the GPU reads any
+of it); they are the program's, not the tree's.
+
+On the board: the W9825G6KH is 32 MiB, not this system's 64 MiB, and the
+two regions would leave Linux 8 MiB of it with H.264 built, 16.5 MiB
+without (*arithmetic*). The addresses here are the simulation's.
+
+### The arbiter
+
+`rv64_soc_ram_arbiter` shares the RAM data port among N masters
+(`NMASTER` = 3 in `rv64_soc_base`): master 0 is the core's data port,
+master 1 `h264_accel` (which never asks when it is not built), master 2
+the GPU. Each master has the core's handshake (a request held,
+unchanged, to its `ready`, never withdrawn; one doubleword a request).
+The policy:
+
+- **A granted request keeps the port until its `ready`.** Nothing is
+  taken back mid-request, and the RAM port's request never changes under
+  a `ready` it has not given.
+- **The GPU first**, in the same clock: if it asks and has had fewer than
+  `GPU_RUN` (16) transfers since another master's last, or nobody else
+  asks.
+- **The park**: in the clock after a GPU transfer, while its run is under
+  16, nobody else is granted. gpu2d lowers its request for a clock after
+  every transfer (its arbiter spends that clock choosing the next client:
+  gpu2d's README, "Memory"), and without the park the core takes the port
+  in that clock and holds it for a whole access. The clock is idle when
+  the GPU does not ask again.
+- **Otherwise round robin among the others**: the first asking master
+  after the one of them that had the last transfer, in the order 0, 1,
+  ..., N-1, 0 (the core first after reset). A master alone is granted at
+  once, so with RAM that answers in the clock the arbiter costs nothing.
+- **No master starves**, counted in transfers of the others a master
+  waits through once it asks: the GPU at most 1 (when its run is used
+  up, one other master goes and the run starts again); any other master
+  at most (N - 2) + 16 (N - 1) = 33 here (each other non-GPU master one
+  turn, the GPU 16 before each of those and before its own). While the
+  GPU is busy the core gets at least one transfer in 17, and every other
+  clock when the RAM answers in the clock.
+- **No buffer**: a write is in RAM when its `ready` is seen, so a write
+  by any master is visible to every later read by any master, which both
+  `h264_accel`'s and gpu2d's ordering arguments ask of the system. The
+  RAM behind the port must keep that promise too; the testbench's does.
+
+`PRIO` = N gives round robin over all N masters, the policy this arbiter
+had before the GPU (below).
+
+**Why the GPU first, measured.** `the_display_keeps_its_margin_beside_a_busy_core`
+runs `rv64_soc_sim` with the RAM data port shaped like the board's SDRAM
+(`tests/ip_gpu2d.rs`'s model of it: 4 clocks a doubleword in a
+sequential run, 9 for any other read, 5 for any other write, 4 more for
+a row not open, a refresh of 8 clocks every 780 — figures *quoted* from
+the part's data sheet; the real core is the other master, no other is
+invented), the display on, and the core copying a 2 KiB block a
+doubleword at a time, flat out. Every line due is timed as gpu2d's own
+margin tests time it (the clocks between its last doubleword and the
+event it is due at), and the GPU's `UNDERRUNS` must agree. Measured on
+10 December 2026, six frames each (`the_display_margin_measured_longer`;
+the default run does two frames of the first and last rows):
+
+| policy | lines due | late | slack, least / mean (clocks) | a line's fetch, mean / most (of 114) | core transfers in 38 304 clocks |
+|---|---|---|---|---|---|
+| round robin (as before) | 288 | **273** | — / 362 | 357 / 391 | 1 716 |
+| the GPU first, 2 in a row | 288 | 252 | — / 388 | 202 / 242 | 1 534 |
+| the GPU first, 4 in a row | 288 | 215 | — / 310 | 135 / 161 | 1 238 |
+| the GPU first, 8 in a row | 288 | **0** | 220 / 293 | 95 / 121 | 1 220 |
+| **the GPU first, 16 in a row** (built) | 288 | **0** | 236 / 313 | 77 / 104 | 1 282 |
+| the GPU first, 32 in a row | 288 | 0 | 236 / 313 | 77 / 104 | 1 262 |
+
+Round robin lets the core in between every two GPU transfers, and each
+core access also breaks the GPU's sequential run, so a 16-doubleword
+line takes 357 clocks on average against the 114 it has: the display
+falls behind at once and stays behind. The GPU first holds from a run
+of 8; 16 is the run built, because a run of 16 is one of these lines and
+a run of 8 makes a line take most of its period (121 clocks at worst, the
+four buffered lines covering it). On the board a line is 181
+doublewords, so a run of 16 lets the core in eleven times a line; by the
+same model that costs a core access and a broken run (about 18 clocks)
+per 64 clocks of data, so a line would take some 930 of its 1 282 clocks
+(*arithmetic, not measured on the board's raster*). The core pays: 1 282
+transfers against round robin's 1 716 in the same clocks, a quarter
+fewer, while the display runs.
+
+**The park was found by this measurement.** As first written, the
+policy had no park: the GPU first whenever it asked. It measured exactly
+as round robin did, line for line (91 of 96 lines late in two frames):
+gpu2d never asks in the clock after a transfer, so "first when it asks"
+never applied. With the park, none late.
+
+**Checked**, three ways. `the_ram_arbiter_keeps_its_policy_for_any_number_of_masters`
+drives the arbiter alone, round robin at three and four masters and with
+a priority master at (N, PRIO, RUN) = (3, 2, 4) and (4, 1, 3), random
+requests and a randomly refusing RAM, and requires every clock the grant
+a model of the policy written from its comment gives, the RAM port
+carrying exactly that master's fields, and at every transfer each
+master's bound — and requires the bounds reached (N - 1 round robin; 1
+for the priority master, 9 and 11 for the others), so that the test is
+known to load them. With the rotation removed (a fixed priority) it
+fails at clock 2 ("grant 0b1 for requests 0b101, not the policy's");
+with the park removed, at clock 12 of the (3, 2, 4) case. The margin test
+fails with the park removed (91 lines late). And the H.264 decoding test
+and the GPU demo run the real masters with the RAM refusing three clocks
+in ten, checking the bounds on the system's RAM port (the GPU waited
+through 1 transfer at most, the core through 16, against 33).
+
+A master's access outside RAM is answered at once and never reaches the
+RAM port, which carries only the offset into RAM. The fetch port stays
+the core's alone.
+
+### The program on the core
+
+`sw/gpu_demo.c` (with `sw/bare.S` and `sw/bare.ld`), bare metal in M
+mode, no library, built by the test as `sw/h264_bare.c` is
+(`riscv64-unknown-elf-gcc` 16.2.1 here, else clang with `ld.lld`; `-O2
+-Wall -Wextra -Werror`). The test puts a JPEG image and an MPEG-2 stream
+at `0x8100_0000` behind a doubleword `"GPUDEMO1"` and the number of
+pictures to show. Through the GPU's command ring only, it:
+
+1. finds the GPU **through the device tree**: the node compatible with
+   `reticle,gpu2d`, its `reg`, its `interrupts` and its two
+   `memory-region`s;
+2. reads `ID`, `VERSION`, `SIZE`, `PARAMS`, `DEC_PARAMS` and `DEC_LAYOUT`,
+   checks that JPEG and MPEG-2 are built, places two framebuffers and the
+   ring in the display region and each decoder's slots in the frames
+   region, and sets `FB_JPEG` and `FB_MPEG2`;
+3. reads the pictures' sizes from the streams' own headers (the JPEG's
+   SOF, the MPEG-2 sequence header), because the commands that blit a
+   picture are queued before it is decoded;
+4. enables the GPU's PLIC source for context 0 and the GPU's `EN` for
+   FENCE and ERROR, sets the display's stride and ENABLE without a
+   commit, and RUN;
+5. queues a stage at a time, each ending with FENCE n, and sleeps in WFI
+   until the interrupt says FENCE reached n (the handler masks `EN`; the
+   main loop clears PEND and unmasks):
+   - **stage 1**, into framebuffer 0: FILL the screen; DEC_START the
+     JPEG, DEC_WAIT, YUV_BLIT it scaled 48 x 32 to 56 x 36 (bilinear,
+     BT.601 full range), DEC_RELEASE; FILL a 12 x 8 rectangle and COPY it
+     to the opposite corner; FLIP with WAIT — which turns the display on,
+     the commit taking the pending ENABLE and stride with the base;
+   - **stage 2**, into framebuffer 1: COPY the screen across; scroll a
+     48 x 24 window up four lines (an overlapping COPY, forwards) and
+     FILL the strip it leaves; FLIP with WAIT;
+   - **stage 3**, into framebuffer 0: across again; scroll the window
+     right three pixels (overlapping, backwards) and FILL the column it
+     leaves; FLIP with WAIT;
+   - **the video**: DEC_START the MPEG-2 stream, then for each picture,
+     into the buffer not on screen: DEC_WAIT, YUV_BLIT to the whole
+     screen (BT.601 limited range), DEC_RELEASE, FLIP with WAIT;
+6. prints `FRAMES`, `UNDERRUNS`, `STATUS`, the interrupts and the clocks,
+   and halts.
+
+The rectangles are fractions of `SIZE`, so the same program draws on the
+board's 720 x 1280; it was run only at 64 x 48.
+
+### How every frame is checked
+
+`the_core_draws_and_plays_video_through_the_gpu` runs it on
+`rv64_soc_sim` and checks, every clock and at the end:
+
+- **the pixel stream**, decoded from the top's `vid_*` pins at every
+  pixel clock: every `de`, `hs`, `vs`, `sof` and `sol` against the
+  raster, every whole frame recorded;
+- **the decoded pictures**: in the clock the GPU takes a picture (its
+  engine's `d_pop`, with the picture's slot, size, format and order count
+  — gpu2d's internals, which `tests/ip_gpu2d.rs` probes the same way),
+  its planes are copied out of RAM through the frame layout written
+  again in the test (`tests/rv64_soc/gpu.rs`) and held to **ffmpeg's
+  decode** of the same file (committed beside it in `testdata/ip`): within
+  2 for JPEG and 3 for MPEG-2, each decoder's own tolerance;
+- **every frame against the reference**: the script above, written again
+  in the test, is rendered by a reference renderer written from gpu2d's
+  README (FILL, COPY, the scaling and the colour conversion, held to
+  exactly as `tests/ip_gpu2d.rs` holds the GPU) from those decoded
+  pictures, giving the picture each FLIP shows. Every frame of the stream
+  must be the border (before the first flip) or one of those pictures —
+  the one shown last or the next — so every picture is shown, whole, in
+  order, none skipped, and nothing else is;
+- **every write on the RAM data port**, by who made it: the GPU only into
+  its framebuffers and slots, the core never there;
+- **the console**: the GPU's window, interrupt and regions as the program
+  found them in the tree, its registers (`ID`, `VERSION`, `SIZE`, `PARAMS`,
+  `DEC_PARAMS`, `DEC_LAYOUT`), where it placed everything, the streams'
+  sizes, each MPEG-2 picture's size and order count, and at the end the
+  flips and FENCE interrupts counted, no underrun, and `STATUS` the
+  display on and nothing else.
+
+It runs twice, two at a time: the RAM answering in the clock (for the
+clocks below) and refusing three clocks in ten (the arbiter's bounds
+checked at every transfer).
+
+**Against planted faults** (each made once by hand, the test run, the
+change undone): the window scrolled from four lines down where the
+reference says three (`wy + 3` for `wy + 4` in the C) — "frame 19 is not
+picture 1 (first pixel differing 520)", pixel (8, 8), the window's first
+row; the GPU's interrupt wired to PLIC source 13 — the program never
+wakes from its first FENCE, "no end within 400000 clocks".
+
+### What it draws, and what it costs
+
+Measured on 10 December 2026, release build, the two runs side by side at
+a load average of 15 to 20; every console line decoded from the
+`uart_tx` pin. Clocks are the system's, from the program's `mcycle`:
+
+| | clocks (RAM at once) | clocks (RAM stalling) |
+|---|---|---|
+| stage 1: clear, JPEG decoded and blitted scaled, rectangle and copy | 20 411 to 20 569 | 20 114 to 20 274 |
+| stage 2: screen across, window scrolled up | 12 852 | 12 856 |
+| stage 3: screen across, window scrolled right | 14 135 | 14 148 |
+| an MPEG-2 frame (DEC_WAIT, YUV_BLIT 64 x 48, DEC_RELEASE, FLIP with WAIT, FENCE): pictures 0, 1, 2 | 26 378, 31 665, 18 868 | 32 709, 31 667, 18 857 |
+| pictures 3 to 9 | 18 860 to 18 942 | 18 855 to 18 965 |
+
+**All ten pictures of `ipb_64x48` and the JPEG: every one within
+tolerance of ffmpeg's decode; 70 frames of the stream, every one the
+border or the picture due; no underrun** (checked; the ignored
+`the_core_plays_the_whole_mpeg2_stream_through_the_gpu`, 30 s, both runs;
+the default test shows three pictures, 18 s). A steady MPEG-2 frame is
+about 18 900 clocks from its first command to its FENCE's interrupt,
+three of this raster's 6 384-clock frames, the FLIP waiting for a
+vertical blanking at the end of it; the program then prints its line,
+some 43 characters at 160 clocks each, before it queues the next
+picture, so each picture was on screen for four frames of the stream.
+How the 18 900 divide between the blit and the wait for the blanking
+was not measured apart. The first two pictures take longer while the
+decoder fills its slots. Printing is the demo's, not the GPU's: a
+player would queue the next picture before the FENCE of this one. 268 153 clocks
+were simulated for the default test (3 pictures) at 12 800 to 15 200 a
+second; `VmHWM` 111 MB for the two runs in one process.
+
+### What gpu2d would need
+
+Nothing to work in the SoC as it is; what this integration found, for
+gpu2d's owners to weigh:
+
+- **Its master port drops its request for a clock after every transfer**
+  (gpu2d_arb's registered hand-over). That is what forced the park in
+  this arbiter. A port that could present the next request in the clock
+  of `m_ready` (choosing ahead) would make the park unnecessary and give
+  the memory back that idle clock when the GPU has nothing more.
+- **The SoC cannot tell the display's urgency from the engine's bulk.**
+  The arbiter gives the whole GPU port priority, so a blit flat out
+  holds the core to one access in 17. An output saying "the display is
+  behind or about to be" (its fetch busy with fewer than `LINES` - 1
+  lines ahead, say) would let a system give priority only then and round
+  robin otherwise. Not measured: a suggestion.
+- **The test depends on gpu2d's internal names**: `u_engine.d_pop`,
+  `pic_dec`, `pic_slot`, `pic_w`, `pic_h`, `pic_fmt`, `pic_poc` (to copy a
+  picture out as the GPU takes it) and `u_scan.fl`, `ev_hit`, `ev_line`,
+  `busy`, `a_en` and `unders` (to time each line). A rename breaks
+  `tests/rv64_soc.rs` loudly ("no net ..."), as it would
+  `tests/ip_gpu2d.rs`.
+- **`DEC_TW` x `DEC_TH` is one layout for all three decoders**, sized for
+  the largest picture: the board's 20 MiB of slots for 1280 x 720 is most
+  of a 32 MiB SDRAM with H.264 built.
+
+## The H.264 decoder
+
+**A build option, off by default** (`EN_H264_ACCEL`; `rv64_soc_sim_h264`
+in the tests). This was the interim arrangement before the GPU existed:
+`h264_accel` straight on the core's bus, with a program on the core
+standing in for the GPU, to prove three things the GPU needs too — a
+decoder working out of the system's RAM, the RAM arbiter with a second
+master on it, and memory shared between a device and the core. The
+decoders now belong to the GPU, and the CPU is not to drive one, so the
+default build leaves it out: nothing of it is built, its window reads
+zero, its PLIC source is held low, its arbiter slot never asks, and its
+device-tree node and frames are `disabled`.
+
+**Why it is kept as an option rather than dropped.** Its tests are the
+only ones in this system that decode H.264 on the core's side of the
+bus and compare every frame's MD5 with ffmpeg's, and the only ones with
+a second device master beside the GPU on the arbiter (three masters, all
+asking). They cost nothing in the default build, which does not contain
+it. H.264 behind the GPU is the GPU's own option (`GPU_H264`), which the
+board's XC7A100T cannot hold beside JPEG and MPEG-2 (gpu2d's README);
+once that build is what the system uses, `h264_accel` here can go,
+and its tests with it, as the GPU's H.264 test in `tests/ip_gpu2d.rs`
+then covers the decoder.
+
+### Its build
+
+The split into `rv64_soc_base` and the devices was made for simulation,
+and is kept because the firmware tests run `rv64_soc_base` alone. **What
+this section said before**, and why it no longer holds: "`h264_recon` is
+not eligible for the compiled engine (it has asynchronous-reset logic and
+`x` constants the engine refuses — checked, by asking the engine), so the
+test runs `rv64_soc_base` on the compiled engine and `rv64_soc_h264` on
+the event-driven one, and passes the join's wires between them every
 clock." Asked again (10 December 2026, `check` on `h264_accel`), the
 engine named three things: asynchronous resets whose condition comes
 out of logic (the decoder's reset is `rst_n & dec_run`), memories
@@ -417,8 +750,8 @@ cleared in a reset arm (`h264_residual`), and, in `h264_deblock` and
 The literals were the Verilog elaborator's padding of indexed
 part-selects and the nets were inlined functions' arguments; none was a
 property of the decoder. The compiled engine now takes all of them
-(`docs/simulation.md`, "Asynchronous resets"), so the tests run
-`rv64_soc` whole on it, and `the_two_engines_agree_on_the_whole_system`
+(`docs/simulation.md`, "Asynchronous resets"), so the tests run the
+whole system on it, and `the_two_engines_agree_on_the_whole_system`
 runs it on both engines side by side, comparing every net and memory
 element every clock.
 
@@ -441,68 +774,9 @@ this RAM. (The layout's tiles waste some: a 320x240 frame's samples are
 112.5 KiB of the 160.) The register values are checked: the program
 prints them and the test compares them with the figures here.
 
-### The arbiter
+### Its program on the core
 
-`rv64_soc_ram_arbiter` shares the RAM data port among N masters
-(`NMASTER` in `rv64_soc_base`): master 0 is the core's data port,
-master 1 the decoder, and master 2 is where the GPU will go. Each master
-has the core's handshake (a request held, unchanged, to its `ready`,
-never withdrawn; one doubleword a request). The policy:
-
-- **A granted request keeps the port until its `ready`.** Nothing is
-  taken back mid-request, and the RAM port's request never changes under
-  a `ready` it has not given.
-- **Otherwise round robin**, in the same clock: the first asking master
-  after the one that had the last transfer, in the order 0, 1, ..., N-1,
-  0 (the core first after reset). A master alone is granted at once, so
-  with RAM that answers in the clock the arbiter costs nothing.
-- **No master starves**: once a master asks, each other master can have
-  at most one transfer before its turn, so it waits for at most N - 1
-  transfers whatever the others do. A decoder burst of 16 doublewords is
-  interleaved with the core's accesses rather than served ahead of them,
-  and a core in a tight copy loop cannot shut a device out.
-- **Why not the core first**: a core keeping the port busy — de-tiling
-  a frame is exactly that — would hold every device off for as long as
-  it ran, and a device's work would stall behind the program waiting for
-  it. Round robin bounds both sides.
-- **No buffer**: a write is in RAM when its `ready` is seen, so a write
-  by any master is visible to every later read by any master, which is
-  what `h264_accel`'s ordering argument asks of the system. The RAM
-  behind the port must keep that promise too; the testbench's does.
-
-A master's access outside RAM (the decoder's, here) is answered at once
-and never reaches the RAM port, which carries only the offset into RAM.
-The fetch port stays the core's alone.
-
-**A priority master, for the GPU** (`PRIO`, `RUN`; not used by this
-system yet, whose arbiter is built with `PRIO` = N, round robin as
-above). Given a `PRIO`, the arbiter grants that master first while it
-has had fewer than `RUN` transfers since another master's last, keeps
-the clock after each of its transfers for it (a master in gpu2d's shape
-lowers its request for a clock between transfers, and another would take
-the port in that clock), and shares the rest round robin among the
-others. Bounds, in transfers of the others waited through: 1 for the
-priority master, (N - 2) + `RUN` (N - 1) for any other. The module's
-comment has the reasoning.
-
-**Checked**, two ways: `the_ram_arbiter_keeps_its_policy_for_any_number_of_masters`
-drives the arbiter alone, round robin at three and four masters and with
-a priority master at (N, PRIO, RUN) = (3, 2, 4) and (4, 1, 3), with
-random requests and a randomly refusing RAM, and requires every clock
-the grant a model of the policy written from its comment gives, the RAM
-port carrying exactly that master's fields, and at every transfer each
-master's bound — and requires the bounds reached (N - 1 round robin; 1
-for the priority master, 9 and 11 for the others), so that the test is
-known to load them. With the rotation removed (a fixed priority) it
-fails at clock 2 ("grant 0b1 for requests 0b101, not the policy's");
-with the clock after a priority transfer not kept, at clock 12 of the
-(3, 2, 4) case. And the decoding test runs the real two masters with the
-RAM refusing three clocks in ten, checking the round-robin bound on the
-system's RAM port.
-
-### The program on the core
-
-`sw/h264_bare.c` (with `h264_bare.S` and `h264_bare.ld`), bare metal in M
+`sw/h264_bare.c` (with `sw/bare.S` and `sw/bare.ld`), bare metal in M
 mode, no library: built by the test with `riscv64-unknown-elf-gcc` (16.2.1
 here) or, failing that, clang with `ld.lld`, as the core's own tests
 find them; `-O2`, `-Wall -Wextra -Werror`. Loaded at `0x8000_0000`,
@@ -584,6 +858,14 @@ rerun was stopped on the shared machine. Clock counts depend on that
 order by a few hundred (`p_32x32_dump`: 181 042 before, 180 744 after);
 the frames do not.
 
+**Run again in the system with the GPU** (10 December 2026,
+`rv64_soc_sim_h264`: the GPU built and idle beside it, three masters on
+the arbiter, the GPU first): `p_32x32_dump`'s three frames equal to
+ffmpeg's, 180 496 clocks START to DONE, the most transfers either the
+core or the decoder waited through one (their bound is now 33), 264 104
+clocks simulated at 4 640 a second, `VmHWM` 171 MB. The table's rows are
+from before the GPU and were not run again.
+
 **Clocks a frame** are the program's own (`mcycle`), START to DONE over
 the frames, so they include the decoder's end-of-stream wait (its
 `EOS_WAIT` and `DONE`'s quiet count, about 12 000 clocks a stream). Of a
@@ -623,11 +905,11 @@ comparison) is the next thing to try; not tried.
 
 ### What a Linux driver would need
 
-None for this device as it stands: the CPU is not to drive the decoders,
-and the driver will be the GPU's. What carries over to it is in the
-tree already: a node with `reg`, `interrupts` on the PLIC and a
-`memory-region` for frame memory the kernel must neither use nor map
-cacheable.
+None for this device: the CPU is not to drive the decoders, and the
+driver will be the GPU's. What that one needs is in the tree: the GPU's
+node with `reg`, `interrupts` on the PLIC and two `memory-region`s, the
+framebuffers' and ring's and the decoders' slots, which the kernel must
+neither use nor map cacheable. The driver itself is not written.
 
 ## Testing
 
@@ -637,10 +919,12 @@ cargo test --features ip,verilog,sim --test rv64_soc
 
 | Test | Needs | What it shows |
 |---|---|---|
-| `the_project_resolves_and_elaborates` | — | the manifest builds from the five library packages it names, the decoder's own dependencies, and `rtl/rv64_soc.v` |
-| `the_ram_arbiter_keeps_its_policy_for_any_number_of_masters` | — | [above](#the-arbiter) |
-| `the_two_engines_agree_on_the_whole_system` | — | `rv64_soc`, decoder inside, on the event-driven and the compiled engine side by side for 121 clocks, every one of its 7 166 nets and every element of its 103 memories compared before every edge (14 million values, a second): the core reads the decoder's `ID` and `PARAMS` at `0x1001_0000`; the decoder, started on 8 bytes in RAM, fetches them through the arbiter (`BS_ADDR` advances by 8); `FETCHED` reaches `mip.MEIP` and a claim through context 0 returns 11; then `CTRL.RESET` resets the decoder through its reset out of logic and PEND reads 0. With the compiled engine's reset polarity planted wrong, it fails at clock 89, in that reset |
-| `the_core_decodes_h264_through_the_device` | a RISC-V GCC, or clang with `ld.lld` | `p_32x32_dump` (I, P, P) decoded under `sw/h264_bare.c`, every frame's MD5 equal to ffmpeg's, status 0, with the RAM refusing three clocks in ten and the arbiter's rules checked every clock; the device's address, interrupt, frame region and registers as the program found and printed them |
+| `the_project_resolves_and_elaborates` | — | the manifest builds from the six library packages it names, the devices' own dependencies, and `rtl/rv64_soc.v`: the board's build |
+| `the_ram_arbiter_keeps_its_policy_for_any_number_of_masters` | — | [The arbiter](#the-arbiter) |
+| `the_display_keeps_its_margin_beside_a_busy_core` | — | [The arbiter](#the-arbiter): no line late with the GPU first, lines late with round robin; two frames each, 2 s. `the_display_margin_measured_longer` (`#[ignore]`, 10 s) is the table |
+| `the_two_engines_agree_on_the_whole_system` | — | `rv64_soc_sim_h264`, every device inside, on the event-driven and the compiled engine side by side for 126 clocks, every one of its 9 348 nets and every element of its 129 memories compared before every edge (15 million values, a second): the core reads the GPU's `ID` at `0x1002_0000` and the decoder's `ID` and `PARAMS` at `0x1001_0000`; the decoder, started on 8 bytes in RAM, fetches them through the arbiter (`BS_ADDR` advances by 8); `FETCHED` reaches `mip.MEIP` and a claim through context 0 returns 11; then `CTRL.RESET` resets the decoder through its reset out of logic and PEND reads 0. With the compiled engine's reset polarity planted wrong, it failed at clock 89, in that reset (before the GPU was added; not planted again) |
+| `the_core_draws_and_plays_video_through_the_gpu` | a RISC-V GCC, or clang with `ld.lld` | [The GPU](#how-every-frame-is-checked): `sw/gpu_demo.c`, three MPEG-2 pictures, twice (RAM at once and stalling), 18 s; `RETICLE_RV64_SOC_PICTURES` for more. `the_core_plays_the_whole_mpeg2_stream_through_the_gpu` (`#[ignore]`, 30 s) shows all ten |
+| `the_core_decodes_h264_through_the_device` | the same | `rv64_soc_sim_h264`: `p_32x32_dump` (I, P, P) decoded under `sw/h264_bare.c`, every frame's MD5 equal to ffmpeg's, status 0, with the RAM refusing three clocks in ten and the arbiter's rules checked every clock; the device's address, interrupt, frame region and registers as the program found and printed them |
 | `the_core_decodes_more_baseline_h264` (`#[ignore]`: twelve minutes, two at a time) | the same | seven more streams, [above](#what-decodes-and-what-it-costs); `RETICLE_RV64_SOC_H264=name,name` plays only those, and `RETICLE_RV64_SOC_CYCLES` caps each (default 20 million) |
 | `bootrom_hex_is_the_stub_and_the_device_tree` | clang, `ld.lld`, `llvm-objcopy`, `dtc` | `sw/bootrom.hex` is what the sources build to, with no warning from `dtc` |
 | `the_boot_rom_hands_over_and_every_interrupt_line_is_wired` | — | a program assembled in the test, run from RAM after the ROM's stub: `a0` = 0 and `a1` = `0x1018`; the tree's magic read through the ROM's data port; `mip` exactly MSIP after `msip` = 1, exactly MTIP after `mtimecmp` = 0; `mtime` counting; MEIP and SEIP together after the UART's transmit interrupt is enabled through the PLIC for both contexts; a claim through context 0 returning 10; and an `R` decoded off `uart_tx` |
@@ -658,10 +942,12 @@ bit, the UART on the wrong PLIC source, a context swapped, a decoder
 answering the wrong window, the stub handing over the wrong registers.
 What it would not: anything about the devices' behaviour beyond one
 access each — that is their own tests' job. The wiring test runs
-`rv64_soc_base` with the decoder absent (its window answering at once
+`rv64_soc_base` with the devices absent (their windows answering at once
 with zero), as do the OpenSBI and Linux tests: none of that software
-touches the device, and the decoder, even idle and compiled, costs most
-of each clock's simulation time (below).
+touches a device but the UART, and the devices, even idle and compiled,
+cost most of each clock's simulation time (below). The Linux test runs
+the device tree with the GPU's node and regions all the same: the tree is
+in the ROM, which is in `rv64_soc_base`.
 
 What the decoding tests would catch: the program, the device tree and
 the RTL disagreeing about where the decoder, its interrupt or its frames
@@ -672,3 +958,10 @@ dropping a granted request or starving a master. What they would not: a
 fault that only larger, longer or B-slice streams show (the decoder's
 own tests cover the corpus), a RAM that is not plain memory, or anything
 on a part.
+
+What the GPU test would catch, and what it would not, is with it
+([How every frame is checked](#how-every-frame-is-checked) and the
+test's own comment): in short, the GPU, its interrupt, its regions or
+its commands wrong anywhere between the device tree, the program, the
+RTL and the screen; not gpu2d's own corner cases, nor its two clocks,
+nor anything on a part.

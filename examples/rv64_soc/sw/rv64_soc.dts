@@ -16,12 +16,29 @@
 //                       16550's real clock is the SoC clock; a board's
 //                       device tree would give that, and its divisor.
 //
-// The H.264 decoder (h264_accel, rtl/rv64_soc.v's rv64_soc_h264) keeps
-// its frames in system RAM: 960 KiB at the parameters the SoC builds it
-// with (six slots of 160 KiB, its REGION register), in the 1 MiB
-// reserved below at the top of RAM, out of the kernel's way (no-map).
-// Its node names that region with memory-region, so a driver finds both
-// through the tree; examples/rv64_soc/sw/h264_bare.c does.
+// The 2D GPU (gpu2d) keeps everything it shows and decodes in system RAM,
+// in two regions reserved below, out of the kernel's way (no-map), which
+// its node names with memory-region:
+//
+//   display  4 MiB at 0x83B0_0000: two 720 x 1280 RGB565 framebuffers
+//            (1 843 200 bytes each) and the command ring after them;
+//   frames   20 MiB at 0x8270_0000: the decoders' slots, at the board
+//            build's 40 x 23 layout 1 400 KiB a slot: JPEG's 3 and
+//            MPEG-2's 5 (10.9 MiB), and H.264's 6 (8.2 MiB more) when
+//            that option is built, so that one tree serves every build.
+//
+// examples/rv64_soc/sw/gpu_demo.c finds the GPU and both regions through
+// the tree and places the framebuffers, the ring and the slots in them;
+// the simulations' smaller raster and layout use the start of each.
+//
+// The H.264 decoder as a device of the core (h264_accel, rtl/rv64_soc.v's
+// rv64_soc_h264) is a build option that the default build leaves out, so
+// its node and its 1 MiB of frames are here but `status = "disabled"`:
+// Linux 7.3.8 then neither binds the node nor reserves the region (it
+// skips an unavailable reserved-memory child: read in
+// drivers/of/of_reserved_mem.c, not traced). The build with the option
+// would say "okay"; examples/rv64_soc/sw/h264_bare.c, written for it,
+// finds both whatever their status.
 
 /dts-v1/;
 
@@ -70,9 +87,20 @@
 		#size-cells = <2>;
 		ranges;
 
+		gpu_frames: gpu-frames@82700000 {
+			reg = <0x0 0x82700000 0x0 0x1400000>;
+			no-map;
+		};
+
+		gpu_display: gpu-display@83b00000 {
+			reg = <0x0 0x83b00000 0x0 0x400000>;
+			no-map;
+		};
+
 		h264_frames: h264-frames@83f00000 {
 			reg = <0x0 0x83f00000 0x0 0x100000>;
 			no-map;
+			status = "disabled";
 		};
 	};
 
@@ -113,6 +141,16 @@
 			interrupt-parent = <&plic>;
 			interrupts = <11>;
 			memory-region = <&h264_frames>;
+			status = "disabled";
+		};
+
+		gpu@10020000 {
+			compatible = "reticle,gpu2d";
+			reg = <0x0 0x10020000 0x0 0x1000>;
+			interrupt-parent = <&plic>;
+			interrupts = <12>;
+			memory-region = <&gpu_display>, <&gpu_frames>;
+			memory-region-names = "display", "frames";
 		};
 	};
 };

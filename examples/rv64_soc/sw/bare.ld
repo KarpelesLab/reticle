@@ -1,7 +1,8 @@
-/* h264_bare.ld -- h264_bare.c at the start of RAM, where the boot ROM's
- * stub jumps. Code, data and a 16 KiB stack in the first megabyte; the
- * test puts the stream at 0x8100_0000 (h264_bare.c, STREAM_BOX), and the
- * frames are in the reserved region the device tree names. */
+/* bare.ld -- a bare-metal program (h264_bare.c, gpu_demo.c) at the start
+ * of RAM, where the boot ROM's stub jumps. Code, data and a 16 KiB stack
+ * in the first megabyte; the tests put the streams at 0x8100_0000 (each
+ * program's STREAM_BOX), and the frames are in the reserved regions the
+ * device tree names. */
 OUTPUT_ARCH(riscv)
 ENTRY(_start)
 

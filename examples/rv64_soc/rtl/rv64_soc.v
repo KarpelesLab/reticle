@@ -1,42 +1,59 @@
-// rv64_soc — a Linux-shaped RISC-V system from five library blocks.
+// rv64_soc — a Linux-shaped RISC-V system from the IP library.
 //
 // The processor is `rv64imac` (RV64IMAC, M/S/U, Sv39), the platform
-// devices are `riscv_clint`, `riscv_plic` and `uart16550`, and the H.264
-// decoder `h264_accel` is a device beside them, all from the Reticle IP
-// library through `reticle.proj`. What this file adds is the glue a
-// platform needs around them and nothing more:
+// devices are `riscv_clint`, `riscv_plic` and `uart16550`, and the 2D GPU
+// `gpu2d` owns the display and the video decoders (JPEG and MPEG-2 by
+// default, H.264 Baseline as a build option), all from the Reticle IP
+// library through `reticle.proj`. The CPU never talks to a decoder: it
+// writes commands into the GPU's ring, and the GPU feeds the decoders,
+// waits for their pictures and blits them into an RGB565 framebuffer.
+// The H.264 decoder `h264_accel`, a device of the core's in the interim
+// arrangement that came first, is a build option (EN_H264_ACCEL), off by
+// default (README.md, "The H.264 decoder", says why it is kept).
+//
+// What this file adds is the glue a platform needs around them:
 //
 //   * a boot ROM in block RAM, loaded from a hex file with `$readmemh`:
 //     a five-instruction reset stub and the device tree blob after it
 //     (sw/bootrom.S, sw/rv64_soc.dts, sw/bootrom.hex);
 //   * an address decoder for the data port and one for the fetch port;
 //   * the interrupt wiring: the CLINT's software and timer lines, the
-//     PLIC's two contexts, the UART and the decoder on PLIC sources;
+//     PLIC's two contexts, the UART, the GPU and the optional decoder on
+//     PLIC sources;
 //   * an arbiter that shares the RAM data port between the core's data
-//     port and the decoder's master port;
-//   * two ports out to main memory, one for fetches and one for data.
+//     port and the devices' master ports, the GPU first (below);
+//   * two ports out to main memory, one for fetches and one for data,
+//     and the GPU's pixel stream.
 //
-// Three modules:
+// Modules:
 //
-//   rv64_soc        the system: rv64_soc_base and rv64_soc_h264, joined
-//                   by the decoder's register port, master port and irq.
-//   rv64_soc_base   everything but the decoder. Its h264_* ports are the
-//                   decoder's ports seen from the system side.
-//   rv64_soc_h264   h264_accel at the parameters this system builds it
-//                   with, and nothing else.
+//   rv64_soc           the system: rv64_soc_base, the GPU and, if built,
+//                      rv64_soc_h264, joined by their register ports,
+//                      master ports and interrupt lines. Its parameters'
+//                      defaults are the target board's build: the
+//                      720 x 1280 panel's raster, decoder frames laid
+//                      out for 1280 x 720.
+//   rv64_soc_sim       rv64_soc as the simulations build it: a 64 x 48
+//                      raster, a pixel a clock in the system's clock,
+//                      frames laid out for 64 x 64. One clock, because
+//                      the compiled simulator runs one.
+//   rv64_soc_sim_h264  rv64_soc_sim with h264_accel built too.
+//   rv64_soc_base      everything but the devices with master ports:
+//                      core, ROM, CLINT, PLIC, UART, decoders, arbiter.
+//   rv64_soc_h264      h264_accel at the parameters this system builds
+//                      it with, and nothing else.
+//   rv64_soc_ram_arbiter, rv64_soc_or_columns   the arbiter.
 //
-// tests/rv64_soc.rs runs rv64_soc whole on the compiled engine where the
-// decoder takes part, and rv64_soc_base alone, its decoder window
-// answered from outside, for firmware that never touches the decoder.
-// (The split was made so that a simulator could run the decoder on the
-// event-driven engine beside a compiled base, when the compiled engine
-// did not take h264_accel's asynchronous reset out of logic; it now does.)
+// tests/rv64_soc.rs runs rv64_soc_sim (and rv64_soc_sim_h264) whole on
+// the compiled engine where a device takes part, and rv64_soc_base alone,
+// its device windows answered from outside, for firmware that touches no
+// device but the UART.
 //
 // Main memory is NOT in this file. It is the two `ram_*` ports, which a
 // testbench answers (tests/rv64_soc.rs keeps 64 MiB in a Rust vector) and
 // which on a board would go to a memory controller. The fetch port is
 // the core's alone; the data port is the core's data port and the
-// decoder's master port through the arbiter below. A board whose memory
+// devices' master ports through the arbiter below. A board whose memory
 // has one port needs another arbiter, between the fetch port and the
 // data port, which is not here.
 //
@@ -50,14 +67,16 @@
 //   0x1000_0000  UART       256-byte window, registers a byte apart
 //                           (REG_SHIFT 0, as on QEMU virt), the eight
 //                           registers repeating in it
-//   0x1001_0000  H.264      4 KiB window: h264_accel's registers
+//   0x1001_0000  H.264      4 KiB window: h264_accel's registers, when
+//                           EN_H264_ACCEL builds it (else reads zero)
+//   0x1002_0000  GPU        4 KiB window: gpu2d's registers
 //   0x8000_0000  RAM        2^RAM_ABITS bytes, through the ram_* ports
 //   anything else           answers at once: reads zero, writes dropped
 //
 // The decode compares every address bit above the window: an untranslated
 // address on this core is the full 64-bit effective address, and an
-// address with a stray high bit must not alias a device. The decoder's
-// master port is decoded the same way: an access of it outside RAM is
+// address with a stray high bit must not alias a device. The devices'
+// master ports are decoded the same way: an access of one outside RAM is
 // answered at once (reads zero, writes dropped) and never reaches the RAM
 // port, which carries only the offset into RAM.
 //
@@ -73,7 +92,8 @@
 //   irq_external    PLIC context 0  (hart 0, M mode)
 //   irq_s_external  PLIC context 1  (hart 0, S mode)
 //   PLIC source 10  the UART's irq  (QEMU virt's UART0 line is 10 too)
-//   PLIC source 11  the decoder's irq, a level
+//   PLIC source 11  h264_accel's irq, a level (0 when it is not built)
+//   PLIC source 12  the GPU's irq, a level
 //
 // `mtime` counts the clocks in which the CLINT's `tick` is high; `tick`
 // is high one clock in TICK_DIV. The core's `time` CSR reads the same
@@ -90,7 +110,42 @@ module rv64_soc #(
     // log2 of main memory's size in bytes: 26 is 64 MiB.
     parameter RAM_ABITS = 26,
     // The timebase: mtime counts one clock in TICK_DIV.
-    parameter TICK_DIV  = 1
+    parameter TICK_DIV  = 1,
+    // The GPU's decoders (gpu2d's EN_JPEG, EN_MPEG2, EN_H264): JPEG and
+    // MPEG-2 by default, the build meant to fit the XC7A100T beside the
+    // core (gpu2d's README, "With the decoders": ~32 800 LUT6 of 63 400
+    // with the core, an estimate from figures mapped apart). All three
+    // do not fit that part; H.264 alone would.
+    parameter GPU_JPEG  = 1,
+    parameter GPU_MPEG2 = 1,
+    parameter GPU_H264  = 0,
+    // The raster, gpu2d's parameters passed through. The defaults are
+    // the target board's 720 x 1280 portrait panel with gpu2d's assumed
+    // blanking (800 x 1300 in all, 62.4 MHz for 60 frames a second); the
+    // panel's real timing is its DSI client's to state.
+    parameter H_ACTIVE  = 720,
+    parameter H_FP      = 24,
+    parameter H_SYNC    = 16,
+    parameter H_BP      = 40,
+    parameter V_ACTIVE  = 1280,
+    parameter V_FP      = 8,
+    parameter V_SYNC    = 4,
+    parameter V_BP      = 8,
+    // Display lines buffered ahead (gpu2d's LINES): four, which its
+    // margin measurement found holds with another master taking a
+    // quarter of the memory.
+    parameter LINES     = 4,
+    // The decoders' frame layout, frame_addr's luma tiles across and
+    // down: 40 x 23 holds 1280 x 720.
+    parameter DEC_TW    = 40,
+    parameter DEC_TH    = 23,
+    // The RAM arbiter: transfers the GPU may have in a row while another
+    // master waits, before that master gets one (rv64_soc_ram_arbiter's
+    // RUN). README.md, "The arbiter", has the measurement behind 16.
+    parameter GPU_RUN   = 16,
+    // h264_accel as a device of the core at 0x1001_0000, PLIC source 11,
+    // arbiter master 1: the interim arrangement. 0 builds nothing of it.
+    parameter EN_H264_ACCEL = 0
 ) (
     input  wire                 clk,
     input  wire                 rst_n,
@@ -106,16 +161,30 @@ module rv64_soc #(
     input  wire                 ram_i_ready,
     input  wire [63:0]          ram_i_rdata,
 
-    // Main memory, data side: the core's data port or the decoder's
-    // master port, whichever the arbiter granted. `ram_d_be` qualifies
-    // reads as well as writes; plain memory may ignore it on a read.
+    // Main memory, data side: the core's data port or a device's master
+    // port, whichever the arbiter granted. `ram_d_be` qualifies reads as
+    // well as writes; plain memory may ignore it on a read.
     output wire                 ram_d_req,
     output wire                 ram_d_we,
     output wire [RAM_ABITS-1:0] ram_d_addr,
     output wire [7:0]           ram_d_be,
     output wire [63:0]          ram_d_wdata,
     input  wire                 ram_d_ready,
-    input  wire [63:0]          ram_d_rdata
+    input  wire [63:0]          ram_d_rdata,
+
+    // The panel's pixel stream, in its own clock: gpu2d's timed RGB565
+    // stream (its README, "The pixel stream"), for a DSI client in video
+    // mode. `pix_ce` advances the raster a pixel; tie it high for a pixel
+    // a clock.
+    input  wire                 pix_clk,
+    input  wire                 pix_rst_n,
+    input  wire                 pix_ce,
+    output wire                 vid_de,
+    output wire                 vid_hs,
+    output wire                 vid_vs,
+    output wire                 vid_sof,
+    output wire                 vid_sol,
+    output wire [15:0]          vid_pixel
 );
     wire        h264_s_req, h264_s_we;
     wire [11:0] h264_s_addr;
@@ -127,10 +196,21 @@ module rv64_soc #(
     wire [7:0]  h264_m_be;
     wire        h264_irq;
 
+    wire        gpu_s_req, gpu_s_we;
+    wire [11:0] gpu_s_addr;
+    wire [63:0] gpu_s_wdata, gpu_s_rdata;
+    wire [7:0]  gpu_s_be;
+    wire        gpu_s_ready;
+    wire        gpu_m_req, gpu_m_we, gpu_m_ready;
+    wire [63:0] gpu_m_addr, gpu_m_wdata, gpu_m_rdata;
+    wire [7:0]  gpu_m_be;
+    wire        gpu_irq;
+
     rv64_soc_base #(
         .ROM_FILE  (ROM_FILE),
         .RAM_ABITS (RAM_ABITS),
-        .TICK_DIV  (TICK_DIV)
+        .TICK_DIV  (TICK_DIV),
+        .GPU_RUN   (GPU_RUN)
     ) base (
         .clk          (clk),
         .rst_n        (rst_n),
@@ -161,27 +241,257 @@ module rv64_soc #(
         .h264_m_be    (h264_m_be),
         .h264_m_rdata (h264_m_rdata),
         .h264_m_ready (h264_m_ready),
-        .h264_irq     (h264_irq)
+        .h264_irq     (h264_irq),
+        .gpu_s_req    (gpu_s_req),
+        .gpu_s_we     (gpu_s_we),
+        .gpu_s_addr   (gpu_s_addr),
+        .gpu_s_wdata  (gpu_s_wdata),
+        .gpu_s_be     (gpu_s_be),
+        .gpu_s_rdata  (gpu_s_rdata),
+        .gpu_s_ready  (gpu_s_ready),
+        .gpu_m_req    (gpu_m_req),
+        .gpu_m_we     (gpu_m_we),
+        .gpu_m_addr   (gpu_m_addr),
+        .gpu_m_wdata  (gpu_m_wdata),
+        .gpu_m_be     (gpu_m_be),
+        .gpu_m_rdata  (gpu_m_rdata),
+        .gpu_m_ready  (gpu_m_ready),
+        .gpu_irq      (gpu_irq)
     );
 
-    rv64_soc_h264 h264 (
-        .clk     (clk),
-        .rst_n   (rst_n),
-        .s_req   (h264_s_req),
-        .s_we    (h264_s_we),
-        .s_addr  (h264_s_addr),
-        .s_wdata (h264_s_wdata),
-        .s_be    (h264_s_be),
-        .s_rdata (h264_s_rdata),
-        .s_ready (h264_s_ready),
-        .m_req   (h264_m_req),
-        .m_we    (h264_m_we),
-        .m_addr  (h264_m_addr),
-        .m_wdata (h264_m_wdata),
-        .m_be    (h264_m_be),
-        .m_rdata (h264_m_rdata),
-        .m_ready (h264_m_ready),
-        .irq     (h264_irq)
+    // The GPU: gpu2d with a 64-bit slave port, 32 address bits (RAM is at
+    // 0x8000_0000), the decoders and raster above, and gpu2d's defaults
+    // otherwise (row buffers of 2048 pixels, slots 3, 5 and 6, H.264
+    // Constrained Baseline).
+    gpu2d #(
+        .DW       (64),
+        .AW       (32),
+        .H_ACTIVE (H_ACTIVE),
+        .H_FP     (H_FP),
+        .H_SYNC   (H_SYNC),
+        .H_BP     (H_BP),
+        .V_ACTIVE (V_ACTIVE),
+        .V_FP     (V_FP),
+        .V_SYNC   (V_SYNC),
+        .V_BP     (V_BP),
+        .LINES    (LINES),
+        .EN_JPEG  (GPU_JPEG),
+        .EN_MPEG2 (GPU_MPEG2),
+        .EN_H264  (GPU_H264),
+        .DEC_TW   (DEC_TW),
+        .DEC_TH   (DEC_TH)
+    ) gpu (
+        .clk       (clk),
+        .rst_n     (rst_n),
+        .s_req     (gpu_s_req),
+        .s_we      (gpu_s_we),
+        .s_addr    (gpu_s_addr),
+        .s_wdata   (gpu_s_wdata),
+        .s_be      (gpu_s_be),
+        .s_rdata   (gpu_s_rdata),
+        .s_ready   (gpu_s_ready),
+        .m_req     (gpu_m_req),
+        .m_we      (gpu_m_we),
+        .m_addr    (gpu_m_addr),
+        .m_wdata   (gpu_m_wdata),
+        .m_be      (gpu_m_be),
+        .m_rdata   (gpu_m_rdata),
+        .m_ready   (gpu_m_ready),
+        .irq       (gpu_irq),
+        .pix_clk   (pix_clk),
+        .pix_rst_n (pix_rst_n),
+        .pix_ce    (pix_ce),
+        .vid_de    (vid_de),
+        .vid_hs    (vid_hs),
+        .vid_vs    (vid_vs),
+        .vid_sof   (vid_sof),
+        .vid_sol   (vid_sol),
+        .vid_pixel (vid_pixel),
+        .vid_r     (),
+        .vid_g     (),
+        .vid_b     ()
+    );
+
+    generate
+        if (EN_H264_ACCEL) begin : h264_on
+            rv64_soc_h264 h264 (
+                .clk     (clk),
+                .rst_n   (rst_n),
+                .s_req   (h264_s_req),
+                .s_we    (h264_s_we),
+                .s_addr  (h264_s_addr),
+                .s_wdata (h264_s_wdata),
+                .s_be    (h264_s_be),
+                .s_rdata (h264_s_rdata),
+                .s_ready (h264_s_ready),
+                .m_req   (h264_m_req),
+                .m_we    (h264_m_we),
+                .m_addr  (h264_m_addr),
+                .m_wdata (h264_m_wdata),
+                .m_be    (h264_m_be),
+                .m_rdata (h264_m_rdata),
+                .m_ready (h264_m_ready),
+                .irq     (h264_irq)
+            );
+        end else begin : h264_off
+            // Nothing at 0x1001_0000: an access answered at once, reading
+            // zero; no master, no interrupt.
+            assign h264_s_rdata = 64'd0;
+            assign h264_s_ready = h264_s_req;
+            assign h264_m_req   = 1'b0;
+            assign h264_m_we    = 1'b0;
+            assign h264_m_addr  = 64'd0;
+            assign h264_m_wdata = 64'd0;
+            assign h264_m_be    = 8'd0;
+            assign h264_irq     = 1'b0;
+        end
+    endgenerate
+endmodule
+
+// rv64_soc_sim — rv64_soc as the simulations build it.
+//
+//   raster      64 x 48 active, 114 x 56 in all (H: 64 + 8 + 8 + 34,
+//               V: 48 + 2 + 2 + 4): 6 384 clocks a frame at a pixel a
+//               clock. 16 doublewords a line in 114 clocks: at the four
+//               clocks a doubleword the board's SDRAM takes, 56 % of the
+//               memory's time, the board panel's own share (gpu2d's
+//               README: 724 of 1282 clocks), so that the margin
+//               measurement of tests/rv64_soc.rs loads the arbiter as the
+//               board would.
+//   pixel clock the system's clock, a pixel every clock: the compiled
+//               simulator runs one clock. gpu2d's crossings then cross
+//               nothing, so this build does not exercise them; gpu2d's
+//               own tests run two clocks.
+//   frames      DEC_TW x DEC_TH = 2 x 2, pictures up to 64 x 64: 16 KiB a
+//               slot; the board's 40 x 23 is 1 400 KiB.
+//
+// Everything else is rv64_soc's default build: JPEG and MPEG-2, LINES 4,
+// GPU_RUN 16, no h264_accel.
+module rv64_soc_sim (
+    input  wire        clk,
+    input  wire        rst_n,
+    output wire        uart_tx,
+    input  wire        uart_rx,
+    output wire        ram_i_req,
+    output wire [25:0] ram_i_addr,
+    input  wire        ram_i_ready,
+    input  wire [63:0] ram_i_rdata,
+    output wire        ram_d_req,
+    output wire        ram_d_we,
+    output wire [25:0] ram_d_addr,
+    output wire [7:0]  ram_d_be,
+    output wire [63:0] ram_d_wdata,
+    input  wire        ram_d_ready,
+    input  wire [63:0] ram_d_rdata,
+    output wire        vid_de,
+    output wire        vid_hs,
+    output wire        vid_vs,
+    output wire        vid_sof,
+    output wire        vid_sol,
+    output wire [15:0] vid_pixel
+);
+    rv64_soc #(
+        .H_ACTIVE      (64),
+        .H_FP          (8),
+        .H_SYNC        (8),
+        .H_BP          (34),
+        .V_ACTIVE      (48),
+        .V_FP          (2),
+        .V_SYNC        (2),
+        .V_BP          (4),
+        .DEC_TW        (2),
+        .DEC_TH        (2),
+        .EN_H264_ACCEL (0)
+    ) soc (
+        .clk         (clk),
+        .rst_n       (rst_n),
+        .uart_tx     (uart_tx),
+        .uart_rx     (uart_rx),
+        .ram_i_req   (ram_i_req),
+        .ram_i_addr  (ram_i_addr),
+        .ram_i_ready (ram_i_ready),
+        .ram_i_rdata (ram_i_rdata),
+        .ram_d_req   (ram_d_req),
+        .ram_d_we    (ram_d_we),
+        .ram_d_addr  (ram_d_addr),
+        .ram_d_be    (ram_d_be),
+        .ram_d_wdata (ram_d_wdata),
+        .ram_d_ready (ram_d_ready),
+        .ram_d_rdata (ram_d_rdata),
+        .pix_clk     (clk),
+        .pix_rst_n   (rst_n),
+        .pix_ce      (1'b1),
+        .vid_de      (vid_de),
+        .vid_hs      (vid_hs),
+        .vid_vs      (vid_vs),
+        .vid_sof     (vid_sof),
+        .vid_sol     (vid_sol),
+        .vid_pixel   (vid_pixel)
+    );
+endmodule
+
+// rv64_soc_sim_h264 — rv64_soc_sim with h264_accel built too: what the
+// tests of the interim arrangement run. The same parameters otherwise.
+module rv64_soc_sim_h264 (
+    input  wire        clk,
+    input  wire        rst_n,
+    output wire        uart_tx,
+    input  wire        uart_rx,
+    output wire        ram_i_req,
+    output wire [25:0] ram_i_addr,
+    input  wire        ram_i_ready,
+    input  wire [63:0] ram_i_rdata,
+    output wire        ram_d_req,
+    output wire        ram_d_we,
+    output wire [25:0] ram_d_addr,
+    output wire [7:0]  ram_d_be,
+    output wire [63:0] ram_d_wdata,
+    input  wire        ram_d_ready,
+    input  wire [63:0] ram_d_rdata,
+    output wire        vid_de,
+    output wire        vid_hs,
+    output wire        vid_vs,
+    output wire        vid_sof,
+    output wire        vid_sol,
+    output wire [15:0] vid_pixel
+);
+    rv64_soc #(
+        .H_ACTIVE      (64),
+        .H_FP          (8),
+        .H_SYNC        (8),
+        .H_BP          (34),
+        .V_ACTIVE      (48),
+        .V_FP          (2),
+        .V_SYNC        (2),
+        .V_BP          (4),
+        .DEC_TW        (2),
+        .DEC_TH        (2),
+        .EN_H264_ACCEL (1)
+    ) soc (
+        .clk         (clk),
+        .rst_n       (rst_n),
+        .uart_tx     (uart_tx),
+        .uart_rx     (uart_rx),
+        .ram_i_req   (ram_i_req),
+        .ram_i_addr  (ram_i_addr),
+        .ram_i_ready (ram_i_ready),
+        .ram_i_rdata (ram_i_rdata),
+        .ram_d_req   (ram_d_req),
+        .ram_d_we    (ram_d_we),
+        .ram_d_addr  (ram_d_addr),
+        .ram_d_be    (ram_d_be),
+        .ram_d_wdata (ram_d_wdata),
+        .ram_d_ready (ram_d_ready),
+        .ram_d_rdata (ram_d_rdata),
+        .pix_clk     (clk),
+        .pix_rst_n   (rst_n),
+        .pix_ce      (1'b1),
+        .vid_de      (vid_de),
+        .vid_hs      (vid_hs),
+        .vid_vs      (vid_vs),
+        .vid_sof     (vid_sof),
+        .vid_sol     (vid_sol),
+        .vid_pixel   (vid_pixel)
     );
 endmodule
 
@@ -261,14 +571,16 @@ module rv64_soc_h264 #(
     );
 endmodule
 
-// rv64_soc_base — the system without the decoder: the core, the boot ROM,
-// the CLINT, the PLIC, the UART, the decoders, and the arbiter in front
-// of the RAM data port. The h264_* ports are where rv64_soc joins
-// h264_accel.
+// rv64_soc_base — the system without the devices that have master ports:
+// the core, the boot ROM, the CLINT, the PLIC, the UART, the address
+// decoders, and the arbiter in front of the RAM data port. The h264_*
+// ports are where rv64_soc joins h264_accel (or its absence), the gpu_*
+// ports where it joins the GPU.
 module rv64_soc_base #(
     parameter ROM_FILE  = "sw/bootrom.hex",
     parameter RAM_ABITS = 26,
-    parameter TICK_DIV  = 1
+    parameter TICK_DIV  = 1,
+    parameter GPU_RUN   = 16
 ) (
     input  wire                 clk,
     input  wire                 rst_n,
@@ -289,7 +601,7 @@ module rv64_soc_base #(
     input  wire                 ram_d_ready,
     input  wire [63:0]          ram_d_rdata,
 
-    // The decoder's register port, driven from the core's data port.
+    // h264_accel's register port, driven from the core's data port.
     output wire                 h264_s_req,
     output wire                 h264_s_we,
     output wire [11:0]          h264_s_addr,
@@ -298,7 +610,7 @@ module rv64_soc_base #(
     input  wire [63:0]          h264_s_rdata,
     input  wire                 h264_s_ready,
 
-    // The decoder's master port, answered through the arbiter.
+    // h264_accel's master port, answered through the arbiter.
     input  wire                 h264_m_req,
     input  wire                 h264_m_we,
     input  wire [63:0]          h264_m_addr,
@@ -307,7 +619,26 @@ module rv64_soc_base #(
     output wire [63:0]          h264_m_rdata,
     output wire                 h264_m_ready,
 
-    input  wire                 h264_irq
+    input  wire                 h264_irq,
+
+    // The GPU's register port, master port and interrupt, the same way.
+    output wire                 gpu_s_req,
+    output wire                 gpu_s_we,
+    output wire [11:0]          gpu_s_addr,
+    output wire [63:0]          gpu_s_wdata,
+    output wire [7:0]           gpu_s_be,
+    input  wire [63:0]          gpu_s_rdata,
+    input  wire                 gpu_s_ready,
+
+    input  wire                 gpu_m_req,
+    input  wire                 gpu_m_we,
+    input  wire [63:0]          gpu_m_addr,
+    input  wire [63:0]          gpu_m_wdata,
+    input  wire [7:0]           gpu_m_be,
+    output wire [63:0]          gpu_m_rdata,
+    output wire                 gpu_m_ready,
+
+    input  wire                 gpu_irq
 );
     // -----------------------------------------------------------------
     // The core
@@ -390,7 +721,7 @@ module rv64_soc_base #(
     // -----------------------------------------------------------------
     // Decoders. Each select depends on the address alone, which the core
     // holds for as long as its request waits, so a select never changes
-    // under a request. The same holds of the decoder's master port.
+    // under a request. The same holds of the devices' master ports.
     // -----------------------------------------------------------------
     localparam [63:0] RAM_BASE = 64'h0000_0000_8000_0000;
 
@@ -402,9 +733,11 @@ module rv64_soc_base #(
     wire d_plic  = dmem_addr[63:26] == 38'h3;
     wire d_uart  = dmem_addr[63:8]  == 56'h10_0000;
     wire d_h264  = dmem_addr[63:12] == 52'h1_0010;
+    wire d_gpu   = dmem_addr[63:12] == 52'h1_0020;
     wire d_ram   = dmem_addr[63:RAM_ABITS] == RAM_BASE[63:RAM_ABITS];
 
     wire m_ram   = h264_m_addr[63:RAM_ABITS] == RAM_BASE[63:RAM_ABITS];
+    wire g_ram   = gpu_m_addr[63:RAM_ABITS] == RAM_BASE[63:RAM_ABITS];
 
     // -----------------------------------------------------------------
     // Boot ROM: 512 doublewords, one copy, two read ports (fetch and
@@ -446,31 +779,38 @@ module rv64_soc_base #(
     // master port is one more:
     //
     //   master 0   the core's data port
-    //   master 1   h264_accel (window 0x1001_0000, PLIC source 11), the
-    //              interim arrangement: the decoder as a device of the
-    //              core's, to prove it, the arbiter and shared memory
-    //   master 2   reserved: a 2D GPU (window 0x1002_0000, PLIC source
-    //              12), which is to own the display and the video
-    //              decoders; not written
+    //   master 1   h264_accel (window 0x1001_0000, PLIC source 11), when
+    //              EN_H264_ACCEL builds it; else it never asks
+    //   master 2   the GPU (window 0x1002_0000, PLIC source 12): the
+    //              display's fetch, the decoders and the drawing engine,
+    //              through gpu2d's own arbiter, the display first
     //
-    // Only the first two exist. A master asks only for an address in RAM;
-    // a device's access outside RAM is answered here at once (reads zero,
-    // writes dropped) and never reaches the RAM port, which carries only
-    // the offset into RAM.
+    // The GPU is the arbiter's priority master (PRIO), with GPU_RUN
+    // transfers in a row while another master waits; the others share
+    // what is left round robin, and none starves (the arbiter's comment
+    // has the policy and its bounds, README.md the measurement).
+    //
+    // A master asks only for an address in RAM; a device's access outside
+    // RAM is answered here at once (reads zero, writes dropped) and never
+    // reaches the RAM port, which carries only the offset into RAM.
     // -----------------------------------------------------------------
-    localparam integer NMASTER = 2;
+    localparam integer NMASTER = 3;
 
-    wire [NMASTER-1:0]           arb_req   = {h264_m_req & m_ram, dmem_req & d_ram};
-    wire [NMASTER-1:0]           arb_we    = {h264_m_we, dmem_we};
-    wire [NMASTER*RAM_ABITS-1:0] arb_addr  = {h264_m_addr[RAM_ABITS-1:0],
+    wire [NMASTER-1:0]           arb_req   = {gpu_m_req & g_ram, h264_m_req & m_ram,
+                                              dmem_req & d_ram};
+    wire [NMASTER-1:0]           arb_we    = {gpu_m_we, h264_m_we, dmem_we};
+    wire [NMASTER*RAM_ABITS-1:0] arb_addr  = {gpu_m_addr[RAM_ABITS-1:0],
+                                              h264_m_addr[RAM_ABITS-1:0],
                                               dmem_addr[RAM_ABITS-1:0]};
-    wire [NMASTER*8-1:0]         arb_be    = {h264_m_be, dmem_be};
-    wire [NMASTER*64-1:0]        arb_wdata = {h264_m_wdata, dmem_wdata};
+    wire [NMASTER*8-1:0]         arb_be    = {gpu_m_be, h264_m_be, dmem_be};
+    wire [NMASTER*64-1:0]        arb_wdata = {gpu_m_wdata, h264_m_wdata, dmem_wdata};
     wire [NMASTER-1:0]           arb_ready;
 
     rv64_soc_ram_arbiter #(
         .N     (NMASTER),
-        .ABITS (RAM_ABITS)
+        .ABITS (RAM_ABITS),
+        .PRIO  (2),
+        .RUN   (GPU_RUN)
     ) arb (
         .clk       (clk),
         .rst_n     (rst_n),
@@ -491,9 +831,11 @@ module rv64_soc_base #(
 
     assign h264_m_ready = m_ram ? arb_ready[1] : h264_m_req;
     assign h264_m_rdata = m_ram ? ram_d_rdata : 64'd0;
+    assign gpu_m_ready  = g_ram ? arb_ready[2] : gpu_m_req;
+    assign gpu_m_rdata  = g_ram ? ram_d_rdata : 64'd0;
 
     // -----------------------------------------------------------------
-    // CLINT, PLIC, UART and the decoder's registers, each on its own
+    // CLINT, PLIC, UART and the devices' registers, each on its own
     // request line of the data port.
     // -----------------------------------------------------------------
     reg [31:0] tick_count;
@@ -526,7 +868,7 @@ module rv64_soc_base #(
     );
 
     wire        uart_irq;
-    wire [31:1] sources = {19'd0, h264_irq, uart_irq, 9'd0};
+    wire [31:1] sources = {18'd0, gpu_irq, h264_irq, uart_irq, 9'd0};
 
     wire [63:0] plic_rdata;
     wire        plic_ready;
@@ -582,6 +924,12 @@ module rv64_soc_base #(
     assign h264_s_wdata = dmem_wdata;
     assign h264_s_be    = dmem_be;
 
+    assign gpu_s_req    = dmem_req & d_gpu;
+    assign gpu_s_we     = dmem_we;
+    assign gpu_s_addr   = dmem_addr[11:0];
+    assign gpu_s_wdata  = dmem_wdata;
+    assign gpu_s_be     = dmem_be;
+
     // -----------------------------------------------------------------
     // Answers
     // -----------------------------------------------------------------
@@ -595,13 +943,15 @@ module rv64_soc_base #(
                         d_clint ? clint_ready  :
                         d_plic  ? plic_ready   :
                         d_uart  ? uart_ready   :
-                        d_h264  ? h264_s_ready : 1'b1;
+                        d_h264  ? h264_s_ready :
+                        d_gpu   ? gpu_s_ready  : 1'b1;
     assign dmem_rdata = d_ram   ? ram_d_rdata  :
                         d_rom   ? rom_dq       :
                         d_clint ? clint_rdata  :
                         d_plic  ? plic_rdata   :
                         d_uart  ? uart_rdata   :
-                        d_h264  ? h264_s_rdata : 64'd0;
+                        d_h264  ? h264_s_rdata :
+                        d_gpu   ? gpu_s_rdata  : 64'd0;
 endmodule
 
 // rv64_soc_ram_arbiter — N masters onto one RAM port: one master first,
@@ -656,8 +1006,8 @@ endmodule
 // memory's time at 100 MHz (gpu2d's README, "The display's margin"). With
 // round robin the core takes the port in every clock the GPU leaves, and
 // each of its accesses breaks the GPU's sequential run as well: the
-// display then falls behind (to be measured on this system once the GPU
-// is in it). The cost is the core's: while the GPU
+// display then falls behind (README.md, "The arbiter", has the
+// measurement on this system). The cost is the core's: while the GPU
 // blits flat out the core gets one access in RUN + 1.
 //
 // No buffer: a write is in RAM when its `ready` is seen, so a write by

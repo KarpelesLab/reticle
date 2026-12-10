@@ -1,13 +1,19 @@
 //! `examples/rv64_soc`: the RV64 core, a CLINT, a PLIC, a 16550 and the
-//! H.264 decoder from the IP library, a boot ROM holding the device tree,
-//! and main memory answered from Rust — and how far real firmware gets on
-//! it.
+//! 2D GPU with its JPEG and MPEG-2 decoders from the IP library (and the
+//! H.264 decoder `h264_accel` as a build option), a boot ROM holding the
+//! device tree, and main memory answered from Rust — and how far real
+//! firmware gets on it.
 //!
 //! | Test | What it shows | Needs |
 //! |------|---------------|-------|
-//! | `the_project_resolves_and_elaborates` | the manifest builds from the five library packages it names (and what they depend on) and `rtl/rv64_soc.v` | nothing |
-//! | `the_two_engines_agree_on_the_whole_system` | the top module, decoder inside, on the event-driven and the compiled engine side by side, every net and memory element compared every clock: the core reads the decoder's ID and PARAMS, the decoder fetches from RAM through the arbiter, its interrupt reaches the core as PLIC source 11 | nothing |
-//! | `the_core_decodes_h264_through_the_device` | `sw/h264_bare.c` on the core decodes a P stream through the decoder, interrupt-driven, and prints each frame's MD5, which matches ffmpeg's; the RAM stalls and the arbiter is checked every clock | a RISC-V GCC, or clang with `ld.lld` |
+//! | `the_project_resolves_and_elaborates` | the manifest builds from the six library packages it names (and what they depend on) and `rtl/rv64_soc.v` | nothing |
+//! | `the_ram_arbiter_keeps_its_policy_for_any_number_of_masters` | the RAM arbiter alone, round robin and with a priority master, against a model of its policy, every master's bound reached and kept | nothing |
+//! | `the_display_keeps_its_margin_beside_a_busy_core` | with the RAM shaped like the board's SDRAM and the core copying flat out, no display line late with the GPU first, and lines late with round robin | nothing |
+//! | `the_display_margin_measured_longer` (ignored) | the same over more frames and run lengths, for the README's table | nothing |
+//! | `the_two_engines_agree_on_the_whole_system` | every device built, on the event-driven and the compiled engine side by side, every net and memory element compared every clock: the core reads the GPU's ID and the decoder's ID and PARAMS, the decoder fetches from RAM through the arbiter, its interrupt reaches the core as PLIC source 11 | nothing |
+//! | `the_core_draws_and_plays_video_through_the_gpu` | `sw/gpu_demo.c` on the core draws, decodes a JPEG and three MPEG-2 pictures and flips between them through the GPU's ring; every frame of the pixel stream is a picture the reference renderer makes of the script and the decoded pictures, which match ffmpeg's | a RISC-V GCC, or clang with `ld.lld` |
+//! | `the_core_plays_the_whole_mpeg2_stream_through_the_gpu` (ignored) | the same with all ten pictures | the same |
+//! | `the_core_decodes_h264_through_the_device` | `sw/h264_bare.c` on the core decodes a P stream through `h264_accel`, interrupt-driven, and prints each frame's MD5, which matches ffmpeg's; the RAM stalls and the arbiter is checked every clock | the same |
 //! | `the_core_decodes_more_baseline_h264` (ignored) | the same for seven more streams | the same |
 //! | `bootrom_hex_is_the_stub_and_the_device_tree` | `sw/bootrom.hex` is `sw/bootrom.S` assembled with `sw/rv64_soc.dts` compiled into it | clang with the RISC-V back end, `ld.lld`, `llvm-objcopy`, `dtc` |
 //! | `the_boot_rom_hands_over_and_every_interrupt_line_is_wired` | out of reset the ROM's stub reaches RAM with a0 = 0 and a1 = the device tree, which the data port can read; `msip`, `mtip`, both PLIC contexts and the UART's PLIC source each reach `mip`; a claim through context 0 returns the UART's source; a byte written to THR comes out of `uart_tx` | nothing |
@@ -18,27 +24,25 @@
 //! at a time, at sixteen clocks a bit: the divisor of 1 that the device
 //! tree's 1.8432 MHz UART clock and 115200 baud give both drivers, and
 //! the 16550's reset divisor too. Nothing reads the UART's registers to
-//! find out what was sent.
+//! find out what was sent. Every pixel is decoded from the `vid_*` pins.
 //!
-//! The simulator is the compiled two-state engine, on `rv64_soc` itself
-//! where the decoder takes part and on `rv64_soc_base`, the system
-//! without it, where it does not: the firmware tests run the base, whose
-//! decoder window answers at once with zero. (Until the compiled engine
-//! took asynchronous resets out of logic, the decoder ran on the
-//! event-driven engine beside the base, joined to it every clock; `git
-//! log` has that arrangement.) `the_two_engines_agree_on_the_whole_system`
-//! is what shows the compiled engine runs the whole system as the
-//! event-driven one does. Main
+//! The simulator is the compiled two-state engine: on `rv64_soc_sim` (the
+//! default system, one clock, a small raster) or `rv64_soc_sim_h264`
+//! where a device takes part, and on `rv64_soc_base`, the system without
+//! its devices, where none does: the firmware tests run the base, whose
+//! device windows answer at once with zero.
+//! `the_two_engines_agree_on_the_whole_system` is what shows the compiled
+//! engine runs the whole system as the event-driven one does. Main
 //! memory is 64 MiB in a `Vec<u64>` answering both RAM ports with no
-//! wait state, or the data port with random ones where a test says so;
-//! the core, the ROM and the devices are the RTL. Each test that runs the
-//! SoC prints the clocks it simulated per second of wall time; that is
-//! printed and never asserted.
+//! wait state, or the data port with random ones, or shaped like the
+//! board's SDRAM, where a test says so; the core, the ROM and the devices
+//! are the RTL. Each test that runs the SoC prints the clocks it
+//! simulated per second of wall time; that is printed and never asserted.
 //!
 //! What none of this shows: that the SoC runs on a part (no FPGA build of
 //! it has been made with main memory behind it), anything about Linux past
 //! `/init`'s first line, or that the device tree is right for
-//! anything but the two programs that read it here.
+//! anything but the programs that read it here.
 
 #![cfg(all(feature = "ip", feature = "verilog", feature = "sim"))]
 #![allow(
@@ -71,6 +75,10 @@ mod library_walk;
 mod bench;
 
 mod jobs;
+
+/// The GPU's reference renderer, frame layout and pixel-stream decoder.
+#[path = "rv64_soc/gpu.rs"]
+mod gpu;
 
 /// Main memory: 2^26 bytes at 0x8000_0000, as `RAM_ABITS` defaults. The
 /// RAM ports carry the offset into it, so RAM index 0 is 0x8000_0000.
@@ -106,18 +114,40 @@ struct Built {
 }
 
 /// Loads `reticle.proj`, resolves it against the library and elaborates
-/// it, requiring no error.
-fn build(dir: &Path) -> Built {
+/// it, requiring no error: its own top, or `top` instead (another module
+/// of `rtl/rv64_soc.v`, such as the simulations' `rv64_soc_sim`).
+fn build(dir: &Path, top: Option<&str>) -> Built {
+    build_edited(dir, top, &[])
+}
+
+/// `build`, with each `(from, to)` of `edits` made to `rtl/rv64_soc.v`
+/// as it is read, `from` found exactly once: another policy for the
+/// arbiter, or a planted fault.
+fn build_edited(dir: &Path, top: Option<&str>, edits: &[(&str, &str)]) -> Built {
     let text = read(dir, "reticle.proj");
     let mut map = SourceMap::new();
     let mut diags = Diagnostics::new();
-    let project =
+    let mut project =
         ip::load_project(&mut map, "reticle.proj", &text, &mut diags).expect("reticle.proj parses");
     assert!(!diags.has_errors(), "{}", diags.render(&map));
+    if let Some(top) = top {
+        project.top = Some(top.to_owned());
+    }
     let index = library_walk::index(dir, &project);
     let root = dir.to_path_buf();
+    let edits: Vec<(String, String)> = edits
+        .iter()
+        .map(|(f, t)| ((*f).to_owned(), (*t).to_owned()))
+        .collect();
     let mut provider = PathProvider::new(".", move |path: &str| {
-        fs::read_to_string(root.join(path)).ok()
+        let mut text = fs::read_to_string(root.join(path)).ok()?;
+        if path.ends_with("rtl/rv64_soc.v") {
+            for (from, to) in &edits {
+                assert_eq!(text.matches(from.as_str()).count(), 1, "the edit `{from}`");
+                text = text.replace(from.as_str(), to);
+            }
+        }
+        Some(text)
     })
     .with_library(index);
     let mut resolved = ip::resolve(map, &project, &mut provider, &mut diags);
@@ -152,8 +182,15 @@ fn half(design: &Design, name: &str) -> String {
     found[0].to_owned()
 }
 
+/// The project as it stands: `rv64_soc` at its defaults, the target
+/// board's build. The firmware tests run its `rv64_soc_base`.
 fn soc_design(dir: &Path) -> Design {
-    build(dir)
+    design_of(dir, None)
+}
+
+/// The project elaborated with `top` as its top.
+fn design_of(dir: &Path, top: Option<Top>) -> Design {
+    build(dir, top.map(Top::module))
         .elaboration
         .design
         .expect("the project elaborates to a design")
@@ -162,7 +199,7 @@ fn soc_design(dir: &Path) -> Design {
 #[test]
 fn the_project_resolves_and_elaborates() {
     let Some(dir) = example() else { return };
-    let built = build(&dir);
+    let built = build(&dir, None);
     assert_eq!(built.project.top.as_deref(), Some("rv64_soc"));
     let owners: Vec<(&str, &str)> = built
         .elaboration
@@ -182,9 +219,10 @@ fn the_project_resolves_and_elaborates() {
             ("uart16550", "rtl/uart16550.v"),
         ]
     );
-    // The decoder's packages, deepest first, each with whatever sources
+    // The devices' packages, deepest first, each with whatever sources
     // its own manifest lists (which this test does not pin: they are
-    // those packages' business).
+    // those packages' business): h264_accel's, then the GPU's, whose
+    // manifest names every decoder it can build.
     let mut packages: Vec<&str> = owners.iter().map(|(owner, _)| *owner).collect();
     packages.dedup();
     assert_eq!(
@@ -200,6 +238,12 @@ fn the_project_resolves_and_elaborates() {
             "h264_recon",
             "h264_dec",
             "h264_accel",
+            "cdc_sync",
+            "dct8_common",
+            "jpeg_dec",
+            "mpeg2_dec",
+            "ram_wrapper",
+            "gpu2d",
             "rv64_soc",
         ]
     );
@@ -429,11 +473,126 @@ impl Rx {
     }
 }
 
+/// Which module of `rtl/rv64_soc.v` a simulation runs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Top {
+    /// `rv64_soc_base`: no device with a master port; the testbench
+    /// answers the H.264 and GPU windows as nothing.
+    Base,
+    /// `rv64_soc_sim`: the default system, the GPU with JPEG and MPEG-2.
+    Sim,
+    /// `rv64_soc_sim_h264`: the same with `h264_accel` built too.
+    SimH264,
+}
+
+impl Top {
+    fn module(self) -> &'static str {
+        match self {
+            Top::Base => "rv64_soc_base",
+            Top::Sim => "rv64_soc_sim",
+            Top::SimH264 => "rv64_soc_sim_h264",
+        }
+    }
+
+    /// The path from the top to `rv64_soc`'s instance, where the devices'
+    /// joins are wires.
+    fn soc(self) -> &'static str {
+        match self {
+            Top::Base => "",
+            Top::Sim | Top::SimH264 => "soc.",
+        }
+    }
+
+    /// The path from the top to `rv64_soc_base`'s instance.
+    fn base(self) -> &'static str {
+        match self {
+            Top::Base => "",
+            Top::Sim | Top::SimH264 => "soc.base.",
+        }
+    }
+}
+
+/// How the RAM data port answers.
+#[derive(Clone, Copy, Debug)]
+enum Pace {
+    /// In the clock of the request.
+    Now,
+    /// Three clocks in ten refused, at random, and the port's rules and
+    /// the arbiter's bounds checked every clock.
+    Stall(u64),
+    /// Shaped like the target board's SDRAM behind a bridge, as
+    /// `tests/ip_gpu2d.rs`'s `Pace::Sdram` models it (that file has the
+    /// reasoning, and its figures are quoted from the part's data sheet,
+    /// not measured): a doubleword is 4 clocks of 16-bit data; the next
+    /// doubleword of a sequential run in the same direction, asked within
+    /// 4 clocks of the last transfer, 4 clocks after it; any other read 9
+    /// clocks, any other write 5; 4 more for a bank whose open row is
+    /// another (rows of 1 KiB, four banks); a refresh of 8 clocks every
+    /// 780 closing every row. Unlike that model, no other master is
+    /// invented: the core is the other master, through the arbiter.
+    Sdram,
+}
+
+/// The SDRAM model's state.
+#[derive(Default)]
+struct Sdram {
+    /// The request being served, and the clock it is due.
+    pending: Option<(u64, u64)>,
+    /// The last transfer: (address, write, clock).
+    last: Option<(u64, bool, u64)>,
+    rows: [Option<u64>; 4],
+    busy_until: u64,
+    next_refresh: u64,
+}
+
+impl Sdram {
+    /// Whether the request `(addr, we)` seen at `now` is answered now.
+    fn answer(&mut self, addr: u64, we: bool, now: u64) -> bool {
+        if now >= self.next_refresh {
+            self.next_refresh += 780;
+            self.busy_until = self.busy_until.max(now) + 8;
+            self.rows = [None; 4];
+            self.last = None;
+        }
+        let due = match self.pending {
+            Some((a, due)) if a == addr => due,
+            _ => {
+                let bank = ((addr >> 10) & 3) as usize;
+                let row = addr >> 12;
+                let open = self.rows[bank] == Some(row);
+                self.rows[bank] = Some(row);
+                let due = match self.last {
+                    Some((a, w, t)) if a + 8 == addr && w == we && now <= t + 4 && open => {
+                        now.max(t + 4)
+                    }
+                    _ => now + 3 + if we { 1 } else { 5 } + if open { 0 } else { 4 },
+                };
+                self.pending = Some((addr, due));
+                due
+            }
+        };
+        let due = if now < self.busy_until {
+            let d = due + 1;
+            self.pending = Some((addr, d));
+            d
+        } else {
+            due
+        };
+        if now >= due && now >= self.busy_until {
+            self.pending = None;
+            self.last = Some((addr, we, now));
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// The SoC with main memory, a serial receiver on `uart_tx` and a clock
-/// count, on the compiled engine: `rv64_soc`, decoder inside, or
-/// `rv64_soc_base` with the decoder absent.
+/// count, on the compiled engine.
 struct Soc<'d> {
     sim: CompiledSim<'d>,
+    top: Top,
     io: Io,
     ram: Vec<u64>,
     rx: Rx,
@@ -441,23 +600,37 @@ struct Soc<'d> {
     cycles: u64,
     /// Echo the console to stdout as it arrives.
     echo: bool,
-    join: Join,
-    /// The decoder is inside (`rv64_soc`), not absent (`rv64_soc_base`).
-    decoder: bool,
-    /// Transfers on the decoder's master port, and how many were writes.
-    transfers: u64,
-    writes: u64,
-    /// Wait states on the RAM data port, if any.
+    /// The two device windows outside `rv64_soc_base`.
+    h264: Window,
+    gpu: Window,
+    arb_req: NetHandle,
+    arb_gnt: NetHandle,
+    /// Transfers on each device's master port (h264_accel, the GPU), and
+    /// how many were writes.
+    transfers: [u64; 2],
+    writes: [u64; 2],
+    pace: Pace,
+    /// The checks of `Pace::Stall`, and its generator.
     stall: Option<Stall>,
+    sdram: Sdram,
+    /// Clocks the RAM data port had a request it did not answer.
+    refused: u64,
+    /// Transfers on the RAM data port by each master (the core,
+    /// h264_accel, the GPU).
+    masters: [u64; 3],
+    /// Where the GPU may write and the core may not (offsets into RAM,
+    /// half-open): checked at every write on the RAM data port when not
+    /// empty.
+    gpu_writes: Vec<(u64, u64)>,
 }
 
-/// The nets between `rv64_soc_base` and the decoder: the base's `h264_*`
-/// ports, which in `rv64_soc` are wires of the same names. With no
-/// decoder they are answered as nothing is: an access to the window at
-/// once, reading zero, writes dropped, the master port and the interrupt
-/// idle. That is what the firmware tests run with; none of that firmware
-/// touches the device.
-struct Join {
+/// A device's join to `rv64_soc_base`: its register port, master port
+/// and interrupt, the base's `h264_*` or `gpu_*` ports (wires of the
+/// same names in `rv64_soc`). With `Top::Base` they are answered as
+/// nothing is: an access to the window at once, reading zero, writes
+/// dropped, the master port and the interrupt idle. That is what the
+/// firmware tests run with; none of that firmware touches a device.
+struct Window {
     s_req: NetHandle,
     s_rdata: NetHandle,
     s_ready: NetHandle,
@@ -468,38 +641,30 @@ struct Join {
     m_be: NetHandle,
     m_ready: NetHandle,
     irq: NetHandle,
-    /// The arbiter's view, for checking its policy: who asks for RAM, and
-    /// who has the port, one bit a master (0 the core, 1 the decoder).
-    arb_req: NetHandle,
-    arb_gnt: NetHandle,
 }
 
-impl Join {
-    /// `base` is the path from the top to `rv64_soc_base`'s instance,
-    /// empty or `base.`.
-    fn new(sim: &CompiledSim<'_>, base: &str) -> Join {
+impl Window {
+    fn new(sim: &CompiledSim<'_>, at: &str) -> Window {
         let net = |name: &str| {
-            let path = format!("{}.{name}", sim.top_name());
+            let path = format!("{}.{at}{name}", sim.top_name());
             sim.net(&path).unwrap_or_else(|| panic!("no net {path}"))
         };
-        Join {
-            s_req: net("h264_s_req"),
-            s_rdata: net("h264_s_rdata"),
-            s_ready: net("h264_s_ready"),
-            m_req: net("h264_m_req"),
-            m_we: net("h264_m_we"),
-            m_addr: net("h264_m_addr"),
-            m_wdata: net("h264_m_wdata"),
-            m_be: net("h264_m_be"),
-            m_ready: net("h264_m_ready"),
-            irq: net("h264_irq"),
-            arb_req: net(&format!("{base}arb.req")),
-            arb_gnt: net(&format!("{base}arb.gnt")),
+        Window {
+            s_req: net("s_req"),
+            s_rdata: net("s_rdata"),
+            s_ready: net("s_ready"),
+            m_req: net("m_req"),
+            m_we: net("m_we"),
+            m_addr: net("m_addr"),
+            m_wdata: net("m_wdata"),
+            m_be: net("m_be"),
+            m_ready: net("m_ready"),
+            irq: net("irq"),
         }
     }
 
-    /// The decoder's outputs, which are the base's inputs, with their
-    /// widths: what the testbench drives when the decoder is absent.
+    /// The device's outputs, which are the base's inputs, with their
+    /// widths: what the testbench drives when the device is absent.
     fn outputs(&self) -> [(NetHandle, u32); 8] {
         [
             (self.s_rdata, 64),
@@ -514,9 +679,22 @@ impl Join {
     }
 }
 
-/// Wait states on the RAM data port: three clocks in ten refused, at
-/// random, and the port's rules checked every clock. Also, for each
-/// master, how many transfers of others it has waited through while
+/// The arbiter's promise to each master (`rv64_soc_ram_arbiter`): with
+/// the GPU (master 2) first for `GPU_RUN` transfers in a row, the GPU
+/// waits through at most one transfer of the others once it asks, and
+/// each other master through at most (N - 2) + `GPU_RUN` * (N - 1).
+const GPU_RUN: u64 = 16;
+
+fn arbiter_bound(n: u64, prio: Option<u64>, run: u64, master: u64) -> u64 {
+    match prio {
+        None => n - 1,
+        Some(p) if p == master => 1,
+        Some(_) => (n - 2) + run * (n - 1),
+    }
+}
+
+/// The checks of a stalling RAM: the request refused last clock, and for
+/// each master how many transfers of others it has waited through while
 /// asking, now and at worst.
 #[derive(Default)]
 struct Stall {
@@ -525,7 +703,6 @@ struct Stall {
     held: Option<(u64, u64, u64, u64)>,
     waited: Vec<u64>,
     worst: Vec<u64>,
-    refused: u64,
 }
 
 struct Io {
@@ -554,23 +731,20 @@ fn lanes(be: u64) -> u64 {
 }
 
 impl<'d> Soc<'d> {
-    /// The system without the decoder: what the firmware tests run.
+    /// The system without its devices: what the firmware tests run.
     fn new(design: &'d Design, dir: &Path) -> Soc<'d> {
-        Soc::with(design, dir, false, None)
+        Soc::with(design, dir, Top::Base, Pace::Now)
     }
 
-    /// `rv64_soc` on the compiled engine if `decoder`, else
-    /// `rv64_soc_base`, with the RAM data port refusing three clocks in
-    /// ten if `stall_seed` is given.
-    fn with(design: &'d Design, dir: &Path, decoder: bool, stall_seed: Option<u64>) -> Soc<'d> {
+    /// `top` on the compiled engine, its RAM data port answering at
+    /// `pace`. `design` must hold `top`'s module.
+    fn with(design: &'d Design, dir: &Path, top: Top, pace: Pace) -> Soc<'d> {
         let mut files = MemoryFiles::new();
         files.insert("sw/bootrom.hex", read(dir, "sw/bootrom.hex"));
-        let top = if decoder { "rv64_soc" } else { "rv64_soc_base" };
-        let base = if decoder { "base." } else { "" };
         let sim = CompiledSim::new(
             design,
             CompileOptions {
-                top: Some(half(design, top)),
+                top: Some(half(design, top.module())),
                 zero_init: true,
                 files: Some(Box::new(files)),
                 ..CompileOptions::default()
@@ -587,6 +761,7 @@ impl<'d> Soc<'d> {
             let path = format!("{}.{name}", sim.top_name());
             sim.net(&path).unwrap_or_else(|| panic!("no net {path}"))
         };
+        let base = top.base();
         let io = Io {
             rst_n: net("rst_n"),
             uart_rx: net("uart_rx"),
@@ -605,9 +780,13 @@ impl<'d> Soc<'d> {
             pc: net(&format!("{base}cpu.dbg_pc")),
             instret: net(&format!("{base}cpu.minstret_r")),
         };
-        let join = Join::new(&sim, base);
+        let h264 = Window::new(&sim, &format!("{}h264_", top.soc()));
+        let gpu = Window::new(&sim, &format!("{}gpu_", top.soc()));
+        let arb_req = net(&format!("{base}arb.req"));
+        let arb_gnt = net(&format!("{base}arb.gnt"));
         let mut soc = Soc {
             sim,
+            top,
             io,
             ram: vec![0; RAM_BYTES / 8],
             rx: Rx {
@@ -617,27 +796,42 @@ impl<'d> Soc<'d> {
             console: Vec::new(),
             cycles: 0,
             echo: std::env::var_os("RETICLE_RV64_SOC_ECHO").is_some(),
-            join,
-            decoder,
-            transfers: 0,
-            writes: 0,
-            stall: stall_seed.map(|seed| Stall {
-                rng: seed | 1,
-                ..Stall::default()
-            }),
+            h264,
+            gpu,
+            arb_req,
+            arb_gnt,
+            transfers: [0; 2],
+            writes: [0; 2],
+            pace,
+            stall: match pace {
+                Pace::Stall(seed) => Some(Stall {
+                    rng: seed | 1,
+                    ..Stall::default()
+                }),
+                _ => None,
+            },
+            sdram: Sdram {
+                next_refresh: 780,
+                ..Sdram::default()
+            },
+            refused: 0,
+            masters: [0; 3],
+            gpu_writes: Vec::new(),
         };
         // Both RAM ports answer in the clock of the request, unless the
-        // data port is told to stall.
+        // data port is paced.
         soc.sim.set(soc.io.i_ready, Logic::from_u64(1, 1));
         soc.sim.set(soc.io.d_ready, Logic::from_u64(1, 1));
         soc.sim.set(soc.io.uart_rx, Logic::from_u64(1, 1));
-        if !decoder {
-            for (n, w) in soc.join.outputs() {
+        if top == Top::Base {
+            for (n, w) in soc.h264.outputs().into_iter().chain(soc.gpu.outputs()) {
                 soc.sim.set(n, Logic::from_u64(0, w));
             }
         }
+        // Eight clocks of reset: the decoders inside the GPU have
+        // registers with synchronous resets.
         soc.sim.set(soc.io.rst_n, Logic::from_u64(0, 1));
-        soc.sim.run_cycles(2);
+        soc.sim.run_cycles(8);
         soc.sim.set(soc.io.rst_n, Logic::from_u64(1, 1));
         soc
     }
@@ -653,8 +847,21 @@ impl<'d> Soc<'d> {
         }
     }
 
+    /// The byte at an offset into RAM.
+    fn byte(&self, offset: u64) -> u8 {
+        (self.ram[(offset >> 3) as usize] >> (8 * (offset & 7))) as u8
+    }
+
     fn get(&mut self, net: NetHandle) -> u64 {
         self.sim.get(net).to_u64().expect("two-state")
+    }
+
+    /// A net of the design by its path below the top.
+    fn net(&self, path: &str) -> NetHandle {
+        let path = format!("{}.{path}", self.sim.top_name());
+        self.sim
+            .net(&path)
+            .unwrap_or_else(|| panic!("no net {path}"))
     }
 
     fn pc(&mut self) -> u64 {
@@ -682,9 +889,8 @@ impl<'d> Soc<'d> {
         )
     }
 
-    /// One clock: answer whichever RAM ports ask (and the decoder's
-    /// window, if the decoder is absent), take the edge, sample the
-    /// serial line.
+    /// One clock: answer whichever RAM ports ask (and the device windows,
+    /// if the devices are absent), take the edge, sample the serial line.
     fn step(&mut self) {
         if self.get(self.io.i_req) != 0 {
             let addr = self.get(self.io.i_addr);
@@ -698,9 +904,11 @@ impl<'d> Soc<'d> {
                 self.get(self.io.d_be),
                 self.get(self.io.d_wdata),
             );
-            let answer = match &mut self.stall {
-                None => true,
-                Some(st) => {
+            let answer = match self.pace {
+                Pace::Now => true,
+                Pace::Sdram => self.sdram.answer(req.0, req.1 != 0, self.cycles),
+                Pace::Stall(_) => {
+                    let st = self.stall.as_mut().expect("stalling");
                     if let Some(held) = st.held {
                         assert_eq!(
                             held, req,
@@ -713,16 +921,32 @@ impl<'d> Soc<'d> {
                     st.rng ^= st.rng << 17;
                     let ok = st.rng % 10 >= 3;
                     st.held = (!ok).then_some(req);
-                    st.refused += u64::from(!ok);
                     ok
                 }
             };
-            if self.stall.is_some() {
+            self.refused += u64::from(!answer);
+            if !matches!(self.pace, Pace::Now) {
                 self.sim
                     .set(self.io.d_ready, Logic::from_u64(u64::from(answer), 1));
             }
             if answer {
                 let index = (req.0 >> 3) as usize;
+                let gnt = self.get(self.arb_gnt);
+                self.masters[(gnt.trailing_zeros() as usize).min(2)] += 1;
+                if req.1 != 0 && !self.gpu_writes.is_empty() {
+                    let inside = self
+                        .gpu_writes
+                        .iter()
+                        .any(|&(lo, hi)| (lo..hi).contains(&req.0));
+                    assert!(
+                        (gnt == 1 << 2) == inside,
+                        "clock {}: master {gnt:#b} wrote RAM + {:#x}, {} the GPU's surfaces and \
+                         slots",
+                        self.cycles,
+                        req.0,
+                        if inside { "inside" } else { "outside" }
+                    );
+                }
                 if req.1 != 0 {
                     let mask = lanes(req.2);
                     let cell = &mut self.ram[index];
@@ -742,14 +966,19 @@ impl<'d> Soc<'d> {
                 self.cycles
             );
         }
-        if self.decoder {
-            if self.get(self.join.m_req) & self.get(self.join.m_ready) != 0 {
-                self.transfers += 1;
-                self.writes += self.get(self.join.m_we);
+        if self.top == Top::Base {
+            for w in [&self.h264, &self.gpu] {
+                let req = self.sim.get(w.s_req).to_u64().expect("two-state");
+                self.sim.set(w.s_ready, Logic::from_u64(req, 1));
             }
         } else {
-            let req = self.get(self.join.s_req);
-            self.sim.set(self.join.s_ready, Logic::from_u64(req, 1));
+            for (k, w) in [self.h264.m_req, self.gpu.m_req].into_iter().enumerate() {
+                let ready = [self.h264.m_ready, self.gpu.m_ready][k];
+                if self.get(w) & self.get(ready) != 0 {
+                    self.transfers[k] += 1;
+                    self.writes[k] += self.get([self.h264.m_we, self.gpu.m_we][k]);
+                }
+            }
         }
         self.sim.step();
         self.cycles += 1;
@@ -768,11 +997,11 @@ impl<'d> Soc<'d> {
     /// At a transfer on the RAM data port, requires exactly one master to
     /// have the port and to be asking, counts for every other asking
     /// master one more transfer waited through, and requires the
-    /// arbiter's promise: with N masters, never more than N - 1.
+    /// arbiter's promise to each (`arbiter_bound`).
     fn arbiter_fairness(&mut self) {
-        let n = self.sim.get(self.join.arb_req).width() as usize;
-        let req = self.get(self.join.arb_req);
-        let gnt = self.get(self.join.arb_gnt);
+        let n = self.sim.get(self.arb_req).width() as usize;
+        let req = self.get(self.arb_req);
+        let gnt = self.get(self.arb_gnt);
         let cycles = self.cycles;
         assert!(
             gnt.count_ones() == 1 && req & gnt == gnt,
@@ -788,9 +1017,11 @@ impl<'d> Soc<'d> {
                 st.waited[k] + 1
             };
             st.worst[k] = st.worst[k].max(st.waited[k]);
+            let bound = arbiter_bound(n as u64, Some(2), GPU_RUN, k as u64);
             assert!(
-                st.waited[k] < n as u64,
-                "clock {cycles}: master {k} waited through {} transfers of the others",
+                st.waited[k] <= bound,
+                "clock {cycles}: master {k} waited through {} transfers of the others, \
+                 more than its {bound}",
                 st.waited[k]
             );
         }
@@ -1047,18 +1278,6 @@ fn arbiter_design(dir: &Path, n: u32, prio: u32, run: u32) -> Design {
     design.expect("the arbiter elaborates")
 }
 
-/// The arbiter's promise to each master (`rv64_soc_ram_arbiter`), in
-/// transfers of the others a master waits through once it asks: N - 1
-/// round robin; with a priority master first for `run` transfers in a
-/// row, one for it and (N - 2) + `run` * (N - 1) for each other.
-fn arbiter_bound(n: u64, prio: Option<u64>, run: u64, master: u64) -> u64 {
-    match prio {
-        None => n - 1,
-        Some(p) if p == master => 1,
-        Some(_) => (n - 2) + run * (n - 1),
-    }
-}
-
 /// The arbiter's policy written again from its comment, as a model the
 /// test steps beside the RTL: which master it grants this clock.
 struct ArbiterModel {
@@ -1310,7 +1529,7 @@ fn the_ram_arbiter_keeps_its_policy_for_any_number_of_masters() {
 // ---------------------------------------------------------------------------
 
 /// A program for the whole system: it stores, at `RESULTS`, the
-/// decoder's ID and PARAMS read by the core; enables the decoder's PLIC
+/// decoder's ID and PARAMS read by the core, and the GPU's ID at 64; enables the decoder's PLIC
 /// source (11) for context 0 and its FETCHED interrupt; points it at 8
 /// bytes in RAM and starts a chunk (not the last, so the decoder just
 /// waits for more); spins until `mip.MEIP`; then stores a 1, BS_ADDR
@@ -1326,6 +1545,9 @@ fn joined_program() -> Vec<u32> {
         sd(T2, T1, 0),
         ld(T2, T0, 0x58), // PARAMS
         sd(T2, T1, 8),
+        lui(T3, 0x10020), // the GPU's ID
+        lw(T2, T3, 0),
+        sd(T2, T1, 64),
         lui(T3, 0xC000), // the PLIC: source 11 at priority 1, for context 0
         addi(T4, 0, 1),
         sw(T4, T3, 44),
@@ -1380,9 +1602,11 @@ fn two_state(value: &Logic) -> Logic {
     Logic::from_planes(value.width(), value.is_signed(), words, unknown)
 }
 
-/// The whole of `rv64_soc`, decoder inside, on both engines side by
-/// side: the event-driven one, which is the reference, and the compiled
-/// one, which the decoding tests run on. The core reaches the decoder's
+/// The whole system with every device built (`rv64_soc_sim_h264`: the
+/// GPU with its JPEG and MPEG-2 decoders and its display running, and
+/// `h264_accel`) on both engines side by side: the event-driven one,
+/// which is the reference, and the compiled one, which the decoding and
+/// GPU tests run on. The core reads the GPU's ID, reaches the decoder's
 /// registers, the decoder fetches from RAM through the arbiter, and its
 /// interrupt reaches the core through the PLIC, then the core resets the
 /// decoder through `CTRL.RESET` (`dec_run` falls at an edge, and with it
@@ -1401,15 +1625,16 @@ fn two_state(value: &Logic) -> Logic {
 /// window at the wrong address or decoded short, a decoder port left
 /// unconnected or crossed in the top, the interrupt on a PLIC source
 /// other than 11, the arbiter never granting the decoder, the decoder
-/// built at parameters other than `SOC_PARAMS`. Would not catch: a
+/// built at parameters other than `SOC_PARAMS`, the GPU not answering
+/// at 0x1002_0000. Would not catch: a
 /// difference only a decoded picture, a reset in the middle of a picture or a
 /// longer run reaches (the decoding tests compare every frame with
 /// ffmpeg's instead), or anything both engines get wrong alike.
 #[test]
 fn the_two_engines_agree_on_the_whole_system() {
     let Some(dir) = example() else { return };
-    let design = soc_design(&dir);
-    let top = half(&design, "rv64_soc");
+    let design = design_of(&dir, Some(Top::SimH264));
+    let top = half(&design, Top::SimH264.module());
     let files = || {
         let mut f = MemoryFiles::new();
         f.insert("sw/bootrom.hex", read(&dir, "sw/bootrom.hex"));
@@ -1595,6 +1820,11 @@ fn the_two_engines_agree_on_the_whole_system() {
     assert_eq!(result(4) & 0xF, 2, "PEND is FETCHED and nothing else");
     assert_eq!(result(5), 11, "context 0 claims the decoder's source");
     assert_eq!(result(7), 0, "PEND after the decoder's reset");
+    assert_eq!(
+        result(8),
+        GPU_ID,
+        "the core reads the GPU's ID at 0x1002_0000"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1762,12 +1992,13 @@ const SOC_LAYOUT: u64 = 0x0203_0028_0008_0018;
 /// And `REGION`: six slots of 40 rows of 4 KiB, 960 KiB.
 const SOC_REGION: u64 = 6 * 40 * 4096;
 
-/// `sw/h264_bare.c` compiled and linked at the start of RAM, as bytes
-/// from 0x8000_0000; `None` (and why) without a RISC-V toolchain.
-fn h264_program(dir: &Path) -> Option<Vec<u8>> {
+/// A bare-metal program of `sw/` (`h264_bare.c`, `gpu_demo.c`) compiled
+/// with `sw/bare.S` and linked by `sw/bare.ld` at the start of RAM, as
+/// bytes from 0x8000_0000; `None` (and why) without a RISC-V toolchain.
+fn bare_program(dir: &Path, source: &str) -> Option<Vec<u8>> {
     let tools = bench::tools()?;
-    let work = scratch("h264-bare");
-    let elf = work.join("h264_bare.elf");
+    let work = scratch("bare");
+    let elf = work.join("program.elf");
     let mut cc = Command::new(&tools.cc);
     cc.args(&tools.base)
         .args([
@@ -1785,15 +2016,15 @@ fn h264_program(dir: &Path) -> Option<Vec<u8>> {
             "-static",
             "-T",
         ])
-        .arg(dir.join("sw/h264_bare.ld"))
+        .arg(dir.join("sw/bare.ld"))
         .arg("-o")
         .arg(&elf)
-        .arg(dir.join("sw/h264_bare.S"))
-        .arg(dir.join("sw/h264_bare.c"));
-    run(&mut cc).unwrap_or_else(|e| panic!("sw/h264_bare.c does not build:\n{e}"));
+        .arg(dir.join("sw/bare.S"))
+        .arg(dir.join("sw").join(source));
+    run(&mut cc).unwrap_or_else(|e| panic!("sw/{source} does not build:\n{e}"));
     let image = bench::Image::of(&tools, &elf).unwrap_or_else(|e| panic!("{e}"));
     println!(
-        "sw/h264_bare.c: {} bytes, built with {}",
+        "sw/{source}: {} bytes, built with {}",
         image.bytes.len(),
         tools.version
     );
@@ -1871,7 +2102,8 @@ fn play(
     stall: Option<u64>,
     cap: u64,
 ) -> Result<Played, String> {
-    let mut soc = Soc::with(design, dir, true, stall);
+    let pace = stall.map_or(Pace::Now, Pace::Stall);
+    let mut soc = Soc::with(design, dir, Top::SimH264, pace);
     soc.load(0, program);
     let mut boxed = b"H264STRM".to_vec();
     boxed.extend_from_slice(&(stream.len() as u64).to_le_bytes());
@@ -1951,9 +2183,9 @@ fn play(
         simulated: soc.cycles,
         secs,
         instret,
-        transfers: soc.transfers,
-        writes: soc.writes,
-        stall: soc.stall.as_ref().map(|s| (s.refused, s.worst.clone())),
+        transfers: soc.transfers[0],
+        writes: soc.writes[0],
+        stall: soc.stall.as_ref().map(|s| (soc.refused, s.worst.clone())),
         memory: memory_use(),
     })
 }
@@ -1975,10 +2207,10 @@ fn play_all(names: &[(&str, Option<u64>)]) {
         .collect();
     let names = names.as_slice();
     let Some(dir) = example() else { return };
-    let Some(program) = h264_program(&dir) else {
+    let Some(program) = bare_program(&dir, "h264_bare.c") else {
         return;
     };
-    let design = soc_design(&dir);
+    let design = design_of(&dir, Some(Top::SimH264));
     let cap = limit("RETICLE_RV64_SOC_CYCLES", 20_000_000);
     let results = jobs::map(names, |&(name, stall)| {
         let Some((bytes, want)) = h264_stream(name) else {
@@ -2092,4 +2324,732 @@ fn the_core_decodes_more_baseline_h264() {
         ("p_80x48_pan", None),
         ("craft_reorder", None),
     ]);
+}
+
+// ---------------------------------------------------------------------------
+// The GPU, driven by a program on the core through its command ring
+// ---------------------------------------------------------------------------
+
+/// `rv64_soc_sim`'s raster: 64 x 48 in 114 x 56.
+const RASTER: gpu::Raster = gpu::Raster {
+    h: [64, 8, 8, 34],
+    v: [48, 2, 2, 4],
+};
+/// Its decoders' frame layout: 2 x 2 tiles, pictures up to 64 x 64.
+const SIM_LAYOUT: gpu::Layout = gpu::Layout { tw: 2, th: 2 };
+/// The device tree's regions for the GPU (`sw/rv64_soc.dts`): base and
+/// size.
+const GPU_DISPLAY: (u64, u64) = (0x83B0_0000, 0x40_0000);
+const GPU_FRAMES: (u64, u64) = (0x8270_0000, 0x140_0000);
+/// gpu2d's ID ("GP2D"), and the slots of the decoders it builds at its
+/// defaults (JPEG 3, MPEG-2 5).
+const GPU_ID: u64 = 0x4750_3244;
+const GPU_SLOTS: [u64; 2] = [3, 5];
+/// A 64 x 48 framebuffer, rounded up to 4 KiB as the program places them.
+const FB_BYTES: u64 = 0x2000;
+/// `sw/gpu_demo.c`'s colours.
+const C_BACK: u16 = 0x2945;
+const C_RECT: u16 = 0xF800;
+const C_STRIP: u16 = 0x07E0;
+const C_BAR: u16 = 0x001F;
+/// The test streams: a 4:2:0 JPEG and MPEG-2 with I, P and B pictures,
+/// each beside ffmpeg's decode of it (`testdata/ip/*/make.sh`).
+const DEMO_JPEG: &str = "jpeg/ff420_48x32_q3";
+const DEMO_MPEG2: &str = "mpeg2/ipb_64x48";
+
+/// A file of `testdata/ip`, or `None` (and why) if absent.
+fn testdata(rel: &str) -> Option<Vec<u8>> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("testdata/ip")
+        .join(rel);
+    let bytes = fs::read(&path).ok();
+    if bytes.is_none() {
+        println!("skipping: {} is not in this copy", path.display());
+    }
+    bytes
+}
+
+/// What one run of the demo did.
+struct DemoRun {
+    lines: Vec<String>,
+    /// Every whole frame the pixel stream showed.
+    frames: Vec<Vec<u16>>,
+    /// The pictures the GPU took, as RAM held them then.
+    pics: Vec<gpu::Pic>,
+    simulated: u64,
+    secs: f64,
+    instret: u64,
+    gpu_transfers: u64,
+    gpu_writes: u64,
+    /// With a stalling RAM: clocks refused, and for each master the most
+    /// transfers of others it waited through.
+    stall: Option<(u64, Vec<u64>)>,
+    memory: String,
+}
+
+/// Runs `sw/gpu_demo.c` on `rv64_soc_sim` with the streams in RAM, the
+/// RAM data port at `pace`, until it says it is done (or `cap` clocks
+/// pass), then two frames more so that the last picture is shown; decodes
+/// the pixel stream at every clock and copies each decoded picture out of
+/// RAM in the clock the GPU takes it.
+fn run_demo(
+    design: &Design,
+    dir: &Path,
+    program: &[u8],
+    streams: (&[u8], &[u8]),
+    pictures: u64,
+    pace: Pace,
+    cap: u64,
+) -> Result<DemoRun, String> {
+    let mut soc = Soc::with(design, dir, Top::Sim, pace);
+    // The framebuffers and the slots: where the GPU may write and the
+    // core may not.
+    let slot = u64::from(SIM_LAYOUT.frame_rows()) * 4096;
+    let display = GPU_DISPLAY.0 - gpu::RAM_BASE;
+    let frames = GPU_FRAMES.0 - gpu::RAM_BASE;
+    soc.gpu_writes = vec![
+        (display, display + 2 * FB_BYTES),
+        (frames, frames + (GPU_SLOTS[0] + GPU_SLOTS[1]) * slot),
+    ];
+    soc.load(0, program);
+    let mut boxed = b"GPUDEMO1".to_vec();
+    boxed.extend_from_slice(&pictures.to_le_bytes());
+    for s in [streams.0, streams.1] {
+        boxed.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        boxed.extend_from_slice(s);
+        boxed.resize(boxed.len().next_multiple_of(8), 0);
+    }
+    soc.load(STREAM_BOX, &boxed);
+    let pins = [
+        "vid_de",
+        "vid_hs",
+        "vid_vs",
+        "vid_sof",
+        "vid_sol",
+        "vid_pixel",
+    ]
+    .map(|n| soc.net(n));
+    // The engine's outputs that say which picture it took (gpu2d's
+    // internals: tests/ip_gpu2d.rs probes the same).
+    let probe = [
+        "d_pop", "pic_dec", "pic_slot", "pic_w", "pic_h", "pic_fmt", "pic_poc",
+    ]
+    .map(|n| soc.net(&format!("soc.gpu.u_engine.{n}")));
+    let fbase = [GPU_FRAMES.0, GPU_FRAMES.0 + GPU_SLOTS[0] * slot];
+    let mut screen = gpu::Display::new(RASTER);
+    let mut pics = Vec::new();
+    let start = Instant::now();
+    let mut seen = 0;
+    let mut end: Option<u64> = None;
+    let frame_clocks = RASTER.h.iter().sum::<u64>() * RASTER.v.iter().sum::<u64>();
+    while soc.cycles < end.unwrap_or(cap) {
+        let p = pins.map(|n| soc.get(n));
+        screen.sample(
+            p[0] != 0,
+            p[1] != 0,
+            p[2] != 0,
+            p[3] != 0,
+            p[4] != 0,
+            p[5] as u16,
+        );
+        if soc.get(probe[0]) != 0 {
+            let v = probe.map(|n| soc.get(n) as u32);
+            let t = gpu::Taken {
+                dec: v[1],
+                slot: v[2],
+                w: v[3],
+                h: v[4],
+                fmt: v[5],
+                poc: v[6],
+            };
+            let at = fbase.get(t.dec as usize).copied().ok_or_else(|| {
+                format!(
+                    "clock {}: the GPU took a picture of decoder {}",
+                    soc.cycles, t.dec
+                )
+            })?;
+            pics.push(gpu::Pic::snapshot(&|a| soc.byte(a), SIM_LAYOUT, at, &t));
+        }
+        soc.step();
+        if let Some(e) = screen.error.take() {
+            return Err(format!("the pixel stream: {e}"));
+        }
+        if end.is_none() && soc.console.len() != seen {
+            seen = soc.console.len();
+            let text = soc.console_text();
+            if text.ends_with('\n') {
+                let last = text.trim_end().rsplit('\n').next().unwrap_or("");
+                if last.starts_with("gpu: done") || last.starts_with("gpu: error") {
+                    end = Some(soc.cycles + 2 * frame_clocks + 200);
+                }
+            }
+        }
+    }
+    let secs = start.elapsed().as_secs_f64();
+    let text = soc.console_text();
+    if end.is_none() {
+        return Err(format!(
+            "no end within {cap} clocks; pc {:#x}; console:\n{text}",
+            soc.pc()
+        ));
+    }
+    if soc.rx.framing_errors != 0 {
+        return Err(format!("framing errors on uart_tx:\n{text}"));
+    }
+    let lines: Vec<String> = text.lines().map(|l| l.trim_end().to_owned()).collect();
+    if let Some(e) = lines.iter().find(|l| l.starts_with("gpu: error")) {
+        return Err(format!("{e}\nconsole:\n{text}"));
+    }
+    let instret = soc.instret();
+    Ok(DemoRun {
+        lines,
+        frames: screen.frames,
+        pics,
+        simulated: soc.cycles,
+        secs,
+        instret,
+        gpu_transfers: soc.transfers[1],
+        gpu_writes: soc.writes[1],
+        stall: soc.stall.as_ref().map(|s| (soc.refused, s.worst.clone())),
+        memory: memory_use(),
+    })
+}
+
+/// The pictures every stage of `sw/gpu_demo.c` flips to, rendered by the
+/// reference from the decoded pictures the GPU took: the script written
+/// again from the program's comment, for the 64 x 48 display.
+fn demo_images(jpeg: &gpu::Pic, mpeg2: &[gpu::Pic]) -> Vec<Vec<u16>> {
+    use gpu::Rect;
+    let (wu, hu) = (RASTER.h[0] as u32, RASTER.v[0] as u32);
+    let (w, h) = (i64::from(wu), i64::from(hu));
+    let surface = |k: u64| gpu::Surface {
+        base: GPU_DISPLAY.0 + k * FB_BYTES,
+        stride: 2 * wu,
+        w: wu,
+        h: hu,
+    };
+    let fb = [surface(0), surface(1)];
+    let mut mem = gpu::Mem {
+        base: GPU_DISPLAY.0,
+        bytes: vec![0; 2 * FB_BYTES as usize],
+    };
+    let r = |x, y, w, h| Rect { x, y, w, h };
+    let (rw, rh) = (w / 5, h / 6);
+    let (wx, wy, ww, wh) = (w / 8, h / 6, w * 3 / 4, h / 2);
+    let mut images = Vec::new();
+    // Stage 1: clear, the JPEG scaled, a rectangle and a copy of it.
+    mem.fill(&fb[0], r(0, 0, w, h), C_BACK);
+    let src = r(0, 0, i64::from(jpeg.w), i64::from(jpeg.h));
+    let dst = r(w / 16, h / 12, w * 7 / 8, h * 3 / 4);
+    mem.yuv_blit(&fb[0], jpeg, dst, src, true, 2);
+    mem.fill(&fb[0], r(2, 2, rw, rh), C_RECT);
+    mem.copy(&fb[0], &fb[0], r(w - rw - 2, h - rh - 2, rw, rh), 2, 2);
+    images.push(mem.image(&fb[0]));
+    // Stage 2: across, the window scrolled up four lines, the strip.
+    mem.copy(&fb[1], &fb[0], r(0, 0, w, h), 0, 0);
+    mem.copy(&fb[1], &fb[1], r(wx, wy, ww, wh - 4), wx, wy + 4);
+    mem.fill(&fb[1], r(wx, wy + wh - 4, ww, 4), C_STRIP);
+    images.push(mem.image(&fb[1]));
+    // Stage 3: back across, the window scrolled right three, the column.
+    mem.copy(&fb[0], &fb[1], r(0, 0, w, h), 0, 0);
+    mem.copy(&fb[0], &fb[0], r(wx + 3, wy, ww - 3, wh), wx, wy);
+    mem.fill(&fb[0], r(wx, wy, 3, wh), C_BAR);
+    images.push(mem.image(&fb[0]));
+    // The video, each picture into the buffer not on screen.
+    for (k, p) in mpeg2.iter().enumerate() {
+        let back = &fb[(k + 1) % 2];
+        let src = r(0, 0, i64::from(p.w), i64::from(p.h));
+        mem.yuv_blit(back, p, r(0, 0, w, h), src, true, 0);
+        images.push(mem.image(back));
+    }
+    images
+}
+
+/// One run of the demo, every check applied: the program's lines about
+/// the device; the decoded pictures against ffmpeg's decodes; every frame
+/// of the pixel stream against the reference's pictures. Returns the
+/// report.
+fn demo(
+    design: &Design,
+    dir: &Path,
+    program: &[u8],
+    pictures: u64,
+    pace: Pace,
+) -> Result<String, String> {
+    let (Some(jpeg), Some(jpeg_ff), Some(m2v), Some(m2v_ff)) = (
+        testdata(&format!("{DEMO_JPEG}.jpg")),
+        testdata(&format!("{DEMO_JPEG}.yuv")),
+        testdata(&format!("{DEMO_MPEG2}.m2v")),
+        testdata(&format!("{DEMO_MPEG2}.yuv")),
+    ) else {
+        return Ok("skipped: no test streams".into());
+    };
+    let per = 64 * 48 * 3 / 2;
+    assert!(
+        pictures as usize * per <= m2v_ff.len(),
+        "more pictures than the stream has"
+    );
+    let cap = limit("RETICLE_RV64_SOC_CYCLES", 3_000_000 + 400_000 * pictures);
+    let run = run_demo(design, dir, program, (&jpeg, &m2v), pictures, pace, cap)?;
+    let text = run.lines.join("\n");
+    let has = |want: &str| -> Result<(), String> {
+        if run.lines.iter().any(|l| l == want) {
+            Ok(())
+        } else {
+            Err(format!("no line `{want}`; console:\n{text}"))
+        }
+    };
+    let find = |prefix: &str| -> Result<&String, String> {
+        run.lines
+            .iter()
+            .find(|l| l.starts_with(prefix))
+            .ok_or_else(|| format!("no line `{prefix}...`; console:\n{text}"))
+    };
+    // The device as the program found it through the tree, and its
+    // registers.
+    let slot = u64::from(SIM_LAYOUT.frame_rows()) * 4096;
+    has(&format!(
+        "gpu: regs 0x10020000 irq 12 display {:#x}+{:#x} frames {:#x}+{:#x}",
+        GPU_DISPLAY.0, GPU_DISPLAY.1, GPU_FRAMES.0, GPU_FRAMES.1
+    ))?;
+    // PARAMS: AW 32, log2 LB_PIX 11, log2 LINES 2, DW 64. DEC_PARAMS:
+    // JPEG and MPEG-2 built, their slots. DEC_LAYOUT: 2 x 2 tiles and
+    // the rows of a slot.
+    let params = 32 | 11 << 8 | 2 << 12 | 64 << 16;
+    let decp = 3 | GPU_SLOTS[0] << 8 | GPU_SLOTS[1] << 16;
+    let layout = 2 | 2 << 8 | u64::from(SIM_LAYOUT.frame_rows()) << 16;
+    has(&format!(
+        "gpu: id {GPU_ID:#x} version 0x2 size 64x48 params {params:#x} dec {decp:#x} layout \
+         {layout:#x}"
+    ))?;
+    has(&format!(
+        "gpu: fb {:#x} {:#x} ring {:#x} jpeg {:#x} mpeg2 {:#x}",
+        GPU_DISPLAY.0,
+        GPU_DISPLAY.0 + FB_BYTES,
+        GPU_DISPLAY.0 + 2 * FB_BYTES,
+        GPU_FRAMES.0,
+        GPU_FRAMES.0 + GPU_SLOTS[0] * slot
+    ))?;
+    has(&format!(
+        "gpu: jpeg 48x32, {} bytes; mpeg2 64x48, {} bytes, {pictures} pictures",
+        jpeg.len(),
+        m2v.len()
+    ))?;
+    let done = find("gpu: done")?;
+    let flips = 3 + pictures;
+    if !done.starts_with(&format!("gpu: done, {flips} flips, frames "))
+        || !done.contains(", underruns 0, status 0x10, ")
+        || !done.contains(&format!(", irqs {flips}, "))
+    {
+        return Err(format!(
+            "`{done}`: not {flips} flips and FENCE interrupts, no underrun, and STATUS only \
+             the display on"
+        ));
+    }
+    // The pictures the GPU took: the JPEG and then the MPEG-2 ones in
+    // display order, each within its decoder's tolerance of ffmpeg's
+    // decode (2 for JPEG, 3 for MPEG-2: their READMEs).
+    let (jp, mp): (Vec<&gpu::Pic>, Vec<&gpu::Pic>) = run.pics.iter().partition(|p| p.dec == 0);
+    if jp.len() != 1 || mp.len() != pictures as usize {
+        return Err(format!(
+            "the GPU took {} JPEG and {} MPEG-2 pictures, not 1 and {pictures}",
+            jp.len(),
+            mp.len()
+        ));
+    }
+    let j = jp[0];
+    if (j.w, j.h, j.fmt) != (48, 32, 1) {
+        return Err(format!(
+            "the JPEG picture is {}x{} format {}",
+            j.w, j.h, j.fmt
+        ));
+    }
+    let d = gpu::max_diff(&j.planes(), &jpeg_ff);
+    if d > 2 {
+        return Err(format!("the JPEG picture is {d} from ffmpeg's decode"));
+    }
+    let mut frame_clocks = Vec::new();
+    for (k, p) in mp.iter().enumerate() {
+        if (p.w, p.h, p.fmt, p.poc) != (64, 48, 1, k as u32) {
+            return Err(format!(
+                "MPEG-2 picture {k}: {}x{} format {} poc {}",
+                p.w, p.h, p.fmt, p.poc
+            ));
+        }
+        let d = gpu::max_diff(&p.planes(), &m2v_ff[k * per..(k + 1) * per]);
+        if d > 3 {
+            return Err(format!("MPEG-2 picture {k} is {d} from ffmpeg's decode"));
+        }
+        let line = find(&format!("mpeg2 picture {k}: "))?;
+        if !line.starts_with(&format!("mpeg2 picture {k}: 64x48 poc {k} clocks ")) {
+            return Err(format!("`{line}`: not picture {k}, 64x48, order count {k}"));
+        }
+        frame_clocks.push(word_after(line, "clocks").unwrap_or("?").to_owned());
+    }
+    // Every frame shown, against the reference's pictures.
+    let mpics: Vec<gpu::Pic> = mp.into_iter().cloned().collect();
+    let images = demo_images(j, &mpics);
+    let shown = gpu::frames_are_the_pictures(&run.frames, &images, 0)?;
+    let stage = |name: &str| -> String {
+        find(name)
+            .ok()
+            .and_then(|l| word_after(l, "clocks"))
+            .unwrap_or("?")
+            .to_owned()
+    };
+    Ok(format!(
+        "{} frames of the stream, every one the border or a picture of the script: {} \
+         pictures, shown in {shown:?} frames each; clocks a stage: clear, JPEG and \
+         rectangle {}, scroll up {}, scroll right {}; an MPEG-2 frame (wait, blit, flip): \
+         {}; `{done}`; {} clocks simulated, {} instructions, in {:.1} s ({:.0} clocks a \
+         second); GPU {} transfers ({} writes){}; {}",
+        run.frames.len(),
+        images.len(),
+        stage("stage 1"),
+        stage("stage 2"),
+        stage("stage 3"),
+        frame_clocks.join(", "),
+        run.simulated,
+        run.instret,
+        run.secs,
+        run.simulated as f64 / run.secs.max(1e-9),
+        run.gpu_transfers,
+        run.gpu_writes,
+        run.stall
+            .as_ref()
+            .map_or(String::new(), |(r, worst)| format!(
+                "; RAM refused {r} clocks; the most transfers of others each master (core, \
+             h264_accel, GPU) waited through: {worst:?}"
+            )),
+        run.memory
+    ))
+}
+
+/// `sw/gpu_demo.c` on the core, through the GPU's command ring only:
+/// the screen cleared, a JPEG decoded and blitted scaled, a rectangle
+/// filled and copied, a window scrolled up and right by overlapping
+/// copies, each stage flipped to at vertical blanking, then MPEG-2
+/// pictures decoded into the screen with a flip between them. The pixel
+/// stream is decoded at every clock and every whole frame it showed must
+/// be the border (before the first flip) or one of the pictures the
+/// reference renders from the script and the decoded pictures, in order,
+/// none skipped; the decoded pictures are held to ffmpeg's decodes; the
+/// program's lines about the device are checked; every write on the RAM
+/// data port is checked for who made it (the GPU only into its
+/// framebuffers and slots, the core never there).
+///
+/// Would catch: the GPU at the wrong window, interrupt or memory region
+/// (the program, the device tree and the RTL disagreeing); the GPU's
+/// master port not reaching RAM through the arbiter, or a write by it not
+/// visible to its own later reads; a command encoded wrong by the
+/// program (the frame would differ from the reference's); a decoder's
+/// picture not reaching the screen, or reaching it torn, out of order or
+/// late; the display not taking its configuration at the flip. Would not
+/// catch: anything gpu2d's own tests check and this does not repeat
+/// (every clip, key, scale and pan), the two clocks' crossings (the
+/// pixel clock is the system's here), or anything on a part.
+///
+/// Run twice, at most `RETICLE_TEST_JOBS` at once: with the RAM
+/// answering in the clock, for the clocks a stage and a frame take, and
+/// refusing three clocks in ten, with the arbiter's bounds checked at
+/// every transfer on the real masters (the GPU's one, the core's 33).
+/// Three MPEG-2 pictures (`RETICLE_RV64_SOC_PICTURES` for more): the
+/// first I, B and B in display order.
+#[test]
+fn the_core_draws_and_plays_video_through_the_gpu() {
+    let pictures = limit("RETICLE_RV64_SOC_PICTURES", 3);
+    play_demo(pictures);
+}
+
+/// The same with every picture of the stream: ten, I, P and B.
+#[test]
+#[ignore = "a minute: the whole MPEG-2 stream through the GPU, twice"]
+fn the_core_plays_the_whole_mpeg2_stream_through_the_gpu() {
+    play_demo(10);
+}
+
+fn play_demo(pictures: u64) {
+    let Some(dir) = example() else { return };
+    let Some(program) = bare_program(&dir, "gpu_demo.c") else {
+        return;
+    };
+    let design = design_of(&dir, Some(Top::Sim));
+    let paces = [
+        ("RAM answering at once", Pace::Now),
+        ("RAM stalling", Pace::Stall(5)),
+    ];
+    let results = jobs::map(&paces, |&(_, pace)| {
+        demo(&design, &dir, &program, pictures, pace)
+    });
+    let mut failed = Vec::new();
+    for ((name, _), r) in paces.iter().zip(results) {
+        match r {
+            Ok(report) => println!("{name}: {report}"),
+            Err(e) => {
+                println!("{name}: {e}");
+                failed.push(format!("{name}: {e}"));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+// ---------------------------------------------------------------------------
+// The display's margin in the system, with the core taking the memory
+// ---------------------------------------------------------------------------
+
+/// A program for the margin measurement: it turns the display on at
+/// `GPU_DISPLAY` by the GPU's registers (stride, base, ENABLE with
+/// COMMIT), then copies a 2 KiB block in RAM a doubleword at a time,
+/// for ever: a load and a store every few instructions, each one a
+/// random access to the memory, which is the core at its most demanding
+/// short of a cache it does not have.
+fn copy_loop_program() -> Vec<u32> {
+    use rv::*;
+    vec![
+        lui(T0, 0x10020), // the GPU's registers
+        addi(T1, 0, 128), // SCAN_STRIDE: a 64-pixel line
+        sw(T1, T0, 0x38),
+        lui(T1, 0x83B00), // SCAN_BASE (the low 32 bits of the sign-extended value)
+        sw(T1, T0, 0x34),
+        addi(T1, 0, 3), // SCAN_CTRL: ENABLE and COMMIT
+        sw(T1, T0, 0x30),
+        auipc(T2, 0x100), // from RAM + 1 MiB
+        andi(T2, T2, -8),
+        auipc(T3, 0x200), // to RAM + 2 MiB
+        andi(T3, T3, -8),
+        addi(T4, 0, 0),
+        add(T5, T2, T4), // loop:
+        ld(T6, T5, 0),
+        add(T5, T3, T4),
+        sd(T6, T5, 0),
+        addi(T4, T4, 8),
+        andi(T4, T4, 0x7F8),
+        beq(0, 0, -24),
+    ]
+}
+
+/// What the margin probe saw: for every line due once the display was
+/// on, the clocks between its last doubleword and the event it was due
+/// at (negative: late), as `tests/ip_gpu2d.rs` times the same lines.
+#[derive(Default)]
+struct Margin {
+    /// The clock each line of the current frame was wholly fetched.
+    done_at: Vec<Option<u64>>,
+    slack: Vec<i64>,
+    late: u64,
+    /// Clocks each line's fetch took, first request to last word.
+    fetch: Vec<u64>,
+    started: Option<u64>,
+    busy: bool,
+    fl: u64,
+    /// A frame's restart has been seen: every line from here is timed.
+    armed: bool,
+}
+
+/// The display's margin on `rv64_soc_sim` built with `edits`, the RAM
+/// data port shaped like the board's SDRAM and the core in
+/// `copy_loop_program`, over `frames` frames from the first restart of
+/// the display: (lines due, late, least and mean slack, mean and most
+/// fetch, the GPU's own UNDERRUNS, core transfers, GPU transfers).
+fn display_margin(dir: &Path, edits: &[(&str, &str)], frames: u64) -> MarginReport {
+    let design = build_edited(dir, Some(Top::Sim.module()), edits)
+        .elaboration
+        .design
+        .expect("a design");
+    let mut soc = Soc::with(&design, dir, Top::Sim, Pace::Sdram);
+    let program: Vec<u8> = copy_loop_program()
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+    soc.load(0, &program);
+    let [fl, ev_hit, ev_line, busy, a_en, unders] = [
+        "u_scan.fl",
+        "u_scan.ev_hit",
+        "u_scan.ev_line",
+        "u_scan.busy",
+        "u_scan.a_en",
+        "unders",
+    ]
+    .map(|n| soc.net(&format!("soc.gpu.{n}")));
+    let va = RASTER.v[0];
+    let vt: u64 = RASTER.v.iter().sum();
+    let frame_clocks = RASTER.h.iter().sum::<u64>() * vt;
+    let mut m = Margin {
+        done_at: vec![None; va as usize],
+        ..Margin::default()
+    };
+    let mut until = None;
+    let mut unders0 = 0;
+    let mut core0 = 0;
+    while until.is_none_or(|u| soc.cycles < u) {
+        assert!(soc.cycles < 40 * frame_clocks, "the display never came on");
+        let b = soc.get(busy) != 0;
+        if b && !m.busy {
+            m.started = Some(soc.cycles);
+        }
+        m.busy = b;
+        let f = soc.get(fl);
+        if f == 0 && m.fl != 0 {
+            m.done_at = vec![None; va as usize];
+            if !m.armed {
+                unders0 = soc.get(unders);
+                core0 = soc.masters[0];
+                until = Some(soc.cycles + frames * frame_clocks);
+            }
+            m.armed = true;
+        }
+        if f == m.fl + 1 && m.armed {
+            m.done_at[m.fl as usize] = Some(soc.cycles);
+            if let Some(t) = m.started.take() {
+                m.fetch.push(soc.cycles - t);
+            }
+        }
+        m.fl = f;
+        if soc.get(ev_hit) != 0 && m.armed && soc.get(a_en) != 0 {
+            let e = soc.get(ev_line);
+            let due = if e + 1 < va {
+                Some(e + 1)
+            } else if e == vt - 1 {
+                Some(0)
+            } else {
+                None
+            };
+            if let Some(n) = due {
+                match m.done_at[n as usize] {
+                    Some(t) => m.slack.push((soc.cycles - t) as i64),
+                    None => {
+                        m.late += 1;
+                        m.slack.push(-1);
+                    }
+                }
+            }
+        }
+        soc.step();
+    }
+    let on_time: Vec<i64> = m.slack.iter().copied().filter(|&s| s >= 0).collect();
+    MarginReport {
+        due: m.slack.len() as u64,
+        late: m.late,
+        least: on_time.iter().copied().min(),
+        mean: on_time.iter().sum::<i64>() / on_time.len().max(1) as i64,
+        fetch_mean: m.fetch.iter().sum::<u64>() / m.fetch.len().max(1) as u64,
+        fetch_most: m.fetch.iter().copied().max().unwrap_or(0),
+        underruns: soc.get(unders) - unders0,
+        core: soc.masters[0] - core0,
+        clocks: frames * frame_clocks,
+    }
+}
+
+struct MarginReport {
+    due: u64,
+    late: u64,
+    least: Option<i64>,
+    mean: i64,
+    fetch_mean: u64,
+    fetch_most: u64,
+    underruns: u64,
+    /// Transfers the core had in the measured clocks.
+    core: u64,
+    clocks: u64,
+}
+
+impl std::fmt::Display for MarginReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} lines due, {} late (UNDERRUNS {}); slack least {} mean {} clocks; a line's \
+             fetch mean {} most {} clocks of 114; the core {} transfers in {} clocks",
+            self.due,
+            self.late,
+            self.underruns,
+            self.least.map_or("-".to_owned(), |l| l.to_string()),
+            self.mean,
+            self.fetch_mean,
+            self.fetch_most,
+            self.core,
+            self.clocks
+        )
+    }
+}
+
+/// The arbiter as round robin over all three masters, as it was before
+/// the GPU came: no priority master.
+const ROUND_ROBIN: (&str, &str) = (".PRIO  (2),", ".PRIO  (3),");
+
+/// The display's margin in the system: `rv64_soc_sim`'s 64-pixel line
+/// takes 16 doublewords in 114 clocks, which on the SDRAM-shaped memory
+/// (four clocks a doubleword in a run) is 56 % of the memory's time, the
+/// board panel's share; the core copies memory flat out beside it. With
+/// the arbiter as built (the GPU first, 16 transfers in a row) no line
+/// may be late, by the test's own timing of every line and by the GPU's
+/// UNDERRUNS; with the arbiter round robin, lines must be late — which
+/// is the measurement behind the policy, and shows the test loads the
+/// arbiter enough to tell the two apart.
+///
+/// Would catch: an arbiter that lets the core between the GPU's
+/// transfers (the park removed, the priority lost), and any change that
+/// makes the display miss its deadline beside a busy core. Would not
+/// catch: the board's real memory controller (the SDRAM model is a
+/// model, `tests/ip_gpu2d.rs` says of what), the core's fetches, which
+/// have a port of their own here but would share the board's one memory,
+/// or the GPU's engine and decoders competing with the display inside
+/// the GPU (gpu2d's own margin tests).
+#[test]
+fn the_display_keeps_its_margin_beside_a_busy_core() {
+    let Some(dir) = example() else { return };
+    let cases: [(&str, Vec<(&str, &str)>); 2] = [
+        ("the GPU first, 16 in a row", vec![]),
+        ("round robin", vec![ROUND_ROBIN]),
+    ];
+    let results = jobs::map(&cases, |(_, edits)| display_margin(&dir, edits, 2));
+    for ((name, _), r) in cases.iter().zip(&results) {
+        println!("{name}: {r}");
+    }
+    let (first, rr) = (&results[0], &results[1]);
+    assert!(first.due >= 90, "{} lines timed", first.due);
+    assert_eq!(
+        (first.late, first.underruns),
+        (0, 0),
+        "lines late with the GPU first: {first}"
+    );
+    assert!(
+        rr.late > 0 && rr.underruns > 0,
+        "no line late with round robin, so this test does not load the arbiter: {rr}"
+    );
+}
+
+/// The same for the README's table: more frames, and the run length
+/// swept.
+#[test]
+#[ignore = "ten seconds or so: the margin at several arbiter policies, for README.md"]
+fn the_display_margin_measured_longer() {
+    let Some(dir) = example() else { return };
+    let runs = ["2", "4", "8", "16", "32"];
+    let mut cases: Vec<(String, Vec<(String, String)>)> = runs
+        .iter()
+        .map(|r| {
+            (
+                format!("the GPU first, {r} in a row"),
+                vec![(
+                    "parameter GPU_RUN   = 16,".to_owned(),
+                    format!("parameter GPU_RUN   = {r},"),
+                )],
+            )
+        })
+        .collect();
+    cases.push((
+        "round robin".to_owned(),
+        vec![(ROUND_ROBIN.0.to_owned(), ROUND_ROBIN.1.to_owned())],
+    ));
+    let results = jobs::map(&cases, |(_, edits)| {
+        let e: Vec<(&str, &str)> = edits
+            .iter()
+            .map(|(a, b)| (a.as_str(), b.as_str()))
+            .collect();
+        display_margin(&dir, &e, 6)
+    });
+    for ((name, _), r) in cases.iter().zip(&results) {
+        println!("{name}: {r}");
+    }
 }
