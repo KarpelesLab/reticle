@@ -67,7 +67,7 @@
 //   position (0, 0) of the 4x4 lists, which are kept as they are
 //   written.
 //   **Every product of this stage is made on the one multiplier block
-//   and shifted by the one shifter**, a 20-bit operand by 15 bits: a
+//   and shifted by the one shifter**, a 16-bit operand by 15 bits: a
 //   DC value to be scaled enters the pipeline at the weight stage, in
 //   cycles in which no level does — an Intra_16x16 DC value as the
 //   Hadamard sends it, one a cycle, and a chroma DC value from the 2x2
@@ -623,7 +623,7 @@ module h264_residual #(
     reg         [3:0]  r3_pos;
     reg         [1:0]  r3_what;
     reg                r3_dcl, r3_dcc;  // a luma or chroma DC value to scale
-    reg  signed [19:0] lvl3;
+    reg  signed [15:0] lvl3;
     reg         [13:0] lsq;
     // Multiply stage.
     reg                r4_v;
@@ -642,16 +642,22 @@ module h264_residual #(
     // [1 1; 1 -1], one value a cycle: with c00..c11 the component's four
     // levels, f is (c00 +- c01) +- (c10 +- c11), the inner signs minus
     // for column 1 and the outer for row 1.
+    //
+    // Both are sixteen bits, modulo 2^16: 8-320's and 8-324's f are
+    // within -2^15..2^15 - 1 for a conforming stream (8.5.10, 8.5.11.1),
+    // and they are additions and subtractions only, so no intermediate
+    // value needs more (`h264_itrans4`'s Widths). Until 10 December 2026
+    // they were twenty bits.
     wire               dcl_in  = o_valid && o_had;
-    wire signed [19:0] dcl_val = o_data[20 * o_col +: 20];
+    wire signed [15:0] dcl_val = o_data[16 * o_col +: 16];
     wire               dcc_in  = (state == S_CDCW) && (drain == 4'd0);
-    wire signed [19:0] cc0 = pos[2] ? cdc4 : cdc0;
-    wire signed [19:0] cc1 = pos[2] ? cdc5 : cdc1;
-    wire signed [19:0] cc2 = pos[2] ? cdc6 : cdc2;
-    wire signed [19:0] cc3 = pos[2] ? cdc7 : cdc3;
-    wire signed [19:0] ct1 = pos[0] ? (cc0 - cc1) : (cc0 + cc1);
-    wire signed [19:0] ct2 = pos[0] ? (cc2 - cc3) : (cc2 + cc3);
-    wire signed [19:0] dcc_val = pos[1] ? (ct1 - ct2) : (ct1 + ct2);
+    wire signed [15:0] cc0 = pos[2] ? cdc4 : cdc0;
+    wire signed [15:0] cc1 = pos[2] ? cdc5 : cdc1;
+    wire signed [15:0] cc2 = pos[2] ? cdc6 : cdc2;
+    wire signed [15:0] cc3 = pos[2] ? cdc7 : cdc3;
+    wire signed [15:0] ct1 = pos[0] ? (cc0 - cc1) : (cc0 + cc1);
+    wire signed [15:0] ct2 = pos[0] ? (cc2 - cc3) : (cc2 + cc3);
+    wire signed [15:0] dcc_val = pos[1] ? (ct1 - ct2) : (ct1 + ct2);
 
     always @(posedge clk) begin
         lvl2  <= lvl;
@@ -664,10 +670,10 @@ module h264_residual #(
             lvl3 <= dcc_val;
             lsq  <= {1'b0, pos[2] ? ls_dccr : ls_dccb};
         end else begin
-            lvl3 <= {{4{lvl2[15]}}, lvl2};
+            lvl3 <= lvl2;
             lsq  <= wmul(wq2, nq2);
         end
-        lvl4  <= lvl3[15:0];
+        lvl4  <= lvl3;
         prod4 <= lvl3 * lsq_s;
     end
 
@@ -700,7 +706,7 @@ module h264_residual #(
     wire [1:0]  o_col;
     wire [5:0]  o_tag;
     wire        o_had;
-    wire [79:0] o_data;
+    wire [63:0] o_data;
 
     h264_itrans4 xform (
         .clk(clk), .rst_n(rst_n),
@@ -938,7 +944,7 @@ module h264_residual #(
     // The residual buffer: transform rows, or gathered PCM samples.
     wire        pcm_w   = r_v && (r_what == 2'd3) && (r_pos[1:0] == 2'd3);
     wire [39:0] pcm_word = {2'b00, cq[7:0], pcm_acc[29:0]};
-    wire [39:0] xf_word  = {o_data[69:60], o_data[49:40], o_data[29:20], o_data[9:0]};
+    wire [39:0] xf_word  = {o_data[57:48], o_data[41:32], o_data[25:16], o_data[9:0]};
 
     // One write port, so the buffer is one block RAM.
     // An 8x8 block's word: row o8_idx[3:1] of the block, its left or

@@ -35,8 +35,8 @@
 // Widths
 //   8.5.13.2's bitstream constraint keeps every intermediate value of a
 //   conforming stream inside sixteen bits, so the chain holds sixteen;
-//   the butterfly itself is twenty wide, the same margin `h264_itrans4`
-//   has. The same constraint keeps r inside -512..511.
+//   the butterfly itself is twenty wide, the margin `h264_itrans4` had
+//   until 10 December 2026. The same constraint keeps r inside -512..511.
 //
 // Timing
 //   `in_valid` high for the block's 64 coefficients, with or without

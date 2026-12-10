@@ -12,11 +12,22 @@
 //   so ten bits are the whole answer for a conforming stream.
 //
 //   `had` high: the Hadamard f = A c A of 8-320, A = [1 1 1 1; 1 1 -1 -1;
-//   1 -1 -1 1; 1 -1 1 -1], unscaled, twenty bits signed each. It is the
+//   1 -1 -1 1; 1 -1 1 -1], unscaled, sixteen bits signed each. It is the
 //   same pair of passes with the two `>> 1`s of 8-340 / 8-341 removed:
 //   e0 + e3 = d0 + d1 + d2 + d3, e1 + e2 = d0 + d1 - d2 - d3,
 //   e1 - e2 = d0 - d1 - d2 + d3 and e0 - e3 = d0 - d1 + d2 - d3, which
 //   are A's four rows.
+//
+// Widths
+//   Sixteen bits throughout, which is what 8.5.12's constraints give a
+//   conforming stream: every d, e, f, g and h of 8-338 to 8-353 within
+//   -2^15..2^15 - 1 (h within 2^15 - 33, so h + 32 does not wrap), and
+//   8.5.10's f of the Hadamard likewise. The Hadamard's row pass has no
+//   constraint of its own, but it has no shift either: it is additions
+//   and subtractions only, so worked modulo 2^16 it gives every f that
+//   the constraint allows exactly. A stream that breaks the constraints
+//   comes out wrong here, as it may (until 10 December 2026 this was
+//   twenty bits wide, four of them a margin nothing conforming uses).
 //
 // The order of the passes is the specification's: rows first
 // ("each (horizontal) row ... is transformed"), then columns. The
@@ -58,15 +69,15 @@ module h264_itrans4 (
     output reg         [1:0]  out_col,
     output reg         [5:0]  out_tag,
     output reg                out_had,
-    // Row `out_row`, column j in bits [20*j +: 20]. With `had` low only
+    // Row `out_row`, column j in bits [16*j +: 16]. With `had` low only
     // the low ten bits of each are meaningful (and sign-extended).
-    output wire        [79:0] out_data
+    output wire        [63:0] out_data
 );
-    // One one-dimensional transform: four in, four out, twenty bits.
-    function [79:0] butterfly;
-        input signed [19:0] x0, x1, x2, x3;
+    // One one-dimensional transform: four in, four out, sixteen bits.
+    function [63:0] butterfly;
+        input signed [15:0] x0, x1, x2, x3;
         input               h;
-        reg signed [19:0] e0, e1, e2, e3;
+        reg signed [15:0] e0, e1, e2, e3;
         begin
             e0 = x0 + x2;                                    // 8-338
             e1 = x0 - x2;                                    // 8-339
@@ -83,12 +94,10 @@ module h264_itrans4 (
     reg               blk_had;
     reg        [5:0]  blk_tag;
 
-    // The row pass results, row by row: f[i][j] at rows[i][20*j +: 20].
-    reg        [79:0] rows0, rows1, rows2, rows3;
+    // The row pass results, row by row: f[i][j] at rows[i][16*j +: 16].
+    reg        [63:0] rows0, rows1, rows2, rows3;
 
-    wire signed [19:0] din = {{4{in_d[15]}}, in_d};
-    wire        [79:0] row_out = butterfly({{4{g0[15]}}, g0}, {{4{g1[15]}}, g1},
-                                           {{4{g2[15]}}, g2}, din, blk_had);
+    wire        [63:0] row_out = butterfly(g0, g1, g2, in_d, blk_had);
 
     // The column pass, one output row a cycle: row `ck` of each column.
     reg               col_go;
@@ -97,11 +106,11 @@ module h264_itrans4 (
     wire       [1:0]  ck   = col_go ? 2'd0 : out_row + 2'd1;
     wire              k03  = (ck == 2'd0) || (ck == 2'd3);
     wire              hd   = col_go ? col_had : out_had;
-    function [19:0] colrow;
-        input signed [19:0] x0, x1, x2, x3;
+    function [15:0] colrow;
+        input signed [15:0] x0, x1, x2, x3;
         input        [1:0]  k;
         input               k03, h;
-        reg signed [19:0] a, p, q, b;
+        reg signed [15:0] a, p, q, b;
         begin
             a = (k == 2'd1 || k == 2'd2) ? (x0 - x2) : (x0 + x2);   // e1 : e0
             p = (k03 || h) ? x1 : (x1 >>> 1);
@@ -110,39 +119,39 @@ module h264_itrans4 (
             colrow = k[1] ? (a - b) : (a + b);                      // 8-342 .. 8-345
         end
     endfunction
-    wire       [79:0] crow = {colrow(rows0[79:60], rows1[79:60], rows2[79:60], rows3[79:60], ck, k03, hd),
-                              colrow(rows0[59:40], rows1[59:40], rows2[59:40], rows3[59:40], ck, k03, hd),
-                              colrow(rows0[39:20], rows1[39:20], rows2[39:20], rows3[39:20], ck, k03, hd),
-                              colrow(rows0[19:0],  rows1[19:0],  rows2[19:0],  rows3[19:0],  ck, k03, hd)};
+    wire       [63:0] crow = {colrow(rows0[63:48], rows1[63:48], rows2[63:48], rows3[63:48], ck, k03, hd),
+                              colrow(rows0[47:32], rows1[47:32], rows2[47:32], rows3[47:32], ck, k03, hd),
+                              colrow(rows0[31:16], rows1[31:16], rows2[31:16], rows3[31:16], ck, k03, hd),
+                              colrow(rows0[15:0],  rows1[15:0],  rows2[15:0],  rows3[15:0],  ck, k03, hd)};
 
     // The row being sent.
-    reg        [79:0] sel;
+    reg        [63:0] sel;
     // The next row goes in: at a block's column pass, and after each row
     // but the last -- a Hadamard row after its fourth value.
     wire next_row = out_valid && (out_row != 2'd3) && (!out_had || out_col == 2'd3);
 
     // 8-354 on each, or the Hadamard result as it stands.
-    function [19:0] finish;
-        input signed [19:0] h;
+    function [15:0] finish;
+        input signed [15:0] h;
         input               hd;
-        reg signed [19:0] r;
+        reg signed [15:0] r;
         begin
-            r = (h + 20'sd32) >>> 6;
-            finish = hd ? h : {{10{r[9]}}, r[9:0]};
+            r = (h + 16'sd32) >>> 6;
+            finish = hd ? h : {{6{r[9]}}, r[9:0]};
         end
     endfunction
 
-    assign out_data = {finish(sel[79:60], out_had), finish(sel[59:40], out_had),
-                       finish(sel[39:20], out_had), finish(sel[19:0],  out_had)};
+    assign out_data = {finish(sel[63:48], out_had), finish(sel[47:32], out_had),
+                       finish(sel[31:16], out_had), finish(sel[15:0],  out_had)};
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             g0 <= 16'sd0; g1 <= 16'sd0; g2 <= 16'sd0;
             in_col <= 2'd0; in_rowi <= 2'd0;
             blk_had <= 1'b0; blk_tag <= 6'd0;
-            rows0 <= 80'd0; rows1 <= 80'd0; rows2 <= 80'd0; rows3 <= 80'd0;
+            rows0 <= 64'd0; rows1 <= 64'd0; rows2 <= 64'd0; rows3 <= 64'd0;
             col_go <= 1'b0; col_tag <= 6'd0; col_had <= 1'b0;
-            sel <= 80'd0;
+            sel <= 64'd0;
             out_valid <= 1'b0; out_row <= 2'd0; out_col <= 2'd0; out_tag <= 6'd0; out_had <= 1'b0;
         end else begin
             col_go <= 1'b0;
