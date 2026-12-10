@@ -1,10 +1,12 @@
-# sd_host: an SD memory card host on the four-bit SD bus, read only.
+# sd_host: an SD memory card host on the four-bit SD bus.
 # `sd_host` is the host: the card from power-up to the transfer state,
-# then blocks out as bytes, a start block and a count at a time, every
-# CRC checked and every wait bounded. `sd_extent_reader` puts a byte
-# address and a length in front of it -- the read port `mp4_demux` has --
-# for one contiguous run of blocks, with a small block cache. README.md
-# has the ports, the specification sections and what was checked.
+# then blocks out as bytes, and -- with WRITE -- blocks in from a byte
+# stream (CMD24/CMD25), a start block and a count at a time, every CRC
+# checked and every wait bounded. `sd_extent_reader` puts a byte address
+# and a length in front of it -- the read port `mp4_demux` has -- for one
+# contiguous run of blocks, with a small block cache. `sd_block` puts a
+# plain read/write block port on it. README.md has the ports, the
+# specification sections and what was checked.
 #
 # The frequencies are upper bounds and the limits are times; the card
 # clock is `clk` divided by an even number, so it is never faster than
@@ -12,19 +14,21 @@
 name sd_host
 version 0.1.0
 license MIT
-description "SD card host, four-bit SD bus, read only: identification at 400 kHz, SDSC and SDHC/SDXC addressing, default and optional high speed, single and multiple block reads as a byte stream with back-pressure by stopping the card clock, CRC7 and CRC16 checked, every wait bounded; and a byte-addressed reader with a block cache"
+description "SD card host, four-bit SD bus: identification at 400 kHz, SDSC and SDHC/SDXC addressing, default and optional high speed, single and multiple block reads (and, with WRITE, writes) as a byte stream with back-pressure by stopping the card clock, CRC7 and CRC16 checked, every wait bounded; a byte-addressed reader with a block cache and a plain read/write block port"
 
 top sd_host
 target xc7
 
 source rtl/sd_host.v
 source rtl/sd_extent_reader.v
+source rtl/sd_block.v
 
 param CLK_HZ int 50000000 800000..400000000
 param INIT_HZ int 400000 1000..400000
 param DS_HZ int 25000000 1000..25000000
 param HS_HZ int 50000000 1000..50000000
 param HIGH_SPEED int 0 0..1
+param WRITE int 0 0..1
 param SAMPLE_DS int 1 0..15
 param SAMPLE_HS int 0 0..15
 param PWRUP_US int 1000 1..1000000
@@ -44,10 +48,14 @@ port cmd_valid in
 port cmd_ready out
 port cmd_lba in 32
 port cmd_count in CNT_W
+port cmd_write in
 port rd_data out 8
 port rd_valid out
 port rd_last out
 port rd_ready in
+port wr_data in 8
+port wr_valid in
+port wr_ready out
 port done out
 port err_code out 4
 port err_cmd out 6
@@ -57,3 +65,5 @@ port sd_cmd_o out
 port sd_cmd_oe out
 port sd_cmd_i in
 port sd_dat_i in 4
+port sd_dat_o out 4
+port sd_dat_oe out

@@ -1,8 +1,9 @@
-// sd_host -- an SD memory card host on the four-bit SD bus, read only:
-// the card brought from power-up to the transfer state, then blocks out
-// as a byte stream, a start block and a count at a time. README.md has
-// the design, the specification sections each step comes from, and what
-// was and was not checked; this header has what the code needs.
+// sd_host -- an SD memory card host on the four-bit SD bus: the card
+// brought from power-up to the transfer state, then blocks read out as a
+// byte stream and (with WRITE) written in from one, a start block and a
+// count at a time. README.md has the design, the specification sections
+// each step comes from, and what was and was not checked; this header has
+// what the code needs.
 //
 // What it does
 //   After reset (or `restart`) it runs the identification sequence of
@@ -14,13 +15,18 @@
 //   when it is done; `failed` with `err_code` if it could not be.
 //
 //   A request is `cmd_lba` and `cmd_count` (blocks of 512 bytes, at
-//   least one) with `cmd_valid` until `cmd_ready`. The bytes come on
-//   `rd_data` / `rd_valid` / `rd_ready`, the last of the request with
-//   `rd_last`, and then `done` is high for one cycle with `err_code`
-//   saying how it went. One block is CMD17; more is CMD18 closed by
-//   CMD12. The address is the block number for a high-capacity card and
-//   the byte offset for a standard-capacity one; the client always gives
-//   a block number.
+//   least one) with `cmd_valid` until `cmd_ready`, and `cmd_write` says
+//   its direction. A read gives the bytes on `rd_data` / `rd_valid` /
+//   `rd_ready`, the last of the request with `rd_last`; a write takes
+//   them on `wr_data` / `wr_valid` / `wr_ready`. Then `done` is high for
+//   one cycle with `err_code` saying how it went. One block is CMD17 (a
+//   write, CMD24); more is CMD18 (CMD25) closed by CMD12. The address is
+//   the block number for a high-capacity card and the byte offset for a
+//   standard-capacity one; the client always gives a block number.
+//
+//   Writing is present only when WRITE is 1; at WRITE 0 the write ports
+//   are ignored, the DAT lines are driven never (sd_dat_oe stays 0), and
+//   the module is the read-only host it has always been, state for state.
 //
 // Everything is checked and nothing waits for ever
 //   CRC7 on every response that has one, the index a response echoes,
@@ -47,11 +53,14 @@
 //   arithmetic and its limits.
 //
 // What it does not do
-//   No writing, no erase, no SPI mode, no UHS (1.8 V) modes, no SDUC, no
-//   one-bit data mode, no CID or CSD given out, no retry of a failed
-//   request, no file system. It drives CLK and CMD only: the data lines
-//   are inputs, and **DAT3 must be pulled up**, since a card that sees
-//   it low at CMD0 enters SPI mode.
+//   No erase, no SPI mode, no UHS (1.8 V) modes, no SDUC, no one-bit
+//   data mode, no CID or CSD given out, no retry of a failed request, no
+//   file system. With WRITE 0 it drives CLK and CMD only and the data
+//   lines are inputs; with WRITE 1 it also drives DAT during a write
+//   (through `sd_dat_o` / `sd_dat_oe`, a three-state buffer the design
+//   supplies) and reads the card's CRC-status token and busy back on
+//   `sd_dat_i`. **DAT3 must be pulled up**, since a card that sees it low
+//   at CMD0 enters SPI mode.
 module sd_host #(
     // The system clock, in hertz.
     parameter CLK_HZ     = 50000000,
@@ -63,6 +72,9 @@ module sd_host #(
     // 1 asks the card for high speed with CMD6 and uses HS_HZ if it
     // agrees; a card that does not stays at default speed.
     parameter HIGH_SPEED = 0,
+    // 1 builds the write path (CMD24/CMD25). At 0 the write ports and the
+    // DAT drivers do nothing and the read FSM is untouched.
+    parameter WRITE      = 0,
     // The cycle an input is taken, counted from the cycle that raises
     // `sd_clk`; limited to one card clock period less one.
     parameter SAMPLE_DS  = 1,
@@ -89,17 +101,26 @@ module sd_host #(
     output reg              card_hc,
     output reg              card_hs,
 
-    // A request.
+    // A request. `cmd_write` is its direction, looked at only with WRITE:
+    // 0 reads the blocks out, 1 writes them in.
     input  wire             cmd_valid,
     output wire             cmd_ready,
     input  wire [31:0]      cmd_lba,
     input  wire [CNT_W-1:0] cmd_count,
+    input  wire             cmd_write,
 
-    // Its bytes.
+    // The bytes of a read.
     output reg  [7:0]       rd_data,
     output reg              rd_valid,
     output reg              rd_last,
     input  wire             rd_ready,
+
+    // The bytes of a write (WRITE only): 512 * cmd_count of them, taken
+    // when `wr_valid` and `wr_ready` are both high. A byte held back
+    // stops the card clock, as a read client's back-pressure does.
+    input  wire [7:0]       wr_data,
+    input  wire             wr_valid,
+    output wire             wr_ready,
 
     // Its end, and the diagnostics: the code, the index of the command
     // it was raised on, and the 32 bits of the last response received
@@ -114,7 +135,11 @@ module sd_host #(
     output reg              sd_cmd_o,
     output reg              sd_cmd_oe,
     input  wire             sd_cmd_i,
-    input  wire [3:0]       sd_dat_i
+    input  wire [3:0]       sd_dat_i,
+    // DAT driven out for a write (WRITE only); `sd_dat_oe` is 0 otherwise
+    // and the four lines stay inputs.
+    output reg  [3:0]       sd_dat_o,
+    output reg              sd_dat_oe
 );
     // ---- the numbers ---------------------------------------------------
     function integer half_of;
@@ -181,7 +206,9 @@ module sd_host #(
                      E_DEND   = 4'd10,
                      E_BUSY   = 4'd11,
                      E_REQ    = 4'd12,
-                     E_STATE  = 4'd13;
+                     E_STATE  = 4'd13,
+                     E_WSTAT  = 4'd14,   // a write's CRC-status token was not "010"
+                     E_WTMO   = 4'd15;   // no CRC-status token within BUSY_MS
 
     // The card status bits that are errors (section 4.10.1): 31 to 19
     // and 16. Bit 25, a locked card, is among them on purpose.
@@ -206,7 +233,21 @@ module sd_host #(
                      S_DATA  = 5'd15,
                      S_TAIL  = 5'd16,
                      S_STOP  = 5'd17,
-                     S_FAIL  = 5'd18;
+                     S_FAIL  = 5'd18,
+                     S_WR    = 5'd19,   // issue CMD24/CMD25
+                     S_WDATA = 5'd20;   // send the block(s), then its end
+
+    // The write transmit engine (WRITE only): the start bit, the nibbles,
+    // the CRC16 of each line, the end bit, the card's CRC-status token and
+    // the busy that follows.
+    localparam [2:0] W_IDLE  = 3'd0,
+                     W_START = 3'd1,
+                     W_DATA  = 3'd2,
+                     W_CRC   = 3'd3,
+                     W_END   = 3'd4,
+                     W_ENDE  = 3'd5,
+                     W_STAT  = 3'd6,
+                     W_BUSY  = 3'd7;
 
     // What a command is answered with.
     localparam [1:0] RT_NONE = 2'd0,   // nothing (CMD0)
@@ -247,7 +288,8 @@ module sd_host #(
     // ---- state ---------------------------------------------------------
     reg  [4:0]       st;
     reg              c_act;      // the state's command has been started
-    reg              rdop;       // a request is being served
+    reg              rdop;       // a read request is being served
+    reg              wrop;       // ... or a write one
     reg              recov;      // ... and has failed: finding the card again
     reg              flush;      // CMD13 only to clear what CMD6 left
     reg              v2;         // the card answered CMD8
@@ -272,6 +314,16 @@ module sd_host #(
     reg  [15:0]      crc_a, crc_b, crc_c, crc_d;
     reg  [3:0]       d_err;
 
+    // The write transmit engine's state (WRITE only).
+    reg  [2:0]       ws;
+    reg  [9:0]       wnib;       // nibbles left in the current phase
+    reg              whalf;      // the next nibble is a byte's low one
+    reg  [7:0]       wbyte;      // the byte being sent
+    reg  [15:0]      wc_a, wc_b, wc_c, wc_d;   // the CRC16 of each line
+    reg  [2:0]       wstat;      // the card's status token, three bits
+    reg  [2:0]       wsc;        // where in the token we are
+    reg  [3:0]       w_err;
+
     reg  [TW-1:0]    tmo;
 
     reg              sd_clk_q;
@@ -285,11 +337,18 @@ module sd_host #(
     assign failed    = (st == S_FAIL);
     assign cmd_ready = (st == S_READY) && !restart;
 
+    // A write stalls the card clock when it owes a byte it has not been
+    // given, the mirror of a read client holding `rd_ready` low. It is
+    // dead at WRITE 0, so the read clock is unchanged.
+    wire          wfreeze = (WRITE != 0) && (ws == W_DATA) && !whalf && !wr_valid;
+    // A byte is taken on the falling edge that launches its high nibble.
+    assign        wr_ready = (WRITE != 0) && (ws == W_DATA) && !whalf && fall;
+
     // ---- the card clock --------------------------------------------------
     wire          run   = (st != S_READY) && (st != S_FAIL);
-    wire          stall = rd_valid && !rd_ready;
+    wire          stall = (rd_valid && !rd_ready) || wfreeze;
     wire          tick  = (div == {DW{1'b0}});
-    wire          fall  = tick && sd_clk_q;
+    wire          fall  = tick && sd_clk_q && !wfreeze;
     wire          rise  = tick && !sd_clk_q && run && !stall;
     wire [31:0]   half  = card_hs ? HALF_H - 1 : fast ? HALF_D - 1 : HALF_I - 1;
     // The cycle the inputs registered at the sample point are in `cmd_q`
@@ -354,10 +413,17 @@ module sd_host #(
                 c_arg = card_hc ? lba : {lba[22:0], 9'd0};
                 c_dat = 1'b1;
             end
+            // A write command: the data follows on DAT, host to card, so
+            // the receive engine is not armed (c_dat stays 0).
+            S_WR:    begin
+                c_idx = multi ? 6'd25 : 6'd24;
+                c_arg = card_hc ? lba : {lba[22:0], 9'd0};
+            end
             S_STOP:  begin c_idx = 6'd12; c_bsy = 1'b1; end
             S_TAIL:  c_rt = RT_NONE;
             // No command of its own: the index is for `err_cmd`.
             S_DATA:  begin c_idx = !rdop ? 6'd6 : multi ? 6'd18 : 6'd17; c_cmd = 1'b0; end
+            S_WDATA: begin c_idx = multi ? 6'd25 : 6'd24; c_cmd = 1'b0; end
             default: c_cmd = 1'b0;
         endcase
     end
@@ -397,6 +463,7 @@ module sd_host #(
             st        <= S_PWR;
             c_act     <= 1'b0;
             rdop      <= 1'b0;
+            wrop      <= 1'b0;
             recov     <= 1'b0;
             flush     <= 1'b0;
             v2        <= 1'b0;
@@ -423,6 +490,19 @@ module sd_host #(
             crc_c     <= 16'd0;
             crc_d     <= 16'd0;
             d_err     <= E_NONE;
+            ws        <= W_IDLE;
+            wnib      <= 10'd0;
+            whalf     <= 1'b0;
+            wbyte     <= 8'd0;
+            wc_a      <= 16'd0;
+            wc_b      <= 16'd0;
+            wc_c      <= 16'd0;
+            wc_d      <= 16'd0;
+            wstat     <= 3'd0;
+            wsc       <= 3'd0;
+            w_err     <= E_NONE;
+            sd_dat_o  <= 4'hF;
+            sd_dat_oe <= 1'b0;
             tmo       <= L_PWR;
             rd_data   <= 8'd0;
             rd_valid  <= 1'b0;
@@ -611,6 +691,123 @@ module sd_host #(
                 default: ;
             endcase
 
+            // ---- the write transmit engine (WRITE only) --------------
+            // Mirrors the command engine's timing: a nibble is launched on
+            // the falling edge and the card samples it on the next rising
+            // one. The CRC16 of each line is built from the nibbles as they
+            // go, then sent after them, so it is the same generator the
+            // read path checks with (section 4.5).
+            if (WRITE != 0) begin
+                case (ws)
+                    // The start bit: all four lines low for one clock.
+                    W_START: if (fall) begin
+                        sd_dat_o  <= 4'h0;
+                        sd_dat_oe <= 1'b1;
+                        wc_a <= 16'd0;
+                        wc_b <= 16'd0;
+                        wc_c <= 16'd0;
+                        wc_d <= 16'd0;
+                        wnib <= 10'd1023;
+                        whalf <= 1'b0;
+                        ws   <= W_DATA;
+                    end
+
+                    // 1024 nibbles, a byte's high one first, DAT3 the high
+                    // bit. A fresh byte is taken on each high nibble.
+                    W_DATA: if (fall) begin
+                        if (!whalf) begin
+                            sd_dat_o <= wr_data[7:4];
+                            wbyte    <= wr_data;
+                            wc_a <= crc16_next(wc_a, wr_data[4]);
+                            wc_b <= crc16_next(wc_b, wr_data[5]);
+                            wc_c <= crc16_next(wc_c, wr_data[6]);
+                            wc_d <= crc16_next(wc_d, wr_data[7]);
+                            whalf <= 1'b1;
+                        end else begin
+                            sd_dat_o <= wbyte[3:0];
+                            wc_a <= crc16_next(wc_a, wbyte[0]);
+                            wc_b <= crc16_next(wc_b, wbyte[1]);
+                            wc_c <= crc16_next(wc_c, wbyte[2]);
+                            wc_d <= crc16_next(wc_d, wbyte[3]);
+                            whalf <= 1'b0;
+                        end
+                        if (wnib != 10'd0)
+                            wnib <= wnib - 10'd1;
+                        else begin
+                            wnib <= 10'd15;
+                            ws   <= W_CRC;
+                        end
+                    end
+
+                    // Sixteen CRC bits a line, most significant first.
+                    W_CRC: if (fall) begin
+                        sd_dat_o <= {wc_d[15], wc_c[15], wc_b[15], wc_a[15]};
+                        wc_a <= {wc_a[14:0], 1'b0};
+                        wc_b <= {wc_b[14:0], 1'b0};
+                        wc_c <= {wc_c[14:0], 1'b0};
+                        wc_d <= {wc_d[14:0], 1'b0};
+                        if (wnib != 10'd0)
+                            wnib <= wnib - 10'd1;
+                        else
+                            ws <= W_END;
+                    end
+
+                    // The end bit, then let go of the lines so the card can
+                    // drive the CRC-status token (section 4.6.2.2).
+                    W_END: if (fall) begin
+                        sd_dat_o <= 4'hF;
+                        ws       <= W_ENDE;
+                    end
+                    W_ENDE: if (fall) begin
+                        sd_dat_oe <= 1'b0;
+                        tmo       <= l_bs;
+                        wsc       <= 3'd0;
+                        ws        <= W_STAT;
+                    end
+
+                    // The token on DAT0: a start bit, three status bits
+                    // ("010" is accepted), an end bit.
+                    W_STAT: if (smp) begin
+                        if (wsc == 3'd0) begin
+                            if (!dat_q[0]) begin
+                                wsc   <= 3'd1;
+                                wstat <= 3'd0;
+                            end else if (tmo == {TW{1'b0}}) begin
+                                w_err <= E_WTMO;
+                                ws    <= W_IDLE;
+                            end
+                        end else if (wsc != 3'd4) begin
+                            wstat <= {wstat[1:0], dat_q[0]};
+                            wsc   <= wsc + 3'd1;
+                        end else if (wstat != 3'b010) begin
+                            w_err <= E_WSTAT;
+                            ws    <= W_IDLE;
+                        end else begin
+                            tmo <= l_bs;
+                            ws  <= W_BUSY;
+                        end
+                    end
+
+                    // The card holds DAT0 low while it programs the block.
+                    W_BUSY: if (smp) begin
+                        if (dat_q[0]) begin
+                            if (left == {{(CNT_W-1){1'b0}}, 1'b1})
+                                ws <= W_IDLE;
+                            else begin
+                                left      <= left - 1'b1;
+                                sd_dat_oe <= 1'b1;
+                                ws        <= W_START;
+                            end
+                        end else if (tmo == {TW{1'b0}}) begin
+                            w_err <= E_BUSY;
+                            ws    <= W_IDLE;
+                        end
+                    end
+
+                    default: ;
+                endcase
+            end
+
             // ---- the sequencer ---------------------------------------
             if (c_cmd && !c_act) begin
                 // Start this state's command; S_TAIL's is only the gap.
@@ -726,6 +923,21 @@ module sd_host #(
                             st <= S_DATA;
                     end
 
+                    // CMD24/CMD25 answered: start sending the block(s).
+                    S_WR: begin
+                        if (c_err != E_NONE)
+                            recover(c_err);
+                        else if (r1_bad)
+                            recover(E_STATUS);
+                        else begin
+                            ws        <= W_START;
+                            w_err     <= E_NONE;
+                            wsc       <= 3'd0;
+                            sd_dat_oe <= 1'b1;
+                            st        <= S_WDATA;
+                        end
+                    end
+
                     // Eight clocks after a block: the request is done, or
                     // the card has changed speed (section 4.3.10).
                     S_TAIL: begin
@@ -753,6 +965,7 @@ module sd_host #(
                             recover(E_STATUS);
                         else begin
                             rdop <= 1'b0;
+                            wrop <= 1'b0;
                             done <= 1'b1;
                             st   <= S_READY;
                         end
@@ -768,6 +981,7 @@ module sd_host #(
                         if (recov) begin
                             recov <= 1'b0;
                             rdop  <= 1'b0;
+                            wrop  <= 1'b0;
                             done  <= 1'b1;
                             st    <= (c_err == E_NONE && sh[12:9] == 4'd4) ? S_READY : S_FAIL;
                         end else if (c_err != E_NONE)
@@ -804,6 +1018,10 @@ module sd_host #(
                         if (cmd_count == {CNT_W{1'b0}} || (!card_hc && cmd_lba[31:23] != 9'd0)) begin
                             err_code <= E_REQ;
                             done     <= 1'b1;
+                        end else if ((WRITE != 0) && cmd_write) begin
+                            err_code <= E_NONE;
+                            wrop     <= 1'b1;
+                            st       <= S_WR;
                         end else begin
                             err_code <= E_NONE;
                             rdop     <= 1'b1;
@@ -821,6 +1039,21 @@ module sd_host #(
                             fail(d_err);
                     end else
                         st <= (rdop && multi) ? S_STOP : S_TAIL;
+                end
+
+                // The written block(s) are on their way out; when the
+                // transmit engine is idle the request is over. A multiple
+                // block write is closed with CMD12, a single one is done.
+                S_WDATA: if (ws == W_IDLE) begin
+                    if (w_err != E_NONE)
+                        recover(w_err);
+                    else if (multi)
+                        st <= S_STOP;
+                    else begin
+                        wrop <= 1'b0;
+                        done <= 1'b1;
+                        st   <= S_READY;
+                    end
                 end
 
                 S_FAIL: if (restart) begin
