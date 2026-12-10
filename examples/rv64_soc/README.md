@@ -1312,25 +1312,51 @@ tests measure that).
 A DRM driver for gpu2d is in [`sw/linux/gpu2d`](sw/linux/gpu2d/README.md),
 **GPL-2.0-only OR MIT** (GPL terms for the kernel it is built into, MIT
 for the repository's own; its uapi header is dual-licensed the same way):
-one fixed RGB565 mode at the size `SIZE` reads, buffers and the ring in
-the `display` region made the device's DMA pool, flips through COMMIT
-completed from the FLIP interrupt, VSYNC as vblank, the fbdev console,
-and three ioctls to submit checked command buffers, wait on a fence and
-find a buffer's GPU address. `tools/rv64_soc_build.sh linux-gpu2d`
-builds a second kernel with it (the fetched tree is never written), and
-`tests/rv64_soc_linux_gpu.rs` boots that kernel on `rv64_soc_sim`, the
-GPU in the simulation, whose `/init` draws through the ring and flips
-through KMS. **Run once, on 10 December 2026, and passed**: the probe,
-DRM and fbdev lines, the console's text on the display, both pictures
-equal to the reference's in every pixel, in 30.8 million clocks at 8 600
-a second. Simulation only, at 64 x 48; the driver's README says what was
-and was not tested. It uses the device tree as it is.
+one fixed RGB565 mode at the size `SIZE` reads; a primary plane and, with
+the GPU's display layers, **two overlay planes** that scale (from just
+over 0.5x up, 16.16 source rectangles), blend (the `alpha` property) and
+filter (`SCALING_FILTER`), shown by the layers whenever more than the
+primary is visible; buffers and the ring in the `display` region made
+the device's DMA pool; commits through COMMIT completed from the FLIP
+interrupt; VSYNC as vblank; the fbdev console; and three ioctls to submit
+checked command buffers, wait on a fence (`EIO` after an engine error,
+the engine then reset) and find a buffer's GPU address. Each decoder's
+slots are placed from its own layout word (interface version 5).
+`tools/rv64_soc_build.sh linux-gpu2d` builds a second kernel with it (the
+fetched tree is never written), and `tests/rv64_soc_linux_gpu.rs` boots
+that kernel on `rv64_soc_sim`, the GPU in the simulation, whose `/init`
+draws through the ring, halts the engine on purpose and draws again after
+the reset, flips through KMS, and shows two configurations of the
+overlays through atomic commits.
 
-**OpenSBI's copy of the tree** is now at `0x80F0_0000`:
+**Run three times on 10 December 2026, and passed each time**: the
+first two with the program without the engine error and the planes
+(30 790 636 clocks both, before and after gpu2d's timing stages); the
+third with them, on interface version 5 — the probe, DRM and fbdev
+lines, the console's text on the display, `EIO` and the driver's line
+naming error 3 at its ring offset, and the four frames A, B, C and D
+equal to the reference's in every pixel, in 33.9 million clocks at 8 140
+a second. Simulation only, at 64 x 48; the driver's README says what was
+and was not tested, and what the photo album would still need to run
+through the planes (its decodes through the ring; not done). It uses the
+device tree as it is.
+
+**OpenSBI's copy of the tree** is at `0x80F0_0000`:
 `tools/rv64_soc_build.sh` builds every OpenSBI with `FW_PAYLOAD_FDT_ADDR`
-(and `FW_JUMP_FDT_ADDR`) there, inside the 32 MiB (*The board's
-memory* above says so now; it said `0x8220_0000` when this was written). Checked:
-the run above printed `Domain0 Next Arg1 : 0x0000000080f00000` and
-booted; both kernels' `_end` (`System.map`) is below `0x8060_0000` as
-loaded at `0x8020_0000`. The other firmware tests were not run again
-with it.
+(and `FW_JUMP_FDT_ADDR`) there, inside the memory the tree leaves Linux
+(*The board's memory* above). Checked, with every firmware rebuilt
+(`tools/rv64_soc_build.sh all` and `linux-gpu2d`) and on the tree with
+the decoders' own layouts (`master` at `9f47fcfb`), each run printing
+`Domain0 Next Arg1 : 0x0000000080f00000`:
+
+| test | result | clocks | instructions |
+|---|---|---|---|
+| `opensbi_prints_its_banner` | passed: `Test payload running` | 7 422 264 | 6 228 149 |
+| `linux_boots_to_init` | passed: `reticle init: hello`; `Memory: 14568K/32768K available` | 26 297 904 | 20 275 302 |
+| `linux_shows_and_draws_through_the_gpu` | passed (above); `Memory: 14104K/32768K available` | 33 919 305 | 23 616 905 |
+
+and before the decoders' layouts (`master` at `a973eaa9`, the tree's
+MPEG-2 region at 5 760 KiB): OpenSBI the same 7 422 264 clocks; Linux
+26 143 281 clocks, `Memory: 11400K/32768K available`; the GPU test
+30 790 636. Both kernels' `_end` (`System.map`) is below `0x8060_0000` as
+loaded at `0x8020_0000`.
