@@ -10,7 +10,7 @@
 //! | `idct8_runs_the_whole_random_block_test` (ignored: a minute) | the 60 000 blocks through the RTL itself, statistics measured on its outputs |
 //! | `idct8_takes_128_cycles_a_block` | the rate the header states, counted |
 //! | `coef_iq_is_the_reconstruction_formula` | H.262 7.4.1–7.4.4 and T.81's dequantisation against a transcription of 7.4.5, every scan position both scans, matrices written in zig-zag order, and the parity of the sum |
-//! | `bitwin_gives_back_the_bits_it_was_given` | random consumption from 1 to 32 bits against the bit string |
+//! | `bitwin_gives_back_the_bits_it_was_given` | random consumption from 0 to 32 bits against the bit string, some of it more than the window holds, and `clr` |
 //! | `blk_wr_puts_each_row_where_frame_addr_says` | rows at random places and slots read back through the layout as `tests/ip_h264_dec.rs` writes it |
 //! | `idct_red_model_is_within_1_of_the_real_reduced_transform` | the model of `idct_red` against the real-number IDCT averaged over each square, the transform its README defines, over the random-block test's blocks at 1/2, 1/4 and 1/8; no simulation |
 //! | `idct_red_is_its_model` | `idct_red` against its model bit for bit, blocks of all three sizes interleaved, every non-zero coefficient written in random order, input and output stalled |
@@ -642,16 +642,14 @@ fn coef_iq_is_the_reconstruction_formula() {
 // bitwin
 // ---------------------------------------------------------------------------
 
-/// Random bytes in, at random moments; random amounts from 0 to 32 out
-/// whenever the window holds them; every `peek` checked against the bit
-/// string, including that bits past `count` read as zero.
-///
-/// Would catch: bits in the wrong order, a byte lost or taken twice, the
-/// count wrong after a cycle that both takes a byte and consumes bits.
-/// Would not catch: anything about a codec's use of it.
-#[test]
-fn bitwin_gives_back_the_bits_it_was_given() {
-    let d = design(&PKG, "bitwin", &[], &[]);
+/// Feeds random bytes at random moments and consumes random amounts from 0
+/// to 32, mostly no more than the window holds but one time in eight
+/// whatever comes (which must empty it, a byte taken in that cycle then
+/// its first), and now and then `clr`; checks `count` and every bit of
+/// `peek` against the bit string, including that bits past `count` read
+/// as zero. Returns how many windows were checked.
+fn bitwin_against_the_bits(patches: &[Patch<'_>]) -> Result<usize, String> {
+    let d = design(&PKG, "bitwin", patches, &[]);
     let mut sim = Sim::new(d);
     let mut rng = Rng(11);
     let bytes: Vec<u8> = (0..4000).map(|_| rng.next() as u8).collect();
@@ -663,34 +661,72 @@ fn bitwin_gives_back_the_bits_it_was_given() {
     sim.step();
     sim.set("rst_n", 1, 1);
     let (mut fed, mut pos) = (0usize, 0usize);
-    let mut checks = 0;
-    while pos + 64 < bytes.len() * 8 {
-        let iv = fed < bytes.len() && rng.chance(70);
+    let (mut checks, mut over) = (0, 0);
+    while pos + 64 < bytes.len() * 8 && fed < bytes.len() {
+        let iv = rng.chance(70);
+        let clr = rng.chance(1);
         sim.set("in_valid", 1, u64::from(iv));
-        sim.set("in_byte", 8, u64::from(bytes[fed.min(bytes.len() - 1)]));
+        sim.set("in_byte", 8, u64::from(bytes[fed]));
+        sim.set("clr", 1, u64::from(clr));
         let count = sim.get("count") as usize;
-        assert_eq!(count, fed * 8 - pos, "count");
+        if count != fed * 8 - pos {
+            return Err(format!(
+                "window {checks}: count {count}, {} bits are left",
+                fed * 8 - pos
+            ));
+        }
         let peek = sim.get("peek");
         for i in 0..32 {
             let want = if i < count { bit(pos + i) } else { 0 };
-            assert_eq!(
-                ((peek >> (31 - i)) & 1) as u8,
-                want,
-                "bit {} of the window",
-                i
-            );
+            if ((peek >> (31 - i)) & 1) as u8 != want {
+                return Err(format!("window {checks}: bit {i} is not {want}"));
+            }
         }
         checks += 1;
-        let skip = (rng.below(33) as usize).min(count);
+        let ask = rng.below(33) as usize;
+        let skip = if rng.chance(12) { ask } else { ask.min(count) };
+        if skip > count {
+            over += 1;
+        }
         sim.set("skip", 6, skip as u64);
         let took = iv && sim.get("in_ready") != 0;
+        if clr && took {
+            return Err(format!("window {checks}: a byte taken in a clr cycle"));
+        }
         sim.step();
-        pos += skip;
+        pos = if clr { fed * 8 } else { pos + skip.min(count) };
         if took {
             fed += 1;
         }
     }
-    println!("{checks} windows checked over {pos} bits");
+    println!("{checks} windows checked over {pos} bits, {over} asked for more than they held");
+    Ok(checks)
+}
+
+/// The window against the bit string it was given.
+///
+/// Would catch: bits in the wrong order, a byte lost or taken twice, the
+/// count wrong after a cycle that both takes a byte and consumes bits, a
+/// byte placed wrong when the window is asked for more than it holds
+/// (`mpeg2_dec` does that at the end of a stream), `clr` leaving bits.
+/// Would not catch: anything about a codec's use of it.
+#[test]
+fn bitwin_gives_back_the_bits_it_was_given() {
+    bitwin_against_the_bits(&[]).unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// The window not saturating: asked for more than it holds, it keeps a
+/// count below zero (as it did before `mpeg2_dec` stopped clamping its
+/// skip, when nothing asked).
+#[test]
+fn fault_bitwin_does_not_saturate() {
+    let e = bitwin_against_the_bits(&[(
+        "bitwin.v",
+        "end else if (over) begin",
+        "end else if (1'b0) begin",
+    )])
+    .expect_err("an unsaturated window passed");
+    println!("{e}");
 }
 
 // ---------------------------------------------------------------------------
