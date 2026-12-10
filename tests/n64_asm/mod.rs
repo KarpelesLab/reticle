@@ -111,6 +111,123 @@ fn register(text: &str) -> Result<u32, String> {
         .ok_or_else(|| format!("`{text}` is not a register"))
 }
 
+/// A floating-point register: `$f0`..`$f31`, `f0`..`f31`, or a bare
+/// number (a control register, for `cfc1`/`ctc1`).
+fn fp_register(text: &str) -> Result<u32, String> {
+    let name = text.trim().trim_start_matches('$');
+    let digits = name.strip_prefix('f').unwrap_or(name);
+    digits
+        .parse::<u32>()
+        .ok()
+        .filter(|n| *n < 32)
+        .ok_or_else(|| format!("`{text}` is not a floating-point register"))
+}
+
+/// The format field of a CP1 arithmetic instruction: single, double,
+/// word or long.
+fn fp_format(name: &str) -> Option<u32> {
+    Some(match name {
+        "s" => 16,
+        "d" => 17,
+        "w" => 20,
+        "l" => 21,
+        _ => return None,
+    })
+}
+
+/// A CP1 arithmetic, convert or compare instruction, whose mnemonic
+/// carries its format after a dot: `add.s`, `cvt.d.w`, `c.lt.s`. `None`
+/// if `mnemonic` is not one of those, so the caller can report its own
+/// error. The field layout is the VR4300 manual's chapter 16:
+/// op(6) fmt(5) ft(5) fs(5) fd(5) func(6), with `0x11` the COP1 opcode.
+fn fp_arith(mnemonic: &str, args: &[String]) -> Result<Option<u32>, String> {
+    let parts: Vec<&str> = mnemonic.split('.').collect();
+    let need = |n: usize| -> Result<(), String> {
+        if args.len() == n {
+            Ok(())
+        } else {
+            Err(format!(
+                "`{mnemonic}` takes {n} operand(s), not {}",
+                args.len()
+            ))
+        }
+    };
+    let reg = |i: usize| fp_register(&args[i]);
+    let cop1 = |fmt: u32, ft: u32, fs: u32, fd: u32, func: u32| {
+        (0x11 << 26) | (fmt << 21) | (ft << 16) | (fs << 11) | (fd << 6) | func
+    };
+    // A compare: `c.cond.fmt fs, ft`, which sets the condition flag.
+    if parts[0] == "c" && parts.len() == 3 {
+        let Some(fmt) = fp_format(parts[2]) else {
+            return Ok(None);
+        };
+        let cond = match parts[1] {
+            "f" => 0,
+            "un" => 1,
+            "eq" => 2,
+            "ueq" => 3,
+            "olt" => 4,
+            "ult" => 5,
+            "ole" => 6,
+            "ule" => 7,
+            "sf" => 8,
+            "ngle" => 9,
+            "seq" => 10,
+            "ngl" => 11,
+            "lt" => 12,
+            "nge" => 13,
+            "le" => 14,
+            "ngt" => 15,
+            _ => return Ok(None),
+        };
+        need(2)?;
+        return Ok(Some(cop1(fmt, reg(1)?, reg(0)?, 0, 0x30 | cond)));
+    }
+    // A conversion: `cvt.to.from fd, fs`. The format field is the source.
+    if parts[0] == "cvt" && parts.len() == 3 {
+        let (Some(to), Some(from)) = (fp_format(parts[1]), fp_format(parts[2])) else {
+            return Ok(None);
+        };
+        let func = match to {
+            16 => 32,
+            17 => 33,
+            20 => 36,
+            _ => 37,
+        };
+        need(2)?;
+        return Ok(Some(cop1(from, 0, reg(1)?, reg(0)?, func)));
+    }
+    // The ordinary arithmetic: `op.fmt`, two or three registers.
+    if parts.len() != 2 {
+        return Ok(None);
+    }
+    let Some(fmt) = fp_format(parts[1]) else {
+        return Ok(None);
+    };
+    let (func, three) = match parts[0] {
+        "add" => (0, true),
+        "sub" => (1, true),
+        "mul" => (2, true),
+        "div" => (3, true),
+        "sqrt" => (4, false),
+        "abs" => (5, false),
+        "mov" => (6, false),
+        "neg" => (7, false),
+        "round" => (12, false),
+        "trunc" => (13, false),
+        "ceil" => (14, false),
+        "floor" => (15, false),
+        _ => return Ok(None),
+    };
+    if three {
+        need(3)?;
+        Ok(Some(cop1(fmt, reg(2)?, reg(1)?, reg(0)?, func)))
+    } else {
+        need(2)?;
+        Ok(Some(cop1(fmt, 0, reg(1)?, reg(0)?, func)))
+    }
+}
+
 /// A recursive-descent evaluator over one expression.
 struct Expr<'a> {
     text: &'a [u8],
@@ -383,6 +500,7 @@ fn encode(line: &Line, symbols: &BTreeMap<String, u64>) -> Result<Vec<u32>, Stri
         }
     };
     let reg = |i: usize| register(&a[i]);
+    let fpreg = |i: usize| fp_register(&a[i]);
     let val = |i: usize| eval(&a[i], symbols);
     let branch = |i: usize| -> Result<u64, String> {
         let target = eval(&a[i], symbols)? as i64;
@@ -592,6 +710,45 @@ fn encode(line: &Line, symbols: &BTreeMap<String, u64>) -> Result<Vec<u32>, Stri
             }
             (0x10 << 26) | (rs << 21) | (reg(0)? << 16) | (shift_amount(rd) << 11)
         }
+        // Floating-point loads and stores: the FP register is where a
+        // load has its general register (`[VR4300 manual, chapter 16]`).
+        "lwc1" | "swc1" | "ldc1" | "sdc1" => {
+            need(2)?;
+            let op = match m {
+                "lwc1" => 0x31,
+                "ldc1" => 0x35,
+                "swc1" => 0x39,
+                _ => 0x3D,
+            };
+            let (offset, base) = memory(&a[1], symbols)?;
+            i_type(op, base, fpreg(0)?, offset)
+        }
+        // The moves between a general register and CP1: the general
+        // register first, then the FP (or control) register. `rs` selects
+        // which move; the FP register sits in the `rd` field.
+        "mfc1" | "dmfc1" | "cfc1" | "mtc1" | "dmtc1" | "ctc1" => {
+            need(2)?;
+            let rs = match m {
+                "mfc1" => 0x00,
+                "dmfc1" => 0x01,
+                "cfc1" => 0x02,
+                "mtc1" => 0x04,
+                "dmtc1" => 0x05,
+                _ => 0x06,
+            };
+            (0x11 << 26) | (rs << 21) | (reg(0)? << 16) | (fpreg(1)? << 11)
+        }
+        // BC1: the condition flag, true or false, with the likely forms.
+        "bc1f" | "bc1t" | "bc1fl" | "bc1tl" => {
+            need(1)?;
+            let cc = match m {
+                "bc1f" => 0,
+                "bc1t" => 1,
+                "bc1fl" => 2,
+                _ => 3,
+            };
+            i_type(0x11, 0x08, cc, branch(0)?)
+        }
         "eret" => {
             need(0)?;
             0x4200_0018
@@ -605,6 +762,9 @@ fn encode(line: &Line, symbols: &BTreeMap<String, u64>) -> Result<Vec<u32>, Stri
             0x0000_000C
         }
         other => {
+            if let Some(word) = fp_arith(other, a)? {
+                return Ok(vec![word]);
+            }
             return Err(format!(
                 "`{other}` is not an instruction this assembler has"
             ));

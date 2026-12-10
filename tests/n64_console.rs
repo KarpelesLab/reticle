@@ -187,6 +187,94 @@ here:   lui   t0, K
 }
 
 #[test]
+fn the_assembler_encodes_the_cp1_instructions() {
+    // Each word is worked out by hand from the COP1 formats of the VR4300
+    // manual's chapter 16: op(6)=0x11, then for the register forms
+    // fmt(5) ft(5) fs(5) fd(5) func(6), and for a move rs(5) in the fmt
+    // field with the FP register in `fd`'s. The loads and stores are
+    // ordinary I-type with the FP register where `rt` goes. The two
+    // branches reach `tgt`, three and one words past their own delay
+    // slots. That the encodings are also the *right* ones is held
+    // end-to-end by `a_program_exercises_the_fpu` in `tests/n64_lockstep.rs`,
+    // where real CP1 instructions compute numbers checked against values
+    // worked out by hand.
+    let source = "
+        lwc1    f0, 0x10(t1)
+        swc1    f2, 4(t0)
+        ldc1    f6, 8(t2)
+        sdc1    f8, 16(t3)
+        mtc1    t0, f4
+        mfc1    t1, f5
+        ctc1    t2, 31
+        cfc1    t3, 31
+        add.s   f2, f0, f1
+        sub.s   f3, f1, f2
+        mul.s   f6, f4, f8
+        div.s   f5, f2, f3
+        abs.s   f1, f0
+        neg.s   f2, f1
+        mov.s   f4, f2
+        sqrt.s  f5, f4
+        cvt.w.s f10, f2
+        cvt.s.w f11, f10
+        c.eq.s  f0, f1
+        c.lt.s  f0, f1
+        c.le.s  f2, f3
+        add.d   f2, f0, f1
+        bc1t    tgt
+        nop
+        bc1f    tgt
+        nop
+tgt:    nop
+";
+    let image = assemble(source, 0x8000_0400, &[]).expect("it assembles");
+    let want: [u32; 27] = [
+        0xC520_0010, // lwc1   f0, 0x10(t1)
+        0xE502_0004, // swc1   f2, 4(t0)
+        0xD546_0008, // ldc1   f6, 8(t2)
+        0xF568_0010, // sdc1   f8, 16(t3)
+        0x4488_2000, // mtc1   t0, f4
+        0x4409_2800, // mfc1   t1, f5
+        0x44CA_F800, // ctc1   t2, 31
+        0x444B_F800, // cfc1   t3, 31
+        0x4601_0080, // add.s  f2, f0, f1
+        0x4602_08C1, // sub.s  f3, f1, f2
+        0x4608_2182, // mul.s  f6, f4, f8
+        0x4603_1143, // div.s  f5, f2, f3
+        0x4600_0045, // abs.s  f1, f0
+        0x4600_0887, // neg.s  f2, f1
+        0x4600_1106, // mov.s  f4, f2
+        0x4600_2144, // sqrt.s f5, f4
+        0x4600_12A4, // cvt.w.s f10, f2
+        0x4680_52E0, // cvt.s.w f11, f10
+        0x4601_0032, // c.eq.s f0, f1
+        0x4601_003C, // c.lt.s f0, f1
+        0x4603_103E, // c.le.s f2, f3
+        0x4621_0080, // add.d  f2, f0, f1
+        0x4501_0003, // bc1t   tgt  (three words past the slot)
+        0x0000_0000, // nop
+        0x4500_0001, // bc1f   tgt  (one word past the slot)
+        0x0000_0000, // nop
+        0x0000_0000, // tgt: nop
+    ];
+    assert_eq!(image.words.len(), want.len());
+    for (i, (got, want)) in image.words.iter().zip(want.iter()).enumerate() {
+        assert_eq!(got, want, "word {i}: {got:#010x}, by hand {want:#010x}");
+    }
+
+    // What it refuses: a register that is not a floating-point one, and a
+    // format the assembler does not carry.
+    for (bad, why) in [
+        ("add.s f0, f1, t0", "is not a floating-point register"),
+        ("add.q f0, f1, f2", "is not an instruction"),
+        ("mul.s f0, f1", "takes 3 operand(s)"),
+    ] {
+        let err = assemble(bad, 0x8000_0400, &[]).expect_err(bad);
+        assert!(err.contains(why), "`{bad}` gave `{err}`");
+    }
+}
+
+#[test]
 fn boot_hex_is_the_assembled_source() {
     if !example() {
         return;
