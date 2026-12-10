@@ -721,11 +721,7 @@ module h264_tokin #(
                         // matrices: none until an `SCL` token says so.
                         // The table is the residual stage's, which may
                         // be two macroblocks of the last picture behind.
-                        T_SPS_DIMS: begin
-                            w_mbs <= data[18:12];
-                            h_mbs <= data[6:0];
-                            st    <= (EN_SCALING != 0) ? S_SYNC : S_TOK;
-                        end
+                        T_SPS_DIMS: st <= (EN_SCALING != 0) ? S_SYNC : S_TOK;
                         T_SCL: begin
                             scl_we <= 1'b1;
                             scl_wa <= (data[23:22] == 2'b11)
@@ -733,25 +729,7 @@ module h264_tokin #(
                                       : {1'b0, data[23:21], zigzag(data[11:8])};
                             scl_wd <= data[7:0];
                         end
-                        T_SLICE_HDR: cip <= data[15];
-                        T_SLICE_FIRST: begin
-                            first_mb <= data[12:0];
-                            if (data[23:0] == 24'd0) frame <= frame_idx;
-                        end
-                        T_SLICE_QP: begin
-                            cqp_off  <= off5(data[15:8]);
-                            cqp_off2 <= off5(data[7:0]);
-                        end
-                        T_SLICE_DBLK: begin
-                            idc   <= data[23:22];
-                            off_a <= off5(data[15:8]);
-                            off_b <= off5(data[7:0]);
-                        end
-                        T_MB_START: begin
-                            mb_x <= data[18:12];
-                            mb_y <= data[6:0];
-                            st   <= S_WAIT;
-                        end
+                        T_MB_START: st <= S_WAIT;
                         T_MB_TYPE: begin
                             case (data[23:19])
                                 5'd0:    kind <= K_I4;
@@ -776,7 +754,7 @@ module h264_tokin #(
                         // The horizontal half waits for the vertical one,
                         // which follows it (`h264_mvpred`).
                         T_MV: begin
-                            if (!data[18])     mvx_h <= data[13:0];
+                            if (!data[18])     ;
                             else if (data[23]) has1[data[22:19]] <= (EN_B != 0);
                             else               has0[data[22:19]] <= 1'b1;
                         end
@@ -784,7 +762,6 @@ module h264_tokin #(
                             t8x8   <= (EN_8X8 != 0) && data[8];
                             c_mode <= data[7:6];
                         end
-                        T_MB_QP: qp <= data[5:0];
                         T_COEF_BLK: begin
                             // The last block's mask goes first — unless
                             // this is another part of the same 8x8 block.
@@ -832,7 +809,6 @@ module h264_tokin #(
                                 if (co_pos == i) mask[i] <= 1'b1;
                         end
                         T_PCM: begin
-                            pcm_data <= data;
                             pcm_k    <= 2'd0;
                             st       <= S_PCM;
                         end
@@ -955,6 +931,33 @@ module h264_tokin #(
 
                 default: st <= S_TOK;
             endcase
+
+            // A token's fields, each register by an enable of its own: in
+            // the case on the tag each bit had a choice between itself and
+            // its value too (until 10 December 2026).
+            if (take && tag == T_SPS_DIMS) begin
+                w_mbs <= data[18:12];
+                h_mbs <= data[6:0];
+            end
+            if (take && tag == T_SLICE_HDR) cip <= data[15];
+            if (take && tag == T_SLICE_FIRST) first_mb <= data[12:0];
+            if (take && tag == T_SLICE_FIRST && data[23:0] == 24'd0) frame <= frame_idx;
+            if (take && tag == T_SLICE_QP) begin
+                cqp_off  <= off5(data[15:8]);
+                cqp_off2 <= off5(data[7:0]);
+            end
+            if (take && tag == T_SLICE_DBLK) begin
+                idc   <= data[23:22];
+                off_a <= off5(data[15:8]);
+                off_b <= off5(data[7:0]);
+            end
+            if (take && tag == T_MB_START) begin
+                mb_x <= data[18:12];
+                mb_y <= data[6:0];
+            end
+            if (take && tag == T_MV && !data[18]) mvx_h <= data[13:0];
+            if (take && tag == T_MB_QP) qp <= data[5:0];
+            if (take && tag == T_PCM) pcm_data <= data;
 
             // The line buffer's write and the descriptor, in S_DESC, by an
             // enable of their own: written inside the case, every bit of
