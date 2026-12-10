@@ -41,6 +41,7 @@ A 4.7 kΩ pull-up is **not** adequate: against 50 pF it reaches 90 % in about
 RETICLE_CHIPDB=/path/to/prjxray-db reticle fpga \
     --device xc7a35t-cpg236 \
     --constraints examples/basys3/iso_display.rcf \
+    --timing-driven \
     --bitstream iso_display.bit \
     examples/basys3/iso_display_pad.v examples/basys3/iso_display.v \
     examples/basys3/iso7816_terminal.v examples/basys3/ssd1306_console.v \
@@ -58,6 +59,12 @@ briefly had to be 0: a `din` bit on a port the design only reads through
 could not find a free `GND_WIRE` fan, and whether it could depended on
 placement. That is fixed -- a data bit nothing stores or reads no longer
 fails a build.
+
+**`--timing-driven` is not optional.** The design runs at 112 MHz, and the
+flow times nothing without it: from 9 December 2026 the default placement
+of this design misses that period on the part and the console's `k` comes
+back as `0111111...` without end. Look for `routed timing estimate` in the
+build's output; see "Silent, then a stuck counter" below.
 
 ## Two rates, and why they are what they are
 
@@ -314,6 +321,88 @@ valid on its own, shorted on the part. `route::physical_nodes` now merges
 joined names into one node for capacity, and `reticle fpga --bitstream`
 refuses a routing in which any physical wire carries two signals. The same
 placement then printed `k` exactly and passed every burst.
+
+## Silent, then a stuck counter: December 2026
+
+**EXPLAINED, 11 December 2026: two faults, one in the flow and fixed, one a
+build that needed `--timing-driven`.** The design built from master as
+"Building it" then said (no `--timing-driven`) configured, raised `DONE`,
+and answered nothing: not `?`, not `k`, at 2.000 Mbaud on `/dev/ttyUSB1`.
+Every check inside the flow passed: all signals routed, every bit decoded,
+the arcs exactly the router's.
+
+**Not the host.** The TRNG measurement design loaded just before answered
+its own commands on the same port at the same rate, and the RTL's own
+testbench (`iso_display_tb.v`) passes. **Not the design.** The same sources
+built by the flow of 15 October (`9c7ff526`) answered `?` and `k` exactly.
+
+**First fault: the PLL had no reference.** Bisected over the flow with
+today's sources (which build identically from 4 November on): good at
+`5cd332fa` (9 November), silent at `50fe74c7` (9 December). Between them
+the flow could not build this design at all for a while (`no path exists`
+from `1988734b`, 3 December, or earlier, until `386a9c23`, 9 December), so
+the bisect could not land on one commit. Reading the two decodes' clock
+tiles did: the good build has `HCLK_CMT_L_X106Y26 HCLK_CMT_CCIO0_USED` and
+the silent one does not, on the same road. This design clocks nothing with
+`W5` but the PLL, so the pad's `CCIO0` goes straight onto
+`HCLK_CMT_MUX_PLLE2_CLKIN1` with no `BUFG`, and from `afd6f413`
+(20 November) that pip no longer set `USED`: the rule was written as "on the
+roads into the clock backbone and the managers" and its code named only the
+backbone's pips. Fixed in `src/fpga/xray/mod.rs`; held by
+`tests/fpga_xray_pll_pad.rs`, which fails without the fix. With the fix
+applied from `afd6f413` on, `386a9c23` builds a console that answers
+everything.
+
+CHECKED on the part as a single variable: today's flow with the fix gives
+a bitstream whose decode differs from the silent one by that one line
+(seven bytes of the file, with ECC and CRC). Loaded, it answered `?` with
+`00000000000000000000000001000800` at once.
+
+**Second fault: the same build then printed `k` as `0111111...` forever.**
+`?` was right; the card half's emitter was not. The routed netlist
+(`--routed-netlist`), simulated with `reticle sim --device` and a
+testbench sending `k` at 2 Mbaud into `iso_display_pad`, prints the
+constant exactly. So the logic the part was given was right. Configuration
+readback with `--capture` (`reticle program --readback`, read through the
+build's `--logic-location-file`; the captured bits read inverted here: an
+idle emitter reads all ones) showed
+the emitter's counter `status_left` wandering between 28 and 31 and the
+128-bit shift register `status_sh` neither shifting nor holding -- flip-flops
+in one slice updating while their neighbours on the same clock enable did
+not.
+
+Bisected again, with the fix applied from `afd6f413` on: the bitstream
+changes at `338f80c4` (9 December), which grows the loaded region to hold a
+clock manager's whole clock region. That changes nothing about the rules,
+only where the default placer puts things: the bits went from 4 030
+tiles to 4 540, the design spread wider.
+
+CHECKED on the part as a single variable: the same sources with
+`clock_mhz = 56` instead of 112 give the **identical** placement and
+routing (the logic location files are byte for byte the same; the decodes
+differ only in the PLL's registers). At 56 MHz, console at 1 Mbaud, `k`
+came back exactly. So it is timing: without `--timing-driven` the flow does
+not time paths at all, and this placement misses 8.93 ns. The
+timing-driven build's own estimate is `clk_pll 9.08 ns of 8.93 ns` (two
+endpoints late by the model) and on the part it answers `?`, `k` and `s`
+exactly; `--place-rounds best` gave 9.19 ns and was not loaded.
+
+What was suspected on the way and was **wrong**, kept because each looked
+right for a while:
+
+- The rebuffer enables of `a5f927f9` (the bad build has `GCLK9_ENABLE_BELOW`
+  alone at `CLK_BUFG_REBUF_X60Y13`) and the bottom clock region they feed.
+  Only the display half's digit counter and one lamp sit there, and neither
+  is on the console's path.
+- A slice bypass input reading a route's bounce (`BYP_ALT<n>` reaches
+  `BYP<n>` by a wire with no bit). The pins around `status_left`'s carry
+  chain carry what the netlist says.
+- `--route-throughs off` fixed one build, but it moved everything; the
+  half-clock run is the controlled one.
+
+Not established: how much margin the timing-driven build has on this part,
+or at what temperature it would fail. The model says it is 0.15 ns late
+and the part disagrees; that is a reading of one board on one evening.
 
 ## What is CHECKED on hardware
 
