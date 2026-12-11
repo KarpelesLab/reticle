@@ -395,6 +395,26 @@ fn set_bit(words: &mut [u64], i: u32, on: bool) {
     }
 }
 
+/// ORs `src`, whose bits above its own width are clear, into `dst` from
+/// bit `at` on; what would land past `dst`'s last word is dropped, and
+/// the caller masks `dst`'s top word if `src` may reach into it.
+fn or_at(dst: &mut [u64], src: &[u64], at: u32) {
+    let (ws, bs) = locate(at);
+    for (j, &s) in src.iter().enumerate() {
+        if s == 0 {
+            continue;
+        }
+        if let Some(d) = dst.get_mut(ws + j) {
+            *d |= s << bs;
+        }
+        if bs != 0
+            && let Some(d) = dst.get_mut(ws + j + 1)
+        {
+            *d |= s >> (64 - bs);
+        }
+    }
+}
+
 /// Sets bits `from..to` to one.
 fn fill_ones(words: &mut [u64], from: u32, to: u32) {
     if from >= to {
@@ -635,11 +655,6 @@ impl Words {
             Words::Heap(vec![0; len])
         }
     }
-
-    /// The words as a vector, for the arithmetic that grows one.
-    fn to_vec(&self) -> Vec<u64> {
-        (**self).to_vec()
-    }
 }
 
 impl Default for Words {
@@ -823,12 +838,12 @@ impl Logic {
     /// zero-extended.
     pub fn from_u64(value: u64, width: u32) -> Self {
         let words = word_count(width);
-        let mut v = vec![0u64; words];
-        if words > 0 {
-            v[0] = value;
+        let mut v = Words::zeroed(words);
+        if let Some(w) = v.first_mut() {
+            *w = value;
         }
         mask_top(&mut v, width);
-        Logic::raw(width, false, v, vec![0u64; words])
+        Logic::raw_words(width, false, v, Words::zeroed(words))
     }
 
     /// A signed vector holding `value` sign-extended or truncated to
@@ -836,12 +851,13 @@ impl Logic {
     pub fn from_i64(value: i64, width: u32) -> Self {
         let words = word_count(width);
         let fill = if value < 0 { u64::MAX } else { 0 };
-        let mut v = vec![fill; words];
-        if words > 0 {
-            v[0] = value.cast_unsigned();
+        let mut v = Words::zeroed(words);
+        v.fill(fill);
+        if let Some(w) = v.first_mut() {
+            *w = value.cast_unsigned();
         }
         mask_top(&mut v, width);
-        Logic::raw(width, true, v, vec![0u64; words])
+        Logic::raw_words(width, true, v, Words::zeroed(words))
     }
 
     /// A one-bit unsigned vector.
@@ -1173,23 +1189,12 @@ impl Logic {
             .expect("concatenation width exceeds u32");
         let words = word_count(width);
         let join = |hi: &[u64], lo: &[u64]| {
-            let mut out = lo.to_vec();
-            out.resize(words, 0);
-            let shifted = shl_words(
-                &{
-                    let mut h = hi.to_vec();
-                    h.resize(words, 0);
-                    h
-                },
-                lsb.width,
-                width,
-            );
-            for (o, s) in out.iter_mut().zip(shifted) {
-                *o |= s;
-            }
+            let mut out = Words::zeroed(words);
+            or_at(&mut out, lo, 0);
+            or_at(&mut out, hi, lsb.width);
             out
         };
-        Logic::raw(
+        Logic::raw_words(
             width,
             false,
             join(&self.value, &lsb.value),
@@ -1199,10 +1204,28 @@ impl Logic {
 
     /// `{a, b, c, ...}` for any number of parts, the first being the most
     /// significant. No parts yield a zero-width vector.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the combined width exceeds `u32::MAX`.
     pub fn concat_all<'a>(parts: impl IntoIterator<Item = &'a Logic>) -> Self {
-        parts
-            .into_iter()
-            .fold(Logic::zero(0), |acc, part| acc.concat(part))
+        // Placed once each into a result of the whole width: folding with
+        // `concat` built every intermediate value, which in an
+        // event-driven simulation was an eighth of the time.
+        let parts: Vec<&Logic> = parts.into_iter().collect();
+        let width = parts
+            .iter()
+            .try_fold(0u32, |w, p| w.checked_add(p.width))
+            .expect("concatenation width exceeds u32");
+        let words = word_count(width);
+        let (mut v, mut u) = (Words::zeroed(words), Words::zeroed(words));
+        let mut at = 0;
+        for p in parts.iter().rev() {
+            or_at(&mut v, &p.value, at);
+            or_at(&mut u, &p.unknown, at);
+            at += p.width;
+        }
+        Logic::raw_words(width, false, v, u)
     }
 
     /// `{n{self}}`: this value repeated `n` times; unsigned.
@@ -1215,30 +1238,15 @@ impl Logic {
             .width
             .checked_mul(n)
             .expect("replication width exceeds u32");
-        let mut out = Logic::zero(width);
+        // Each copy ORed in at its place: shifting a whole-width copy for
+        // each repetition made `{512{b}}` quadratic.
+        let words = word_count(width);
+        let (mut v, mut u) = (Words::zeroed(words), Words::zeroed(words));
         for i in 0..n {
-            let at = i * self.width;
-            let v = shl_words(&self.padded(width, false), at, width);
-            let u = shl_words(&self.padded(width, true), at, width);
-            for (o, s) in out.value.iter_mut().zip(v) {
-                *o |= s;
-            }
-            for (o, s) in out.unknown.iter_mut().zip(u) {
-                *o |= s;
-            }
+            or_at(&mut v, &self.value, i * self.width);
+            or_at(&mut u, &self.unknown, i * self.width);
         }
-        out
-    }
-
-    /// One plane copied and zero-extended to the word count of `width`.
-    fn padded(&self, width: u32, unknown: bool) -> Vec<u64> {
-        let mut w = if unknown {
-            self.unknown.to_vec()
-        } else {
-            self.value.to_vec()
-        };
-        w.resize(word_count(width), 0);
-        w
+        Logic::raw_words(width, false, v, u)
     }
 
     /// Changes the width, keeping the signedness: wider values are zero-
@@ -1248,8 +1256,9 @@ impl Logic {
     pub fn resize(&self, width: u32) -> Self {
         let words = word_count(width);
         let extend = |plane: &[u64], msb: bool| {
-            let mut out = plane.to_vec();
-            out.resize(words, 0);
+            let mut out = Words::zeroed(words);
+            let n = words.min(plane.len());
+            out[..n].copy_from_slice(&plane[..n]);
             if width > self.width && msb {
                 fill_ones(&mut out, self.width, width);
             }
@@ -1261,7 +1270,7 @@ impl Logic {
         } else {
             (false, false)
         };
-        Logic::raw(
+        Logic::raw_words(
             width,
             self.signed,
             extend(&self.value, v),
@@ -2882,6 +2891,95 @@ mod tests {
             Logic::zero(5).as_signed()
         );
         assert_eq!(Logic::ones(5).resize(0), Logic::zero(0));
+    }
+
+    /// `concat`, `concat_all`, `replicate`, `resize`, `from_u64` and
+    /// `from_i64` place their words without a temporary vector, ORing
+    /// each part in at its bit offset; here each is checked bit by bit
+    /// against the same operation done on lists of bits, at widths on
+    /// both sides of every word boundary up to three words, x and z
+    /// included.
+    ///
+    /// Would catch: a part placed one word or one bit off, a carry into
+    /// the next word dropped or doubled at an offset that is a multiple
+    /// of 64, a bit left above the width, a sign or an unknown extended
+    /// wrongly. Would not catch: anything the event simulator does with
+    /// the values (the simulator's own tests and the engines' agreement
+    /// tests cover that).
+    #[test]
+    fn word_placing_constructors_match_bit_lists() {
+        let widths = [0u32, 1, 2, 7, 31, 63, 64, 65, 100, 127, 128, 129, 191, 192];
+        let unsigned = |l: &Logic| l.clone().as_unsigned();
+        for (k, &wa) in widths.iter().enumerate() {
+            let a = pseudo(wa, 11 + k as u64);
+            for (j, &wb) in widths.iter().enumerate() {
+                let b = pseudo(wb, 101 + j as u64);
+                let c = pseudo(wb.min(65), 7 + j as u64);
+                let want: Vec<Bit> = [c.bits(), b.bits(), a.bits()].concat();
+                assert_eq!(unsigned(&a.concat(&b).concat(&c)).bits(), want, "{wa} {wb}");
+                let all = Logic::concat_all([&a, &b, &c]);
+                assert_eq!(all.bits(), want, "concat_all {wa} {wb}");
+                assert!(!all.is_signed());
+                // Resizing either way, signed and not.
+                for signed in [false, true] {
+                    let s = if signed {
+                        a.clone().as_signed()
+                    } else {
+                        a.clone()
+                    };
+                    let r = s.resize(wb);
+                    let fill = if signed {
+                        a.bits().last().copied()
+                    } else {
+                        None
+                    };
+                    let want: Vec<Bit> = (0..wb as usize)
+                        .map(|i| a.bits().get(i).copied().unwrap_or(fill.unwrap_or(Zero)))
+                        .collect();
+                    assert_eq!(r.bits(), want, "resize {wa} -> {wb} signed {signed}");
+                    assert_eq!(r.is_signed(), signed);
+                }
+            }
+            for n in [0u32, 1, 2, 3, 5, 64, 65] {
+                let want: Vec<Bit> = (0..n).flat_map(|_| a.bits()).collect();
+                assert_eq!(a.replicate(n).bits(), want, "{n} x {wa}");
+            }
+            for value in [
+                0u64,
+                1,
+                0x8000_0000_0000_0001,
+                u64::MAX,
+                0x1234_5678_9abc_def0,
+            ] {
+                let want: Vec<Bit> = (0..wa)
+                    .map(|i| {
+                        if i < 64 && value >> i & 1 != 0 {
+                            One
+                        } else {
+                            Zero
+                        }
+                    })
+                    .collect();
+                assert_eq!(
+                    Logic::from_u64(value, wa).bits(),
+                    want,
+                    "{value:#x} in {wa}"
+                );
+                let neg = value.cast_signed() < 0;
+                let want: Vec<Bit> = (0..wa)
+                    .map(|i| {
+                        if (i < 64 && value >> i & 1 != 0) || (i >= 64 && neg) {
+                            One
+                        } else {
+                            Zero
+                        }
+                    })
+                    .collect();
+                let l = Logic::from_i64(value.cast_signed(), wa);
+                assert_eq!(l.bits(), want, "{value:#x} signed in {wa}");
+                assert!(l.is_signed());
+            }
+        }
     }
 
     // ---- bitwise ----

@@ -693,6 +693,16 @@ impl<'d> Simulator<'d> {
                 self.write_mem(*mem, *addr, value);
                 return;
             }
+            // The common case, a whole signal written with a value of its
+            // width: nothing to split. Splitting it anyway (a copy, a
+            // slice and a vector of one) was a tenth of the time of an
+            // event-driven simulation of `gpu2d` with its decoders.
+            [Store::Sig { sig, lo: 0, width }]
+                if *width == value.width() && *width == self.signals[sig.idx()].value.width() =>
+            {
+                self.write_signal(*sig, value.clone());
+                return;
+            }
             _ => {}
         }
         let parts = self.split_value(stores, value);
