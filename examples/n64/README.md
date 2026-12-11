@@ -1638,9 +1638,19 @@ interrupt line cut; the 4 MiB limit removed.
   within `WD_CYCLES` (5 s at 62.5 MHz by default); the reset button, once
   armed by that same `0x08`, opens the pre-NMI window on a press and
   pulses the NMI and unlocks the PIF ROM on release. `n64_si` has
-  `pre_nmi`/`nmi` outputs for these, but `n64_core` does not carry them
-  out yet, so wiring them to the VR4300's INT2 and reset line is a
-  follow-up. The CIC challenge stays unbuilt: the n64brew PIF-NUS page
+  `pre_nmi`/`nmi` outputs for these, and `n64_core` now carries them out:
+  `SI_RESET` and `SI_WATCHDOG` (with `WD_CYCLES`, all default off) build
+  them, a `reset_btn` input drives the button, and the block's `pre_nmi`
+  sits on the VR4300's Int2 (Cause.IP4) and its `nmi` on the reset line.
+  With both off the processor's NMI is exactly `1'b0` and its Int2 zero,
+  so the console is byte-for-byte the one without them.
+  `the_reset_button_warns_then_resets_the_processor` in
+  `tests/n64_console.rs` presses the button and shows the Int2 handler
+  run and then the release's NMI reach the reset vector;
+  `the_boot_watchdog_resets_a_console_that_never_terminates_boot` shows
+  the watchdog reset a console whose boot never writes `0x08`. The
+  board-neutral `n64_console.v` carries the three parameters and
+  `reset_btn` out too. The CIC challenge stays unbuilt: the n64brew PIF-NUS page
   does not give its challenge/response algorithm, so there is nothing
   here to check an RTL copy against. A second controller, a Controller
   Pak, and the cartridge channel's EEPROM and real-time clock were in
@@ -1675,11 +1685,18 @@ interrupt line cut; the 4 MiB limit removed.
   representative set of pages byte for byte, with the pattern and the
   silicon identifier pinned by hand. The two chips are never both fitted,
   and absent by default — each save chip off — domain 2 is still the PI's
-  open bus. Neither is yet in the running console: `n64_core` instantiates
-  `n64_cart` with no parameter to switch a save chip on, so wiring either in
-  waits on a one-line forward there (and in `n64_console.v`). The 64DD (a
-  disk drive behind its own domain-2 registers) is a follow-up; nothing
-  answers there yet.
+  open bus. The SRAM is now in the running console: `n64_core` (and
+  `n64_console.v`) take a `SAVE_KIB` parameter (default 0 = no chip), and
+  when nonzero `n64_cartsave` is muxed onto the cartridge bus for the
+  domain-2 window from `0800_0000`, everything else falling through to the
+  ROM cart the way `BLKDEV` claims its own window — so at the default the
+  console is byte-for-byte the one without a chip.
+  `a_console_program_saves_and_loads_in_lockstep` in `tests/n64_cartsave.rs`
+  builds the console with `SAVE_KIB = 32`, PI-DMAs a pattern to `0800_0000`
+  and back, and holds it to the executor step for step and byte for byte.
+  Switching the FlashRAM in through the same parameter path is a follow-up.
+  The 64DD (a disk drive behind its own domain-2 registers) is a follow-up;
+  nothing answers there yet.
 * **MI's EBus and upper modes**, which are held and do nothing. (Its
   repeat mode was in this line too. It is built: armed in `n64_mi`,
   carried out in `n64_rdram_cpu`, held to the executor by the lockstep
