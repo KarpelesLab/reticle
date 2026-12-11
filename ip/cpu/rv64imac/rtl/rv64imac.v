@@ -103,9 +103,9 @@
 //   tie them low and the core is exactly as it was before. Svnapot (bit
 //   63, N) and Svpbmt (bits 62:61, PBMT, gated by menvcfg.PBMTE) are
 //   implemented; bits 60:54 are reserved, else a page fault. Svadu
-//   (hardware A/D update for committed data accesses, gated by
-//   menvcfg.ADUE) is built with SVADU=1; a fetch walk, which may be
-//   speculative, never updates A/D. ASIDs are implemented (ASIDLEN 16).
+//   (hardware A/D update, gated by menvcfg.ADUE) is built with SVADU=1:
+//   a data walk sets A (and D for a store), and a fetch walk sets A.
+//   ASIDs are implemented (ASIDLEN 16).
 //   Misaligned loads and stores trap. `x1`..`x31` are undefined until
 //   written. The interrupt inputs and `mtime` must be synchronous to
 //   `clk`.
@@ -131,10 +131,9 @@ module rv64imac #(
     // log2 of the number of entries in each of the two TLBs.
     parameter        TLB_BITS     = 2,
     // 1 builds Svadu: the walker updates A (and D on a store/SC/AMO) in a
-    // committed data leaf by an atomic PTE read-modify-write when
-    // menvcfg.ADUE is set, instead of a page fault. 0 keeps the read-only
-    // Svade walker, and menvcfg.ADUE reads 0 and is read-only. A fetch
-    // walk may be speculative and never updates A/D either way.
+    // leaf by an atomic PTE read-modify-write when menvcfg.ADUE is set,
+    // instead of a page fault; a fetch walk sets A. 0 keeps the read-only
+    // Svade walker, and menvcfg.ADUE reads 0 and is read-only.
     parameter        SVADU        = 0,
     // The number of PMP entries. 0 (the default) builds no PMP at all —
     // `pmpcfg*` / `pmpaddr*` are illegal and every access is allowed, exactly
@@ -1982,17 +1981,24 @@ module rv64imac #(
     wire [1:0]  wk_prv   = wk_src_i ? priv : eff_prv;
     wire        leaf_ok  = ~pte_mis & pte_ok(pte_perm, wk_acc, wk_prv, mstatus_sum, mstatus_mxr);
 
-    // Svadu: on a committed data walk (never a speculative fetch) with
-    // menvcfg.ADUE, a leaf whose only obstacle is A clear — or, for a
-    // store/SC/AMO, D clear — is updated instead of faulting. The access
-    // must otherwise be permitted, checked with A (and D for a store)
-    // forced set; a misaligned superpage still faults.
+    // Svadu: on a walk with menvcfg.ADUE, a leaf whose only obstacle is A
+    // clear — or, for a store/SC/AMO, D clear — is updated instead of
+    // faulting. The access must otherwise be permitted, checked with A
+    // (and D for a store) forced set; a misaligned superpage still faults.
+    // A fetch walk sets A too: with ADUE set the hart "behaves as though
+    // the Svade extension were not implemented" (`menvcfg`, Priv), and
+    // "updates of the A bit may be performed as a result of speculation"
+    // (Sv32, A and D), so a walk for a fetch that never retires may set
+    // it. Only D must be exact, and a fetch never sets D. *Until
+    // 2026-12-11 a fetch walk was left to Svade here, on the reading that
+    // every A/D update must be non-speculative; Spike faulted on the other
+    // page of a straddling fetch where this core faulted on the first.*
     wire        wk_store     = (wk_acc == ACC_W);
     wire        adue         = (SVADU != 0) & menvcfg_adue;
     wire [5:0]  pte_perm_ad  = pte_perm | 6'b010000 | (wk_store ? 6'b100000 : 6'd0);
     wire        leaf_perm_ok = ~pte_mis & pte_ok(pte_perm_ad, wk_acc, wk_prv, mstatus_sum, mstatus_mxr);
     wire        wk_ad_miss   = ~pte_perm[4] | (wk_store & ~pte_perm[5]);
-    wire        wk_update    = adue & ~wk_src_i & leaf_perm_ok & wk_ad_miss;
+    wire        wk_update    = adue & leaf_perm_ok & wk_ad_miss;
 
     // A PTE read (or the A/D write) that responded without a bus error is a
     // step; one that bus-errored ends the walk in an access fault of the

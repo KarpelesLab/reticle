@@ -1,6 +1,9 @@
-// Svadu (built with SVADU=1): hardware A/D update for committed data
-// accesses, gated by menvcfg.ADUE, and a fetch left to software (Svade)
-// because its walk may be speculative.
+// Svadu (built with SVADU=1): hardware A/D update, gated by
+// menvcfg.ADUE, for data accesses and for a fetch, which sets A. *Until
+// 2026-12-11 a fetch was left to software (Svade) here, on the reading
+// that every A/D update must be non-speculative; the manual makes only
+// D's exact, and with ADUE set the hart behaves as though Svade were not
+// implemented. Spike showed it.*
 //
 // Each test slot's PTE is read back after the access so the A and D bits
 // the walker wrote reach a check. Every check is numbered; the program
@@ -38,8 +41,9 @@ _start:
     PTE(l0, 3, page_a, PTE_V | PTE_R | PTE_W | PTE_A)      // A=1 D=0: store sets D
     PTE(l0, 4, page_a, PTE_V | PTE_R | PTE_W)              // A=0: LR sets A only
     PTE(l0, 5, page_a, PTE_V | PTE_R | PTE_W)              // A=0 D=0: AMO sets A,D
-    PTE(l0, 6, xpage, PTE_V | PTE_R | PTE_X)               // A=0 X: a fetch faults
+    PTE(l0, 6, xpage, PTE_V | PTE_R | PTE_X)               // A=0 X: a fetch sets A
     PTE(l0, 7, page_a, PTE_V | PTE_R | PTE_W)              // A=0: for ADUE clear
+    PTE(l0, 8, xpage, PTE_V | PTE_R | PTE_X)               // A=0 X: fetch, ADUE clear
 
     la t0, root
     srli t0, t0, 12
@@ -95,15 +99,20 @@ s_1:
     ld t1, 5 * 8(t0)
     andi t1, t1, PTE_A | PTE_D
     CHECKI(t1, PTE_A | PTE_D, 8)
-    // 9: a fetch from an A=0 executable page still faults — the fetch walk
-    // is speculative, so the walker leaves A to software (Svade).
+    // 9: a fetch from an A=0 executable page does not fault: the walker
+    // sets A, and the code there runs (it returns 0x77 in a0).
     li t3, PAGE(6)
-    TRAP(1, 12, 9, jalr t3)
-    // and A was not written.
+    li a0, 0
+    la s8, 3f
+    li s9, -1
+    jalr t3
+3:  NOTRAP(9)
+    CHECKI(a0, 0x77, 9)
+    // 10: and A was written, and not D.
     la t0, l0
     ld t1, 6 * 8(t0)
-    andi t1, t1, PTE_A
-    CHECKI(t1, 0, 10)
+    andi t1, t1, PTE_A | PTE_D
+    CHECKI(t1, PTE_A, 10)
 
     // 11: with menvcfg.ADUE clear, an A=0 leaf faults again (Svade).
     TO_M
@@ -117,6 +126,9 @@ s_1:
 s_2:
     li t3, PAGE(7)
     TRAP(1, 13, 11, ld t1, 0(t3))
+    // 12: and so does a fetch from an A=0 executable page.
+    li t3, PAGE(8)
+    TRAP(1, 12, 12, jalr t3)
     j pass
 
     HANDLERS

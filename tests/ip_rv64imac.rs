@@ -167,15 +167,16 @@ fn variants(default: Build) -> Vec<(Build, u64)> {
 }
 
 /// Whether the core can run a program: Svade (SVADU=0) or Svadu
-/// (SVADU=1). The `hw` A/D policy (A updated on fetches too) is skipped,
-/// because a Svadu hart does not update A/D on a speculative fetch.
+/// (SVADU=1). The `hw` A/D policy (unconditional hardware update, a
+/// failing SC setting no A/D) is skipped: the core's Svadu is gated by
+/// `menvcfg.ADUE`, and its walker sets A/D for an SC before it fails.
 fn runnable(name: &str, program: &Program) -> bool {
     if program.ad == "svade" || program.ad == "svadu" {
         return true;
     }
     println!(
         "{name}: skipped, written for unrestricted hardware A/D update (ad={}), which the core \
-         does not do (it is Svade, or Svadu with no fetch update)",
+         does not do (it is Svade, or Svadu gated by menvcfg.ADUE)",
         program.ad
     );
     false
@@ -661,14 +662,16 @@ const FAULTS: &[Fault] = &[
     Fault {
         name: "Svadu never updates A/D (always faults)",
         file: CORE,
-        find: "wire        wk_update    = adue & ~wk_src_i & leaf_perm_ok & wk_ad_miss;",
-        replace: "wire        wk_update    = 1'b0 & adue & ~wk_src_i & leaf_perm_ok & wk_ad_miss;",
+        find: "wire        wk_update    = adue & leaf_perm_ok & wk_ad_miss;",
+        replace: "wire        wk_update    = 1'b0 & adue & leaf_perm_ok & wk_ad_miss;",
     },
     Fault {
-        name: "Svadu updates A/D on a speculative fetch walk",
+        // The core's own behaviour until 2026-12-11, when Spike showed
+        // that with ADUE set a fetch sets A rather than fault.
+        name: "Svadu leaves a fetch's A to software (a fetch is Svade)",
         file: CORE,
-        find: "adue & ~wk_src_i & leaf_perm_ok & wk_ad_miss",
-        replace: "adue & leaf_perm_ok & wk_ad_miss",
+        find: "adue & leaf_perm_ok & wk_ad_miss",
+        replace: "adue & ~wk_src_i & leaf_perm_ok & wk_ad_miss",
     },
     Fault {
         name: "Svadu does not set D on a store",

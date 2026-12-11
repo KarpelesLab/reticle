@@ -49,11 +49,11 @@ python3 tools/rv64imac_spike.py fresh --count 200      # fresh programs, against
   svadu`, and an `ad=` field in a program's header). The RTL core
   implements Svade (`SVADU=0`) and Svadu (`SVADU=1`), so the corpus is
   mostly `svade`, with one `hw` program (`full_vm_hw`, the unrestricted
-  hardware path, which the core does not do — fetches are not updated on a
-  Svadu hart) and one `svadu` program (`full_vm_svadu`, which the core's
-  `SVADU=1` build matches record for record). `svadu` differs from `hw`
-  (N20): a fetch is Svade (its walk may be speculative), hardware update is
-  gated by `menvcfg.ADUE`, and an SC sets A/D while translating.
+  hardware path, which the core does not do) and one `svadu` program
+  (`full_vm_svadu`, which the core's `SVADU=1` build matches record for
+  record). `svadu` differs from `hw` (N20): hardware update is gated by
+  `menvcfg.ADUE`, and an SC sets A/D while translating. *Until 2026-12-11
+  it differed in a third way, a fetch being Svade; that was wrong (N20).*
 - **`asid_bits=16`** in every header (the RTL core's ASIDLEN; it was 0
   before ASIDs were added): `satp.ASID` keeps sixteen bits (N8). The model
   caches no translation, so the ASID reaches the trace only through the
@@ -339,8 +339,11 @@ kind, seed, configuration and A/D policy, with these changes, all in
 | hardware A/D (`ad=hw`) | Svadu, with `menvcfg.ADUE` set in the prologue |
 
 Spike runs with `--isa=rv64i[m][a][c]_zicsr_zifencei_zicntr_zihpm` plus
-`_zmmul` for the `z` configurations and `_svade` or `_svadu` for the A/D
-policy, `--pmpregions=0 --no-dm --triggers=0`, and `-l --log-commits`.
+`_zmmul` for the `z` configurations, `_zkr` for the `zkr` kind,
+`_svinval_svnapot_svpbmt` (since 2026-12-11) and `_svade` or `_svadu` for
+the A/D policy, `--pmpregions=0 --no-dm`, `--triggers=2` for the `trig`
+kind and `--triggers=0` otherwise (the model is given the same count),
+and `-l --log-commits`.
 **The PLIC and the sleeping WFI, found by running (2026-12-10).**
 `--dump-dts` lists a `riscv,plic0` at 0x0C00_0000 whose contexts are
 the hart's MEI (11) and SEI (9), and an `ns16550a` at 0x1000_0000 as its
@@ -416,8 +419,10 @@ model, one at a time, run against the corpus variants:
 
 ### Disagreements, and the verdicts
 
-None of them was the model being wrong; **no change to the RTL core
-follows from this comparison**. Each is a point the manual leaves to the
+None of these was the model being wrong; *"no change to the RTL core
+follows from this comparison" was true until 2026-12-11*, when Svadu's
+fetch was (below, "The four programs of 2026-12-11"). Each is a point the
+manual leaves to the
 implementation, and the comparison gives the model Spike's answer
 (`SpikeChoices` in the tool, or a `Config` option of the model) so that
 everything around it can still be compared. Each allowance was checked
@@ -435,7 +440,9 @@ to matter: turned off, it makes programs disagree again.
 | `mstatus.FS` without F | writable, with SD | read-only zero (N1) | "If S-mode is implemented but the F extension is not, FS may optionally be read-only zero" (Priv 1.12); both allowed |
 | an interrupt raised by a store to the CLINT | taken at the next explicit write to an interrupt CSR, xRET or trap (here up to 6 instructions later); in U, often never before the line is lowered | taken at once (C1) | the manual requires the conditions to be evaluated "in a bounded amount of time" after a line changes and *immediately* after an xRET or an explicit write to a CSR they depend on. The comparison lets the model wait only where the manual lets the hart wait, and the generator follows each raised line in M or S with a write of no bits to `mstatus`/`sstatus`, which obliges Spike to look |
 | an interrupt before a multiply or divide | taken | held back (C1) | no bound on the wait is set by the manual; the comparison runs the model without the hold |
-| `scontext`, `tselect` | present | absent (C7) | Sdtrig is optional; avoided in the variants |
+| `scontext`, `tselect` | present | absent (C7) | Sdtrig is optional; avoided in the variants but for the `trig` kind, which both run with two triggers |
+| an action-0 trigger in M with `mstatus.MIE` clear | does not match | matches (N24) | the debug spec's *Native Triggers*: a hart "should implement one of the following two solutions" to reentrancy, the first being that hardware "prevents triggers with action=0 from matching or firing while in M-mode and while MIE in mstatus is 0" (and in S with SIE clear when `medeleg[3]` is set). A recommendation, not a requirement; Spike follows the first (measured: the same load trigger quiet with MIE clear, firing with it set; `tcontrol`, the second, is an illegal instruction), the model and core neither. `SpikeChoices.trig_quiet` |
+| `tdata1` after a write of 0 | type 15, `0xf000000000000000` | type 2, no match bits | the spec's `tdata1`: "Writing 0 to this register must result in a trigger that is disabled. If this trigger supports multiple types, then the hardware should disable it by changing type to 15." Spike's support several (its `tinfo` reads `0x100807c`); the model's only type 2. Both allowed; `SpikeChoices.csr_read` |
 | loads outside RAM | access fault | read zero (C4) | a platform difference, not the hart's; avoided in the variants |
 
 **A failing SC and the D bit.** Under Svadu Spike sets D (and A) in the
@@ -450,6 +457,52 @@ correctness problem for software. The model keeps its reading; the
 comparison gives the model Spike's for the comparison only. The RTL core
 implements Svade, where a failing SC with D clear faults in both readings
 (N13), so the question does not reach it today.
+
+### The four programs of 2026-12-11
+
+Four corpus programs disagreed when this comparison was run on
+2026-12-11, and the script committed before then gave the same result, so
+they predate that day's work. The specifications were read at
+riscv-isa-manual `69cd1071` (`src/priv/machine.adoc`, `supervisor.adoc`,
+`svadu.adoc`) and riscv-debug-spec `40e5c354` (`Sdtrig.adoc`,
+`xml/hwbp_registers.xml`), fetched for the question.
+
+| Program | First disagreement | Verdict | What changed |
+|---|---|---|---|
+| `full_vm_svadu` | an instruction page fault at `0x40000ffe`, a 4-byte instruction across a page boundary: Spike's `stval` `0x40001000`, the model's `0x40000ffe` | **the model and the core were wrong.** The first page's leaf had A clear; Spike set it and faulted on the second page, the model faulted on the first, because N20 made a fetch Svade even with ADUE set. The manual's `menvcfg` section: "When ADUE=1, hardware updating of PTE A/D bits is enabled during S-mode address translation, and the implementation behaves as though the Svade extension were not implemented"; and Sv32's A and D bits: "Updates of the A bit may be performed as a result of speculation, even if the associated memory access ultimately is not performed architecturally. However, updates to the D bits ... that result from an explicit store must be exact". N20's reason — every A/D update must be non-speculative — holds for D only | the model (N20) and the RTL core's walker (`wk_update` loses `~wk_src_i`): a fetch sets A under Svadu. `full_vm_svadu.trace` regenerated (the `stval` of that fault, four records); `svadu.S` checks 9-10 rewritten to the new behaviour and 12 added (a fetch with ADUE clear still faults); the planted fault that restores the old walker is caught by `full_vm_svadu` and `svadu.S` check 9 |
+| `mc_mix` | a write of `menvcfg` with PBMTE: Spike read back `0x1`, the model `0x4000000000000001` | **configuration.** The model and the core always have Svpbmt (N19), and Spike was run without it; the `menvcfg` section: "If Svpbmt is not implemented, PBMTE is read-only zero" | `_svinval_svnapot_svpbmt` in Spike's ISA string (the model has all three, N17-N19) |
+| `full_trig_1` | `csrw tselect` retired in Spike, an illegal instruction in the model | **configuration, then two allowed choices.** Spike ran with `--triggers=0` (and keeps `tselect` with none), the model with no triggers, though the corpus program is built for two. With two on both sides, the next difference was a load-address trigger armed in M that fired in the model and not in Spike: `mstatus.MIE` was clear, and Spike follows the debug spec's first reentrancy solution, which is a "should" (table above). After it, `tdata1` written with 0: Spike type 15, the model type 2 (table above) | `--triggers=2` and `Config(triggers=2)` for the `trig` kind; `SpikeChoices.trig_quiet` and the type-15 read-back |
+| `full_trig_2` | as `full_trig_1`; then an execute trigger in M with MIE clear | as `full_trig_1` | as `full_trig_1` |
+
+**What the trigger allowance costs.** Every trigger the `trig` kind arms
+is in M with MIE clear, so with Spike's reading none of them fires, and
+the two corpus programs compare only the CSRs' plumbing. A directed
+program in the tool, `trig_fires`, arms each kind of match in M with MIE
+set (and `mie` 0) and makes it fire: execute, load address, store
+address, 64-bit store data, and the load again with MIE clear. Four
+breakpoints are taken in both, with the same `mtval`. Faults planted in
+the model, one at a time (2026-12-11):
+
+| Planted fault | Programs that catch it |
+|---|---|
+| triggers fire in M with MIE clear (the allowance off) | `full_trig_1`, `full_trig_2`, `trig_fires` |
+| a load/store trigger's `xtval` is the pc | `trig_fires` only |
+| a store-data trigger never fires | `trig_fires` only |
+| an execute trigger never fires | `trig_fires` only |
+
+**Checked, not quoted.** Each verdict's spec text is quoted above; what
+Spike does was measured by running it (a directed program read `tcontrol`,
+`tinfo` and `tdata1` at reset, and fired a load trigger with MIE set and
+not with it clear), never by reading its source. After the changes the
+corpus (33 programs with `trig_fires`) and 24 fresh programs agree with
+Spike.
+
+**Left as it is.** The model and the core implement neither of the debug
+spec's reentrancy solutions: a breakpoint from a trigger with `m` set
+that matches inside an M-mode trap handler overwrites `mepc` and
+`mcause`. The spec recommends against that ("should") but allows it; the
+directed `trig.S` and the `trig` kind rely on firing in M with MIE clear.
+Adopting the first solution would be a change of design, not a fix.
 
 ### What it would not catch
 
@@ -531,7 +584,7 @@ The readings most worth a second opinion, and where they now stand:
 | N17 | Svinval: SINVAL.VMA is SFENCE.VMA; the two ordering fences are no-ops; all three share SFENCE.VMA's privilege (U and TVM). The last point — TVM on the ordering fences — is the reading worth a second opinion | model's reading (the RTL core shares it; the directed programs check it) |
 | N18 | Svnapot: the 64 KiB encoding (N, level-0 leaf, ppn[3:0]=1000) maps sixteen contiguous pages; any other N is a reserved-bit fault. No `menvcfg` gate, advertised by presence | model's reading (RTL core and directed programs check it; `selftest` has three hand-worked cases) |
 | N19 | Svpbmt: PBMT (62:61) gated by `menvcfg.PBMTE`; NC and IO behave as PMA on this cacheless hart, 11 is reserved, PBMT on a non-leaf is reserved | model's reading (RTL core and directed programs check it; `selftest` has three hand-worked cases) |
-| N20 | Svadu (`--ad svadu`): hardware A/D for committed data accesses gated by `menvcfg.ADUE`; a fetch is Svade (speculative walk, not updated); an SC sets A/D while translating (so a failing SC does, unlike `hw`'s N13). The fetch and SC points are the readings worth a second opinion | agreed with the RTL core's `SVADU=1` (`full_vm_svadu` record for record, planted faults caught); `selftest` has four hand-worked cases |
+| N20 | Svadu (`--ad svadu`): hardware A/D gated by `menvcfg.ADUE`, a fetch setting A; an SC sets A/D while translating (so a failing SC does, unlike `hw`'s N13). The SC point is the reading worth a second opinion | agreed with the RTL core's `SVADU=1` (`full_vm_svadu` record for record, planted faults caught) and, since 2026-12-11, with Spike's `_svadu` on `full_vm_svadu`; `selftest` has five hand-worked cases. *The fetch was Svade until 2026-12-11: the model and the core agreed on it, and Spike showed it wrong ("Compared with Spike")* |
 | N4 | `mip.SEIP` reads the software bit OR the line; CSRRS/CSRRC start from the software bit | agreed, line included, since 2026-12-10 (a planted fault is caught by 3 programs) |
 | N2, N3 | the writable bits of `medeleg` and `mideleg` | agreed but for `medeleg` bit 0 with C (WARL) |
 | C3 | misalignment is checked before translation, so a misaligned access never page-faults | agreed |

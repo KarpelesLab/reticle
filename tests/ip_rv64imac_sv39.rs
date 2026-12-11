@@ -468,14 +468,16 @@ const SVADU_FAULTS: &[Fault] = &[
     Fault {
         name: "Svadu never updates A/D",
         file: "rv64imac.v",
-        find: "wire        wk_update    = adue & ~wk_src_i & leaf_perm_ok & wk_ad_miss;",
-        replace: "wire        wk_update    = 1'b0 & adue & ~wk_src_i & leaf_perm_ok & wk_ad_miss;",
+        find: "wire        wk_update    = adue & leaf_perm_ok & wk_ad_miss;",
+        replace: "wire        wk_update    = 1'b0 & adue & leaf_perm_ok & wk_ad_miss;",
     },
     Fault {
-        name: "Svadu updates A/D on a speculative fetch walk",
+        // The core's own behaviour until 2026-12-11, when Spike showed
+        // that with ADUE set a fetch sets A rather than fault.
+        name: "Svadu leaves a fetch's A to software (a fetch is Svade)",
         file: "rv64imac.v",
-        find: "adue & ~wk_src_i & leaf_perm_ok & wk_ad_miss",
-        replace: "adue & leaf_perm_ok & wk_ad_miss",
+        find: "adue & leaf_perm_ok & wk_ad_miss",
+        replace: "adue & ~wk_src_i & leaf_perm_ok & wk_ad_miss",
     },
     Fault {
         name: "Svadu does not set D on a store",

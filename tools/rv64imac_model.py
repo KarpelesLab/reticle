@@ -129,11 +129,10 @@ New with RV64, S mode and Sv39:
         `svade` a leaf PTE with A=0, or with D=0 under a store or AMO,
                 raises the page fault of the access instead.
         `svadu` (N20) the Svadu path the RTL core's SVADU=1 implements:
-                hardware update as `hw` for committed data accesses and
-                gated by menvcfg.ADUE, but a **fetch** is Svade (its walk
-                may be speculative, so A is never updated for it), and an
-                SC sets A/D while translating, before it knows it will
-                fail (the walker runs before the reservation check).
+                hardware update as `hw`, a fetch setting A too, but
+                gated by menvcfg.ADUE, and an SC sets A/D while
+                translating, before it knows it will fail (the walker
+                runs before the reservation check).
       The RTL author picks one and documents it; the corpus has programs
       for each.
   N11. A non-leaf PTE with D, A or U set, or any PTE with a reserved bit
@@ -192,14 +191,16 @@ New with RV64, S mode and Sv39:
       read-only only where S mode or Sv39 is absent — neither here — so it
       is writable.
   N20. Svadu (built with `--ad svadu`, matching the RTL core's SVADU=1).
-      A committed data leaf
-      with A clear (or, for a store/SC/AMO, D clear) is updated by an
-      atomic PTE read-modify-write — as `hw` (N10), gated by menvcfg.ADUE
-      (bit 61) — instead of faulting.
-      A fetch is **not** updated: its walk may be speculative (the fetch
-      may be for an instruction never executed), and the manual requires
-      A/D updates to be non-speculative, so a fetch with A clear is a page
-      fault (Svade) even under Svadu. An SC updates A/D while translating,
+      A leaf with A clear (or, for a store/SC/AMO, D clear) is updated
+      by an atomic PTE read-modify-write — as `hw` (N10), gated by
+      menvcfg.ADUE (bit 61) — instead of faulting, and that includes a
+      fetch, which sets A: with ADUE set the hart "behaves as though the
+      Svade extension were not implemented" (Priv, `menvcfg`), and "updates
+      of the A bit may be performed as a result of speculation" (Priv,
+      Sv32's A and D), so a fetch walk being speculative is no reason to
+      fault. *Until 2026-12-11 a fetch was Svade here, on the reading that
+      every A/D update must be non-speculative; only D's must be. Spike
+      showed it (`full_vm_svadu`).* An SC updates A/D while translating,
       before the reservation decides, because the walker runs first (so a
       failing SC does set A/D here, unlike `hw`'s N13). With Svadu off,
       menvcfg.ADUE reads 0 and is read-only, and `svadu` behaves as Svade.
@@ -439,8 +440,7 @@ class Config:
             raise ValueError("--ad is hw, svade or svadu")
         self.ad = ad
         # `svadu` builds Svadu and matches the RTL core's SVADU=1: the
-        # walker updates A/D for committed data accesses (gated by
-        # menvcfg.ADUE), but a fetch is Svade (speculative, never updated).
+        # walker updates A/D, A for a fetch too, gated by menvcfg.ADUE.
         self.svadu = svadu or ad == "svadu"
         self.asid_bits = asid_bits
 
@@ -1329,13 +1329,11 @@ class Hart:
             raise fault
         # step 7: A and D.
         if not pte & PTE_A or (kind == STORE and not pte & PTE_D):
-            # Hardware update happens for `hw` (every kind), or for `svadu`
-            # on a committed data access with menvcfg.ADUE — but never a
-            # fetch, whose walk may be speculative (N20). Otherwise (Svade,
-            # Svadu off or ADUE clear, or any fetch) it is a page fault.
+            # Hardware update happens for `hw`, or for `svadu` with
+            # menvcfg.ADUE, every kind (N20). Otherwise (Svade, or Svadu
+            # with ADUE clear) it is a page fault.
             hw = (self.cfg.ad == "hw"
-                  or (self.cfg.ad == "svadu" and kind != FETCH
-                      and self.menvcfg & 1 << 61))
+                  or (self.cfg.ad == "svadu" and self.menvcfg & 1 << 61))
             if not hw:
                 raise fault
             if update:
@@ -2056,8 +2054,8 @@ def selftest():
     case("pbmt reserved", lambda: hart.translate(0x4000_1234, LOAD, PRV_S),
          ("fault", 13, 0x4000_1234))
 
-    # 31-34. Svadu: committed data leaves updated under menvcfg.ADUE; a
-    # fetch is Svade (never updated); ADUE clear faults like Svade.
+    # 31-35. Svadu: leaves updated under menvcfg.ADUE, a fetch's A too;
+    # ADUE clear faults like Svade, a fetch as well.
     def svadu_page(flags, adue=True):
         plat = Platform(1 << 22)
         hart = Hart(Config("mac", ad="svadu"), plat)
@@ -2077,7 +2075,11 @@ def selftest():
     case("svadu store sets A and D", lambda: hart.plat.read(0x10_2000, 8) & 0xFF,
          PTE_V | PTE_R | PTE_W | PTE_A | PTE_D)
     hart = svadu_page(PTE_V | PTE_X)                # A=0, executable
-    case("svadu fetch is Svade", lambda: hart.translate(0x20, FETCH, PRV_S),
+    hart.translate(0x20, FETCH, PRV_S)
+    case("svadu fetch sets A", lambda: hart.plat.read(0x10_2000, 8) & 0xFF,
+         PTE_V | PTE_X | PTE_A)
+    hart = svadu_page(PTE_V | PTE_X, adue=False)
+    case("svadu fetch with ADUE clear faults", lambda: hart.translate(0x20, FETCH, PRV_S),
          ("fault", 12, 0x20))
     hart = svadu_page(PTE_V | PTE_R | PTE_W, adue=False)
     case("svadu with ADUE clear faults", lambda: hart.translate(0x20, LOAD, PRV_S),

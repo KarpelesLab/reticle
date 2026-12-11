@@ -143,7 +143,7 @@ CORPUS = [
     # the corpus and the comparison skips it.
     ("full_vm_hw", "vm", 113, "mac", "hw", 35),
     # Svadu, the hardware-update path the core does implement (SVADU=1):
-    # data A/D updated under menvcfg.ADUE, fetches Svade.
+    # A/D updated under menvcfg.ADUE, a fetch's A too (N20).
     ("full_vm_svadu", "vm", 113, "mac", "svadu", 35),
     ("min_mix", "mix", 10, "", "svade", 100),
     ("mc_mix", "mix", 11, "mc", "svade", 130),
