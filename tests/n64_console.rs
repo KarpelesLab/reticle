@@ -121,6 +121,49 @@ fn design_filter() -> &'static Design {
     })
 }
 
+/// A console built with one or more of `n64_si`'s optional joybus
+/// devices turned on (`PAD2`, `EEPROM`, `RTC`, `CPAK`), every other
+/// parameter [`core_design`]`(true)`'s. The default console leaves all
+/// four off, so these are the only designs here whose SI answers on a
+/// channel other than controller 0, or with an accessory.
+fn feature_console(extra: &[(&str, &str)]) -> Design {
+    let mut params: Vec<(&str, String)> = vec![
+        ("EXPANSION", "1".to_owned()),
+        ("CACHE", "1".to_owned()),
+        ("VCLK_NUM", "2".to_owned()),
+        ("VCLK_DEN", "2".to_owned()),
+    ];
+    for (name, value) in extra {
+        params.push((name, (*value).to_owned()));
+    }
+    elaborate_top(&core_sources(), "n64_core", &params)
+}
+
+fn design_pad2() -> &'static Design {
+    static DESIGN: OnceLock<Design> = OnceLock::new();
+    DESIGN.get_or_init(|| feature_console(&[("PAD2", "1")]))
+}
+
+fn design_eeprom4() -> &'static Design {
+    static DESIGN: OnceLock<Design> = OnceLock::new();
+    DESIGN.get_or_init(|| feature_console(&[("EEPROM", "1")]))
+}
+
+fn design_eeprom16() -> &'static Design {
+    static DESIGN: OnceLock<Design> = OnceLock::new();
+    DESIGN.get_or_init(|| feature_console(&[("EEPROM", "2")]))
+}
+
+fn design_rtc() -> &'static Design {
+    static DESIGN: OnceLock<Design> = OnceLock::new();
+    DESIGN.get_or_init(|| feature_console(&[("RTC", "1")]))
+}
+
+fn design_cpak() -> &'static Design {
+    static DESIGN: OnceLock<Design> = OnceLock::new();
+    DESIGN.get_or_init(|| feature_console(&[("CPAK", "1")]))
+}
+
 // ---------------------------------------------------------------------------
 // The assembler and the stub
 // ---------------------------------------------------------------------------
@@ -2375,6 +2418,418 @@ msg:    .ascii \"PAD    @\"
     let back: Vec<u8> = (0..8).map(|i| console.rdram_byte(0x2100 + i)).collect();
     assert_eq!(back, [0x01, 0x04, 0x01, 0x84, 0x18, 0x23, 0xD5, 0xFE]);
     assert_eq!(console.rdram_byte(0x2100 + 63), 0, "the command byte");
+}
+
+// ---------------------------------------------------------------------------
+// The optional joybus/PIF devices, wired into the console
+//
+// `n64_si` holds a second controller (`PAD2`), the cartridge channel's
+// EEPROM (`EEPROM`) and real-time clock (`RTC`), and a Controller Pak
+// (`CPAK`) behind parameters that default off; `n64_core` now carries
+// those parameters out so a console can build them, and the `pad2_*`
+// inputs are real ports instead of tie-offs. Each is proved here through
+// the console's own SI DMA path — a PIF command block copied in by SI DMA
+// (RDRAM -> PIF, which announces the frame), executed on the copy back
+// (PIF -> RDRAM) — the same path `tests/ip_n64_si.rs` exercises
+// standalone, now driven by a VR4300 program on the whole console.
+//
+// The `tests/n64` executor models the PIF "with nothing plugged in
+// anywhere" (its `pif_joybus`): it has no controller, EEPROM, RTC or pak,
+// so there is nothing to lockstep against. Each answer below is therefore
+// compared with a value computed by hand (the documented identities) or
+// by a software model of the device (the CRCs and the data round-trips),
+// exactly as the standalone SI tests do.
+// ---------------------------------------------------------------------------
+
+/// A 64-byte PIF-RAM frame: `bytes` from offset 0, 0xFF to offset 62, and
+/// the command byte 0x01 at offset 63 that announces a joybus frame.
+fn si_frame(bytes: &[u8]) -> [u8; 64] {
+    let mut ram = [0xFFu8; 64];
+    ram[..bytes.len()].copy_from_slice(bytes);
+    ram[63] = 0x01;
+    ram
+}
+
+/// A frame that skips channels `0..ch` (one 0x00 skips one channel) and
+/// runs `handshake` on channel `ch`, ending with 0xFE.
+fn channel_frame(ch: usize, handshake: &[u8]) -> [u8; 64] {
+    let mut v = vec![0x00u8; ch];
+    v.extend_from_slice(handshake);
+    v.push(0xFE);
+    si_frame(&v)
+}
+
+/// Runs a sequence of 64-byte PIF frames through the console's SI DMA
+/// path in one boot, and returns the 64 bytes each produced. The program
+/// copies each frame into the SI DMA source buffer, DMAs it into PIF RAM
+/// (RDRAM -> PIF, which announces it), then DMAs PIF RAM back out to that
+/// frame's own output area (PIF -> RDRAM, which executes it). Running the
+/// frames in one boot keeps the device's state (an EEPROM's blocks, a
+/// pak's sectors) across them, so a write can be read back.
+fn si_dma_frames<'d>(
+    design: &'d Design,
+    frames: &[[u8; 64]],
+    prepare: impl FnOnce(&mut Console<'d>),
+) -> Vec<[u8; 64]> {
+    assert!(!frames.is_empty());
+    let n = u32::try_from(frames.len()).expect("a few frames");
+    // Each frame's sixteen big-endian words, laid out in the program.
+    let words: String = frames
+        .iter()
+        .flat_map(|f| f.chunks(4))
+        .map(|c| {
+            format!(
+                "        .word {:#010x}\n",
+                u32::from_be_bytes([c[0], c[1], c[2], c[3]])
+            )
+        })
+        .collect();
+    // SRC is the DMA source buffer (phys 0x2000); each frame's result
+    // lands at OUT + i*0x40 (phys 0x3000 up), clear of the program.
+    let body = format!(
+        "
+        .equ  SI_BASE, 0xA4800000
+        .equ  SRCK,    0xA0002000
+        .equ  SRC,     0x2000
+        .equ  OUT,     0x3000
+
+main:   li    s1, 0                       # frame index
+        la    s2, frames
+        li    s3, N
+loop:   li    t0, SRCK                    # copy 64 bytes into the buffer
+        li    t2, 16
+cpy:    lw    t3, 0(s2)
+        sw    t3, 0(t0)
+        addiu s2, s2, 4
+        addiu t0, t0, 4
+        addiu t2, t2, -1
+        bnez  t2, cpy
+        nop
+        li    t4, SI_BASE
+        li    t1, SRC
+        sw    t1, 0x00(t4)                # SI_DRAM_ADDR
+        sw    zero, 0x10(t4)              # SI_PIF_AD_WR64B: RDRAM -> PIF
+w1:     lw    t1, 0x18(t4)
+        andi  t1, t1, 1
+        bnez  t1, w1
+        nop
+        sll   t2, s1, 6                   # OUT + index*64
+        li    t1, OUT
+        addu  t1, t1, t2
+        sw    t1, 0x00(t4)                # SI_DRAM_ADDR
+        sw    zero, 0x04(t4)              # SI_PIF_AD_RD64B: PIF -> RDRAM
+w2:     lw    t1, 0x18(t4)
+        andi  t1, t1, 1
+        bnez  t1, w2
+        nop
+        sw    zero, 0x18(t4)              # acknowledge the interrupt
+        addiu s1, s1, 1
+        bne   s1, s3, loop
+        nop
+        la    a0, msg
+        li    a1, 8
+        jal   print
+        nop
+done:   b     done
+        nop
+msg:    .ascii \"SIDMA  @\"
+frames:
+{words}"
+    );
+    let program = program(&body, &[("N", u64::from(n))]);
+    let limit = 200_000 + 40_000 * u64::from(n);
+    let console = boot_with_design(design, &program, "SIDMA  @", limit, prepare);
+    console.check_sdram();
+    assert_eq!(console.traps, 0, "an exception was taken");
+    (0..frames.len())
+        .map(|i| {
+            let base = 0x3000 + u32::try_from(i).expect("a few") * 0x40;
+            core::array::from_fn(|j| console.rdram_byte(base + u32::try_from(j).expect("0..64")))
+        })
+        .collect()
+}
+
+#[test]
+fn a_second_controller_answers_through_console_si_dma() {
+    if !example() {
+        return;
+    }
+    // `PAD2 = 1` puts a standard controller on channel 1, reading the
+    // console's `pad2_*` ports. Two frames in one boot: its identity, and
+    // its state. The first controller is plugged in too, to show the two
+    // are independent.
+    const INFO: usize = 0;
+    const STATE: usize = 1;
+    let frames = [
+        channel_frame(1, &[0x01, 0x03, 0x00, 0xFF, 0xFF, 0xFF]),
+        channel_frame(1, &[0x01, 0x04, 0x01, 0, 0, 0, 0]),
+    ];
+    let out = si_dma_frames(design_pad2(), &frames, |c| {
+        c.input("pad_present", 1);
+        c.input("pad_buttons", 0x4002); // the first pad: B and C-left
+        c.input("pad2_present", 1);
+        c.input("pad2_buttons", 0x8001); // A and C-right
+        c.input("pad2_x", 0x20);
+        c.input("pad2_y", 0xE0);
+    });
+    // Channel 0 skipped by a single 0x00, so channel 1's handshake is at
+    // offset 1: TX at 1, RX at 2, cmd at 3, reply at 4.. A standard
+    // controller's identity is the documented 0x05 0x00 0x02.
+    assert_eq!(
+        &out[INFO][4..7],
+        &[0x05, 0x00, 0x02],
+        "the second controller's identity"
+    );
+    // Its state: A and C-right -> 0x80 0x01, then the stick's two bytes,
+    // from the `pad2_*` ports.
+    assert_eq!(
+        &out[STATE][4..8],
+        &[0x80, 0x01, 0x20, 0xE0],
+        "the second controller's state"
+    );
+}
+
+/// Exercises one EEPROM size wired into the console: the identity word, a
+/// block written and read back, and several blocks held independently —
+/// against a software model, through the console's SI DMA path.
+fn eeprom_console_case(design: &Design, type_byte: u8, last: u8) {
+    // A read handshake on channel 4: command 0x04, TX 2 (cmd + block), RX
+    // 8 (the eight data bytes). A write: command 0x05, TX 10 (cmd + block
+    // + eight data), RX 1 (a status byte).
+    let read_frame = |block: u8| {
+        let mut hs = vec![0x02, 0x08, 0x04, block];
+        hs.extend_from_slice(&[0xFF; 8]);
+        channel_frame(4, &hs)
+    };
+    let write_frame = |block: u8, data: &[u8; 8]| {
+        let mut hs = vec![0x0A, 0x01, 0x05, block];
+        hs.extend_from_slice(data);
+        hs.push(0xFF);
+        channel_frame(4, &hs)
+    };
+    // The blocks probed: the first two, the middle and the highest the
+    // part has, each with a pattern that is a function of the block so a
+    // crossed address shows. All written first, then all read back.
+    let probe: [u8; 4] = [0, 1, last / 2, last];
+    let datum = |b: u8| -> [u8; 8] {
+        core::array::from_fn(|i| {
+            let i = u8::try_from(i).expect("0..8");
+            b.wrapping_mul(8).wrapping_add(i).wrapping_add(1)
+        })
+    };
+
+    let status = channel_frame(4, &[0x01, 0x03, 0x00, 0xFF, 0xFF, 0xFF]);
+    let mut frames = vec![status];
+    frames.push(read_frame(0)); // an unwritten block: reads zero
+    for &b in &probe {
+        frames.push(write_frame(b, &datum(b)));
+    }
+    for &b in &probe {
+        frames.push(read_frame(b));
+    }
+    let out = si_dma_frames(design, &frames, |_| {});
+
+    // Channels 0..3 skipped; channel 4's handshake at offset 4: TX 4, RX
+    // 5, cmd 6, reply 7.. The identity is 0x00, the type (0x80 for 4 Kbit,
+    // 0xC0 for 16 Kbit), 0x00 — a fixed, documented value.
+    assert_eq!(
+        &out[0][7..10],
+        &[0x00, type_byte, 0x00],
+        "the EEPROM's identity"
+    );
+    // The unwritten block reads zero (the simulator zero-inits its RAM).
+    assert_eq!(&out[1][8..16], &[0; 8], "an unwritten block reads zero");
+    // Every write answered with a status byte of 0x00 and no error bit on
+    // its RX byte (offset 5, the RX field 0x01).
+    for (k, &b) in probe.iter().enumerate() {
+        assert_eq!(out[2 + k][16], 0x00, "write status, block {b}");
+        assert_eq!(out[2 + k][5], 0x01, "no error on the write, block {b}");
+    }
+    // Every block reads back what was written, no read crossed an address,
+    // and a read's RX byte carries no error bits (0x08, eight bytes).
+    let read0 = 2 + probe.len();
+    for (k, &b) in probe.iter().enumerate() {
+        assert_eq!(&out[read0 + k][8..16], &datum(b), "block {b} reads back");
+        assert_eq!(out[read0 + k][5], 0x08, "no error on the read, block {b}");
+    }
+}
+
+#[test]
+fn an_eeprom_holds_its_blocks_through_console_si_dma() {
+    if !example() {
+        return;
+    }
+    // 4 Kbit = 64 eight-byte blocks (0..63), type byte 0x80.
+    eeprom_console_case(design_eeprom4(), 0x80, 63);
+    // 16 Kbit = 256 blocks (0..255), type byte 0xC0.
+    eeprom_console_case(design_eeprom16(), 0xC0, 255);
+}
+
+#[test]
+fn an_rtc_holds_what_is_written_through_console_si_dma() {
+    if !example() {
+        return;
+    }
+    // `RTC = 1` puts a joybus real-time clock on channel 4. The clock does
+    // not advance here (no time source in a sans-I/O block), so a block
+    // reads back what was last written to it — which is what this checks.
+    let read_frame = |block: u8| {
+        let mut hs = vec![0x02, 0x09, 0x07, block]; // TX 2, RX 9 (eight + status)
+        hs.extend_from_slice(&[0xFF; 9]);
+        channel_frame(4, &hs)
+    };
+    let write_frame = |block: u8, data: &[u8; 8]| {
+        let mut hs = vec![0x0A, 0x01, 0x08, block]; // TX 10, RX 1
+        hs.extend_from_slice(data);
+        hs.push(0xFF);
+        channel_frame(4, &hs)
+    };
+    let datum = |b: u8| -> [u8; 8] {
+        core::array::from_fn(|i| {
+            let i = u8::try_from(i).expect("0..8");
+            b.wrapping_mul(0x10).wrapping_add(i).wrapping_add(1)
+        })
+    };
+
+    let status = channel_frame(4, &[0x01, 0x03, 0x06, 0xFF, 0xFF, 0xFF]);
+    let mut frames = vec![status];
+    for b in 0u8..3 {
+        frames.push(write_frame(b, &datum(b)));
+    }
+    for b in 0u8..3 {
+        frames.push(read_frame(b));
+    }
+    let out = si_dma_frames(design_rtc(), &frames, |_| {});
+
+    // Status (command 0x06): 0x00 0x10 0x00 at the reply, offset 7..10.
+    assert_eq!(&out[0][7..10], &[0x00, 0x10, 0x00], "the RTC's status");
+    for b in 0u8..3 {
+        assert_eq!(out[1 + usize::from(b)][16], 0x00, "RTC write status, {b}");
+    }
+    for b in 0u8..3 {
+        let r = 4 + usize::from(b);
+        assert_eq!(&out[r][8..16], &datum(b), "RTC block {b} reads back");
+        assert_eq!(out[r][16], 0x00, "RTC read status byte, block {b}");
+    }
+}
+
+/// The 8-bit Controller Pak data CRC (polynomial x^8+x^7+x^2+1 = 0x85),
+/// MSB first over the 32 data bytes and eight zero bits of flush — the
+/// published `__calc_data_crc`. The same oracle `tests/ip_n64_si.rs` uses.
+fn pak_data_crc(data: &[u8; 32]) -> u8 {
+    let mut ret = 0u8;
+    for &byte in data.iter().chain(std::iter::once(&0u8)) {
+        for j in (0..8).rev() {
+            let tmp = if ret & 0x80 != 0 { 0x85 } else { 0 };
+            ret <<= 1;
+            if byte & (1 << j) != 0 {
+                ret |= 1;
+            }
+            ret ^= tmp;
+        }
+    }
+    ret
+}
+
+/// The 5-bit Controller Pak address CRC (polynomial x^5+x^4+x^2+1), from
+/// libdragon's xor-table; the console puts it in the low five bits of the
+/// 16-bit address word. The pak reads the top eleven bits and ignores it.
+fn pak_addr_crc(address: u16) -> u8 {
+    const T: [u16; 16] = [
+        0, 0, 0, 0, 0, 0x15, 0x1F, 0x0B, 0x16, 0x19, 0x07, 0x0E, 0x1C, 0x0D, 0x1A, 0x01,
+    ];
+    let mut crc = 0u16;
+    for i in (5..=15).rev() {
+        if address & (1 << i) != 0 {
+            crc ^= T[i];
+        }
+    }
+    (crc & 0x1F) as u8
+}
+
+/// The 16-bit address word the console transmits for a 32-byte sector.
+fn pak_addr_word(sector: u16) -> u16 {
+    let base = sector << 5;
+    base | u16::from(pak_addr_crc(base))
+}
+
+#[test]
+fn a_controller_pak_reads_and_writes_through_console_si_dma() {
+    if !example() {
+        return;
+    }
+    // `CPAK = 1` puts a 32 KiB Controller Pak in controller 0's slot: the
+    // controller's identity then reports an accessory present (third byte
+    // 0x01, not 0x02), and it answers 0x02 (read 32 bytes + a data CRC)
+    // and 0x03 (write 32 bytes, answering the data CRC) on channel 0.
+    // A read handshake: command 0x02, TX 3 (cmd + two address bytes), RX
+    // 33 (32 data + CRC). A write: command 0x03, TX 35, RX 1 (the CRC).
+    let read_frame = |word: u16| {
+        let mut hs = vec![0x03, 0x21, 0x02, (word >> 8) as u8, (word & 0xFF) as u8];
+        hs.extend_from_slice(&[0xFF; 33]);
+        channel_frame(0, &hs)
+    };
+    let write_frame = |word: u16, data: &[u8; 32]| {
+        let mut hs = vec![0x23, 0x01, 0x03, (word >> 8) as u8, (word & 0xFF) as u8];
+        hs.extend_from_slice(data);
+        hs.push(0xFF);
+        channel_frame(0, &hs)
+    };
+    let sectors: [u16; 3] = [0, 7, 1023]; // first, a middle one, the top of 32 KiB
+    let datum = |s: u16| -> [u8; 32] {
+        core::array::from_fn(|i| {
+            let i = u8::try_from(i).expect("0..32");
+            s.to_le_bytes()[0]
+                .wrapping_mul(32)
+                .wrapping_add(i)
+                .wrapping_add(1)
+        })
+    };
+
+    let info = channel_frame(0, &[0x01, 0x03, 0x00, 0xFF, 0xFF, 0xFF]);
+    let mut frames = vec![info];
+    for &s in &sectors {
+        frames.push(write_frame(pak_addr_word(s), &datum(s)));
+    }
+    for &s in &sectors {
+        frames.push(read_frame(pak_addr_word(s)));
+    }
+    let out = si_dma_frames(design_cpak(), &frames, |c| {
+        c.input("pad_present", 1);
+        c.input("pad_buttons", 0x8001); // A and C-right, so the pad is live too
+    });
+
+    // Channel 0's handshake is at offset 0: TX 0, RX 1, cmd 2, reply 3..
+    // The identity of a controller with an accessory present is 0x05 0x00
+    // 0x01 — the third byte 0x01, not the empty slot's 0x02.
+    assert_eq!(
+        &out[0][3..6],
+        &[0x05, 0x00, 0x01],
+        "the controller reports an accessory present"
+    );
+    // Each write answers the data CRC at offset 37, with no error bit on
+    // its RX byte (offset 1, the RX field 0x01).
+    for (k, &s) in sectors.iter().enumerate() {
+        assert_eq!(
+            out[1 + k][37],
+            pak_data_crc(&datum(s)),
+            "write data CRC, sector {s}"
+        );
+        assert_eq!(out[1 + k][1], 0x01, "no error on the write, sector {s}");
+    }
+    // Each sector reads back its 32 bytes (offset 5..37), the trailing
+    // data CRC matches, and the read's RX byte carries no error (0x21).
+    let read0 = 1 + sectors.len();
+    for (k, &s) in sectors.iter().enumerate() {
+        let got: [u8; 32] = out[read0 + k][5..37].try_into().expect("32 bytes");
+        assert_eq!(got, datum(s), "sector {s} reads back");
+        assert_eq!(
+            out[read0 + k][37],
+            pak_data_crc(&datum(s)),
+            "read data CRC, sector {s}"
+        );
+        assert_eq!(out[read0 + k][1], 0x21, "no error on the read, sector {s}");
+    }
 }
 
 #[test]

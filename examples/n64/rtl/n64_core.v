@@ -121,6 +121,29 @@ module n64_core #(
     // `tests/ip_n64_vi.rs` proves the filter block; `tests/n64_console.rs`
     // proves it wired here. See `n64_vi`'s header for the filter itself.
     parameter VI_FILTER        = 0,
+    // The optional joybus/PIF devices `n64_si` holds behind its own
+    // parameters, exposed here so a board can build them. Each defaults
+    // OFF, and with all off the SI — and so the console — is byte-for-byte
+    // the one without them (`n64_si`'s header proves every bit folds away),
+    // so every test here that builds the defaults is unchanged and the save
+    // vector keeps its width (SS_SI_W below tracks these and is 199 when
+    // they are all off).
+    //   PAD2   a second standard controller on channel 1, answering the
+    //          same 00/FF/01 commands as the first from the `pad2_*` ports.
+    //   EEPROM the cartridge channel's save EEPROM on channel 4: 0 none,
+    //          1 for 4 Kbit (64 blocks), 2 for 16 Kbit (256). The contents
+    //          live in an inferred RAM and are not battery-backed — a board
+    //          or a save-state persists them.
+    //   RTC    a joybus real-time clock on channel 4. The clock does not
+    //          advance (no time source in a sans-I/O block): a block reads
+    //          back what was last written to it.
+    //   CPAK   a Controller Pak (32 KiB) in controller 0's slot. The
+    //          controller's identity then reports an accessory present and
+    //          it answers the pak's read/write commands. Not battery-backed.
+    parameter PAD2             = 0,
+    parameter EEPROM           = 0,
+    parameter RTC              = 0,
+    parameter CPAK             = 0,
     // The cartridge ROM's source: 0 the ROM image in the SDRAM
     // (`n64_cart`, the default and what every test here builds), 1 an SD
     // card (`n64_cart_sd`), which holds a ROM bigger than the SDRAM can
@@ -241,6 +264,15 @@ module n64_core #(
     input  wire [7:0]  pad_x,
     input  wire [7:0]  pad_y,
 
+    // A second controller, in port 2, read only when `PAD2` is set; the
+    // wires are the same shape as the first controller's and are ignored
+    // (and optimise away) at the default `PAD2 = 0`, so the console is then
+    // byte-for-byte the one without them.
+    input  wire        pad2_present,
+    input  wire [15:0] pad2_buttons,
+    input  wire [7:0]  pad2_x,
+    input  wire [7:0]  pad2_y,
+
     // The SD card the ROM is streamed from, when ROM_SOURCE = 1; held in
     // reset and tied off otherwise, so the default build never drives it.
     // `rom_base_lba` is the ROM file's first 512-byte block on the card,
@@ -315,10 +347,16 @@ module n64_core #(
     // the caches, 10839 with them — the processor's pipelined front end
     // adds 1069 to its region, see `SS_CPU_W`); a port cannot see a body
     // localparam, so it is spelled out here as the same expression over the
-    // `CACHE` parameter.
+    // parameters it depends on. Besides `CACHE`, the SI's save vector
+    // grows with its optional joybus devices (`SS_SI_W` below): one bit
+    // for a block device (EEPROM or RTC), three for a Controller Pak, and
+    // none for the all-off default, so this adds the same term. At the
+    // defaults every term is zero and the width is the one it always was.
     input  wire          ss_we,
-    input  wire [9769 + ((CACHE != 0) ? 1069 : 0):0] ss_i,
-    output wire [9769 + ((CACHE != 0) ? 1069 : 0):0] ss_o,
+    input  wire [9769 + ((CACHE != 0) ? 1069 : 0)
+                      + ((CPAK != 0) ? 3 : ((EEPROM != 0) || (RTC != 0)) ? 1 : 0):0] ss_i,
+    output wire [9769 + ((CACHE != 0) ? 1069 : 0)
+                      + ((CPAK != 0) ? 3 : ((EEPROM != 0) || (RTC != 0)) ? 1 : 0):0] ss_o,
     input  wire [3:0]    ss_mem_sel,
     input  wire [10:0]   ss_mem_addr,
     input  wire          ss_mem_we,
@@ -360,7 +398,14 @@ module n64_core #(
     localparam SS_PI_W    = 357;   // n64_pi.ss_o
     localparam SS_VI_W    = 540;   // n64_vi.ss_o
     localparam SS_AI_W    = 200;   // n64_ai.ss_o
-    localparam SS_SI_W    = 199;   // n64_si.ss_o
+    // n64_si.ss_o. Its width is `n64_si`'s own `SS_W`: 196 plus the
+    // reply-counter field, which is 3 bits with every optional joybus
+    // device off, 4 with a block device (EEPROM or RTC) and 6 with a
+    // Controller Pak. So the default (all off) is 199 and the save-state
+    // test, which builds the defaults, sees the same width it always did;
+    // a console that turns one on grows the SI region by that field.
+    localparam SS_SI_W    = 196 + ((CPAK != 0) ? 6
+                                   : ((EEPROM != 0) || (RTC != 0)) ? 4 : 3);
     localparam SS_GLUE_W  = 46;    // this file's own flip-flops
 
     localparam SS_CPU   = 0;
@@ -970,7 +1015,10 @@ module n64_core #(
 
     wire rom_lock;
 
-    n64_si #(.SS_ENABLE(SS_ENABLE)) si (
+    n64_si #(
+        .SS_ENABLE(SS_ENABLE),
+        .PAD2(PAD2), .EEPROM(EEPROM), .RTC(RTC), .CPAK(CPAK)
+    ) si (
         .clk(clk), .rst_n(core_rst_n),
         .ss_o(si_ss_o), .ss_i(si_ss_i), .ss_we(core_we),
         .ss_pif_addr(ss_mem_addr[5:0]), .ss_pif_we(ss_we_pif),
@@ -989,12 +1037,12 @@ module n64_core #(
         .rd_last(r_rd_last[P_SI]),
         .pad_present(pad_present), .pad_buttons(pad_buttons),
         .pad_x(pad_x), .pad_y(pad_y),
-        // The optional joybus devices (a second controller, the save
-        // EEPROM, the RTC) default off, so these tie-offs leave the
-        // console byte-identical; a board wanting them sets `n64_si`'s
-        // parameters and drives these wires.
-        .pad2_present(1'b0), .pad2_buttons(16'd0),
-        .pad2_x(8'd0), .pad2_y(8'd0)
+        // The second controller's wires, carried out to the console's
+        // own `pad2_*` ports. `n64_si` reads them only when `PAD2` is
+        // set and prunes them otherwise, so at the default they fold
+        // away and the console is byte-for-byte the one without them.
+        .pad2_present(pad2_present), .pad2_buttons(pad2_buttons),
+        .pad2_x(pad2_x), .pad2_y(pad2_y)
     );
 
     // ------------------------------------------------------------------
