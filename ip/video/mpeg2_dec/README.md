@@ -213,6 +213,64 @@ implementation said nothing until then.*
   left (the corpus ends with sequence_end_code): `S_AC`'s consumption
   through `skq` there is read, not run.
 
+### How long the tests take, and why
+
+"The MPEG-2 tests are slow" was measured on 11 and 12 December 2026,
+each test alone in one process (`--exact`, `RETICLE_TEST_JOBS=2`,
+`nice`, the dev profile), on the shared machine at a load between 10
+and 50: **times by hand, never asserted**, and good to a few tens of
+per cent at that load.
+
+`tests/ip_mpeg2_dec.rs` runs the decoder alone on the **compiled**
+engine (`sim::compiled`), and is not what is slow: every test is under
+nine seconds, 37 s in all one after another (`mpeg2_dec_decodes_the_corpus`
+8.7 s, `mpeg2_dec_cycles_a_macroblock` 7.0 s, each `fault_*` 0.7 to
+4.0 s). Of that, the engine's settle and step are nine tenths
+(callgrind); compiling the design is about 1 % a run.
+
+The MPEG-2 tests in `tests/ip_gpu2d.rs` run the whole GPU with JPEG and
+MPEG-2 built on the **event-driven** engine — it has two clocks, which
+the compiled engine does not take, and its bench checks `x` in written
+lanes and in the display's pixels, which a two-state engine cannot —
+and they were the slow ones:
+
+| test | before | after |
+|---|---|---|
+| `mpeg2_streams_decode_through_the_gpu` | 69 s | 44 s |
+| `two_decoders_each_at_its_own_layout` | 66 s | 43 s |
+| `a_video_plays_with_flip_between_frames` | 48 s | 32 s |
+| `a_refused_stream_halts_with_the_decoders_status` | 4.8 s | 3.1 s |
+| `scanout_margin_with_the_decoders_running` | 198 s | 124 s |
+| `the_video_bench_catches_deliberate_faults` (six of its fourteen runs decode MPEG-2) | 319 s | 200 s |
+| these and the two that take under a second, one after another | 707 s | 447 s |
+
+98 % of those runs is the event simulator (callgrind), not the bench:
+some 800 process activations a `clk` edge, and a quarter of all
+instructions in the allocator, building and freeing `Logic` values
+and store lists that live for one assignment. What changed is in
+`src/logic.rs` and `src/sim/`, and is the same for every design the
+event simulator runs: `Logic`'s constructors and operators write their
+inline words directly instead of through temporary vectors
+(`concat_all` once instead of a fold, `replicate` linear instead of
+quadratic), a whole-signal write is not split, assignments' store
+lists are reused, and a `case` stops at its first match unless it is
+`unique` (IEEE 1364-2005 9.5). On
+`a_refused_stream_halts_with_the_decoders_status` under callgrind,
+**counted**: 163.0 G instructions before, 86.7 G after (106.0 G after
+the constructors and the whole-signal write alone). Nothing the tests compare changed: every check runs
+on the same data, the fourteen video faults are caught with the same
+messages, and this package's seven with the ones in *The deliberate
+faults*.
+
+**The decoder itself is not the slow part.** 894 to 1 004 cycles a
+macroblock (*What is checked*, counted) against the 2 469 that Main
+Level at 25 pictures a second allows at 100 MHz: 36 to 41 % of real
+time, bound by `idct8`'s 129 cycles a block (*Timing*). That is with
+this test's memory, which never stalls; the decoder's pace through
+`gpu2d`'s bridge against an SDRAM has not been measured (`gpu2d`'s
+README reads 17 MB/s off a run where the program, not the decoder,
+set the pace).
+
 ## Timing
 
 **Placed and routed alone on the XC7A100T-FGG484, speed grade 2, with
