@@ -207,16 +207,28 @@ can name them either.
   the stream's own submission never took, so the next DEC_START waits
   for bytes it will never take. **The watchdog** catches that: while a
   fence is outstanding it looks at `CMD_HEAD` and `FENCE` every 2 s
-  (`GPU2D_HANG_MS`), and when neither has moved between two looks it
+  (`GPU2D_HANG_MS`, the module parameter `hang_ms`'s default), and when
+  neither has moved between two looks it
   halts the ring as an ERROR would; the next submitter or waiter resets
   the GPU, and the fences lost get `EIO` (the driver says
   `engine stuck at ring offset ... for 4000 ms`). The cost is that a
   single command running longer than 2 to 4 s is taken for a hang: on
   the board's 100 MHz a 4 000 x 3 000 JPEG is about 3.6 MB of stream,
   well inside that if `jpeg_dec` takes a byte in a few clocks (*an
-  assumption, not measured at that size*). **Written, not run**: a hang
-  takes 20 to 40 million clocks of the simulation to find at its 10 MHz
-  timebase, and no test makes one.
+  assumption, not measured at that size*). **Run** (2026-12-11, *The
+  runs*, fourth): a hang takes 20 to 40 million clocks of the simulation
+  to find at 2 s, so `tools/rv64_soc_build.sh` boots the `linux-gpu2d`
+  kernel with `gpu2d_drv.hang_ms=100`, and `gpu2d_test.c` makes exactly
+  the hang above, within the rules: one submission starts an
+  eight-picture Motion JPEG stream (`/hang.jpg`, the corpus's 48 x 32
+  `ff420_48x32_annexk.jpg`, eight times) and takes one picture; the
+  decoder fills the simulation's three slots with the next three and
+  stops taking the stream; the next submission's DEC_START waits for the
+  rest of it for ever. The driver said `engine stuck at ring offset 0x60
+  for 200 ms; resetting`, WAIT said `EIO` 171 ms (1.7 million clocks)
+  after the hung submission, and a decode of one picture after the reset
+  reached its fence. The default stays 2 s; the album's kernel keeps it.
+  *Before: "Written, not run ... and no test makes one."*
 - **A stream the decoder refuses** (a picture larger than the slots, a
   progressive JPEG, a corrupt one) halts the engine at the DEC_WAIT with
   error 5, and recovers exactly as every engine error does: the driver
@@ -266,13 +278,16 @@ the other Linux test leaves out — and runs `gpu2d_test.c` as `/init`.
 It requires, on the console decoded from `uart_tx`: the driver's probe
 line (with `2 overlay planes`), DRM's `Initialized gpu2d 1.0.0 ... on
 minor 0`, the fbdev console's `fb0: gpu2ddrmfb frame buffer device`,
-the driver's `engine halted: error 3 at ring offset 0xd8; resetting`, no
+the driver's `engine halted: error 3 at ring offset 0xd8; resetting`,
+the watchdog's `engine stuck at ring offset ... for 200 ms; resetting`
+and the command line that gives it 100 ms, no other engine error, no
 kernel warning, and the program's lines in order, which means:
 `/dev/tty1` written; the card named `gpu2d 1.0`; one CRTC, one
 connector, one mode, 64 x 48; two dumb buffers made, framebuffers of
 them, their GPU addresses; one submission drawing both pictures, its
 fence 1 reached through the FENCE interrupt; the two bad submissions
-refused; **the engine error** (below); SETCRTC to A returned; a page
+refused; **the engine error** (below); **the hang**, its WAIT `EIO`
+and a decode after it (*What a submission may do*); SETCRTC to A returned; a page
 flip to B whose event came back; **the planes** found, C and D committed
 with their events, and the two configurations the GPU cannot show
 refused. The ring and both buffers must lie in the display region the
@@ -382,11 +397,39 @@ framebuffer console was 3 573 760 bytes against 3 122 176 without, at
 the first run: the fallback to plain fbdev was not needed for the
 simulation's budget.
 
+**Fourth run, 11 December 2026: passed**, on `master` at `5d890683`
+with this branch's changes: the ring in the display region's last page
+(`ring at 0x81fff000`, the region `0x818b0000+0x750000`), which no run
+had shown since it moved; the device tree's `random.trust_cpu=off`; and
+the watchdog's hang above. Kernel command line
+`earlycon=sbi console=ttyS0,115200 random.trust_cpu=off gpu2d_drv.hang_ms=100`;
+buffers at `0x818b2000` and `0x818b4000` (A now at the pool's second 8
+KiB, the ring no longer first in it); the engine error at ring offset
+`0xd8` as before; then
+
+```text
+gpu2d-test: fence 4 left 7 pictures in the decoder, fence 5 hung (EIO after 171 ms), fence 6 decoded after the reset
+gpu2d 10020000.gpu: [drm] engine stuck at ring offset 0x60 for 200 ms; resetting
+```
+
+(the hung submission starts at `0x50`, its DEC_START two doublewords:
+the engine had taken it and was waiting, *inferred from the offsets*),
+and A, B, C and D as before: the console's frame, then **A for 12
+frames, B for 406, C for 32, D for 12, each equal to the reference in
+every pixel**, 16 distinct frames. **37 529 914 clocks and 24 445 428
+instructions** in 4 466 s (8 400 clocks a second, a load average of 5
+to 7); `VmHWM` 80 MB; `Memory: 14088K/32768K available`. 3.6 million
+clocks more than the third run: the hang's 1.7 million and the decodes
+around it, and B up 11 frames (*not broken down further*).
+
 What it would not catch: anything at the board's size or memory speed
 (an underrun, a mode at 720 x 1280, the pool's power-of-two allocations
-at 1.8 MB a framebuffer, two layers' traffic); the decoders through the
-driver; an engine error other than SCALE's error 3, or one with a
-decoder busy (RESET resets the decoders too: not exercised); two
+at 1.8 MB a framebuffer, two layers' traffic); the decoders' pictures
+through the driver (the album's test checks those; the hang's decodes
+are not looked at, only that their fences were reached); an engine
+error other than SCALE's error 3 and the watchdog's hang; a hang the
+watchdog finds at its 2 s default (100 ms here: the same code, another
+interval); two
 clients; FILL with the GPU's own scheduling under load; the fbdev
 console's glyphs (only that it drew in two colours); the vblank
 counter's accuracy; a layer sample off by less than 1/256 of a pixel; a
@@ -493,7 +536,8 @@ event 39 836 to 74 264 clocks (mean 53 883), the ioctl alone 37 936 to
 instructions, in 4 295 s (7 639 clocks a second, at a load average of
 about 30). `linux_shows_and_draws_through_the_gpu` was not run again
 after the ring moved: its program is unchanged, and this run drives the
-same ring, fences and engine-error path.
+same ring, fences and engine-error path. *(Run since: The runs,
+fourth.)*
 
 **What a frame costs.** Linux's clock counts the simulation's clocks at
 10 MHz (`mtime` every clock), so a nanosecond here is a hundredth of a

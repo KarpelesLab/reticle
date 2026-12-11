@@ -1492,6 +1492,19 @@ and was not tested. It uses the device tree as it is. *(This said
 before: "and what the photo album would still need to run through the
 planes (its decodes through the ring; not done)". Done since: below.)*
 
+**A fourth time on 11 December 2026: passed**, after the ring moved to
+the display region's last page (`ring at 0x81fff000`) and with the
+driver's watchdog exercised for the first time: the kernel, given
+`gpu2d_drv.hang_ms=100` on its command line (the default stays 2 s),
+found a hang that the program makes within the driver's rules — a
+Motion JPEG stream left in the decoder with its slots full, so that the
+next DEC_START waits for ever — said `engine stuck at ring offset 0x60
+for 200 ms; resetting`, WAIT returned `EIO` 171 ms after the hung
+submission, and a decode after the reset reached its fence. A, B, C and
+D as before, **37 529 914 clocks** (24 445 428 instructions, 4 466 s).
+The driver's README, *What a submission may do* and *The runs*, has the
+detail.
+
 **OpenSBI's copy of the tree** is at `0x80F0_0000`:
 `tools/rv64_soc_build.sh` builds every OpenSBI with `FW_PAYLOAD_FDT_ADDR`
 (and `FW_JUMP_FDT_ADDR`) there, inside the memory the tree leaves Linux
@@ -1536,7 +1549,7 @@ picture taken given back before the submission ends), recovers from a
 decoder's refusal as from every engine error, and has a watchdog for a
 ring that stops moving. What the rules protect and what they do not —
 one client's decode from another's, video across submissions, a hang
-(the watchdog: written, not run) — is in [its
+(the watchdog: run since, in the drawing test above) — is in [its
 README](sw/linux/gpu2d/README.md#what-a-submission-may-do).
 
 **Run twice on 10 December 2026: passed both times**, `linux_shows_the_photo_album`
