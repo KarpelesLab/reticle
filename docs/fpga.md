@@ -1090,7 +1090,10 @@ already timing-driven, or are about timing, are unchanged, and
 
 What was CHECKED for this, 11 December 2026: the card bench built with
 `--no-timing-driven` gives the same bitstream, byte for byte, as the
-flow before the change built it without `--timing-driven`; and
+flow before the change (`24068bdd`) built it without `--timing-driven`
+(19.13 ns, `F0410`, both); the same design built with neither flag and
+with `--timing-driven` gives one bitstream, byte for byte, estimated at
+9.08 ns as before; and
 `tests/fpga_xray_period.rs`'s `a_period_makes_a_build_timing_driven_by_default`
 builds a small counter with a period three ways and tells which path ran
 from what each prints (the placement's per-round estimate), never from how
