@@ -1038,6 +1038,10 @@ struct Geometry {
     closed: bool,
     /// Its [`Timing::node_delay`] in units of cost: see [`delay_scale`].
     delay: f32,
+    /// Its [`Timing::node_delay`] itself, which the refinement's searches
+    /// (`route::refine`) read for every pip they relax: from here and not
+    /// from the timing's own table, whose entry was one more cache miss.
+    ps: u32,
     /// Its physical node ([`physical_nodes`]): [`State::group`]'s entry,
     /// kept here too because the expansion reads it for every pip it
     /// relaxes, and beside the rest it is in a cache line already read.
@@ -1072,6 +1076,7 @@ impl Geometry {
                 closed: closed.get(index).copied().unwrap_or(false),
                 #[allow(clippy::cast_possible_truncation, reason = "a delay in cost units")]
                 delay: (f64::from(delays.get(index).copied().unwrap_or(0)) * scale) as f32,
+                ps: delays.get(index).copied().unwrap_or(0),
                 root: NodeId::try_from(index).unwrap_or(NodeId::MAX),
                 entry: false,
             })
@@ -5767,6 +5772,7 @@ mod tests {
             reserved: false,
             closed: false,
             delay: 0.0,
+            ps: 0,
             root: 0,
             entry: false,
         };

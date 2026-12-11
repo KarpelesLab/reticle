@@ -32,8 +32,8 @@
 use std::collections::BTreeMap;
 
 use super::{
-    Geometry, Netlist, NodeId, PipId, Route, Routing, RoutingGraph, Scratch, State, Terminals,
-    Timing, sink_delays,
+    AHEAD, Geometry, Netlist, NodeId, PipId, Route, Routing, RoutingGraph, Scratch, State,
+    Terminals, Timing, sink_delays,
 };
 use crate::fpga::arch::FastMap;
 
@@ -375,23 +375,17 @@ fn search(
         return out;
     };
     let goal = cx.geometry[*first as usize].tile;
-    let own = |node: NodeId| {
-        u64::from(
-            cx.timing
-                .node_delay
-                .get(node as usize)
-                .copied()
-                .unwrap_or(0),
-        )
-    };
+    let own = |node: NodeId| u64::from(cx.geometry[node as usize].ps);
     let mut least_left = targets.iter().map(|t| own(*t)).min().unwrap_or(0);
-    let estimate = |node: NodeId, least_left: u64| -> u64 {
+    let estimate_at = |node: NodeId, at: &Geometry, least_left: u64| -> u64 {
         if targets.contains(&node) {
             return 0;
         }
-        let (x, y) = cx.geometry[node as usize].nearest_tile(goal.0, goal.1);
+        let (x, y) = at.nearest_tile(goal.0, goal.1);
         TILE_PS * (u64::from(x.abs_diff(goal.0)) + u64::from(y.abs_diff(goal.1))) + least_left
     };
+    let estimate =
+        |node: NodeId, least_left: u64| estimate_at(node, &cx.geometry[node as usize], least_left);
     // The router's own arrays, a node's entry stamped by the search: a tree
     // node is one whose pip is none.
     scratch.start();
@@ -451,25 +445,36 @@ fn search(
                 .unwrap_or(0);
             continue;
         }
-        let from_root = state.group[node as usize];
+        let from_root = cx.geometry[node as usize].root;
         let (reach_start, reach) = cx.edges;
         let run = reach_start[node as usize] as usize..reach_start[node as usize + 1] as usize;
-        for (pip, next) in &reach[run] {
-            let next = *next;
-            let at = &cx.geometry[next as usize];
-            if at.closed || at.reserved || in_tree(scratch, next) {
-                continue;
+        // As the router's own expansion does (`super::maze`): what every pip
+        // reaches is read a few at a time before any is relaxed, so that the
+        // reads are not each a cache miss behind the branches of the last.
+        for chunk in reach[run].chunks(AHEAD) {
+            let mut ahead = [Geometry::default(); AHEAD];
+            for (slot, (_, next)) in ahead.iter_mut().zip(chunk) {
+                *slot = cx.geometry[*next as usize];
             }
-            let root = state.group[next as usize];
-            if root != from_root && state.usage[root as usize].occupancy > 0 {
-                continue;
+            let mut held = [0u32; AHEAD];
+            for (slot, at) in held.iter_mut().zip(&ahead[..chunk.len()]) {
+                *slot = state.usage[at.root as usize].occupancy;
             }
-            let c = cost + own(next);
-            let f = c + estimate(next, least_left);
-            #[allow(clippy::cast_precision_loss, reason = "a delay in picoseconds")]
-            if f <= bound && (c as f64) < scratch.cost_of(next) {
-                scratch.set(next, c as f64, f as f64, *pip);
-                heap.push((f, next));
+            for ((pip, next), (at, occupancy)) in chunk.iter().zip(ahead.iter().zip(&held)) {
+                let next = *next;
+                if at.closed || at.reserved || in_tree(scratch, next) {
+                    continue;
+                }
+                if at.root != from_root && *occupancy > 0 {
+                    continue;
+                }
+                let c = cost + u64::from(at.ps);
+                let f = c + estimate_at(next, at, least_left);
+                #[allow(clippy::cast_precision_loss, reason = "a delay in picoseconds")]
+                if f <= bound && (c as f64) < scratch.cost_of(next) {
+                    scratch.set(next, c as f64, f as f64, *pip);
+                    heap.push((f, next));
+                }
             }
         }
     }
