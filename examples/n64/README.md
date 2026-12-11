@@ -1578,6 +1578,19 @@ interrupt line cut; the 4 MiB limit removed.
   forced full as a baseline to show the partial coverage drove the
   output. The filter arithmetic itself stays the block's own
   `tests/ip_n64_vi.rs`.)*
+* *(The console's VI filter is horizontal only; vertical (two-dimensional)
+  filtering — the Y-axis blend when the VI upscales, and the 2-D span of a
+  real console's anti-alias and de-dither — was considered on 2026-12-12 and
+  declined. It is not a parameter-gated extension of this block but a
+  restructure: the filter runs one row at a time as it streams in, while a
+  Y-blend needs two source rows resident during scan-out plus a third
+  prefetched (a third line buffer, ≈8–12 block RAMs against the filter's 4),
+  and the taps move from fetch-time to scan-out. Its exact arithmetic also
+  has no public capture or wiki reading to verify against — only RE'd
+  emulator source this project does not copy — so it would be weaker-anchored
+  than the horizontal stages. Carried only to serve a default-off reading,
+  the cost was judged not worth it; `ip/video/n64_vi/README.md` lists it under
+  "What is not done".)*
 * *(The RDP's own read of RDRAM's ninth bits was listed here as not
   built. That reading went stale: it arrived in commit `4322bfca`, where
   the 18-bit RDRAM read keeps the ninth bits and `m_cvg`
