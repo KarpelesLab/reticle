@@ -297,3 +297,70 @@ fn a_register_written_in_part_holds_by_its_enables() {
         problems.join("\n  ")
     );
 }
+
+/// A register split into parts that no output shows whole: its high byte
+/// is seen only once a later state moves it into the low one, which an
+/// input can put off for ever.
+const HIDDEN: &str = "module t (input clk, input rst_n, input [1:0] st, input h,
+                   input [7:0] x, input [7:0] y, input [15:0] z, output [7:0] p);
+    reg [15:0] r;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) r <= 16'd0;
+        else case (st)
+            2'd0: r[7:0] <= x;
+            2'd1: r[15:8] <= y;
+            2'd2: if (h) r <= z;
+            default: r[7:0] <= r[15:8];
+        endcase
+    end
+    assign p = r[7:0];
+endmodule";
+
+/// `synth --verify` proves every shape, and a split register no output
+/// shows whole.
+///
+/// The check closes its induction by matching the reference's registers
+/// (process lowering alone) with the netlist's by name. A register split
+/// into parts is no longer the one its name says — `r` became `r$8` and
+/// `r$0` — so when its bits are not all on an output, nothing pinned the
+/// two sides' copies together and the induction could not close:
+/// [`HIDDEN`] came back inconclusive with the matching of parts taken out
+/// of `formal::equiv` (checked). The four shapes above are proved with or
+/// without it, because each register is an output whole; two of them
+/// were inconclusive for another reason, a loop variable (`integer i`)
+/// that process lowering leaves as a register without a reset, which the
+/// reference now drops as nothing reads it (checked: `index` and `state`
+/// inconclusive without that).
+///
+/// This would catch the matching of parts being lost, or a split register
+/// named in a way it does not read. It would not catch a split that
+/// computes the wrong thing any better than the simulation above does:
+/// that is `Different`, which fails here too.
+#[cfg(feature = "formal")]
+#[test]
+fn every_shape_is_proved_equivalent_to_its_lowering() {
+    use reticle::formal::EquivOutcome;
+    use reticle::synth::verify::{VerifyOptions, check_synthesis_by_name};
+
+    let mut problems = Vec::new();
+    let shapes = SHAPES
+        .iter()
+        .map(|(name, text, _, _)| (*name, *text))
+        .chain(std::iter::once(("hidden", HIDDEN)));
+    for (name, text) in shapes {
+        let (original, _, _) = elaborate(name, text);
+        let (mut design, map, mut diags) = elaborate(name, text);
+        reticle::synth::run(&mut design, &SynthOptions::default(), &mut diags);
+        assert!(!diags.has_errors(), "{name}: {}", diags.render(&map));
+        let report = check_synthesis_by_name(&original, &design, "t", &VerifyOptions::default())
+            .expect("the module is there");
+        if !matches!(report.outcome, EquivOutcome::Equivalent(_)) {
+            problems.push(format!("{name}: {}", report.render().trim_end()));
+        }
+    }
+    assert!(
+        problems.is_empty(),
+        "not proved:\n  {}",
+        problems.join("\n  ")
+    );
+}

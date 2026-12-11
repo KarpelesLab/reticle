@@ -204,6 +204,37 @@ each of the five mappings the test now makes of a block (measured
 all: nothing that test maps puts a product on a DSP block, so it would be
 proving a 33 x 33 multiplier in lookup tables, which nobody builds.
 
+## A register split into parts
+
+*11 December 2026.* `reticle synth --verify` closes its induction by
+requiring registers of the same name and width to stay equal
+(`EquivOptions::match_state_by_name`). `FfOpt` splits a register into
+parts when its bits take different enables or resets — and since
+`split_by_hold`, whenever a register is written in part — and the parts
+are named after the whole and the bit each starts at: `r` becomes `r$8`
+and `r$0`, `r$8` split again `r$8$4`. Nothing in the reference had those
+names, so the parts went unmatched. That costs nothing when the register
+is an output whole, since equal outputs pin it down, but a register some
+of whose bits are seen only later — a high byte moved into the low one
+by a state an input can put off for ever — left the induction nothing to
+close on: `HIDDEN` in `tests/synth_partial_writes.rs` came back
+*inconclusive* with the matching taken out (checked). The miter now
+matches a part with the bits of the whole it names (`formal::equiv`,
+`part_offset`), and it is proved. The matching reads names, so a register
+that merely looks like a part adds a state property that does not hold:
+that shows as a difference on `state r[15:8]`, which a person can judge,
+never as a false proof.
+
+The four shapes of that file were proved with or without the matching,
+each register being an output whole. Two of them (`index`, `state`) were
+inconclusive for another reason, checked by reading the verdicts: the
+loop variable of a clocked `for` (`integer i`) is a register to process
+lowering, written and never read, with no reset, so sequential
+equivalence from reset had no initial state for it (`F0018`). The
+reference now drops registers nothing reads before the check
+(`src/synth/verify.rs`), which cannot change an output; every design that
+loops in a clocked process was inconclusive before it.
+
 ## What neither check sees: a register's reset made synchronous
 
 *11 December 2026.* An array reset asynchronously — `reg [4:0] a [0:15]`

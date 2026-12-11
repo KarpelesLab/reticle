@@ -30,6 +30,13 @@
 //! names, [`EquivOptions::match_state_by_name`] adds the equality of every
 //! same-named, same-width state element as an extra property; the
 //! conjunction is usually 1-inductive, which turns an `Unknown` into a
+//! proof. A register that synthesis split into parts is matched part by
+//! part: `FfOpt` names each part after the whole and the bit it starts
+//! at (`r` becomes `r$8` and `r$0`, and `r$8` split again `r$8$4`), so a
+//! state element `r$8` of eight bits on one side is bits 15..8 of an `r`
+//! on the other that has no counterpart of its own ([`part_offset`]). A
+//! name that only looks like a part's adds a property that does not hold,
+//! which shows as a difference on that state property, never as a false
 //! proof. A trace that violates only such a state property is still
 //! reported as [`EquivOutcome::Different`], since the checker cannot tell
 //! whether the outputs would have diverged later; the failing property's
@@ -45,7 +52,9 @@
 
 use std::fmt::Write;
 
-use super::blast::{BlastOptions, BlastedFrame, Blaster, PropertyLit, Signal, StateSlot};
+use super::blast::{
+    BlastOptions, BlastedFrame, Blaster, PropertyLit, Signal, StateKind, StateSlot,
+};
 use super::bmc::{BmcOptions, BmcOutcome, bmc_system};
 use super::cnf::CnfBuilder;
 use super::induct::{InductOptions, InductOutcome, induct_system};
@@ -216,8 +225,37 @@ pub struct Miter<'a> {
     shared: Vec<(String, usize, usize)>,
     /// Matched output ports as `(name, index in a, index in b)`.
     outputs: Vec<(String, usize, usize)>,
-    /// Matched state slots as `(name, index in a, index in b)`.
-    states: Vec<(String, usize, usize)>,
+    /// Matched state slots, or parts of them: the name, the index in `a`
+    /// and in `b`, and the bits of each compared (`lo` and how many).
+    states: Vec<StatePair>,
+}
+
+/// A state element of one side matched with one of the other, or with
+/// some of its bits.
+struct StatePair {
+    name: String,
+    a: usize,
+    b: usize,
+    /// The first bit compared in `a`'s slot and in `b`'s.
+    lo_a: usize,
+    lo_b: usize,
+    width: usize,
+}
+
+/// Where `part` begins inside `whole`, when `part` is the name `FfOpt`
+/// gives a part of a register it splits: `whole`, then `$` and the bit the
+/// part begins at, as many times as it was split again (`r$8$4` is bit 12
+/// of `r`). `None` for any other name.
+fn part_offset(whole: &str, part: &str) -> Option<usize> {
+    let rest = part.strip_prefix(whole)?.strip_prefix('$')?;
+    let mut lo = 0usize;
+    for step in rest.split('$') {
+        if step.is_empty() || !step.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        lo = lo.checked_add(step.parse().ok()?)?;
+    }
+    Some(lo)
 }
 
 impl<'a> Miter<'a> {
@@ -305,13 +343,62 @@ impl<'a> Miter<'a> {
         }
         let mut states = Vec::new();
         if match_state {
-            for (ia, sa) in a.state_slots().iter().enumerate() {
-                if let Some(ib) = b
-                    .state_slots()
+            let (sa, sb) = (a.state_slots(), b.state_slots());
+            let mut whole_a = vec![false; sa.len()];
+            let mut whole_b = vec![false; sb.len()];
+            for (ia, x) in sa.iter().enumerate() {
+                if let Some(ib) = sb
                     .iter()
-                    .position(|sb| sb.name == sa.name && sb.width == sa.width)
+                    .position(|y| y.name == x.name && y.width == x.width)
                 {
-                    states.push((sa.name.clone(), ia, ib));
+                    states.push(StatePair {
+                        name: x.name.clone(),
+                        a: ia,
+                        b: ib,
+                        lo_a: 0,
+                        lo_b: 0,
+                        width: x.width as usize,
+                    });
+                    whole_a[ia] = true;
+                    whole_b[ib] = true;
+                }
+            }
+            // A register split on one side and whole on the other, part by
+            // part.
+            let registers = |slots: &[StateSlot], matched: &[bool]| -> Vec<usize> {
+                (0..slots.len())
+                    .filter(|&i| !matched[i] && matches!(slots[i].kind, StateKind::Dff(_)))
+                    .collect()
+            };
+            let (free_a, free_b) = (registers(sa, &whole_a), registers(sb, &whole_b));
+            for &ia in &free_a {
+                for &ib in &free_b {
+                    let (x, y) = (&sa[ia], &sb[ib]);
+                    if let Some(lo) = part_offset(&x.name, &y.name)
+                        && y.width > 0
+                        && lo + y.width as usize <= x.width as usize
+                    {
+                        states.push(StatePair {
+                            name: format!("{}[{}:{lo}]", x.name, lo + y.width as usize - 1),
+                            a: ia,
+                            b: ib,
+                            lo_a: lo,
+                            lo_b: 0,
+                            width: y.width as usize,
+                        });
+                    } else if let Some(lo) = part_offset(&y.name, &x.name)
+                        && x.width > 0
+                        && lo + x.width as usize <= y.width as usize
+                    {
+                        states.push(StatePair {
+                            name: format!("{}[{}:{lo}]", y.name, lo + x.width as usize - 1),
+                            a: ia,
+                            b: ib,
+                            lo_a: 0,
+                            lo_b: lo,
+                            width: x.width as usize,
+                        });
+                    }
                 }
             }
         }
@@ -444,11 +531,14 @@ impl Transition for Miter<'_> {
                 lit,
             });
         }
-        for (name, ia, ib) in &self.states {
-            let (x, y) = (&fa.state[*ia], &fb.state[*ib]);
-            let lit = cnf.eq_vec(&x.lits, &y.lits);
+        for p in &self.states {
+            let (x, y) = (&fa.state[p.a], &fb.state[p.b]);
+            let lit = cnf.eq_vec(
+                &x.lits[p.lo_a..p.lo_a + p.width],
+                &y.lits[p.lo_b..p.lo_b + p.width],
+            );
             frame.asserts.push(PropertyLit {
-                name: format!("state {name}"),
+                name: format!("state {}", p.name),
                 span: x.span,
                 lit,
             });

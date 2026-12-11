@@ -15,7 +15,9 @@
 //! So this module does the next best thing, and says so plainly: it
 //! lowers a **copy of the original** with a minimal, trusted pipeline —
 //! [`crate::synth::proc::ProcLower`] alone, no optimisation, no FSM
-//! re-encoding, no cellify — and proves *that* equivalent to the fully
+//! re-encoding, no cellify, with only the registers nothing reads taken
+//! out (a loop variable of a clocked process is one, and has no reset to
+//! start from) — and proves *that* equivalent to the fully
 //! optimised and cellified result. In other words:
 //!
 //! > **This checks that the optimisation and mapping passes preserved
@@ -45,7 +47,13 @@
 //! two versions is also required to stay equal, and the conjunction is
 //! usually 1-inductive. The pass names registers after the nets they
 //! drive, and neither optimisation nor cellify renames a surviving
-//! register, so the names line up.
+//! register, so the names line up. The one exception is a register
+//! `FfOpt` splits into parts (written in part under conditions of its own,
+//! or with a reset or an enable for some of its bits): each part is named
+//! after the whole and the bit it starts at, `r$8` for bits 15..8 of `r`,
+//! and the miter matches it with those bits of the reference's `r`. Before
+//! it did, a design whose split register is not an output whole could be
+//! inconclusive here.
 //!
 //! # When the answer is not a proof
 //!
@@ -244,6 +252,12 @@ fn check(
     };
     let mut lowering = Diagnostics::new();
     ProcLower::new(&lower_options).run(&mut reference, &mut lowering);
+    // A register nothing reads cannot change an output, and process
+    // lowering leaves one for every loop variable of a clocked process
+    // (`integer i` of `for (i = 0; ...) q[4 * i +: 4] <= d;`), without a
+    // reset: sequential equivalence from reset then had no initial state
+    // for it (`F0018`), and every such design was inconclusive.
+    crate::synth::opt::remove_unread_registers(&mut reference);
     // Lowering the reference re-reports whatever the real run already
     // reported; only its errors are worth repeating, as they explain an
     // inconclusive verdict.

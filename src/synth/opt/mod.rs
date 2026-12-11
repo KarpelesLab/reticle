@@ -22,6 +22,8 @@ mod wreduce;
 
 pub use const_fold::ConstFold;
 pub use dce::Dce;
+#[cfg(feature = "formal")]
+pub(crate) use ff_opt::remove_unused as remove_unread_registers;
 pub use ff_opt::{FfOpt, RegisterLoads};
 pub use mem_scalarize::MemScalarize;
 pub(crate) use mem_scalarize::refuse_async_memory_resets;
