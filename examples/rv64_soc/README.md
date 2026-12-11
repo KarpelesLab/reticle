@@ -1525,6 +1525,21 @@ MPEG-2 region at 5 760 KiB): OpenSBI the same 7 422 264 clocks; Linux
 30 790 636. Both kernels' `_end` (`System.map`) is below `0x8060_0000` as
 loaded at `0x8020_0000`.
 
+**`linux_boots_to_init` again, 12 December 2026: passed**, on `master`
+at `ba5f0d2c` (documentation commits only on top), after the tree's
+`bootargs` gained `random.trust_cpu=off`: the kernel's command line
+read `earlycon=sbi console=ttyS0,115200 random.trust_cpu=off`, `/init`
+printed `reticle init: hello`, `Memory: 14568K/32768K available` as in
+the table. **27 903 683 clocks and 20 769 370 instructions**, in 2 678 s
+(10 418 clocks a second, alone on a machine at a load of about 10),
+`VmHWM` 78 MB: **1 605 779 clocks more** than the table's 26 297 904.
+The kernel and its `/init` were not rebuilt (the `Image` of 10 December;
+the change is the boot ROM's tree), so the difference is the boot with
+the option and whatever else changed in the core and the SoC since that
+row, *not broken down*: whether it is the kernel no longer believing it
+has entropy (and so taking another path through `random.c`) was not
+traced.
+
 ### The photo album under Linux
 
 **The album runs as a Linux program now**:
