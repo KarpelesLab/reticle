@@ -218,9 +218,9 @@ region (an NA4 entry under an 8-byte access) is not fully enforced. A
 write to a `pmpcfg` or `pmpaddr` refetches, as a `satp` write does, so the
 instruction after it is the first fetched under the new setting (the
 Privileged spec would let a hart with paging ask for an SFENCE.VMA first;
-this one does not need it). The checks are made a clock ahead and
-registered ("To 10 ns with PMP" below), and decide exactly what the
-combinational check did. The default `PMP_REGIONS = 0` builds no PMP and
+this one does not need it). The fetch's and the walker's checks are made
+a clock ahead and registered ("The feature builds again", below), and
+fault on exactly the access the combinational check faulted on. The default `PMP_REGIONS = 0` builds no PMP and
 is bit-identical to before.
 
 **Sstc.** When `EXT_SSTC = 1`, `stimecmp` (one 64-bit CSR on RV64) and
@@ -1356,7 +1356,8 @@ them, the features following the same structure rather than undoing it:
   valid with `m_pmp_v`) and used from the next, so with PMP built every
   load, store and AMO spends one clock more in M; with `PMP_REGIONS = 0`
   none of it exists. The fetch's and the walker's checks are as they were:
-  combinational, in front of the fetch request and the PTE read.
+  combinational, in front of the fetch request and the PTE read. *They
+  were registered on 2026-12-12 ("The feature builds again", below).*
 - **Sstc**: STIP from `time` >= `stimecmp` is registered for the interrupt
   logic (`stip_r`), so the timer is taken a clock after `time` passes it,
   as a line raised a clock later would be; a write to `stimecmp` or
@@ -1394,6 +1395,8 @@ timer was not run. Not routed again here: the builds with the features on
 (`PMP_REGIONS=16 EXT_SSTC=1`, 22.52 ns before, whose latest paths are the
 fetch's and the walker's combinational PMP matchers, which this work does
 not register; `TRIGGERS=2 DEBUG=1`, 15.06 ns before) and the cached build.
+*Routed again on 2026-12-12, after the next change: "The feature builds
+again", below.*
 
 The clocks of the compiled C are the same as in the first version, to the
 clock (the table above): the features add none with their inputs idle, and
@@ -1424,6 +1427,143 @@ logic differs from `d8ff0f92`'s only by the extra ports, which fold
 away, and the netlist was not compared). The cell counts are from the
 structural netlist the flow wrote, the rest from its log. **Nothing was
 loaded into a part**; Vivado's timer was not run.
+
+**The feature builds again (2026-12-12).** The default build meets 10 ns;
+the builds with features on had not been routed since. Each was routed on
+the flow as it is at `775b0d37` (timing-driven, the default for a design
+with a clock's period; the new placer, at its default), on master's RTL
+(`ba5f0d2c`, before) and on this branch (after), XC7A100T-FGG484 grade 2,
+the same harness. The PMP builds were given the fabric region the flow
+itself loads for the larger of them (`--region 43,26,147,187`), before and
+after alike: left to choose, it loads a smaller region for the smaller
+build, and there the route congested (a pass growing to four and then
+seven minutes, on two versions of the RTL) and was stopped each time.
+Counts are from the structural
+netlist the flow wrote, the estimate and bits from its log.
+
+| Build | | LUT6 | Flip-flops | RAMB36E1 | RAM32M | CARRY4 | Routed estimate | Latest endpoint | Bits set (all decode) |
+|---|---|---|---|---|---|---|---|---|---|
+| `PMP_REGIONS=16 EXT_SSTC=1` | before | — (24 209 tables placed) | | | | | not routed: see below | | |
+| | **after** | 16 669 | 7085 | 2 | 0 | 1153 | **11.56 ns** | `m_pmp_r` (M's PMP check) | 1 208 608 |
+| `TRIGGERS=2 DEBUG=1` | before | 15 190 | 6098 | 0 | 33 | 771 | 11.12 ns | the trigger match (`bp_q`) | 1 058 448 |
+| | **after** | 15 134 | 5969 | 2 | 0 | 771 | **10.77 ns** | the fetch queue (`q_data`) | 1 044 558 |
+| `ICACHE=1 DCACHE=1` | before | 12 899 | 5680 | 10 | 0 | 719 | 12.59 ns | the fetch queue (`q_cnt`) | 897 880 |
+| | after | 12 931 | 5680 | 10 | 0 | 719 | 12.54 ns | the fetch queue (`q_data`) | 900 452 |
+| default (every feature off) | before | 11 113 | 5004 | 2 | 0 | 699 | 10.14 ns | the data TLB's selection (`dt_sel`) | 784 378 |
+| | after | 11 132 | 5005 | 2 | 0 | 699 | **9.94 ns** | — | 781 466 |
+
+Every bitstream in the table decodes back through the database with **0
+bits unexplained and 0 tiles with no segbits**, and the arcs its bits
+select are exactly the ones the router chose and the block RAM ties added.
+**The PMP build on master's RTL was not routed to the end**: on this
+flow, in the same region, its route still had 1384 wires overused at its
+sixteenth pass, each pass taking longer than the last (four minutes),
+and it was stopped at half an hour; on the flow before (`ba5f0d2c`, left
+to choose its region, which was this one) it ran three hours without
+finishing and was stopped too. Its figure from before is therefore the
+22.52 ns above, measured on an earlier RTL and flow, *quoted, not
+measured again*; and the first registered version here, on the earlier
+flow, routed at 12.34 ns, the matchers then its own latest paths.
+**None of the three feature builds meets 10 ns. Nothing was loaded into a
+part**; Vivado's timer was not run. The default build is in the table to
+show that nothing here costs it: it behaves identically (every suite
+agrees record for record) and its netlist moved by a few tables of
+synthesis tie-breaking (`docs/ip-library.md`'s rows, 11 381 → 11 347
+generic LUT6). On this flow master's default build is 10.14 ns where the
+earlier flow made it 9.68 (above): the placer changed beneath it, and the
+same RTL comes out either side of 10 ns.
+
+What changed, for PMP (with `PMP_REGIONS = 0` none of it is built):
+
+- **The fetch's check** is made a clock ahead for the whole 4 KiB page the
+  fetch is in (`pmp_page`: whether the lowest region touching the page
+  covers all of it, and what it decides), from a registered copy of the
+  page (`pg_r`), and kept while the fetch stays in the page under the
+  conditions the registered translation is kept under (`fp_v`), a
+  redirect within the page included. A page a region boundary crosses is
+  checked a doubleword at a time instead, each check registered (`fd_ok`,
+  `fd_v`) and costing a clock. Until a check is valid the fetch waits; it
+  neither asks nor faults, so the fault is raised on exactly the doubleword
+  the combinational check raised it on.
+- **The walker's check** is made on `wk_a` in its own state and registered
+  (`wk_pr`, `wk_pv`): each PTE read and each A/D write waits a clock. A
+  transfer once asked for is held (`wk_asked`).
+- **One matcher** serves the walker, M and the fetch's per-doubleword
+  check, in that order (`s_ok`); M's check stays as it was, made in its
+  first clock in M and used from the next. The lowest match is picked by a
+  mask per region, not a chain through the sixteen, each `pmpaddr` is
+  compared with the address once, and each region's NAPOT mask is a
+  register (`pmpmask_r`) rather than an adder in front of every match.
+- **A PMP CSR write refetches** (it joins `x_csr_irq`), so the instruction
+  after it is the first fetched under it, and it lands on the PMP registers
+  a clock after it commits (`pw_v`), which the refetch hides. Before, the
+  instructions already fetched behind a write ran under the old setting;
+  the Privileged spec allows that to a hart with paging until an
+  SFENCE.VMA, and now the hart does not need one.
+- Under Sstc, **WFI wakes from the registered STIP** (`mip_i`), as the
+  interrupt logic already took it, and not from the 64-bit comparison.
+
+For triggers and debug: **the debugger's GPR read takes the register
+file's second read port** in the clock it is asked, while the hart is
+parked, instead of an asynchronous read of its own, so a `DEBUG = 1` build
+keeps the file in block RAM (0 → 2 RAMB36E1, 33 RAM32M gone). For the
+caches nothing was changed.
+
+**What is left**, read from the endpoint reports. PMP: 986 endpoints late,
+and they are not the matchers alone: M's check (11.56 ns, out of `m_valid`
+through the matcher's selection), the fetch's doubleword check (11.37),
+and then the core's own paths — the redirect into `q_pc` and `f_pc`
+(11.40, 11.30), `stval` / `mtval`, the multiplier's rows (10.9) — which
+the default build routes under 10 ns, here stretched across a die
+holding sixteen regions' comparators. *An attempt that gave M a matcher
+of its own made the build three matchers, and its route congested for
+hours and was stopped, unmeasured.* Triggers and debug: 0.77 ns, the
+fetch queue and X's result, the trigger match on `x_addr` next (10.33).
+The caches: 2.5 ns, every late path out of a cache's tag RAM through the
+hit, `cd_ready` and M's decision into the fetch queue; a cache whose hit
+is registered (a clock more on each access) is what that asks for, and it
+was not done.
+
+**What it costs, in clocks.** `clocks_per_program_with_pmp`
+(`tests/ip_rv64imac_c.rs`, ignored, prints) runs the compiled C on a
+`PMP_REGIONS=16` build, memories answering in the clock they are asked: in
+M mode, Bare, with no region set, and in S mode through one Sv39 gigapage
+with one NAPOT region over everything (S may touch nothing no region
+allows). Master's RTL against this branch:
+
+| Program | M, Bare | S, Sv39 + PMP |
+|---|---|---|
+| crc | 46 856 → 46 858 | 46 378 → 46 403 |
+| sort | 62 044 → 62 046 | 63 221 → 63 246 |
+| divide | 163 363 → 163 365 | 159 470 → 159 495 |
+| kernels | 66 621 → 66 623 | 66 913 → 66 938 |
+
+Two clocks in M (the first page's check after reset) and 25 in S (the
+first walks and page changes); the programs stay in a few pages, so a
+program that jumps between pages more pays a clock at each.
+
+Checked on the result: every suite of the core (`tests/ip_rv64imac*.rs`,
+`rv64imac_model.rs`, `rv64imac_spike.rs`), `rv64_soc`, and
+`a_long_random_run_agrees_with_the_model` (300 programs, 2 753 828
+records, 0 disagree). `pmp.S` gained checks 17 to 22: a translated jump to
+another page checked against that page; a run into a region boundary
+inside a page, through no-ops from each of the six doublewords before it
+and through loads from each of the thirty-two, faulting on the first
+denied doubleword and not before; a jump within that page across the
+boundary; the same run in S through Sv39 with the TLBs flushed, so that
+the walker holds the shared matcher meanwhile; and the instruction after
+a PMP write faulting on its own fetch. The planted PMP faults are now run
+with no wait states as well as up to two, since a registered check can
+make a fault a matter of one clock, and each new register path has one:
+the page check kept across a stale translation (check 17), a page taken
+as uniform or a sub-page NAPOT region as covering it (18), the doubleword
+check kept across a push (18) or a redirect (19), taken from a clock the
+matcher served M (21), the page check used a clock early (6), the
+walker's check kept across a step (16), and the write not refetching
+(20). Not caught, and so resting on the argument in `rv64imac.v` alone:
+the walker's check kept across a PMP write (`pmp_we`, `pw_v` in `wk_pv`),
+and the fetch taking the matcher while the walker has it; each needs a
+walk in flight across the event, which no program arranges.
 
 ## What is not done
 
