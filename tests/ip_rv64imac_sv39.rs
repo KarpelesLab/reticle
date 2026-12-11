@@ -1205,7 +1205,7 @@ const ACCESSFAULT_FAULTS: &[Fault] = &[
     Fault {
         name: "a bus-errored PTE read is not an access fault",
         file: "rv64imac.v",
-        find: "wire        wk_rerr     = wk_busy & ~wk_wb & cd_ready & cd_err;",
+        find: "wire        wk_rerr     = wk_busy & ~wk_wb & wk_rdy & cd_err;",
         replace: "wire        wk_rerr     = 1'b0;",
     },
     Fault {
