@@ -167,6 +167,11 @@ fn build(root: &str, name: &str, device: &str) -> Built {
     let run = Command::new(env!("CARGO_BIN_EXE_reticle"))
         .args(["fpga", "--device", device, "--chipdb", root, "--top", name])
         .args(["--timing", "--timing-driven", "--report"])
+        // `placed.txt` is Vivado's bitstream of the placement the anneal
+        // alone made; the default has placed globally and refined after
+        // it since 2026-12-12, so ask for the placer the fixture was made
+        // with until `run_placed.sh` is run again.
+        .args(["--place-global", "auto", "--place-refine", "anneal"])
         .arg("--constraints")
         .arg(&rcf)
         .arg("--output-dir")
