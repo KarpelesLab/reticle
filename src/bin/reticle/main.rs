@@ -331,7 +331,8 @@ Options:
                      tables paired and their inputs where the router put
                      them. For simulating what the part is given.
   --timing-endpoints <f>
-                     With --timing-driven and --bitstream, write every
+                     With --bitstream, on a build with a clock's period,
+                     timing-driven or not, write every
                      endpoint the routed estimate puts late to this file,
                      latest first, each with the path to it: every pin, its
                      arrival and its tile, and for the five latest the wires
@@ -469,7 +470,12 @@ Writing a bitstream for the ZCU104 (xczu7ev-ffvc1156):
                      its estimated criticality in its clock's domain, for
                      a few rounds after the wirelength placement, and
                      print what each round estimated. The delays are a
-                     model, not a measurement, in both.
+                     model, not a measurement, in both. Without it, a
+                     7-series or iCE40 build with a clock's period is
+                     still timed after routing, and a clock that misses
+                     its period is warning F0410 (docs/fpga.md, 'Timing
+                     after routing'); placement and routing are not
+                     changed by it.
   --pins-at-entry    UltraScale+: place and route logic the processor
                      connects to beside where its wires enter the fabric,
                      not at the processor's tile. Builds much faster. A
@@ -3055,11 +3061,14 @@ fn fpga(args: &Args) -> Result<Outcome, ArgError> {
             return Ok(Outcome::Failed);
         }
         if reticle::fpga::icestorm::part(&device.name).is_some() {
-            match write_ice40_bitstream(args, &design, top, device, &constraints, path) {
+            let mut period = Diagnostics::new();
+            match write_ice40_bitstream(args, &design, top, device, &constraints, path, &mut period)
+            {
                 Ok(note) => {
                     if !args.flag("quiet") {
                         eprint!("{note}");
                     }
+                    report(&mut period, &map);
                     return Ok(Outcome::Ok);
                 }
                 Err(message) => {
@@ -3082,11 +3091,18 @@ fn fpga(args: &Args) -> Result<Outcome, ArgError> {
                 }
             }
         }
-        match write_xc7_bitstream(args, &design, top, device, &constraints, path) {
+        let mut period = Diagnostics::new();
+        let written =
+            write_xc7_bitstream(args, &design, top, device, &constraints, path, &mut period);
+        match written {
             Ok((note, unrouted)) => {
                 if !args.flag("quiet") {
                     eprint!("{note}");
                 }
+                // A clock that misses its period is said after the build's own
+                // account, where it is read, and `--quiet` keeps it: see
+                // `fpga::period`.
+                report(&mut period, &map);
                 if let Some(message) = unrouted {
                     eprintln!("error: {message}");
                     return Ok(Outcome::Failed);
@@ -3637,6 +3653,7 @@ fn write_ice40_bitstream(
     device: &reticle::fpga::Device,
     constraints: &reticle::fpga::Constraints,
     path: &str,
+    period: &mut Diagnostics,
 ) -> Result<String, String> {
     use reticle::fpga::icestorm::{self, IceFabric, db::ChipDb};
 
@@ -3727,6 +3744,40 @@ fn write_ice40_bitstream(
     };
     let mut timing = String::new();
     if let Some(report) = &built.timing {
+        // Each clock with a period held to it: see `fpga::period`. The
+        // analysis finds each clock's longest path and not every late
+        // endpoint, so the count is not said.
+        let estimates: Vec<reticle::fpga::period::ClockEstimate> = report
+            .clocks
+            .iter()
+            .filter_map(|clock| {
+                let (name, period_ns) = clock.period.clone()?;
+                Some(reticle::fpga::period::ClockEstimate {
+                    span: constraints
+                        .clocks
+                        .iter()
+                        .find(|c| c.name == name)
+                        .map(|c| c.span),
+                    clock: name,
+                    period_ns,
+                    estimate_ns: clock.delay_ps / 1000.0,
+                    late_endpoints: None,
+                    worst_endpoint: clock
+                        .nets
+                        .last()
+                        .map(|(net, ps)| (format!("`{net}`"), ps / 1000.0)),
+                })
+            })
+            .collect();
+        period.append(&mut reticle::fpga::period::period_check(
+            &estimates,
+            if fabric.timing_driven {
+                reticle::fpga::period::Driven::Yes
+            } else {
+                reticle::fpga::period::Driven::No
+            },
+            "the figures of IceStorm's timing file",
+        ));
         for clock in &report.clocks {
             let (from, to) = (
                 clock.nets.first().map_or("?", |n| n.0.as_str()),
@@ -4417,6 +4468,7 @@ fn write_xc7_bitstream(
     device: &reticle::fpga::Device,
     constraints: &reticle::fpga::Constraints,
     path: &str,
+    period: &mut Diagnostics,
 ) -> Result<(String, Option<String>), String> {
     use reticle::fpga::place::{place_keeping_rules, refine_bels};
     use reticle::fpga::route::{RouteOptions, route};
@@ -4938,15 +4990,18 @@ fn write_xc7_bitstream(
             ));
         }
     };
-    let domains = if args.flag("timing-driven") {
-        let (mut timing, names) = reticle::fpga::xray::place_timing(
-            design,
-            top,
-            &netlist,
-            constraints,
-            delay_model,
-            grade,
-        );
+    // Every build with a clock's period is timed after its route, and one
+    // that misses is warned of (`fpga::period`): a placement made without
+    // regard to time can miss a fast clock on the part while every other
+    // check passes, and did (`docs/card-bench.md`, December 2026). Only
+    // `--timing-driven` hands the timing to the placement and the router;
+    // without it the same timing is kept aside, `analysis`, and changes
+    // nothing they do.
+    let timing_driven = args.flag("timing-driven");
+    let mut analysis: Option<reticle::fpga::place::PlaceTiming> = None;
+    let (mut timing, names) =
+        reticle::fpga::xray::place_timing(design, top, &netlist, constraints, delay_model, grade);
+    let domains = if timing_driven || timing.periods.iter().any(|p| *p > 0.0) {
         // When the clock reaches each site, with the fitted model: see
         // `PlaceTiming::clock`.
         if delay_model == reticle::fpga::xray::DelayModel::Vivado {
@@ -5055,14 +5110,19 @@ fn write_xc7_bitstream(
                 given.join(", ")
             );
         }
-        options.timing = Some(timing);
+        if timing_driven {
+            options.timing = Some(timing);
+        } else {
+            analysis = Some(timing);
+        }
         names
     } else {
         Vec::new()
     };
+    laps.lap("time the netlist");
     // Each node's delay, for the routing and its estimate below; only a
-    // timing-driven build reads the tile types' timing files.
-    let node_delay = if options.timing.is_some() {
+    // build that is timed, driven or not, reads the tile types' timing files.
+    let node_delay = if options.timing.is_some() || analysis.is_some() {
         Some(
             db.node_delays(&files, &fabric.arch, &graph, delay_model, grade)
                 .map_err(|e| e.to_string())?,
@@ -5070,10 +5130,12 @@ fn write_xc7_bitstream(
     } else {
         None
     };
+    laps.lap("read the node delays");
     // With the fitted model, a route's latest paths' cells are given other bels
     // of their tiles and the placement routed again from that route, the
     // second route kept if it is faster: see `place::refine_bels`.
     if delay_model == reticle::fpga::xray::DelayModel::Vivado
+        && options.timing.is_some()
         && let Some(delays) = node_delay.as_ref()
     {
         options.bel_delays = Some(reticle::fpga::place::BelDelays {
@@ -5680,9 +5742,29 @@ fn write_xc7_bitstream(
             (reticle::fpga::Routing::new(netlist.signals.len()), 0)
         }
     };
+    // A build that was not timing-driven has its timing put on the sites
+    // its placement chose only now, as a timing-driven one has each round's.
+    if let Some(timing) = analysis.as_mut() {
+        timing.local.clone_from(&placement_report.local);
+        timing.skew_from(&placement);
+        reticle::fpga::xray::place_timing_on_sites(
+            timing,
+            delay_model,
+            grade,
+            &netlist,
+            &graph,
+            &placement,
+            &placement_report.route_throughs_needed,
+        );
+    }
     // What the route made of each domain's paths, by the same model the
     // placement estimate used: the routed counterpart of the line above.
-    if let (Some(delays), Some(paths), None) = (&node_delay, &options.timing, &failure) {
+    // Timing-driven or not: see `analysis`.
+    if let (Some(delays), Some(paths), None) = (
+        &node_delay,
+        options.timing.as_ref().or(analysis.as_ref()),
+        &failure,
+    ) {
         // And the branches' load on a connection's way, which the fitted
         // model charges and a sum of wires does not: see `xray::delay`.
         let branch = match delay_model {
@@ -5706,6 +5788,57 @@ fn write_xc7_bitstream(
             })
             .collect();
         eprintln!("note: routed timing estimate: {}", domains_text.join(", "));
+        // And each clock that misses its period, warned of: see
+        // `fpga::period`. Its latest endpoint is the one furthest past what
+        // it is required by, among the domain's own.
+        let arrivals = reticle::fpga::place::endpoint_arrivals(&netlist, paths, &wire);
+        let estimates: Vec<reticle::fpga::period::ClockEstimate> = domains
+            .iter()
+            .zip(&longest)
+            .zip(&paths.periods)
+            .enumerate()
+            .map(|(d, ((name, ps), period))| {
+                let mine = arrivals.iter().filter(|a| a.1 == d);
+                let late = mine.clone().filter(|a| a.2 > a.3 + 0.0005).count();
+                let worst = mine.max_by(|a, b| (a.2 - a.3).total_cmp(&(b.2 - b.3))).map(
+                    |&(pin, _, at, _)| {
+                        let pin = &netlist.pins[pin];
+                        (
+                            format!("`{}`.{}", netlist.instances[pin.instance].name, pin.role),
+                            at,
+                        )
+                    },
+                );
+                #[allow(clippy::cast_precision_loss, reason = "picoseconds to nanoseconds")]
+                let estimate_ns = *ps as f64 / 1000.0;
+                reticle::fpga::period::ClockEstimate {
+                    clock: name.clone(),
+                    period_ns: *period,
+                    estimate_ns,
+                    late_endpoints: Some(late),
+                    worst_endpoint: worst,
+                    span: constraints
+                        .clocks
+                        .iter()
+                        .find(|c| c.name == *name)
+                        .map(|c| c.span),
+                }
+            })
+            .collect();
+        period.append(&mut reticle::fpga::period::period_check(
+            &estimates,
+            if timing_driven {
+                reticle::fpga::period::Driven::Yes
+            } else {
+                reticle::fpga::period::Driven::No
+            },
+            match delay_model {
+                reticle::fpga::xray::DelayModel::Vivado => {
+                    "the delay model fitted to Vivado's timer"
+                }
+                reticle::fpga::xray::DelayModel::Legacy => "the legacy delay model",
+            },
+        ));
         // The paths between two clocks: timed, and counted in the line above,
         // between two outputs of one clock manager; reported and not timed
         // between any other two. See `place::clock_crossings`.
@@ -6110,6 +6243,7 @@ fn write_xc7_bitstream(
                 }
             }
         }
+        laps.lap("time the route");
     }
     // Every table a signal reached on another input than the one it was
     // mapped to gets the truth table, the connection and the netlist pin

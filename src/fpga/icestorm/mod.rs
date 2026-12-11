@@ -2447,10 +2447,15 @@ pub fn implement(
             differ.join("\n  ")
         ));
     }
-    let timing = fabric
-        .timing
-        .as_ref()
-        .map(|db| timing::analyse(fabric, &image, db));
+    // Timed whether or not it was placed and routed for time, and each clock
+    // given its period, for the caller to hold it to (`fpga::period`).
+    let timing = fabric.timing.as_ref().map(|db| {
+        let mut report = timing::analyse(fabric, &image, db);
+        timing::clock_periods(&mut report, fabric, graph, &routing, |signal| {
+            timing::clock_of(design, top, &netlist, constraints, signal)
+        });
+        report
+    });
     Ok(Implemented {
         image,
         pack: pack_report,

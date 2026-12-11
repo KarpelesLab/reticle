@@ -182,6 +182,7 @@ pub mod flow;
 pub mod gowin;
 pub mod icestorm;
 mod lanes;
+pub mod period;
 pub mod place;
 pub mod pll;
 pub mod primitives;

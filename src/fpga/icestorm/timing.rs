@@ -263,6 +263,14 @@ pub struct CriticalPath {
     /// The nets along it, as `X<x>Y<y>/<wire>` where the net is driven, and
     /// the time each settles, in picoseconds after the clock.
     pub nets: Vec<(String, f64)>,
+    /// The database net at the root of the clock's network, which
+    /// [`clock_periods`] finds the design's clock by.
+    pub root: u32,
+    /// The design's clock on that network and its period in nanoseconds,
+    /// when it has one: a `create_clock`, a PLL's output of one, or an
+    /// oscillator's nominal frequency. Filled by [`clock_periods`];
+    /// [`analyse`] alone, which reads only the image, leaves it `None`.
+    pub period: Option<(String, f64)>,
 }
 
 /// What [`analyse`] found.
@@ -615,12 +623,41 @@ pub fn analyse(fabric: &IceFabric, image: &Image, db: &TimingDb) -> TimingReport
                 f64::INFINITY
             },
             nets,
+            root: clock.0,
+            period: None,
         });
     }
     report
         .clocks
         .sort_by(|a, b| b.delay_ps.total_cmp(&a.delay_ps));
     report
+}
+
+/// Fills each clock of `report` with the design's clock its network
+/// carries and that clock's period ([`CriticalPath::period`]): the signal
+/// `routing` put on the clock's root net, and what [`clock_of`] makes of
+/// it, a `create_clock` on it or behind its global buffer, a PLL's output
+/// of one, or an oscillator. A clock whose root no routed signal holds, or
+/// whose signal has no period, is left without one, and is not checked.
+pub fn clock_periods(
+    report: &mut TimingReport,
+    fabric: &IceFabric,
+    graph: &RoutingGraph,
+    routing: &crate::fpga::route::Routing,
+    clock_of: impl Fn(usize) -> Option<(String, f64)>,
+) {
+    for clock in &mut report.clocks {
+        let signal = routing.routes().find(|route| {
+            route.nodes.iter().any(|node| {
+                graph
+                    .nodes
+                    .get(*node as usize)
+                    .and_then(|wire| fabric.net_of_node(wire))
+                    == Some(clock.root)
+            })
+        });
+        clock.period = signal.and_then(|route| clock_of(route.signal));
+    }
 }
 
 /// How a DSP block's ports time, from its configuration as the bits hold
@@ -749,7 +786,7 @@ pub const WIRE: (f64, f64, f64) = (1.76, 0.12, 0.05);
 /// The period of the clock a pin's `signal` is, and the clock's name: a
 /// `create_clock` on the signal at the root of its global buffers, or what
 /// a PLL makes of its reference's, or an oscillator's nominal frequency.
-fn clock_of(
+pub fn clock_of(
     design: &Design,
     top: ModuleId,
     netlist: &Netlist,
