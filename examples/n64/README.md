@@ -1533,10 +1533,18 @@ interrupt line cut; the 4 MiB limit removed.
   exercised here.)*
 * **The VI's filter**, so the picture is not a console's unless the
   program asked for none.
-* **Anything that reads RDRAM's ninth bits.** They are stored, and the
-  rectangle test compares what the RDP wrote of them with the executor;
-  the RDP's own read of an image and the VI's filter, which are what
-  they are for, are not built.
+* *(The RDP's own read of RDRAM's ninth bits was listed here as not
+  built. That reading went stale: it arrived in commit `4322bfca`, where
+  the 18-bit RDRAM read keeps the ninth bits and `m_cvg`
+  (`ip/video/n64_rdp/rtl/n64_rdp.v`) decodes memory's coverage — a
+  16-bit pixel's two ninth bits, the colour word's low bit above them;
+  a 32-bit pixel's from the top of its alpha byte — into the blender's
+  B input and the coverage overflow, bit-for-bit as the executor's
+  `cycle_pixel` does. Held to the executor's RDP across the corpus
+  (`the_rdp_runs_the_corpus_as_the_executor_does`), where
+  `a_broken_rdp_does_not_pass` catches dropping the ninth bits on the
+  read (`tests/ip_n64_rdp.rs`). The VI's filter, the other thing the
+  ninth bits are for, is still not built — see the bullet above.)*
 * **The ROM's cache tests on this console.** The caches are the
   processor's own (`CACHE` 1, the default; 0 leaves them out), held to
   their model in `tests/ip_vr4300.rs`. Here they are held to directed
