@@ -20,6 +20,7 @@
 //! | `a_program_copies_a_block_by_pi_dma_and_checks_it` | a DMA the program starts lands in RDRAM byte for byte, the PI's interrupt reaches the processor through MI, and the open bus reads as the address |
 //! | `a_cic_6103_entry_point_is_adjusted` | the entry point of a ROM whose boot code would have subtracted 0x100000 |
 //! | `a_program_draws_a_framebuffer_and_it_is_scanned_out` | a program writes a 12 x 5 framebuffer and sets the VI up; every pixel out of `vid_*` is compared, by the cycle it comes in, with a frame computed here; the VI's interrupt reaches the processor |
+//! | `the_console_filter_reworks_a_framebuffer_as_it_is_scanned_out` | the same framebuffer on a console built with the VI's coverage filter on (`VI_FILTER = 1`), de-dither + bilinear resample + gamma enabled; every pixel out of `vid_*` is the *filtered* frame computed here (the executor models only the raw scan-out), and the raw frame is shown not to match, so the filter is proven wired into the console |
 //! | `the_rdp_fills_a_rectangle_and_it_is_scanned_out` | a program hands `n64_rdp` a list in RDRAM — colour image, scissor, fill mode, fill colour, a rectangle, SYNC_FULL — and waits for the DP interrupt through MI; the framebuffer in RDRAM is then the one the executor's RDP draws from the same ROM, pixel for pixel, the rectangle where the list put it; every pixel out of `vid_*` is that frame; and MI_MODE's bit 11 clears the interrupt |
 //! | `a_full_width_line_is_fetched_inside_its_line` | 640 pixels a line on a line as long as NTSC's, at sixteen and at thirty-two bits: every row is fetched before its line with nothing else using RDRAM, the VI reading the ninth bits of the first and not of the second; prints the clocks a row takes |
 //! | `a_program_reads_a_controller_and_finds_the_rsp_halted` | a joybus frame copied into PIF RAM and back by SI DMA returns the pad wires' state; the stub in the RSP's place answers; the PIF locks the boot ROM |
@@ -64,7 +65,7 @@ use n64::machine::Machine;
 use n64_asm::{Image, assemble};
 use n64_bench::{
     Console, ENTRY, PRELUDE, Setup, boot_source, boot_stub, core_design, core_design_with,
-    rom_image, root, sdram_design,
+    core_sources, elaborate_top, rom_image, root, sdram_design,
 };
 
 /// Whether `examples/n64` is in this copy of the crate. `examples/` is
@@ -97,6 +98,27 @@ fn design_uncached() -> &'static Design {
 fn sdram() -> &'static Design {
     static DESIGN: OnceLock<Design> = OnceLock::new();
     DESIGN.get_or_init(sdram_design)
+}
+
+/// The console with its VI's coverage filter built (`VI_FILTER = 1`),
+/// every other parameter [`core_design`]`(true)`'s. The default console
+/// leaves the filter off, so this is the only design here whose scanned-
+/// out frame is not the raw framebuffer.
+fn design_filter() -> &'static Design {
+    static DESIGN: OnceLock<Design> = OnceLock::new();
+    DESIGN.get_or_init(|| {
+        elaborate_top(
+            &core_sources(),
+            "n64_core",
+            &[
+                ("EXPANSION", "1".to_owned()),
+                ("CACHE", "1".to_owned()),
+                ("VCLK_NUM", "2".to_owned()),
+                ("VCLK_DEN", "2".to_owned()),
+                ("VI_FILTER", "1".to_owned()),
+            ],
+        )
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1413,10 +1435,23 @@ fn boot_with<'d>(
     limit: u64,
     prepare: impl FnOnce(&mut Console<'d>),
 ) -> Console<'d> {
+    boot_with_design(design8(), program, text, limit, prepare)
+}
+
+/// The same on a named `design` — for the filter console, whose VI is
+/// built differently but which boots and runs a program just as the
+/// default one does.
+fn boot_with_design<'d>(
+    design: &'d Design,
+    program: &Image,
+    text: &str,
+    limit: u64,
+    prepare: impl FnOnce(&mut Console<'d>),
+) -> Console<'d> {
     let rom = rom_image(ENTRY, program);
     let copy = u32::try_from(program.words.len() * 4).expect("a small program");
     let stub = boot_stub(copy);
-    let mut console = Console::new(design8(), sdram(), &stub, &rom, Setup::default());
+    let mut console = Console::new(design, sdram(), &stub, &rom, Setup::default());
     prepare(&mut console);
     console.run_until(limit, "the program's text", |c| c.text.len() >= text.len());
     assert_eq!(console.text(), text);
@@ -1585,6 +1620,250 @@ msg:    .ascii \"VI     @\"
         let held = u32::from(console.rdram_byte(at)) << 8 | u32::from(console.rdram_byte(at + 1));
         assert_eq!(held, word, "pixel {n} in RDRAM");
     }
+}
+
+#[test]
+fn the_console_filter_reworks_a_framebuffer_as_it_is_scanned_out() {
+    if !example() {
+        return;
+    }
+    // The same 12 x 5 framebuffer and raster as
+    // `a_program_draws_a_framebuffer_and_it_is_scanned_out`, but the
+    // console is built with its VI's coverage filter on (`VI_FILTER = 1`)
+    // and the program sets the filter's VI_CTRL bits, so what scans out
+    // is the *filtered* picture, not the raw framebuffer. Every pixel is
+    // compared, by the cycle it comes in, with a frame this test computes
+    // from the framebuffer it wrote — there is no executor frame to
+    // compare against, because `tests/n64` models only the raw scan-out
+    // (`Machine::frame_hash` hashes RDRAM's bytes; it has no filter).
+    //
+    // The filter here is the three coverage-independent stages: the 1-2-1
+    // de-dither, the bilinear resample (AA_MODE 2, a half-pixel X_SCALE),
+    // and the square-root gamma. Anti-alias and divot are left off
+    // (AA_MODE 2 clears anti-alias, VI_CTRL[4] clears divot), because
+    // they are the only stages that read the coverage, and a console has
+    // no CPU path to RDRAM's ninth bits — only the RDP writes them, and a
+    // fill writes full coverage, never an edge. So the scanned-out colour
+    // is a pure function of the framebuffer's colour bits, which this test
+    // wrote and recomputes. The reference is the same reading of the
+    // filter as `n64_vi`'s RTL and as `tests/ip_n64_vi.rs` (one reader
+    // wrote all three), in the RTL's integer widths and order.
+    //
+    // What this catches: that the filter is wired into the console at all
+    // (every pixel differs from the raw framebuffer — de-dither, resample
+    // and gamma each move it), that `VI_FILTER` reaches `n64_vi`, and that
+    // the de-dither taps, the bilinear weights and clamp, and the gamma
+    // curve are right end-to-end through the console's memory and arbiter.
+    // What it does NOT: the anti-alias and divot coverage path and the
+    // ninth-bit read (that is `tests/ip_n64_vi.rs`, which drives the block
+    // with a coverage-supplying port), nor that this filter is a console's
+    // — there is no public capture of the N64 filter; see
+    // `ip/video/n64_vi/rtl/n64_vi.v`.
+    const W: u32 = 12;
+    const H: u32 = 5;
+    const LINE: u64 = 400;
+    const N_SRC: u32 = 12; // ((34 - 10 - 1) * 0x200 + 0) >> 10, + 1
+    // TYPE 2 (sixteen bits) | AA_MODE 2 (anti-alias off, resample on) |
+    // de-dither (bit 16) | gamma (bit 3); divot (bit 4) and gamma-dither
+    // (bit 2) clear.
+    const VI_CTRL: u32 = 2 | 2 << 8 | 1 << 16 | 1 << 3;
+    let body = format!(
+        "
+        .equ  VI_BASE, 0xA4400000
+        .equ  FB,      0x00100000
+
+main:   move  s0, zero
+        li    t0, 0xA0000000 + FB
+        move  t1, zero
+fill:   andi  t2, t1, 31                  # red
+        srl   t3, t1, 2
+        andi  t3, t3, 31                  # green
+        addiu t4, zero, 31
+        subu  t4, t4, t2                  # blue
+        sll   t5, t2, 11
+        sll   t3, t3, 6
+        or    t5, t5, t3
+        sll   t4, t4, 1
+        or    t5, t5, t4
+        ori   t5, t5, 1                   # coverage bit the filter ignores
+        sh    t5, 0(t0)
+        addiu t0, t0, 2
+        addiu t1, t1, 1
+        slti  t6, t1, 60
+        bnez  t6, fill
+        nop
+
+        li    t0, VI_BASE
+        li    t1, FB
+        sw    t1, 0x04(t0)                # VI_ORIGIN
+        li    t1, 12
+        sw    t1, 0x08(t0)                # VI_WIDTH
+        li    t1, 2
+        sw    t1, 0x0C(t0)                # VI_V_INTR
+        li    t1, 0x00010004
+        sw    t1, 0x14(t0)                # VI_BURST
+        li    t1, 19
+        sw    t1, 0x18(t0)                # VI_V_TOTAL: ten lines
+        li    t1, 399
+        sw    t1, 0x1C(t0)                # VI_H_TOTAL: a hundred pixels
+        li    t1, 0x000A0022
+        sw    t1, 0x24(t0)                # VI_H_VIDEO: pixels 10 to 34
+        li    t1, 0x00060010
+        sw    t1, 0x28(t0)                # VI_V_VIDEO: half-lines 6 to 16
+        li    t1, 0x200
+        sw    t1, 0x30(t0)                # VI_X_SCALE: a half
+        li    t1, 0x400
+        sw    t1, 0x34(t0)                # VI_Y_SCALE: one
+        li    t1, {ctrl}
+        sw    t1, 0x00(t0)                # VI_CTRL: filter on
+
+        li    t3, MI_BASE
+        li    t1, 0x0080                  # set the VI's mask
+        sw    t1, 0x0C(t3)
+wait:   mfc0  t1, 13
+        andi  t1, t1, 0x0400
+        beqz  t1, wait
+        nop
+        lw    t1, 0x08(t3)                # MI_INTERRUPT: the VI's bit
+        li    t2, 8
+        beq   t1, t2, mi_ok
+        nop
+        ori   s0, s0, 1
+mi_ok:  lw    t1, 0x10(t0)                # VI_V_CURRENT: on or past line 1
+        sltiu t2, t1, 2
+        beqz  t2, v_ok
+        nop
+        ori   s0, s0, 2
+v_ok:   sw    zero, 0x10(t0)              # and that clears it
+        lw    t1, 0x08(t3)
+        beqz  t1, clr_ok
+        nop
+        ori   s0, s0, 4
+clr_ok: la    a0, msg
+        lw    t2, 4(a0)
+        addu  t2, t2, s0
+        sw    t2, 4(a0)
+        li    a1, 8
+        jal   print
+        nop
+done:   b     done
+        nop
+msg:    .ascii \"VIFILT @\"
+",
+        ctrl = VI_CTRL
+    );
+    let program = program(&body, &[]);
+    let mut ids = (0, 0, 0);
+    let mut console = boot_with_design(design_filter(), &program, "VIFILT @", 200_000, |c| {
+        ids = (
+            c.watch("vid_valid", &["vid_r", "vid_g", "vid_b"]),
+            c.watch("vid_frame", &[]),
+            c.watch("vi_late", &[]),
+        );
+    });
+    let (pixel, frame, late) = ids;
+    // Three more fields, and the last whole one is looked at.
+    for _ in 0..3 * 10 * LINE {
+        console.clock();
+    }
+    console.check_sdram();
+    assert_eq!(console.traps, 0, "an exception was taken");
+    let starts: Vec<u64> = console
+        .log
+        .iter()
+        .filter(|e| e.1 == frame)
+        .map(|e| e.0)
+        .collect();
+    let n = starts.len();
+    assert!(n >= 3, "{n} fields began");
+    let (from, to) = (starts[n - 2], starts[n - 1]);
+    assert_eq!(to - from, 10 * LINE, "a field is ten lines");
+    assert!(
+        console.log.iter().all(|e| e.1 != late || e.0 < from),
+        "a row came late"
+    );
+
+    // The filtered frame the registers and the framebuffer say, computed
+    // here in the RTL's integer widths and order: a 1-2-1 de-dither per
+    // channel over the fetched row (the edges taking themselves for the
+    // missing neighbour), then the bilinear blend of two de-dithered
+    // columns by the X_SCALE fraction (the right neighbour clamped to the
+    // last fetched column), then the square-root gamma. Anti-alias and
+    // divot are off, so coverage never enters.
+    let wide5 = |c: u32| {
+        let c = c & 31;
+        c << 3 | c >> 2
+    };
+    let color = |row: u32, col: u32| {
+        let n = row * W + col;
+        let (r, g, b) = (n & 31, (n >> 2) & 31, 31 - (n & 31));
+        r << 11 | g << 6 | b << 1 | 1
+    };
+    let dedither = |l: u32, m: u32, r: u32| (l + 2 * m + r + 2) >> 2;
+    let bilin = |a: u32, b: u32, f: u32| (a * (0x400 - f) + b * f) >> 10;
+    let gamma8 = |v: u32| (255 * v).isqrt();
+    let mut want = std::collections::BTreeMap::new();
+    for row in 0..H {
+        // Half-lines 6 to 14 are lines 3 to 7 of the field.
+        let line = 3 + row;
+        let filt: Vec<[u32; 3]> = (0..N_SRC)
+            .map(|col| {
+                let lcol = col.saturating_sub(1);
+                let rcol = if col == N_SRC - 1 { col } else { col + 1 };
+                let (cc, lc, rc) = (color(row, col), color(row, lcol), color(row, rcol));
+                let chan = |sh: u32| dedither(wide5(lc >> sh), wide5(cc >> sh), wide5(rc >> sh));
+                [chan(11), chan(6), chan(1)]
+            })
+            .collect();
+        for x in 10..34u32 {
+            let acc = (x - 10) * 0x200; // VI_X_OFFSET 0, VI_X_SCALE 0x200
+            let idx = (acc >> 10) as usize;
+            let frac = acc & 0x3FF;
+            let nbr = if idx + 1 < N_SRC as usize {
+                idx + 1
+            } else {
+                idx
+            };
+            let chan = |c: usize| u64::from(gamma8(bilin(filt[idx][c], filt[nbr][c], frac)));
+            want.insert((line, x), [chan(0), chan(1), chan(2)]);
+        }
+    }
+    let mut got = std::collections::BTreeMap::new();
+    for (cycle, which, values) in &console.log {
+        if *which != pixel || *cycle <= from || *cycle > to {
+            continue;
+        }
+        // The resample and gamma add two scan-out stages, so the filtered
+        // pixel reaches the output three clocks after its quarter-pixel
+        // where the raw one came in one; the frame pulse is not pipelined.
+        let d = cycle - from - 3;
+        assert_eq!(d % LINE % 4, 0, "a pixel off the pixel clock");
+        let key = (
+            u32::try_from(d / LINE).expect("a line"),
+            u32::try_from(d % LINE / 4).expect("a pixel"),
+        );
+        got.insert(key, [values[0], values[1], values[2]]);
+    }
+    assert_eq!(got.len(), want.len(), "120 pixels a field");
+    assert_eq!(got, want, "the filtered frame scanned out");
+
+    // And the filter changed the picture: the raw framebuffer the default
+    // console would have scanned out is not what came out here. (A flat
+    // field would de-dither to itself; this gradient does not, and the
+    // gamma moves every non-zero channel.) The raw frame is the one
+    // `a_program_draws_a_framebuffer_and_it_is_scanned_out` asserts, so a
+    // match would mean the filter did nothing.
+    let raw: std::collections::BTreeMap<(u32, u32), [u64; 3]> = (0..H)
+        .flat_map(|row| {
+            (10..34u32).map(move |x| {
+                let n = row * W + ((x - 10) >> 1);
+                let (r, g, b) = (n & 31, (n >> 2) & 31, 31 - (n & 31));
+                let wide = |five: u32| u64::from(five << 3 | five >> 2);
+                ((3 + row, x), [wide(r), wide(g), wide(b)])
+            })
+        })
+        .collect();
+    assert_ne!(got, raw, "the filter left the picture unchanged");
 }
 
 /// What one row's fetch took: the commands the VI was granted for the
