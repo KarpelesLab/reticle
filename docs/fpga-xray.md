@@ -7551,6 +7551,38 @@ an edge at zero phase is UG472's account, quoted; the relation takes the
 parameter's phase, not the eighth of a VCO cycle the bitstream rounds it
 to; there is no hold check; and nothing here has run on a part.
 
+### A placement the seed does not choose, and why it is not the default (2026-12-12)
+
+Asked for: routing that does not depend on which `--place-seed` a build
+happened to use. *Measured*, on the 13 designs of `testdata/fpga/vivado/qor`
+(at their `.rcf` periods on the `xc7a100t-ftg256`), `examples/rv32_mcu` and
+the Apple II and the NES for the Basys 3; `docs/fpga-placement.md`, "A
+placement the seed does not choose", has every number.
+
+- **Before**, the routed critical path of a design moved between seeds 1 to 5
+  by 0.27 ns on average, and by 1.81 ns on the Apple II (19.82 to 21.63).
+- **Every design is now placed globally** (`--place-global always`, SimPL's
+  rounds, a sparse kind spread over the box around its first solve that
+  holds it at 0.6). Alone that moved the Apple II to 18.31 to 19.48.
+- **A seedless refinement exists** (`--place-refine descend`): a greedy
+  descent over every site within `--place-reach` tiles, in a fixed order,
+  with the anneal's cost. It gives one build per design whatever the seed,
+  0.3 % earlier than the anneal's mean on the small designs and **4.5 % later
+  on the NES** (24.21 ns against 23.17), its wirelength a quarter longer. So
+  it is an option and not the default.
+- **The default** is the global placement, the anneal, then threshold
+  passes and the descent (`Refine::Both`, `xray::PLACE_REFINE`): over seeds 1 to 3,
+  1.2 % earlier than the anneal's mean on average, the spread a third
+  narrower (0.17 ns against 0.25), the Apple II at 18.44 to 18.95 against
+  19.82 to 21.63, the NES at 22.69 to 23.30 against 22.89 to 23.38. The seed
+  still chooses the placement.
+- **`--route-attempts`** still places again with the next seed; under a
+  seedless refinement the retry anneals, or it would route the same
+  placement again.
+
+The two checks held on every build of the sweep: every set bit decodes,
+none unexplained, and the arcs are exactly the router's.
+
 ## What remains before an LED could light
 
 In rough order of how much stands behind each.

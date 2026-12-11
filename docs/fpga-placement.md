@@ -634,6 +634,184 @@ in 700 at the rate this was seen. What would is the sweep above, which is too
 slow for a gate.
 
 
+## A placement the seed does not choose
+
+*Measured 2026-12-12, the 7-series flow, `--timing --report`, `--route-attempts
+1`. The harness is not on this branch; it built each design at each seed and
+read the routed timing estimate, the route's lap and the placement's report.
+The seconds are wall-clock on a machine shared with other work, two builds at
+a time, so they are comparable only roughly; the nanoseconds and the
+wirelengths are the same on every run.*
+
+### What was asked, and what was already true
+
+The question was to make routing better, and "deterministic would be nice
+rather than random seeds resulting in varying results". Two things were
+already true and are worth stating, because the question is easily read as
+if they were not:
+
+- **Both stages were reproducible.** The same seed gives the same placement
+  and the same route, byte for byte (`fpga_xray_reproducible`); the router
+  draws no random number at all.
+- **The anneal did not start from a random placement.** There was already an
+  analytic solve in front of it, and for a dense design SimPL's rounds
+  (`global_place`). What it started from was one quadratic solve, legalised,
+  for every design `dense_kinds` did not call dense — every design below.
+
+What varied was the *quality*: the anneal is a random walk, and where it ends
+is as much the seed's as the design's.
+
+### The spread, before
+
+Seeds 1 to 5 (the NES 1 to 3), the routed critical path in ns, with the
+flow as it was, built from `0631b15b`:
+
+| design | seeds | routed, ns | spread | route, s | placement, s |
+|---|---|---|---|---|---|
+| `adders` | 5 | 2.29 2.17 2.16 2.16 2.17 | 0.13 | 2 to 2 | 13.6 |
+| `barrel` | 5 | 2.40 2.31 2.30 2.25 2.35 | 0.15 | 4 to 6 | 1.4 |
+| `bram_fifo` | 5 | 3.90 3.79 3.90 3.71 3.85 | 0.19 | 2 to 5 | 1.6 |
+| `counter64` | 5 | 3.28 3.29 3.44 3.42 3.37 | 0.16 | 3 to 4 | 5.9 |
+| `crc32` | 5 | 2.00 1.96 1.98 2.01 1.97 | 0.05 | 6 to 9 | 1.9 |
+| `fir8` | 5 | 9.17 9.17 9.17 9.17 9.17 | 0.00 | 1 to 1 | 1.2 |
+| `fsm` | 5 | 2.08 2.07 2.02 2.15 2.06 | 0.13 | 3 to 4 | 1.2 |
+| `gray_cdc` | 5 | 1.57 1.52 1.51 1.52 1.50 | 0.07 | 1 to 2 | 1.5 |
+| the Apple II | 5 | 19.82 20.71 21.63 21.19 20.46 | 1.81 | 23 to 27 | 44.7 |
+| the NES | 3 | 23.25 23.38 22.89 | 0.49 | 52 to 60 | 93.9 |
+| `rv32_mcu` | 5 | 7.97 8.38 8.06 8.24 8.09 | 0.41 | 5 to 7 | 11.5 |
+| `lutram32` | 5 | 1.90 1.91 1.90 1.88 1.91 | 0.03 | 2 to 3 | 1.3 |
+| `mul18` | 5 | 2.12 1.94 2.02 1.97 1.98 | 0.18 | 2 to 4 | 1.2 |
+| `regfile_alu` | 5 | 5.65 5.58 5.86 5.56 5.58 | 0.30 | 15 to 19 | 5.5 |
+| `srl_delay` | 5 | 1.71 1.71 1.65 1.67 1.69 | 0.06 | 2 to 3 | 1.2 |
+| `widemux` | 5 | 2.53 2.52 2.57 2.53 2.48 | 0.09 | 16 to 19 | 18.6 |
+
+Over the sixteen designs the mean spread between the best and the worst seed
+is **0.27 ns** (0.25 over seeds 1 to 3 alone, which is what the rows below are
+compared with): small on the corpus, where the paths are a few lookup tables,
+and **1.81 ns on the Apple II** — 19.82 to 21.63, a tenth of the period.
+
+### What was built
+
+Three pieces, each behind an option, so that each can be compared with the
+others on one design without recompiling:
+
+- **`--place-global always`** (`PlaceOptions::global_always`): SimPL's rounds
+  for every design, not only a dense one. Spread over every site of its kind,
+  a sparse design was spread over the whole fabric it was given, and on
+  `rv32_mcu` that was a wirelength of 42,432 at legalisation against 9,234 from
+  one solve; so a kind `dense_kinds` did not name is spread over the box
+  around its first solve that holds it at 0.6 (`near_the_solve`).
+- **`--place-refine descend`** (`Refine::Descend`, `place/descend.rs`): a
+  greedy descent that tries every site of a cell's kind inside a window
+  around it and around where its signals' boxes put it (`median_region`),
+  with the anneal's own cost, and makes the best downhill move; macros as a
+  whole; cells in instance order, until a pass gains less than 0.2 %. No
+  random number anywhere. `--place-reach` is the window, 6 tiles by default.
+- **`--place-refine wander`** (`Refine::Wander`): before the descent, two
+  passes at each of six falling thresholds (4 to 0.5 tiles) that take each
+  cell's *first* move under the threshold, its sites in turn from a start a
+  fixed mix of the pass and the cell picks — Dueck and Scheuer's threshold
+  accepting, without the anneal's random test. No seed either.
+  **`both`** is the anneal and then those passes.
+
+### What each was worth
+
+The mean of each design's routed critical path, as a ratio to the anneal's
+mean over the same seeds, the geometric mean of that over the designs; and
+the mean over the designs of the spread between a design's best and worst
+seed. Seeds 1 to 3, except where one seed is all a seedless build needs:
+
+| build | seeds | ratio to the anneal | spread | the NES | the Apple II |
+|---|---|---|---|---|---|
+| the anneal (before) | 3 | 1 | 0.25 ns | 23.17 | 20.72 |
+| global, then the anneal | 3 (no NES) | 0.992 | 0.15 ns | — | 18.76 |
+| global, the descent at 3 tiles | 2 (no NES) | 1.008 | 0 | — | 19.91 |
+| global, the descent at 6 tiles | 2 | 0.997 | **0** | 24.21 | 18.40 |
+| global, wander at 3 tiles | 2 | 1.015 | 0 | 24.96 | 20.26 |
+| global, wander at 6 tiles | 1 | 1.004 | 0 (one seed) | 24.48 | 18.79 |
+| global, the anneal, wander at 3 tiles | 3 | 0.988 | 0.12 ns | 23.13 | 18.78 |
+| **global, the anneal, wander at 6 tiles (the default)** | 3 | **0.988** | **0.17 ns** | 23.07 | 18.64 |
+
+Per design, the default against the anneal, seeds 1 to 3:
+
+| design | the anneal | its spread | the default | its spread | wirelength, anneal → default | placement s, anneal → default |
+|---|---|---|---|---|---|---|
+| `adders` | 2.29 2.17 2.16 | 0.13 | 2.14 2.15 2.10 | 0.05 | 1755 → 1643 | 11.7 → 16.3 |
+| `barrel` | 2.40 2.31 2.30 | 0.10 | 2.28 2.31 2.33 | 0.05 | 471 → 480 | 1.3 → 1.5 |
+| `bram_fifo` | 3.90 3.79 3.90 | 0.11 | 3.76 3.87 3.88 | 0.12 | 572 → 555 | 1.6 → 1.8 |
+| `counter64` | 3.28 3.29 3.44 | 0.16 | 3.29 3.29 3.40 | 0.11 | 614 → 612 | 6.7 → 7.3 |
+| `crc32` | 2.00 1.96 1.98 | 0.04 | 1.94 2.04 1.98 | 0.10 | 1105 → 1051 | 1.8 → 2.3 |
+| `fir8` | 9.17 9.17 9.17 | 0.00 | 9.17 9.17 9.17 | 0.00 | 1336 → 1313 | 1.2 → 1.2 |
+| `fsm` | 2.08 2.07 2.02 | 0.06 | 2.05 2.02 2.00 | 0.05 | 303 → 248 | 1.2 → 1.2 |
+| `gray_cdc` | 1.57 1.52 1.51 | 0.06 | 1.50 1.52 1.47 | 0.05 | 402 → 425 | 1.5 → 1.5 |
+| the Apple II | 19.82 20.71 21.63 | 1.81 | 18.95 18.54 18.44 | 0.51 | 22721 → 26251 | 45.5 → 23.4 |
+| the NES | 23.25 23.38 22.89 | 0.49 | 23.30 22.69 23.21 | 0.61 | 38840 → 36967 | 93.9 → 126.3 |
+| `rv32_mcu` | 7.97 8.38 8.06 | 0.41 | 8.19 7.73 7.78 | 0.46 | 5795 → 4902 | 10.3 → 10.0 |
+| `lutram32` | 1.90 1.91 1.90 | 0.01 | 2.02 2.09 1.92 | 0.17 | 302 → 289 | 1.3 → 1.4 |
+| `mul18` | 2.12 1.94 2.02 | 0.18 | 1.98 2.02 2.09 | 0.11 | 418 → 397 | 1.2 → 1.2 |
+| `regfile_alu` | 5.65 5.58 5.86 | 0.28 | 5.61 5.54 5.52 | 0.09 | 4114 → 3984 | 5.4 → 6.5 |
+| `srl_delay` | 1.71 1.71 1.65 | 0.06 | 1.66 1.70 1.65 | 0.05 | 217 → 215 | 1.2 → 1.3 |
+| `widemux` | 2.53 2.52 2.57 | 0.05 | 2.54 2.61 2.65 | 0.11 | 4374 → 5335 | 19.0 → 16.7 |
+
+Every one of these builds routed every signal; every bitstream decoded with
+nothing unexplained and its arcs exactly the router's. *Checked* for every
+build in the tables, by the build's own report.
+
+### What that says
+
+- **The global placement is worth having for every design.** On the Apple
+  II every seed placed globally routed earlier than every seed of the anneal
+  alone (18.31 to 19.48 against 19.82 to 21.63). On the corpus it is a wash.
+- **The descent alone is seedless and, on the small designs, as good as the
+  anneal's mean** — 0.997 at 6 tiles, the Apple II the best build of all at
+  18.40 — **and on the NES it is not**: 24.21 ns against 23.17, at a
+  wirelength of 49,003 against 38,840, and a route of 80 s against 52 to 60.
+  A local search ends in the nearest minimum, and a larger design has more
+  of them between the legaliser's placement and a good one. The threshold
+  passes did not close that (wander at 3 tiles was the worst build here).
+  That is why it is not the default: a build that must not depend on a seed
+  can ask for it, and pays for it on a large design.
+- **The default — global placement, the anneal, then the threshold passes
+  and the descent — is 1.2 % earlier on average and spreads a third less**
+  (0.17 ns against 0.25 over seeds 1 to 3). The Apple II goes from 20.72 to
+  18.64 ns, its spread from 1.81 to 0.51; the NES from 23.17 to 23.07, its
+  wirelength 5 % shorter. It does not remove the spread: the seed still
+  chooses where the anneal ends, and the passes after it only take that to
+  the nearest minimum. It is not better everywhere: `lutram32` (1.90 to
+  2.01) and `widemux` (2.54 to 2.60) are later, each by less than its own
+  spread under some build above. And it costs placement time where the
+  passes have the most cells to visit: the NES's placement took 126 s
+  against 94.
+- **The anneal then the passes at 3 tiles was as good** (0.988, spread
+  0.12) — the 6 tiles of the default were chosen for the descent alone,
+  where 6 was clearly better than 3 (0.997 against 1.008), and the two
+  defaults are within each other's noise.
+
+### What a seed now does
+
+With the default, `--place-seed` chooses the placement as before. Under
+`--place-refine descend` or `wander` it changes nothing, and
+`--route-attempts`' retry, which places again with the next seed, anneals
+that retry (`Refine::Both`), since the same cells on the same sites would
+route no better. `fpga_xray_routed`'s `a_placement_seed_chooses_the_placement`
+pins both halves; `place`'s `the_descent_gives_one_placement_whatever_the_seed`
+pins the descent's, and would have caught the one fault this work had: for a
+day `Wander` annealed first, because the switch that chose the anneal asked
+"is it not the descent?", and a sweep of three seeds found every design placed
+three ways.
+
+### What is left
+
+- **A descent as strong as the anneal on a large design.** Its macro moves
+  find only free sites; a move that swapped a carry chain with the cells in
+  its way, as the single-cell moves do, is the first thing to try, and an
+  independent-set matching (assign a set of unconnected cells to their sites
+  together, as analytic placers' detailed placement does) the second.
+- **The NES and larger at more seeds, and the SoCs at all.** Nothing above
+  the NES's ~3,000 cells was measured; the Husky's placement is already
+  global and its default changes only by the passes after the anneal.
+- **The cost of the passes.** On the NES the default placed in 126 s against 94.
+
 ## What was not done, and would be next
 
 - **The cost function has no congestion term.** VPR's is
