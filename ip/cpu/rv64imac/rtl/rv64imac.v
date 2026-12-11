@@ -814,7 +814,9 @@ module rv64imac #(
             fp_ok   <= f_pg_chk[0];
             // ... and the doubleword checked now is the next clock's when,
             // besides, the fetch neither pushes nor is redirected.
-            fd_v    <= ft_same_nx & (~f_tr | ft_same) & ~redirect & ~f_push;
+            // (`ft_same_nx` with neither a redirect nor a push, written out:
+            // the redirect is late, and this way it is only an AND.)
+            fd_v    <= ~itlb_moved & ~satp_we & ~satp_moved & (~f_tr | ft_same) & ~redirect & ~f_push;
             fd_ok   <= pmp_ok({f_pword[52:0], 3'b000}, ACC_X, priv);
             if (f_done) begin
                 bus_busy  <= 1'b0;
@@ -2188,7 +2190,9 @@ module rv64imac #(
     wire        wk_pok     = (PMP_REGIONS == 0) | wk_asked | (wk_pv & (wk_pprv == wk_prv));
     wire        wk_pmp_bad = wk_busy & wk_pok & ~((PMP_REGIONS == 0) | wk_asked | wk_pr);
     wire        wk_ask     = wk_busy & wk_pok & ~wk_pmp_bad;
-    assign      wk_rdy     = wk_ask & cd_ready;
+    // (Without PMP the walker always asks while busy, and `cd_ready` is
+    // used as it always was.)
+    assign      wk_rdy     = (PMP_REGIONS == 0) ? cd_ready : (wk_ask & cd_ready);
     // ... or in an access fault, when an implicit PTE read or A/D write
     // bus-errored, or PMP denies it.
     wire        wk_afault = wk_rerr | wk_werr | wk_pmp_bad;
