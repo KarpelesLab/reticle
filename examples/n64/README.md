@@ -1518,8 +1518,13 @@ interrupt line cut; the 4 MiB limit removed.
   saw the RSP run and halt, and read back a sum the program checks
   against a hand-computed 36; its 586 retired processor instructions
   agree with the executor. The RSP is still also held alone in
-  `tests/ip_n64_rsp.rs`. Its own DMA of microcode, single-step and
-  interrupts are still not exercised here.)*
+  `tests/ip_n64_rsp.rs`. Its own DMA of microcode and its BREAK
+  interrupt went in on 2026-12-12 (`a_program_dmas_microcode_and_takes_the_rsp_interrupt`,
+  which loads IMEM and DMEM by the RSP's own DMA — the processor writes
+  neither — and sees its BREAK raise MI's SP interrupt, 665 events), and
+  it is single-stepped in `tests/ip_n64_rsp.rs` (`the_rsp_single_steps`),
+  where each write of SP_STATUS's single-step bit runs exactly one
+  instruction, matched to the executor and a hand-written program.)*
 * *(The RSP's **vector unit** was listed in the entry above as not
   exercised in the console. That went stale on 2026-12-11, when
   `a_program_runs_the_rsp_vector_unit` (`tests/n64_lockstep.rs`) started
@@ -1528,9 +1533,16 @@ interrupt line cut; the 4 MiB limit removed.
   `VSUB`, `VMUDH`), stores the three with `SQV` and `BREAK`s, and the
   processor reads the twelve result halfwords back and checks every one
   against a vector worked out by hand; its 851 events agree with the
-  executor. The other vector opcodes, the element broadcasts, the other
-  kinds of vector load and store, and the RSP's DMA are still not
-  exercised here.)*
+  executor. More of it went in on 2026-12-12, when
+  `a_program_runs_more_of_the_rsp_vector_unit` (`tests/n64_lockstep.rs`)
+  ran a `VMUDH`→`VMADH` multiply-accumulate chain, a `VADD` with an
+  element broadcast, `VXOR`, a `VLT` that writes VCC and a `VMRG` that
+  reads it, and `LDV`/`SDV` doubleword round-trips, checking thirty-two
+  result words against a hand table; its 1 191 events agree with the
+  executor. The saturating clamps, the reciprocals and `VMOV`, the clips,
+  `VSAR`, the half- and quarter-broadcast elements and the load/store
+  kinds beyond `LQV`/`SQV`/`LDV`/`SDV` are still swept only in
+  `tests/ip_n64_rsp.rs`.)*
 * **The VI's filter**, so the picture is not a console's unless the
   program asked for none.
 * *(The **VI's filter** was listed above as not built into the console.
@@ -1583,8 +1595,18 @@ interrupt line cut; the 4 MiB limit removed.
   executor. The processor is built with its FPU (`FPU` 1, the default;
   0 leaves it out and every CP1 instruction is then Coprocessor
   Unusable); it is still also held to its model in `tests/ip_vr4300.rs`.
-  Double precision, rounding modes, exceptions and denormals/NaNs are
-  still not exercised through this console's memory.)*
+  Double precision, the rounding modes, the exceptions and
+  denormals/NaNs went in on 2026-12-12:
+  `a_program_exercises_double_precision_and_rounding` reads double
+  ADD/SUB/MUL/DIV back whole through `SDC1`, widens and narrows with
+  `CVT`, and distinguishes all four rounding modes by `1/3` and `-1/3`
+  (360 CP1-bearing events), and `a_program_exercises_fpu_exceptions`
+  raises Invalid, Division, Overflow and Inexact and reads their causes
+  with `CFC1`, propagates a quiet NaN, and takes the
+  unimplemented-operation trap a denormal operand raises through a
+  handler it installs (326 events). The long (64-bit integer) formats,
+  the Underflow/flush-to-zero path and the enabled-exception
+  trap-on-raise path are still not exercised here.)*
 * **Most of a PIF**: no second controller, no accessories, no EEPROM
   or real-time clock on the cartridge's channel, no CIC challenge, no
   five-second watchdog, no reset button.
