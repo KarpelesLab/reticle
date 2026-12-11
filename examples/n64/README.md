@@ -1539,10 +1539,21 @@ interrupt line cut; the 4 MiB limit removed.
   element broadcast, `VXOR`, a `VLT` that writes VCC and a `VMRG` that
   reads it, and `LDV`/`SDV` doubleword round-trips, checking thirty-two
   result words against a hand table; its 1 191 events agree with the
-  executor. The saturating clamps, the reciprocals and `VMOV`, the clips,
-  `VSAR`, the half- and quarter-broadcast elements and the load/store
-  kinds beyond `LQV`/`SQV`/`LDV`/`SDV` are still swept only in
-  `tests/ip_n64_rsp.rs`.)*
+  executor. The rest went in on 2026-12-12:
+  `a_program_runs_the_rsp_saturating_clamps_and_more` drives the
+  saturating `VADD`/`VSUB`/`VMULF` clamps, the single-lane `VMOV`,
+  `VSAR` reading the accumulator's three thirds and the half- and
+  quarter-broadcast selectors (1 368 events);
+  `a_program_runs_the_rsp_clips` the `VCH`/`VCR` clips and a `VCL`
+  completing a 32-bit clip `VCH` begins (977 events);
+  `a_program_runs_the_rsp_reciprocals` `VRCP`/`VRCPL`/`VRCPH` and
+  `VRSQ`/`VRSQL`/`VRSQH` at the two inputs the algorithm fixes without
+  its table, 0 and -32768 (829 events); and
+  `a_program_runs_the_rsp_vector_loads_and_stores` the load and store
+  kinds beyond `LQV`/`SQV`/`LDV`/`SDV` — `LPV`, `LUV`, `LHV`, `LFV`,
+  `LRV`, `SWV` and `STV` (1 509 events) — each pinned to halfwords or
+  bytes worked out by hand. `LTV` and the table-driven reciprocal of any
+  other input are still swept only in `tests/ip_n64_rsp.rs`.)*
 * **The VI's filter**, so the picture is not a console's unless the
   program asked for none.
 * *(The **VI's filter** was listed above as not built into the console.
@@ -1604,9 +1615,19 @@ interrupt line cut; the 4 MiB limit removed.
   raises Invalid, Division, Overflow and Inexact and reads their causes
   with `CFC1`, propagates a quiet NaN, and takes the
   unimplemented-operation trap a denormal operand raises through a
-  handler it installs (326 events). The long (64-bit integer) formats,
-  the Underflow/flush-to-zero path and the enabled-exception
-  trap-on-raise path are still not exercised here.)*
+  handler it installs (326 events). The long formats, the flush-to-zero
+  path and the enabled traps went in on 2026-12-12:
+  `a_program_exercises_the_long_fpu_formats` converts into and out of
+  the W and L formats and rounds to them each way, every value built
+  from an integer so no float bit pattern is assumed (347 events);
+  `a_program_exercises_fpu_underflow_and_enabled_traps` flushes a tiny
+  result to +0 and to the smallest normal under `FS`, traps on it as the
+  unimplemented operation with `FS` clear, and takes the enabled Invalid
+  and Division exceptions through an installed handler with the
+  destination left untouched (332 events); and
+  `a_program_compares_signalling_nans` holds the VR4300's compare rules
+  for a top-fraction-bit-set NaN and the signalling predicates (286
+  events). All are held to the executor step for step.)*
 * **Most of a PIF**: no CIC challenge, no five-second watchdog, no
   reset button. A second controller, a Controller Pak, and the cartridge
   channel's EEPROM and real-time clock were in this line too. They are
