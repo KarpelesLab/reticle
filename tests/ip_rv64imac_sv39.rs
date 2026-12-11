@@ -1801,8 +1801,8 @@ const DBG_FAULTS: &[Fault] = &[
         // (until 2026-12-12 an asynchronous read of its own).
         name: "an abstract GPR read is not taken on the read port",
         file: "rv64imac.v",
-        find: "end else if (dbg_gpr_rd) begin",
-        replace: "end else if (1'b0) begin",
+        find: "wire [4:0]  rf_ra2 = dbg_gpr_rd ? dbg_gpr_idx : d_rs2;",
+        replace: "wire [4:0]  rf_ra2 = d_rs2;",
     },
     Fault {
         name: "resume does not restore the pc from dpc",

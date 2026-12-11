@@ -1152,12 +1152,13 @@ module rv64imac #(
     // read port, in the clock before it answers (`dbg_gpr_rd`, only while
     // parked, when D reads nothing): an asynchronous read of its own took
     // the file out of block RAM. 0 when DEBUG = 0.
+    // (One read address that a constant select folds, rather than a read of
+    // its own, so that with DEBUG = 0 the file has its two ports as before.)
+    wire [4:0]  rf_ra2 = dbg_gpr_rd ? dbg_gpr_idx : d_rs2;
     always @(posedge clk) begin
-        if (d_go) begin
+        if (d_go | dbg_gpr_rd) begin
             rf_q1 <= regs[d_rs1];
-            rf_q2 <= regs[d_rs2];
-        end else if (dbg_gpr_rd) begin
-            rf_q2 <= regs[dbg_gpr_idx];
+            rf_q2 <= regs[rf_ra2];
         end
         if (rf_we_any) regs[rf_waddr] <= rf_wdata;
     end
