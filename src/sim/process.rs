@@ -903,6 +903,14 @@ impl<'d> Simulator<'d> {
                     break;
                 }
             }
+            // The items after a match are evaluated only for `unique`,
+            // which counts the matches; otherwise the search stops at the
+            // first, as IEEE 1364-2005 §9.5 has it. Comparing every arm of
+            // every `case` regardless was a large part of an event-driven
+            // simulation of a decoder's state machine.
+            if matched.is_some() && qualifier != CaseQualifier::Unique {
+                break;
+            }
         }
         // A `unique if` or `priority if` chain arrives as `case (1'b1)`,
         // so the words fit both, and the subject is named only when it is
