@@ -1663,17 +1663,23 @@ interrupt line cut; the 4 MiB limit removed.
   directly; `the_console_top_carries_the_joybus_devices_out` pins the
   forwarding, and the save vector grows with the SI's devices the same
   way `n64_core`'s does.
-* **Save memory and the 64DD**: the 32 KiB cartridge SRAM of domain 2
-  (`0800_0000`) is modelled on both sides — the executor's save region in
-  `tests/n64/machine.rs`, fitted on request and absent by default, and the
-  RTL device `n64_cartsave.v`, whose store infers as block RAM — and
-  `tests/n64_cartsave.rs` holds the two byte for byte across a PI-DMA save
-  and load, with values pinned by hand. It is **not yet in the running
-  console**: `n64_core` instantiates `n64_cart` with no parameter to switch
-  a save chip on, so wiring it in waits on a one-line forward there (and in
-  `n64_console.v`). With no chip fitted, domain 2 is still the PI's open
-  bus, the default. FlashRAM (a command interface) and the 64DD (a disk)
-  answer domain 2 differently and are follow-ups; nothing answers there yet.
+* **Save memory and the 64DD**: the 32 KiB cartridge SRAM and the 128 KiB
+  cartridge FlashRAM of domain 2 (`0800_0000`) are modelled on both sides.
+  The SRAM is plain memory (`n64_cartsave.v`, `tests/n64_cartsave.rs`); the
+  FlashRAM answers not as flat memory but through a command register at
+  `0801_0000` and a status/identifier word — the executor's device in
+  `tests/n64/machine.rs` and the RTL `n64_cartflash.v`, whose 128 KiB store
+  infers as block RAM and whose page commit streams one word per cycle.
+  `tests/n64_cartflash.rs` drives the documented core command set (status
+  read, read mode, page program, page erase) through both and holds a
+  representative set of pages byte for byte, with the pattern and the
+  silicon identifier pinned by hand. The two chips are never both fitted,
+  and absent by default — each save chip off — domain 2 is still the PI's
+  open bus. Neither is yet in the running console: `n64_core` instantiates
+  `n64_cart` with no parameter to switch a save chip on, so wiring either in
+  waits on a one-line forward there (and in `n64_console.v`). The 64DD (a
+  disk drive behind its own domain-2 registers) is a follow-up; nothing
+  answers there yet.
 * **MI's EBus and upper modes**, which are held and do nothing. (Its
   repeat mode was in this line too. It is built: armed in `n64_mi`,
   carried out in `n64_rdram_cpu`, held to the executor by the lockstep
