@@ -1797,6 +1797,14 @@ const DBG_FAULTS: &[Fault] = &[
         replace: "wire [63:0] dm_areg_rdata = csr_read;",
     },
     Fault {
+        // The read takes the register file's second port a clock ahead
+        // (until 2026-12-12 an asynchronous read of its own).
+        name: "an abstract GPR read is not taken on the read port",
+        file: "rv64imac.v",
+        find: "end else if (dbg_gpr_rd) begin",
+        replace: "end else if (1'b0) begin",
+    },
+    Fault {
         name: "resume does not restore the pc from dpc",
         file: "rv64imac.v",
         find: "assign dbg_target    = dbg_do_resume ? dpc_q",

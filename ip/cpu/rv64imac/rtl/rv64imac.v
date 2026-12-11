@@ -596,6 +596,7 @@ module rv64imac #(
     wire [11:0] dbg_scsr_addr;
     wire [63:0] dbg_scsr_wval;
     wire        dbg_ebreak_sel; // an EBREAK here selects debug entry (dcsr)
+    wire        dbg_gpr_rd;    // abstract Access Register: read a GPR now
 
     // ASID width: the Sv39 maximum of 16 bits, so a `satp` write keeps the
     // whole field and every ASID a kernel might use has its own TLB tag.
@@ -1147,16 +1148,22 @@ module rv64imac #(
     wire        rf_we_any = rf_we | dbg_gpr_we;
     wire [4:0]  rf_waddr  = dbg_gpr_we ? dbg_gpr_idx : w_rd;
     wire [63:0] rf_wdata  = dbg_gpr_we ? dbg_gpr_wval : w_result;
+    // And the debugger's abstract Access Register read takes the second
+    // read port, in the clock before it answers (`dbg_gpr_rd`, only while
+    // parked, when D reads nothing): an asynchronous read of its own took
+    // the file out of block RAM. 0 when DEBUG = 0.
     always @(posedge clk) begin
         if (d_go) begin
             rf_q1 <= regs[d_rs1];
             rf_q2 <= regs[d_rs2];
+        end else if (dbg_gpr_rd) begin
+            rf_q2 <= regs[dbg_gpr_idx];
         end
         if (rf_we_any) regs[rf_waddr] <= rf_wdata;
     end
     // The debugger's abstract Access Register read: the selected GPR, 0 for
-    // x0. Used only by the DEBUG generate.
-    wire [63:0] dbg_gpr_rdata = (dbg_gpr_idx == 5'd0) ? 64'd0 : regs[dbg_gpr_idx];
+    // x0, read a clock before. Used only by the DEBUG generate.
+    wire [63:0] dbg_gpr_rdata = (dbg_gpr_idx == 5'd0) ? 64'd0 : rf_q2;
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -3271,6 +3278,8 @@ module rv64imac #(
                  | (dm_areg_write ? ~(csr_dbg_wr | csr_shr_wr) : ~csr_rd_known));
 
             assign dbg_gpr_idx  = areg_is_gpr ? dm_areg_regno[4:0] : 5'd0;
+            // Read in the clock the request is seen, answered in the next.
+            assign dbg_gpr_rd   = dmode_r & ~dexec_r & dm_areg_valid & ~areg_phase & areg_is_gpr;
             assign dbg_gpr_we   = areg_phase & areg_is_gpr & dm_areg_write;
             assign dbg_gpr_wval = areg_wval;
             assign dbg_scsr_we   = areg_phase & areg_is_csr & dm_areg_write
@@ -3400,6 +3409,7 @@ module rv64imac #(
             assign dbg_pb_rdata   = 64'd0;
             assign dbg_gpr_we     = 1'b0;
             assign dbg_gpr_idx    = 5'd0;
+            assign dbg_gpr_rd     = 1'b0;
             assign dbg_gpr_wval   = 64'd0;
             assign dbg_scsr_we    = 1'b0;
             assign dbg_scsr_addr  = 12'd0;
