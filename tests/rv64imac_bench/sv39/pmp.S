@@ -243,6 +243,33 @@ s_d:
     la a2, page_rwx
     addi s2, s2, -1
     bnez s2, 72b
+    // 22: and again in S through Sv39, each entry after an SFENCE.VMA, so
+    //     that the loads walk while the fetch nears the boundary: the
+    //     walker shares the matcher the fetch's per-doubleword check uses,
+    //     and the fetch must not take the answer a PTE read got.
+    la t0, root
+    srli t0, t0, 12
+    li t1, 8 << 60
+    or t0, t0, t1
+    csrw satp, t0
+    li t0, MPP_S
+    csrw mstatus, t0
+    la t0, s_e
+    csrw mepc, t0
+    mret
+s_e:
+    la s4, split2_deny
+    li s2, 32
+73: addi s4, s4, -4
+    la a2, page_rwx
+    sfence.vma
+    TRAP(1, 1, 22, mv t3, s4; jr t3)
+    la a2, split2_deny
+    CHECK(s10, a2, 22)
+    addi s2, s2, -1
+    bnez s2, 73b
+    TO_M
+    csrw satp, zero
     // 19: and a jump within the page from its first half into its second
     //     faults at the target.
     TRAP(1, 1, 19, la t3, split_jump; jr t3)

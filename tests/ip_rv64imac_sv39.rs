@@ -861,17 +861,17 @@ const PMP_FAULTS: &[Fault] = &[
     Fault {
         name: "the page check is kept when the translation it used was stale",
         file: "rv64imac.v",
-        find: "fp_v    <= ft_same_nx & (~f_tr | ft_same) & ~pw_v;",
-        replace: "fp_v    <= ft_same_nx & ~pw_v;",
+        find: "assign fp_nc      = ft_same_nx & (~f_tr | ft_same);",
+        replace: "assign fp_nc      = ft_same_nx;",
     },
     Fault {
-        name: "the page check made before a PMP write lands is kept",
+        name: "the page check is used a clock early, on the page taken before",
         file: "rv64imac.v",
-        find: "fp_v    <= ft_same_nx & (~f_tr | ft_same) & ~pw_v;",
-        replace: "fp_v    <= ft_same_nx & (~f_tr | ft_same);",
+        find: "fp_v    <= pg_v & fp_nc;",
+        replace: "fp_v    <= fp_nc;",
     },
     Fault {
-        name: "the doubleword check is taken from a clock the matcher served M",
+        name: "the doubleword check is taken from a clock the matcher served the walker",
         file: "rv64imac.v",
         find: "& ~pw_v & s_fetch",
         replace: "& ~pw_v",

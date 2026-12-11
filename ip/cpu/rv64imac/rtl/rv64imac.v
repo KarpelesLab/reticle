@@ -714,11 +714,22 @@ module rv64imac #(
     reg         pw_v;
     reg  [4:0]  pw_a;
     reg  [63:0] pw_d;
-    // The matcher the walker, M and the fetch's per-doubleword check share
-    // (below, at `s_ok`), and whom it serves this clock.
+    // The matcher the walker and the fetch's per-doubleword check share
+    // (below, at `s_ok`), and whether it serves the fetch this clock.
     wire        s_ok;
     wire        s_fetch;
-    wire [1:0]  f_pg_chk = pmp_page(f_pword[52:9], priv);
+    // The page check is made from a registered copy of the fetch's page
+    // (`pg_r`, valid with `pg_v`), a clock after it is taken: `f_pc` and
+    // `ft_ppn` are read across the core, and the matcher behind their
+    // wires was the PMP build's longest path. So the fetch waits a clock
+    // more after it moves to another page.
+    reg  [43:0] pg_r;
+    reg  [1:0]  pg_prv;
+    reg         pg_v;
+    wire [1:0]  f_pg_chk = pmp_page(pg_r, pg_prv);
+    // The fetch stays in its page, under the same translation, across
+    // this edge (as `ft_same` keeps it, and `ft_ppn` already this page's).
+    wire        fp_nc;
     wire        f_pmp_k  = (PMP_REGIONS == 0) | (fp_v & (fp_uni | fd_v));
     wire        f_pmp_x  = (PMP_REGIONS == 0) | (fp_uni ? fp_ok : fd_ok);
     wire        f_pmp_fault = f_want & f_iok & f_pmp_k & ~f_pmp_x & ~dbg_exec;
@@ -786,6 +797,7 @@ module rv64imac #(
 
     assign ft_same_nx = (redirect ? f_redir_same : ~(f_push & (f_pc[10:2] == 9'h1FF)))
                       & ~itlb_moved & ~satp_we & ~satp_moved;
+    assign fp_nc      = ft_same_nx & (~f_tr | ft_same);
 
     // The head's address one and two half-words on, added before it is
     // known whether D takes one, two or none: that decision comes late,
@@ -812,6 +824,9 @@ module rv64imac #(
             ft_ok     <= 1'b0;
             ft_ppn    <= 44'd0;
             fp_v      <= 1'b0;
+            pg_r      <= 44'd0;
+            pg_prv    <= 2'd0;
+            pg_v      <= 1'b0;
             fp_uni    <= 1'b0;
             fp_ok     <= 1'b0;
             fd_v      <= 1'b0;
@@ -820,10 +835,15 @@ module rv64imac #(
             ft_ok   <= f_lk_ok;
             ft_ppn  <= it_ppn;
             ft_same <= ft_same_nx;
-            // The page checked now is the next clock's when the fetch stays
-            // in it and, translated, `ft_ppn` was already this page's
-            // (`ft_same`): the next `ft_ppn` is then the same.
-            fp_v    <= ft_same_nx & (~f_tr | ft_same) & ~pw_v;
+            // The page taken now is checked in the next clock, and the
+            // check holds in the one after it when the fetch has stayed in
+            // the page across both edges. (A PMP write's refetch drops the
+            // page taken in its clock; the next is checked after the write
+            // has landed.)
+            pg_r    <= f_pword[52:9];
+            pg_prv  <= priv;
+            pg_v    <= fp_nc;
+            fp_v    <= pg_v & fp_nc;
             fp_uni  <= f_pg_chk[1];
             fp_ok   <= f_pg_chk[0];
             // ... and the doubleword checked now (by the shared matcher,
@@ -2050,18 +2070,15 @@ module rv64imac #(
     // built and an access is as before.
     reg         m_pmp_v;
     reg         m_pmp_r;
-    // One matcher serves the walker, M and the fetch's per-doubleword
-    // check, in that order: the walker whenever it is busy, then M in the
-    // clocks it waits for its check, and the fetch in any other. The
-    // walker and M never both want it (M asks for the port only when no
-    // walk is under way, and waits for its check while one is), and the
+    // M's own matcher, on its physical address with nothing in front of it.
+    wire        m_pmp    = pmp_ok(m_pa[55:0], m_acc, eff_prv);
+    // One matcher serves the walker and the fetch's per-doubleword check:
+    // the walker whenever it is busy, the fetch in any other clock. The
     // fetch wants it only in a page a region boundary crosses.
-    wire        m_pneed  = m_valid & m_mem & ~m_pmp_v;
-    assign      s_fetch  = ~wk_busy & ~m_pneed;
-    wire [55:0] s_addr   = wk_busy ? {wk_a[52:0], 3'b000}
-                         : m_pneed ? m_pa[55:0] : {f_pword[52:0], 3'b000};
-    wire [1:0]  s_acc    = wk_busy ? (wk_wb ? ACC_W : ACC_R) : m_pneed ? m_acc : ACC_X;
-    wire [1:0]  s_prv    = wk_busy ? wk_prv : m_pneed ? eff_prv : priv;
+    assign      s_fetch  = ~wk_busy;
+    wire [55:0] s_addr   = wk_busy ? {wk_a[52:0], 3'b000} : {f_pword[52:0], 3'b000};
+    wire [1:0]  s_acc    = wk_busy ? (wk_wb ? ACC_W : ACC_R) : ACC_X;
+    wire [1:0]  s_prv    = wk_busy ? wk_prv : priv;
     assign      s_ok     = pmp_ok(s_addr, s_acc, s_prv);
     wire        m_pmp_wait = (PMP_REGIONS != 0) & m_mem & ~m_pmp_v;
     wire        m_pmp_bad  = (PMP_REGIONS != 0) & m_valid & ~m_exc & m_mem & m_xok
@@ -2732,8 +2749,8 @@ module rv64imac #(
                 // The check, once made, holds while the access stays in M
                 // (its address, kind and privilege do not change).
                 if (~m_pmp_v) begin
-                    m_pmp_v <= m_xok & ~wk_busy;
-                    m_pmp_r <= s_ok;
+                    m_pmp_v <= m_xok;
+                    m_pmp_r <= m_pmp;
                 end
                 sc_hit <= sc_ok;
                 if (wk_dfault)             m_pf <= 1'b1;
