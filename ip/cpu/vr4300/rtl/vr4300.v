@@ -188,7 +188,19 @@ module vr4300 #(
     // in a direct (unmapped, so no TLB) segment. A delay slot and a branch
     // target are themselves `npc` in their turn, so a taken branch overlaps
     // too.
-    parameter PREFETCH = 1
+    parameter PREFETCH = 1,
+    // The save-state vector's width, derived. The base integer core is
+    // 1512 bits (the `SS_*` localparams below). The pipelined front end
+    // (`PREFETCH = 2` with the caches, `DO_PIPE`) adds its fetch pointer,
+    // its IF/ID register, its refill and stream flags and its 16-entry
+    // branch-target buffer — 1069 bits — so that a restore resumes the
+    // exact clock trace and not merely identical architectural results. In
+    // every other mode the front end is a hint reconstructed cold, is not
+    // in the vector, and the width stays 1512: `PREFETCH` 0 and 1, and the
+    // bus core (`CACHE = 0`) at any mode, are byte-for-byte unchanged. Not
+    // meant to be overridden; the body localparam `SS_W_BODY` cross-checks
+    // it against the capture list.
+    parameter SS_W = 1512 + (((PREFETCH >= 2) && (CACHE != 0)) ? 1069 : 0)
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -239,7 +251,8 @@ module vr4300 #(
     // whole main sequential block (pipeline, all of CP0, the cache
     // sequencer's own registers), vr4300_muldiv's HI/LO and divide state,
     // and the registered TLB lookup — concatenated in the fixed order of
-    // the `SS_*` localparams below; `SS_W` (1512) is its width. The two
+    // the `SS_*` localparams below; `SS_W` (1512, or 2581 with the
+    // pipelined front end — see the `SS_W` parameter) is its width. The two
     // RAM-shaped arrays are NOT in this vector, because reading all of one
     // at once would force it out of RAM into flip-flops: the 32 general
     // registers stream through `gpr_save_*` and the 32 TLB entries through
@@ -261,8 +274,13 @@ module vr4300 #(
     // means a `*_save_*` port on `u_fpu.fgr` and on each cache memory
     // alongside these, and the FPU's scalars added to `ss_o` under the FPU
     // generate.
-    output wire [1511:0] ss_o,       // SS_W = 1512
-    input  wire [1511:0] ss_i,
+    //
+    // The pipelined front end (`PREFETCH = 2`, cached) IS carried, in its
+    // own region above the 1512 base, so that a warm pipeline restores
+    // clock-exact and not merely to identical architectural results. That
+    // region exists only when `DO_PIPE` is built; `SS_W` is 1512 otherwise.
+    output wire [SS_W-1:0] ss_o,
+    input  wire [SS_W-1:0] ss_i,
     input  wire          ss_we,
     input  wire [4:0]    gpr_save_addr,
     input  wire          gpr_save_we,
@@ -324,10 +342,13 @@ module vr4300 #(
     localparam SS_MAIN_W = 1241;      // the main block's scalar flip-flops
     localparam SS_MD_W   = 265;       // vr4300_muldiv
     localparam SS_TLB_W  = 6;         // the registered TLB lookup
-    localparam SS_W      = SS_MAIN_W + SS_MD_W + SS_TLB_W;  // 1512
+    localparam SS_BASE_W = SS_MAIN_W + SS_MD_W + SS_TLB_W;  // 1512
     localparam SS_MAIN   = 0;
     localparam SS_MD     = SS_MAIN + SS_MAIN_W;
     localparam SS_TLB    = SS_MD   + SS_MD_W;
+    // The pipelined front end's region (`SS_PIPE` .. ), added above the
+    // base when `DO_PIPE`. Its offsets are defined after `DO_PIPE` below,
+    // once that and `BTB_TAGW` are in scope.
 
     // The restore enable: high only when the save-state is armed and a
     // restore is asked for. At the default SS_ENABLE = 0 this is a
@@ -379,6 +400,34 @@ module vr4300 #(
     // whenever a fetch is overlapped, EXEC is the instruction boundary the
     // FETCH clock used to be.
     localparam DO_ANYPF = DO_PF || DO_CPF || DO_PIPE;
+
+    // The branch-target buffer's shape (used both by the front end and by
+    // the save-state layout below, so it is defined here).
+    localparam BTB_IDX  = 4;                 // 16 entries
+    localparam BTB_TAGW = 32 - 2 - BTB_IDX;  // 26: the rest of the word addr
+
+    // The pipelined front end's save-state region (`DO_PIPE` only). The
+    // scalars are the fetch pointer, the IF/ID register and the
+    // refill/stream flags; then the branch-target buffer's valid bits,
+    // tags and targets. `SS_PIPE_SCW` is the width of the scalar
+    // concatenation in the capture/restore lists below (30+30+30+1 +
+    // 32+30+1+1+1+1); its order is fixed there. `SS_PIPE` is where the
+    // region begins — just above the 1512 base when the mode is built, and
+    // *collapsed to zero when it is not*, so the restore's part-selects
+    // (dead code at `PREFETCH` 0/1) stay inside the 1512-bit vector rather
+    // than reading past its end.
+    localparam SS_PIPE_SCW  = 157;
+    localparam SS_PIPE_BTBVW = 16;
+    localparam SS_PIPE_TAGW = 16 * BTB_TAGW;  // 416
+    localparam SS_PIPE_TGTW = 16 * 30;        // 480
+    localparam SS_PIPE_W    = SS_PIPE_SCW + SS_PIPE_BTBVW
+                            + SS_PIPE_TAGW + SS_PIPE_TGTW;   // 1069
+    localparam SS_PIPE      = DO_PIPE ? SS_BASE_W : 0;
+    localparam SS_PIPE_BTBV = SS_PIPE      + SS_PIPE_SCW;
+    localparam SS_PIPE_BTBT = SS_PIPE_BTBV + SS_PIPE_BTBVW;
+    localparam SS_PIPE_BTBG = SS_PIPE_BTBT + SS_PIPE_TAGW;
+    // Cross-check: this must equal the `SS_W` parameter in the port list.
+    localparam SS_W_BODY    = SS_BASE_W + (DO_PIPE ? SS_PIPE_W : 0);
 
     // -----------------------------------------------------------------
     // State.
@@ -487,9 +536,13 @@ module vr4300 #(
 
     // -----------------------------------------------------------------
     // The pipelined front end (`DO_PIPE`, PREFETCH = 2). All of it folds
-    // to constants when the mode is off; none of it rides the save-state
-    // (it is a performance hint, reconstructed cold after a reset or a
-    // restore, so `ss_o` stays SS_W = 1512 — see the save-state note).
+    // to constants when the mode is off. It is a correctness hint — the
+    // guard commits only the architecturally-wanted instruction — but it IS
+    // carried in the save-state (the `SS_PIPE*` region, so `SS_W` grows to
+    // 2581 in this mode), because a cold front end after a restore would
+    // refill and mispredict before it caught up, resuming to identical
+    // results on a *different* clock trace. Saving it keeps the restore
+    // clock-exact. See the save-state note on the ports.
     //
     // A free-running fetch stream presents an address to the instruction
     // cache every instruction the core retires, one cycle latches the word
@@ -520,10 +573,15 @@ module vr4300 #(
     reg        str_q;
     // The branch target buffer (16 entries). The valid bits reset to zero
     // (a cold predictor); the tag and target are don't-care until valid, so
-    // they infer as small distributed RAM, not reset, as the caches are.
+    // they infer as small distributed RAM, not reset, as the caches are —
+    // except in a save-state restore (gated by SS_ENABLE), which reloads all
+    // sixteen; the capture reads all sixteen combinationally. At SS_ENABLE = 0
+    // both fold away and the arrays stay distributed RAM.
     reg [15:0]                         btb_v;
     reg [32-2-4-1:0]                   btb_tag    [0:15];
     reg [31:2]                         btb_target [0:15];
+    // The restore's loop variable over the BTB (used only in `DO_PIPE`).
+    integer                            ssi;
 
     // -----------------------------------------------------------------
     // Decode.
@@ -939,6 +997,41 @@ module vr4300 #(
         cfg_ep, cfg_be, cfg_k0, lladdr, watchlo_hi, watchlo_rw, watchhi,
         perr, taglo, errorepc, latch, cp2
     };
+
+    // The pipelined front end's capture (`DO_PIPE` only): the fetch pointer,
+    // the IF/ID register and the refill/stream flags as one scalar word, in
+    // the order the restore list repeats; then the branch-target buffer's
+    // valid bits, its sixteen tags and its sixteen targets. The two buffer
+    // ARRAYS are read combinationally only when the save-state is armed
+    // (`SS_ENABLE`), and read zero otherwise — because reading all sixteen
+    // entries is what would force them out of distributed RAM into
+    // flip-flops, and a consumer that does not use the save-state must pay
+    // nothing (this is the same reason the register file and the TLB entries
+    // stream through addressed ports rather than riding `ss_o`). At
+    // SS_ENABLE = 0 the whole region reads zero; the output is unread there
+    // anyway, so `ss_o` folds away and the buffer stays RAM. The scalar
+    // flip-flops are read directly — they are flip-flops in any case.
+    generate if (DO_PIPE) begin : g_pipe_ss
+        assign ss_o[SS_PIPE +: SS_PIPE_SCW] = {
+            ff_pc, ff_pc_q, rp_tgt, rp_pend,
+            id_word, id_pc, id_ok, id_v, pipe_refill, str_q
+        };
+        assign ss_o[SS_PIPE_BTBV +: SS_PIPE_BTBVW] = btb_v;
+        // The buffer array reads must be *structurally* absent at
+        // SS_ENABLE = 0 — gating the value is not enough, because the
+        // RAM-inference pass sees the sixteen reads before the gate folds —
+        // so they are a generate, and the region reads zero otherwise.
+        if (SS_ENABLE != 0) begin : g_btb_cap
+            genvar gi;
+            for (gi = 0; gi < 16; gi = gi + 1) begin : g_btb
+                assign ss_o[SS_PIPE_BTBT + gi*BTB_TAGW +: BTB_TAGW] = btb_tag[gi];
+                assign ss_o[SS_PIPE_BTBG + gi*30       +: 30]       = btb_target[gi];
+            end
+        end else begin : g_btb_zero
+            assign ss_o[SS_PIPE_BTBT +: SS_PIPE_TAGW + SS_PIPE_TGTW] =
+                {(SS_PIPE_TAGW + SS_PIPE_TGTW){1'b0}};
+        end
+    end endgenerate
 
     // -----------------------------------------------------------------
     // The adder, the comparisons and the shifter.
@@ -1730,11 +1823,12 @@ module vr4300 #(
     // buffer, keyed on the fetched word address, holding the target of a
     // branch or jump last seen taken there. A hit makes the stream fetch
     // that target one fetch after the branch — after the delay slot — which
-    // is why a correctly predicted taken transfer costs no bubble. It is a
-    // pure hint: the guard above catches every wrong prediction, so the BTB
-    // need not be saved and may hold anything.
-    localparam BTB_IDX = 4;                 // 16 entries
-    localparam BTB_TAGW = 32 - 2 - BTB_IDX; // the rest of the word address
+    // is why a correctly predicted taken transfer costs no bubble. The
+    // guard above catches every wrong prediction, so it is a pure hint for
+    // correctness; it is carried in the save-state only to make a restore
+    // clock-exact (an unsaved cold BTB would mispredict and bubble until it
+    // relearnt, resuming to identical results on a different clock trace).
+    // `BTB_IDX`/`BTB_TAGW` are defined with the save-state layout above.
     wire [BTB_IDX-1:0]  btb_look_ix = ff_pc[2+BTB_IDX-1 : 2];
     wire [BTB_TAGW-1:0] btb_look_tag = ff_pc[31 : 2+BTB_IDX];
     wire                btb_hit = btb_v[btb_look_ix]
@@ -2095,13 +2189,37 @@ module vr4300 #(
              cause_bd, cause_ce, cause_ip7, cause_sw, cause_code, epc,
              cfg_ep, cfg_be, cfg_k0, lladdr, watchlo_hi, watchlo_rw, watchhi,
              perr, taglo, errorepc, latch, cp2} <= ss_i[SS_MAIN +: SS_MAIN_W];
-            // The pipelined front end is a hint, not in `ss_o`; a restore
-            // leaves it cold, so the stream refills from the restored `pc`
-            // before any instruction commits and the result is identical.
-            id_v        <= 1'b0;
-            rp_pend     <= 1'b0;
-            pipe_refill <= 1'b0;
-            str_q       <= 1'b0;
+            // The pipelined front end (`DO_PIPE`): reload the fetch pointer,
+            // the IF/ID register, the refill/stream flags and the whole
+            // branch-target buffer from the vector, in the exact order the
+            // capture packed them, so a warm pipeline resumes clock-exact.
+            // `DO_PIPE` and `SS_ENABLE` are compile-time constants, so in
+            // every other mode this whole branch folds away and the front
+            // end (where it exists at all) is left cold as before — a hint
+            // there, with no effect on the architectural result. The
+            // `SS_ENABLE` guard (not just the dead `ss_load` wire) keeps the
+            // sixteen buffer writes *structurally* absent when the
+            // save-state is off, so the buffer stays distributed RAM (the
+            // RAM pass sees those writes before `ss_load` folds). The offsets
+            // collapse to the base of the vector off `DO_PIPE`, so these dead
+            // reads stay inside the 1512-bit `ss_i`.
+            if (DO_PIPE && (SS_ENABLE != 0)) begin
+                {ff_pc, ff_pc_q, rp_tgt, rp_pend,
+                 id_word, id_pc, id_ok, id_v, pipe_refill, str_q}
+                    <= ss_i[SS_PIPE +: SS_PIPE_SCW];
+                btb_v <= ss_i[SS_PIPE_BTBV +: SS_PIPE_BTBVW];
+                for (ssi = 0; ssi < 16; ssi = ssi + 1) begin
+                    btb_tag[ssi]    <=
+                        ss_i[SS_PIPE_BTBT + ssi*BTB_TAGW +: BTB_TAGW];
+                    btb_target[ssi] <=
+                        ss_i[SS_PIPE_BTBG + ssi*30       +: 30];
+                end
+            end else begin
+                id_v        <= 1'b0;
+                rp_pend     <= 1'b0;
+                pipe_refill <= 1'b0;
+                str_q       <= 1'b0;
+            end
         end else if (ce) begin
             nmi_q <= nmi;
             if (nmi & ~nmi_q) nmi_pend <= 1'b1;

@@ -13,8 +13,13 @@ module vr4300_timing #(
     parameter FPU = 0,
     parameter CACHE = 0,
     // Passed through so the core can be timed with fetch-during-execute off
-    // (0) and on (the core's default, 1) from the same harness.
-    parameter PREFETCH = 1
+    // (0), on (the core's default, 1) and as the pipelined front end (2)
+    // from the same harness.
+    parameter PREFETCH = 1,
+    // The vr4300's save-state width for this configuration — 2581 with the
+    // pipelined front end (`PREFETCH = 2`, cached), 1512 otherwise — so the
+    // tied-off `ss_i` is the right width. Matches vr4300's own `SS_W`.
+    parameter CPU_SS_W = 1512 + (((PREFETCH >= 2) && (CACHE != 0)) ? 1069 : 0)
 ) (
     input  wire clk,
     input  wire sh,
@@ -51,7 +56,7 @@ module vr4300_timing #(
         // The save-state restore is compile-time dead at SS_ENABLE = 0;
         // drive its inputs to constants so nothing floats, and leave the
         // capture outputs (`ss_o`, the `*_save_dout` ports) unread.
-        .ss_i({1512{1'b0}}), .ss_we(1'b0),
+        .ss_i({CPU_SS_W{1'b0}}), .ss_we(1'b0),
         .gpr_save_addr(5'd0), .gpr_save_we(1'b0), .gpr_save_din(64'd0),
         .tlb_save_addr(5'd0), .tlb_save_we(1'b0), .tlb_save_din(94'd0)
     );

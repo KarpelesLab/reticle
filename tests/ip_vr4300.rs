@@ -583,7 +583,11 @@ impl<'d> Core<'d> {
         // these itself.
         core.set(core.ce, 1, 1);
         core.set(core.ss_we, 1, 0);
-        core.sim.set(core.ss_i, Logic::zero(1512));
+        // `ss_i` is as wide as `ss_o` — 1512 for the base core, 2581 with
+        // the pipelined front end (`PREFETCH = 2`, cached). Zero it to its
+        // own width so the pipelined design is handled too.
+        let ss_w = core.sim.get(core.ss_o).width();
+        core.sim.set(core.ss_i, Logic::zero(ss_w));
         core.set(core.gpr_save_addr, 5, 0);
         core.set(core.gpr_save_we, 1, 0);
         core.set(core.gpr_save_din, 64, 0);
@@ -2368,27 +2372,35 @@ fn a_saved_state_restores_and_the_core_retraces_itself() {
 }
 
 /// The pipelined cached core's front end — the fetch pointer, the IF/ID
-/// register, the predictor — is a performance hint and is deliberately NOT
-/// in `ss_o` (which stays SS_W = 1512, so the console's wiring is
-/// unchanged). The rule for leaving a flip-flop out is that a cold one
-/// after a restore must still produce identical architectural results; this
-/// proves it, from a point where the front end is warm (mid-loop, in a
-/// folded-fetch chain) so the restored cold front end really does have to
-/// refill and catch up.
+/// register, the refill/stream flags and the 16-entry branch-target buffer —
+/// now rides `ss_o` (which grows to SS_W = 2581 in this mode), so a warm
+/// pipeline restores *clock-exact*, not merely to identical architectural
+/// results. This saves from a point where the front end is warm (mid-loop,
+/// in a folded-fetch chain, the predictor having learnt the branch) and
+/// proves the replayed `ss_o` trace retraces the free run's bit for bit,
+/// every clock.
 ///
-/// It compares what software can see — every committed instruction's event
-/// (its address, the register it writes, the value) and the registers, TLB
-/// and memory at the end — not the cycle-by-cycle `ss_o` trace, which a cold
-/// front end legitimately changes (the `state` sequence differs by the
-/// refill). That difference is exactly the microarchitecture the hint is
-/// allowed to perturb; the architectural results must not move, and do not.
+/// Comparing the whole `ss_o` vector each clock is what makes it a clock-exact
+/// check and what pins the front end specifically: a front-end flip-flop
+/// dropped from the vector, or a BTB entry not reloaded, would leave the
+/// restored stream cold where the free run's was warm, so the `state`
+/// sequence (and the front-end bits themselves) would diverge within a clock
+/// or two — the very bubble a cold predictor takes. The loop is pure-register
+/// (no load or store) so no dirty data-cache word differs across the restore,
+/// and the instruction-cache lines stay resident in place throughout (they
+/// are not clobbered and never evict for this small loop), so the one thing
+/// the trace isolates is the front end.
 ///
-/// What it would catch: a front-end flip-flop that, left cold, changed a
-/// committed result — a lost or repeated instruction, a wrong word slipping
-/// through after restore, a flush that did not happen. What it would not: a
-/// difference only in timing (clocks), which is the point.
+/// What it would catch: any front-end flip-flop or BTB entry left out of the
+/// vector or packed at the wrong offset (the trace diverges), and the
+/// architectural end state moving. What it would NOT catch: a cold
+/// *instruction cache* changing the trace — there is no I-cache save-state
+/// and this test keeps those lines resident in place rather than restoring
+/// them, exactly as the base round-trip leaves the FPU and cache memories
+/// out; and anything a board would see restoring to silicon with cold caches
+/// (not clock-exact there, and out of scope here).
 #[test]
-fn the_pipelined_core_restores_to_identical_architectural_results() {
+fn the_pipelined_core_restores_clock_exact() {
     // A loop in kseg0 (cached, direct), reached from the reset vector, so
     // the front end is in a folded-fetch chain when the state is taken.
     let boot: [u32; 4] = [
@@ -2437,20 +2449,19 @@ fn the_pipelined_core_restores_to_identical_architectural_results() {
     let reset_ss = Core::new(design, &image, Bus::Prompt).ss();
     assert_ne!(saved_ss, reset_ss, "the save was vacuously at reset");
 
-    // The ground run from the save point: the committed events and the end
-    // state, with a warm front end.
+    // The ground run from the save point: the whole `ss_o` vector every
+    // clock (the front end rides it now), and the end state.
     const RUN: usize = 120;
     let mut ground = Vec::with_capacity(RUN);
     for _ in 0..RUN {
-        let e = core.step();
-        assert!(!e.trap, "the ground run trapped");
-        ground.push(e);
+        core.clock();
+        ground.push(core.ss());
     }
     let ground_gprs = core.save_gprs();
     let ground_mem = core.mem.clone();
 
-    // Restore into a clobbered core. The front end is left cold by the
-    // restore, so it must refill from the restored `pc`.
+    // Restore into a clobbered core. The front end now reloads from the
+    // vector, so a warm pipeline comes back warm — clock-exact.
     core.clobber();
     core.mem = saved_mem.clone();
     core.restore(&saved_ss, &saved_gprs, &saved_tlb);
@@ -2462,18 +2473,22 @@ fn the_pipelined_core_restores_to_identical_architectural_results() {
     );
     assert_eq!(core.save_tlb(), saved_tlb, "the TLB did not come back");
 
-    // Replay: the committed events and the end state must be identical,
-    // though the clocks (not compared) differ by the cold refill.
+    // Replay: the per-clock `ss_o` trace must retrace the free run's bit for
+    // bit — a cold or misplaced front-end bit would diverge within a clock
+    // or two of the restored `pc`.
     let mut replay = Vec::with_capacity(RUN);
     for _ in 0..RUN {
-        let e = core.step();
-        assert!(!e.trap, "the replay trapped");
-        replay.push(e);
+        core.clock();
+        replay.push(core.ss());
     }
-    assert_eq!(
-        replay, ground,
-        "a cold front end committed different instructions after restore"
-    );
+    if replay != ground {
+        let at = replay
+            .iter()
+            .zip(&ground)
+            .position(|(a, b)| a != b)
+            .unwrap_or(0);
+        panic!("the restored pipeline diverged from the free run at clock {at}");
+    }
     assert_eq!(core.save_gprs(), ground_gprs, "the registers end elsewhere");
     assert_eq!(core.mem, ground_mem, "memory ends elsewhere");
 }
