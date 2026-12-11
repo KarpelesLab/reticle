@@ -100,6 +100,7 @@ use crate::ir::emit::{BitView, SigBit};
 use crate::ir::{CellId, CellKind, Design, ModuleId, ModuleRef};
 
 mod bels;
+mod descend;
 pub use bels::{BelDelays, BelReport};
 
 /// A seeded xorshift generator.
@@ -1554,6 +1555,23 @@ pub struct PlaceOptions {
     /// by; `None` for no such pass, and then [`place_keeping_rules`] keeps no
     /// [`BelRules`]. The 7-series flow gives it with its fitted delay model.
     pub bel_delays: Option<BelDelays>,
+    /// Place every design by [`global_place`], not only one dense enough
+    /// that [`dense_kinds`] names a kind. Off by default.
+    pub global_always: bool,
+    /// What improves the legalised placement, and each timing round's.
+    pub refine: Refine,
+}
+
+/// What improves a legalised placement: [`PlaceOptions::refine`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Refine {
+    /// The seeded anneal, as always.
+    #[default]
+    Anneal,
+    /// The deterministic descent (`descend`), which no seed touches.
+    Descend,
+    /// The anneal, then the descent from where it ended.
+    Both,
 }
 
 /// A way through a bel into a pin beside it, which Vivado calls a
@@ -1627,6 +1645,8 @@ impl Default for PlaceOptions {
             median_moves: false,
             best_round: false,
             bel_delays: None,
+            global_always: false,
+            refine: Refine::Anneal,
         }
     }
 }
@@ -4051,7 +4071,7 @@ pub fn place_keeping_rules(
     let dense = dense_kinds(netlist, graph, &info, &macros, &sites_by_kind, &shared);
     // A design dense enough to spread is placed globally instead: see
     // `global_place` for what one solve and one spread did to it.
-    report.spread = if dense.is_empty() {
+    report.spread = if dense.is_empty() && !options.global_always {
         dense
     } else {
         let (global, spread) = global_place(
@@ -4061,6 +4081,7 @@ pub fn place_keeping_rules(
             &macros,
             &sites_by_kind,
             options.timing.as_ref(),
+            dense.is_empty(),
         );
         positions = global;
         spread
@@ -4107,7 +4128,7 @@ pub fn place_keeping_rules(
     report.hpwl_after = report.hpwl_before;
 
     if options.anneal {
-        anneal(
+        improve(
             netlist,
             graph,
             &info,
@@ -4223,7 +4244,7 @@ pub fn place_keeping_rules(
             };
             if options.anneal {
                 let before = placement.clone();
-                anneal(
+                improve(
                     netlist,
                     graph,
                     &held,
@@ -7250,6 +7271,7 @@ fn global_place(
     macros: &[Macro],
     sites_by_kind: &BTreeMap<String, Vec<usize>>,
     timing: Option<&PlaceTiming>,
+    compact: bool,
 ) -> GlobalPlacement {
     let n = netlist.instances.len();
     let mut follower = vec![false; n];
@@ -7260,6 +7282,13 @@ fn global_place(
             }
         }
     }
+    let (nets, bx, by) = net_system(netlist, graph, info, CLIQUE_PINS);
+    let centre = (f64::from(graph.width) / 2.0, f64::from(graph.height) / 2.0);
+    let mut x = vec![centre.0; nets.len()];
+    let mut y = vec![centre.1; nets.len()];
+    solve_from(&nets, &bx, &mut x, 4 * GLOBAL_ITERATIONS);
+    solve_from(&nets, &by, &mut y, 4 * GLOBAL_ITERATIONS);
+    let mut positions: Vec<(f64, f64)> = x.iter().zip(&y).take(n).map(|(a, b)| (*a, *b)).collect();
     let taken: HashSet<usize> = info.iter().filter_map(|p| p.fixed).collect();
     // Each spread kind's movable cells and the sites they may go to.
     let mut kinds: Vec<SpreadKind> = Vec::new();
@@ -7276,11 +7305,14 @@ fn global_place(
         if cells.len() < GLOBAL_SPREAD_MIN {
             continue;
         }
-        let free: Vec<(u32, u32)> = sites
+        let mut free: Vec<(u32, u32)> = sites
             .iter()
             .filter(|s| !taken.contains(s))
             .map(|s| graph.sites[*s].tile)
             .collect();
+        if compact {
+            free = near_the_solve(&free, &cells, &positions);
+        }
         kinds.push((kind.clone(), cells, free));
     }
     let spread_all = |positions: &[(f64, f64)]| -> Vec<(f64, f64)> {
@@ -7305,13 +7337,6 @@ fn global_place(
         upper
     };
 
-    let (nets, bx, by) = net_system(netlist, graph, info, CLIQUE_PINS);
-    let centre = (f64::from(graph.width) / 2.0, f64::from(graph.height) / 2.0);
-    let mut x = vec![centre.0; nets.len()];
-    let mut y = vec![centre.1; nets.len()];
-    solve_from(&nets, &bx, &mut x, 4 * GLOBAL_ITERATIONS);
-    solve_from(&nets, &by, &mut y, 4 * GLOBAL_ITERATIONS);
-    let mut positions: Vec<(f64, f64)> = x.iter().zip(&y).take(n).map(|(a, b)| (*a, *b)).collect();
     // The critical connections' own springs, from the last analysis: see
     // `GLOBAL_TIMING_WEIGHT`.
     let mut critical = Sparse::new(nets.len());
@@ -7347,6 +7372,71 @@ fn global_place(
         .map(|(kind, cells, _)| (kind.clone(), cells.len()))
         .collect();
     (spread_all(&positions), spread)
+}
+
+/// The share of the sites in the box [`near_the_solve`] gives a sparse
+/// kind that its cells fill.
+const COMPACT_DENSITY: f64 = 0.6;
+
+/// Of `sites`, the tiles of those inside the smallest box around where the
+/// first solve put `cells` — grown evenly from the box of the middle half of
+/// them — that holds `cells.len()` over [`COMPACT_DENSITY`] of them, in
+/// `sites`' order; all of them when no box smaller than theirs does.
+///
+/// For a design [`global_place`] places though [`dense_kinds`] did not ask:
+/// spread over every site of its kind, a design that fills a tenth of the
+/// fabric it was given is spread over all of it, and on `rv32_mcu` that
+/// was a wirelength of 42,432 at legalisation against 9,234 from one solve.
+fn near_the_solve(
+    sites: &[(u32, u32)],
+    cells: &[usize],
+    positions: &[(f64, f64)],
+) -> Vec<(u32, u32)> {
+    let want = (cells.len() as f64 / COMPACT_DENSITY).ceil();
+    if cells.is_empty() || sites.len() as f64 <= want {
+        return sites.to_vec();
+    }
+    let mut xs: Vec<f64> = cells.iter().map(|c| positions[*c].0).collect();
+    let mut ys: Vec<f64> = cells.iter().map(|c| positions[*c].1).collect();
+    xs.sort_by(f64::total_cmp);
+    ys.sort_by(f64::total_cmp);
+    let quarter = cells.len() / 4;
+    let three = cells.len() - 1 - quarter;
+    let (x0, x1, y0, y1) = (xs[quarter], xs[three], ys[quarter], ys[three]);
+    let (mut lo, mut hi) = (0.0f64, f64::from(u32::MAX));
+    let inside = |g: f64| {
+        sites
+            .iter()
+            .filter(|(x, y)| {
+                let (x, y) = (f64::from(*x), f64::from(*y));
+                x >= x0 - g && x <= x1 + g && y >= y0 - g && y <= y1 + g
+            })
+            .count() as f64
+    };
+    if inside(0.0) >= want {
+        hi = 0.0;
+    }
+    // Whole tiles: the box grows a tile at a time, by bisection.
+    for _ in 0..40 {
+        if hi - lo <= 1.0 {
+            break;
+        }
+        let mid = ((lo + hi) / 2.0).floor();
+        if inside(mid) >= want {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    let g = hi;
+    sites
+        .iter()
+        .copied()
+        .filter(|(x, y)| {
+            let (x, y) = (f64::from(*x), f64::from(*y));
+            x >= x0 - g && x <= x1 + g && y >= y0 - g && y <= y1 + g
+        })
+        .collect()
 }
 
 /// The round of [`global_place`] from which its solves weigh timing,
@@ -8950,6 +9040,23 @@ impl KindSites {
         }
         Some(column[low + rng.below(high - low)].1)
     }
+
+    /// Every site of this kind inside the tile rectangle, column by column
+    /// and row by row within one: the order [`descend`](descend::descend)
+    /// tries them in.
+    fn each_in(&self, rect: Rect, mut visit: impl FnMut(usize)) {
+        let first = self.columns.partition_point(|c| *c < rect.x0);
+        let last = self.columns.partition_point(|c| *c <= rect.x1);
+        for which in first..last {
+            let column = &self.rows[which];
+            let below = &self.below[which];
+            let under =
+                |y: u32| -> usize { below.get(y as usize).map_or(column.len(), |n| *n as usize) };
+            for (_, site) in &column[under(rect.y0)..under(rect.y1.saturating_add(1))] {
+                visit(*site);
+            }
+        }
+    }
 }
 
 /// The acceptance rate below which the walk is quenching rather than
@@ -9313,6 +9420,57 @@ fn anneal(
         }
     }
     *placement = best;
+}
+
+/// The window, in tiles each way, [`descend::descend`] offers a cell.
+const DESCEND_REACH: u32 = 3;
+
+/// [`anneal`], [`descend::descend`] or both, as [`PlaceOptions::refine`] asks.
+#[allow(clippy::too_many_arguments, reason = "the annealer's whole state")]
+fn improve(
+    netlist: &Netlist,
+    graph: &RoutingGraph,
+    info: &[Placeable],
+    macros: &[Macro],
+    sites_by_kind: &BTreeMap<String, Vec<usize>>,
+    shared: &SiteRules,
+    options: &PlaceOptions,
+    weights: &Weights,
+    placement: &mut Placement,
+    report: &mut PlacementReport,
+) {
+    if options.refine != Refine::Descend {
+        anneal(
+            netlist,
+            graph,
+            info,
+            macros,
+            sites_by_kind,
+            shared,
+            options,
+            weights,
+            placement,
+            report,
+        );
+        if placement.clash().is_some() {
+            return;
+        }
+    }
+    if options.refine != Refine::Anneal {
+        descend::descend(
+            netlist,
+            graph,
+            info,
+            macros,
+            sites_by_kind,
+            shared,
+            options,
+            weights,
+            DESCEND_REACH,
+            placement,
+            report,
+        );
+    }
 }
 
 /// Moves to try per temperature: `effort * n^(4/3)`, computed in integers.
@@ -14746,6 +14904,98 @@ mod tests {
         assert_eq!(c.placed(), 8);
     }
 
+    /// **The descent does not read the seed.** Placed globally and refined
+    /// by `descend`, a forty-cell chain lands on the same sites at two seeds,
+    /// and the descent ends no longer than legalisation left it. The anneal
+    /// on the same netlist at the same two seeds does not agree with itself,
+    /// which is what makes the first assertion worth having: a seed that
+    /// leaked into the descent's path, through the anneal or the probe, would
+    /// fail it.
+    #[test]
+    fn the_descent_gives_one_placement_whatever_the_seed() {
+        let (arch, graph) = grid(10, 10);
+        let netlist = chain(40);
+        let at = |seed: u64, refine: Refine| {
+            let options = PlaceOptions {
+                seed,
+                global_always: true,
+                refine,
+                ..PlaceOptions::default()
+            };
+            let (placement, report) =
+                place(&netlist, &arch, &graph, &Constraints::new(), &options).unwrap();
+            (placement.to_text(&netlist, &graph), report)
+        };
+        let (one, report) = at(1, Refine::Descend);
+        let (two, _) = at(2, Refine::Descend);
+        assert_eq!(one, two);
+        assert!(report.hpwl_after <= report.hpwl_before, "{report:?}");
+        assert_eq!(report.temperatures, 0, "no anneal ran");
+        assert_eq!(
+            report.spread,
+            vec![("lut".to_owned(), 40)],
+            "placed globally though no kind is dense"
+        );
+        let (a, _) = at(1, Refine::Anneal);
+        let (b, _) = at(2, Refine::Anneal);
+        assert_ne!(a, b, "the anneal reads the seed, so this test can fail");
+    }
+
+    /// `near_the_solve` gives a sparse kind the box around its cells that
+    /// holds them at `COMPACT_DENSITY`, and a dense one every site.
+    #[test]
+    fn a_sparse_kind_is_spread_near_where_the_solve_put_it() {
+        let sites: Vec<(u32, u32)> = (0..20).flat_map(|y| (0..20).map(move |x| (x, y))).collect();
+        // Twelve cells about (15, 4): twenty sites wanted.
+        let positions: Vec<(f64, f64)> = (0..12)
+            .map(|i| (15.0 + f64::from(i % 3), 4.0 + f64::from(i / 3)))
+            .collect();
+        let cells: Vec<usize> = (0..12).collect();
+        let near = near_the_solve(&sites, &cells, &positions);
+        assert!(near.len() >= 20, "{}", near.len());
+        assert!(near.len() < 60, "{}", near.len());
+        assert!(
+            near.iter().all(|(x, y)| (12..=19).contains(x) && *y <= 9),
+            "{near:?}"
+        );
+        // 300 cells want 500 sites of the 400: all of them.
+        let many: Vec<(f64, f64)> = (0..300).map(|_| (3.0, 3.0)).collect();
+        let cells: Vec<usize> = (0..300).collect();
+        assert_eq!(near_the_solve(&sites, &cells, &many), sites);
+    }
+
+    /// `KindSites::each_in` visits exactly the sites inside the rectangle,
+    /// once each.
+    #[test]
+    fn every_site_of_a_window_is_offered_once() {
+        let (_, graph) = grid(6, 5);
+        let sites: Vec<usize> = (0..graph.sites.len()).collect();
+        let kind = KindSites::build(&graph, &sites);
+        let rect = Rect {
+            x0: 1,
+            y0: 2,
+            x1: 3,
+            y1: 4,
+        };
+        let mut seen = Vec::new();
+        kind.each_in(rect, |s| seen.push(s));
+        let mut want: Vec<usize> = sites
+            .iter()
+            .copied()
+            .filter(|s| {
+                let (x, y) = graph.sites[*s].tile;
+                rect.holds(x, y)
+            })
+            .collect();
+        want.sort_unstable();
+        let mut got = seen.clone();
+        got.sort_unstable();
+        got.dedup();
+        assert_eq!(got.len(), seen.len(), "a site offered twice");
+        assert_eq!(got, want);
+        assert_eq!(want.len(), 9);
+    }
+
     /// The cooling factor is the one in VPR's Table 1, at every boundary.
     ///
     /// A table is the kind of thing that gets transcribed with a `<` where
@@ -18080,7 +18330,8 @@ mod tests {
                 .or_default()
                 .push(index);
         }
-        let (positions, spread) = global_place(&netlist, &graph, &info, &[], &sites_by_kind, None);
+        let (positions, spread) =
+            global_place(&netlist, &graph, &info, &[], &sites_by_kind, None, false);
         assert_eq!(spread, vec![("lut".to_owned(), n)]);
         let links: f64 = netlist
             .signals

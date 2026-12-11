@@ -373,6 +373,15 @@ Options:
                      Start at the temperature that would accept this
                      fraction of sampled moves. The default is 0.44, the
                      same rate the move window aims to hold.
+  --place-global <auto|always>
+                     Which designs the global placement (SimPL's rounds of
+                     solving and spreading) places: `auto` (the default) a
+                     design dense enough to need it, `always` every one.
+  --place-refine <anneal|descend|both>
+                     What improves the legalised placement: the seeded
+                     anneal (`anneal`, the default), a greedy descent over
+                     every site near each cell that uses no random number
+                     (`descend`), or the anneal and then the descent.
   --timing           Print how long each stage of the flow took, to
                      stderr. Wall-clock numbers, so they belong in a
                      report and never in a test.
@@ -959,6 +968,8 @@ fn spec_for(usage: &str) -> Spec {
                 "place-fixed-cooling",
                 "place-start-acceptance",
                 "place-start-window",
+                "place-global",
+                "place-refine",
                 "timing-endpoints",
                 "routed-netlist",
                 "vivado-placement",
@@ -3649,6 +3660,27 @@ fn place_options(args: &Args) -> Result<reticle::fpga::place::PlaceOptions, Stri
             ));
         }
         place_options.start_acceptance = Some(rate);
+    }
+    place_options.global_always = match args.option("place-global") {
+        None | Some("auto") => false,
+        Some("always") => true,
+        Some(other) => {
+            return Err(format!(
+                "`--place-global` takes `auto` or `always`, not `{other}`"
+            ));
+        }
+    };
+    if let Some(text) = args.option("place-refine") {
+        place_options.refine = match text {
+            "anneal" => reticle::fpga::place::Refine::Anneal,
+            "descend" => reticle::fpga::place::Refine::Descend,
+            "both" => reticle::fpga::place::Refine::Both,
+            other => {
+                return Err(format!(
+                    "`--place-refine` takes `anneal`, `descend` or `both`, not `{other}`"
+                ));
+            }
+        };
     }
     Ok(place_options)
 }
