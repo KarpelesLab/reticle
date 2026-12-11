@@ -1607,9 +1607,23 @@ interrupt line cut; the 4 MiB limit removed.
   handler it installs (326 events). The long (64-bit integer) formats,
   the Underflow/flush-to-zero path and the enabled-exception
   trap-on-raise path are still not exercised here.)*
-* **Most of a PIF**: no second controller, no accessories, no EEPROM
-  or real-time clock on the cartridge's channel, no CIC challenge, no
-  five-second watchdog, no reset button.
+* **Most of a PIF**: no CIC challenge, no five-second watchdog, no
+  reset button. A second controller, a Controller Pak, and the cartridge
+  channel's EEPROM and real-time clock were in this line too. They are
+  built: `n64_si` has held each behind a parameter, and `n64_core` now
+  carries those parameters out (`PAD2`, `EEPROM`, `RTC`, `CPAK`, all
+  default off so the console stays byte-for-byte the one without them)
+  and drives a second controller from its own `pad2_*` ports. Each is
+  proved through the console's SI DMA path in `tests/n64_console.rs`
+  (`a_second_controller_answers_through_console_si_dma`,
+  `an_eeprom_holds_its_blocks_through_console_si_dma`,
+  `an_rtc_holds_what_is_written_through_console_si_dma`,
+  `a_controller_pak_reads_and_writes_through_console_si_dma`), against
+  the documented identities and a software model — the executor models
+  no joybus device. The EEPROM, RTC and pak are not battery-backed: a
+  board or a save-state persists them. The board-neutral `n64_console.v`
+  top does not yet carry these parameters out, so a board reaches them
+  through `n64_core` directly for now.
 * **Save memory and the 64DD**: nothing answers there, which is the open
   bus.
 * **MI's EBus and upper modes**, which are held and do nothing. (Its
