@@ -377,6 +377,7 @@ impl<'d> Simulator<'d> {
             active: Default::default(),
             inactive: Default::default(),
             nba: Vec::new(),
+            store_pool: Vec::new(),
             timed: Default::default(),
             strobes: Vec::new(),
             monitor: None,

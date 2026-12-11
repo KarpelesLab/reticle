@@ -276,9 +276,14 @@ impl<'d> Simulator<'d> {
             }
             if !self.nba.is_empty() {
                 self.vhdl_end_delta();
-                let items = std::mem::take(&mut self.nba);
-                for (stores, value) in items {
+                let mut items = std::mem::take(&mut self.nba);
+                for (stores, value) in items.drain(..) {
                     self.apply_stores(&stores, &value);
+                    self.recycle_stores(stores);
+                }
+                // The queue keeps its capacity for the next delta cycle.
+                if self.nba.is_empty() {
+                    self.nba = items;
                 }
                 continue;
             }
@@ -542,9 +547,20 @@ impl<'d> Simulator<'d> {
 
     /// Evaluates the dynamic parts of a target into concrete stores.
     pub(crate) fn resolve_target(&mut self, inst: InstId, target: &Target) -> Vec<Store> {
-        let mut out = Vec::new();
+        let mut out = self.store_pool.pop().unwrap_or_default();
         self.resolve_into(inst, target, &mut out);
         out
+    }
+
+    /// Hands an assignment's store list back to be used again.
+    pub(crate) fn recycle_stores(&mut self, mut stores: Vec<Store>) {
+        // Enough for every assignment of a delta cycle of a large design;
+        // past that, a list is simply freed.
+        const KEEP: usize = 4096;
+        if self.store_pool.len() < KEEP {
+            stores.clear();
+            self.store_pool.push(stores);
+        }
     }
 
     fn resolve_into(&mut self, inst: InstId, target: &Target, out: &mut Vec<Store>) {

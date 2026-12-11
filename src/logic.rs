@@ -805,7 +805,8 @@ impl Logic {
         let plane = |on: bool| {
             let mut w = Words::zeroed(words);
             if on {
-                fill_ones(&mut w, 0, width);
+                w.fill(u64::MAX);
+                mask_top(&mut w, width);
             }
             w
         };

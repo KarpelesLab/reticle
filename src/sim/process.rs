@@ -567,6 +567,7 @@ impl<'d> Simulator<'d> {
                 match (kind, ticks) {
                     (AssignKind::Blocking, None) => {
                         self.apply_stores(&stores, &v);
+                        self.recycle_stores(stores);
                     }
                     (AssignKind::Blocking, Some(t)) => {
                         self.procs[pid.idx()].pending = Some((stores, v));

@@ -274,6 +274,11 @@ pub struct Simulator<'d> {
     active: VecDeque<Event>,
     inactive: VecDeque<Event>,
     nba: Vec<(Vec<value::Store>, Logic)>,
+    /// Emptied store lists, handed back by the assignments that used them
+    /// and taken by `resolve_target`: one list an
+    /// assignment, allocated and freed each time, was a twentieth of an
+    /// event-driven simulation's time.
+    store_pool: Vec<Vec<value::Store>>,
     timed: BTreeMap<u64, Vec<Timed>>,
     /// Pending `$strobe`s: the instance, the arguments and the radix of
     /// unformatted arguments (`$strobeh` prints them in hex).
