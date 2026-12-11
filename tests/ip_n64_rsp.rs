@@ -35,6 +35,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
+use n64::cpu::Bus;
+use n64::machine::Machine;
 use n64::rsp_corpus::{self, Case, Outcome};
 use reticle::diag::Diagnostics;
 use reticle::ir::Design;
@@ -1371,6 +1373,128 @@ fn a_broken_arbiter_does_not_pass() {
         assert!(caught, "an RSP in which {what} passes");
         println!("caught: {what}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// Single-step
+// ---------------------------------------------------------------------------
+
+/// SP_STATUS's single-step bit, set together with the halt-clear so a write
+/// of `0x41` releases the core for exactly one instruction. Bit 0 clears
+/// HALT; bit 6 sets the single-step flag (status bit 5), whose effect is to
+/// halt again after the next instruction retires (`ip/cpu/n64_rsp`,
+/// SP_STATUS; the console model is `tests/n64/machine.rs`, `sp_write`).
+const STATUS_STEP_GO: u32 = 0x41;
+
+/// Single-stepping the RTL runs exactly one instruction per release, and
+/// the instruction it runs — its address, the register it wrote and the
+/// value — is the one the executor runs from the same state and the one
+/// worked out by hand.
+///
+/// A five-instruction straight-line program is loaded into IMEM; the sixth
+/// release steps the zero word past it, which is `SLL $0, $0, 0`, a NOP that
+/// still retires and writes register zero. Each release writes
+/// [`STATUS_STEP_GO`] and the core is clocked until it halts again; the
+/// number of instructions it retired in that span (counted through the
+/// debug port that folds every step) must be one, and the single event it
+/// shows must match.
+///
+/// Catches: a release that runs more than one instruction or none (the
+/// single-step flag ignored, or cleared with the halt), and a stepped
+/// instruction whose debug event differs from the executor's or from the
+/// hand value. Does not catch: single-stepping interleaved with a DMA, or
+/// the interrupt a single-stepped BREAK raises — the corpus and
+/// `tests/n64_lockstep.rs` cover BREAK and its interrupt.
+#[test]
+fn the_rsp_single_steps() {
+    // addiu writing four distinct registers, then a zero word (a NOP).
+    let program: [u32; 5] = [
+        0x2408_0011, // addiu t0, zero, 0x11
+        0x2409_0022, // addiu t1, zero, 0x22
+        0x250A_0100, // addiu t2, t0, 0x100  -> 0x111
+        0x240B_FFFF, // addiu t3, zero, -1   -> 0xFFFF_FFFF
+        0x0000_0000, // sll   zero, zero, 0  (NOP, retires writing r0)
+    ];
+    // (pc, register, value) worked out by hand.
+    let expect: [(u64, u64, u64); 6] = [
+        (0, 8, 0x11),
+        (4, 9, 0x22),
+        (8, 10, 0x111),
+        (12, 11, 0xFFFF_FFFF),
+        (16, 0, 0),
+        (20, 0, 0), // the second zero word
+    ];
+
+    // The executor, released one instruction at a time, as the model is.
+    let mut m = Machine::new(&[]);
+    const E_IMEM: u32 = 0x0400_1000;
+    const E_PC: u32 = 0x0408_0000;
+    const E_STATUS: u32 = 0x0404_0010;
+    for (i, &w) in program.iter().enumerate() {
+        m.bus
+            .write(E_IMEM + 4 * u32::try_from(i).expect("small"), w, 0xF);
+    }
+    m.bus.write(E_PC, 0, 0xF);
+    let mut exec: Vec<(u64, u64, u64)> = Vec::new();
+    for _ in 0..expect.len() {
+        m.bus.write(E_STATUS, STATUS_STEP_GO, 0xF);
+        let mut ran = 0;
+        while let Some(ev) = m.step_rsp() {
+            exec.push((u64::from(ev.pc), u64::from(ev.reg), u64::from(ev.value)));
+            ran += 1;
+        }
+        assert_eq!(
+            ran, 1,
+            "the executor ran {ran} instructions for one release"
+        );
+    }
+    assert_eq!(exec, expect, "the executor did not match the hand program");
+
+    // The RTL, the same.
+    let mut r = Rsp::new(rsp_design());
+    for (i, &w) in program.iter().enumerate() {
+        r.port(R_IMEM + i as u64, Some(w));
+    }
+    r.port(R_PC, Some(0));
+    let mut rtl: Vec<(u64, u64, u64)> = Vec::new();
+    for release in 0..expect.len() {
+        let before = r.end.steps;
+        r.port(R_STATUS, Some(STATUS_STEP_GO));
+        assert_eq!(
+            r.get(r.halted),
+            0,
+            "release {release}: the core did not leave HALT"
+        );
+        let begin = r.clocks;
+        while r.get(r.halted) == 0 {
+            if r.get(r.dbg_step) == 1 {
+                rtl.push((r.get(r.dbg_pc), r.get(r.dbg_reg), r.get(r.dbg_data)));
+            }
+            r.clock();
+            assert!(
+                r.clocks - begin < 200,
+                "release {release}: the single step did not halt"
+            );
+        }
+        let ran = r.end.steps - before;
+        assert_eq!(ran, 1, "release {release}: the RTL ran {ran} instructions");
+    }
+    assert_eq!(
+        rtl.len(),
+        expect.len(),
+        "the debug port showed {} events for {} releases",
+        rtl.len(),
+        expect.len()
+    );
+    assert_eq!(rtl, expect, "the RTL's single-stepped events differ");
+    assert_eq!(
+        rtl, exec,
+        "the RTL and the executor single-stepped differently"
+    );
+    println!(
+        "{} single-step releases, each one instruction, matching the executor and the hand program",
+        expect.len()
+    );
 }
 
 // ---------------------------------------------------------------------------
