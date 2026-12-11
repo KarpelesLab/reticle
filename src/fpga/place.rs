@@ -80,16 +80,22 @@
 //! The same seed giving the same placement is not the same as the
 //! placement not depending on the seed, and the anneal's does: on the 7
 //! series the routed critical path of one design moved between seeds by up
-//! to a tenth. So there is a second way to refine, which reads no seed at
-//! all ([`Refine::Wander`] and [`Refine::Descend`], `descend`): every design
-//! placed by `global_place`, then passes that take each cell's first move
-//! under a falling threshold, then a greedy descent, every cell and every
-//! site visited in a fixed order. It is not as good as the anneal on a
-//! large design, so the 7-series flow anneals and then runs those passes
-//! ([`Refine::Both`]), which narrows the seeds' spread without removing it;
-//! `docs/fpga-placement.md`, "A placement the seed does not choose", has
-//! what each was measured against. It asks nothing of libm either: its
-//! thresholds and its box are `+ - * /`, `floor` and `ceil`.
+//! to a tenth. So there are ways to refine that read no seed at all.
+//! [`Refine::Sweep`], the 7-series default, is the anneal with every choice
+//! made in a fixed order (`Ordered`): the cells in turn, each cell's
+//! destinations and the acceptance test from low-discrepancy sequences.
+//! [`Refine::Wander`] and [`Refine::Descend`] (`descend`) are passes that
+//! take each cell's first move under a falling threshold, and a greedy
+//! descent, every cell and every site visited in a fixed order; they are
+//! not as good as the anneal on a large design, and the sweep runs them
+//! after its walk. One sweep is a draw much as one seed is — move its
+//! sequences and the routed path moves by as much as a seed moves it — so
+//! the 7-series flow makes two ([`PlaceOptions::walks`]) and keeps the one
+//! whose estimate is the earlier. `docs/fpga-placement.md`, "A placement the
+//! seed does not choose" and "A placement no seed chooses", has what each
+//! was measured against. None of it asks anything of libm: the sequences
+//! are integer arithmetic, and the thresholds and the box `+ - * /`,
+//! `floor` and `ceil`.
 //!
 //! # Failure
 //!
@@ -162,6 +168,142 @@ impl Rng {
         // is exact and the result is uniform.
         let bits = self.next_u64() >> 11;
         bits as f64 / (1u64 << 53) as f64
+    }
+}
+
+/// Where the anneal's choices come from: which cell moves, where to, whether
+/// the draw is a median move, and whether the move is kept.
+///
+/// [`Rng`] draws them, from [`PlaceOptions::seed`]; [`Ordered`] makes them
+/// in a fixed order, from no seed at all ([`Refine::Sweep`]).
+trait Draw {
+    /// A number in `0 .. n`, or 0 when `n` is 0: one coordinate of a
+    /// destination.
+    fn below(&mut self, n: usize) -> usize;
+    /// The cell the next move is of.
+    fn instance(&mut self, movable: &[usize]) -> usize;
+    /// Whether that move is a median move ([`DIRECTED_EVERY`]).
+    fn directed(&mut self) -> bool;
+    /// Whether a move that changes the cost by `delta` is kept at
+    /// `temperature`.
+    fn passes(&mut self, delta: f64, temperature: f64) -> bool;
+}
+
+impl Draw for Rng {
+    fn below(&mut self, n: usize) -> usize {
+        Rng::below(self, n)
+    }
+
+    fn instance(&mut self, movable: &[usize]) -> usize {
+        movable[Rng::below(self, movable.len())]
+    }
+
+    fn directed(&mut self) -> bool {
+        Rng::below(self, DIRECTED_EVERY) == 0
+    }
+
+    /// Metropolis's test: downhill always, uphill with a chance that falls
+    /// as the climb grows against the temperature.
+    fn passes(&mut self, delta: f64, temperature: f64) -> bool {
+        delta <= 0.0 || self.unit() * (temperature + delta) < temperature
+    }
+}
+
+/// The anneal's choices made in a fixed order, from no seed: the cells in
+/// turn, sweep after sweep, and each cell's destinations from a
+/// low-discrepancy sequence over its window, so that the walk is a function
+/// of the design alone.
+///
+/// Sweep `j` offers cell `i` the point `frac(j·a + i·b)` of its window in
+/// each of two dimensions, where `a` is `1/g` and `1/g²` for the plastic
+/// number `g` — Roberts' *R2* sequence (quoted, not checked here: it is the
+/// two-dimensional Weyl sequence whose points spread most evenly over a
+/// square) — and `b` is the golden ratio's and `√2`'s fractional part, so
+/// that cells side by side in the netlist do not start their sequences at
+/// the same point. The acceptance test is [`Rng`]'s, Metropolis's with the
+/// Cauchy rule, its number for the `n`th move tested `frac(n·(√3 − 1))`.
+/// Walk `k` ([`PlaceOptions::walks`]) offsets every sequence by `k` times a
+/// constant. It is integer arithmetic, and one conversion to `f64` that is
+/// exact, so it is the same on every platform.
+///
+/// A threshold test in place of Metropolis's (Dueck and Scheuer's threshold
+/// accepting, *J. Comp. Phys.* 1990; quoted, not checked here) was measured
+/// and dropped: routed 0.5 % later over the corpus than this test with the
+/// same sequences. See `docs/fpga-placement.md`, "A placement no seed
+/// chooses".
+struct Ordered {
+    /// Moves drawn so far.
+    drawn: u64,
+    /// The cell the current move is of, by its place in `movable`.
+    cell: u64,
+    /// How many sweeps over the cells came before this move.
+    sweep: u64,
+    /// Which coordinate the next [`Draw::below`] gives.
+    dimension: usize,
+    /// Moves tested so far.
+    tested: u64,
+    /// The walk this is ([`PlaceOptions::walks`]), which moves every
+    /// sequence's start.
+    walk: u64,
+}
+
+impl Ordered {
+    /// Per coordinate, the sequence's step from one sweep to the next.
+    const STEP: [u64; 2] = [0xC13F_A9A9_02A6_328F, 0x91E1_0DA5_C79E_7B1C];
+    /// Per coordinate, the offset from one cell to the next.
+    const OFFSET: [u64; 2] = [0x9E37_79B9_7F4A_7C15, 0x6A09_E667_F3BC_C908];
+    /// Per coordinate, the offset from one walk to the next.
+    const WALK: [u64; 2] = [0xD1B5_4A32_D192_ED03, 0x68DA_A519_68C9_7681];
+    /// The step of the acceptance test's sequence, `√3 − 1`.
+    const TEST: u64 = 0xBB67_AE85_84CA_A73B;
+    /// How far apart two walks start the acceptance test's sequence.
+    const WALK_TESTS: u64 = 1_000_003;
+
+    /// Starts walk number `walk` with the first cell's first move.
+    fn new(walk: u64) -> Ordered {
+        Ordered {
+            drawn: 0,
+            cell: 0,
+            sweep: 0,
+            dimension: 0,
+            tested: walk.wrapping_mul(Self::WALK_TESTS),
+            walk,
+        }
+    }
+}
+
+impl Draw for Ordered {
+    fn below(&mut self, n: usize) -> usize {
+        let d = self.dimension % 2;
+        self.dimension += 1;
+        let point = self
+            .sweep
+            .wrapping_mul(Self::STEP[d])
+            .wrapping_add(self.cell.wrapping_mul(Self::OFFSET[d]))
+            .wrapping_add(self.walk.wrapping_mul(Self::WALK[d]));
+        usize::try_from((u128::from(point) * n as u128) >> 64).unwrap_or(0)
+    }
+
+    fn instance(&mut self, movable: &[usize]) -> usize {
+        let n = movable.len().max(1) as u64;
+        self.cell = self.drawn % n;
+        self.sweep = self.drawn / n;
+        self.drawn += 1;
+        self.dimension = 0;
+        movable[usize::try_from(self.cell).unwrap_or(0)]
+    }
+
+    /// One sweep in [`DIRECTED_EVERY`] for each cell, the cells staggered.
+    fn directed(&mut self) -> bool {
+        (self.sweep + self.cell).is_multiple_of(DIRECTED_EVERY as u64)
+    }
+
+    /// Metropolis's test, as [`Rng`]'s, with the `n`th test's number
+    /// `frac(n·(√3 − 1))` rather than a random one.
+    fn passes(&mut self, delta: f64, temperature: f64) -> bool {
+        self.tested = self.tested.wrapping_add(1);
+        let unit = (self.tested.wrapping_mul(Self::TEST) >> 11) as f64 / (1u64 << 53) as f64;
+        delta <= 0.0 || unit * (temperature + delta) < temperature
     }
 }
 
@@ -1580,6 +1722,16 @@ pub struct PlaceOptions {
     /// The window, in tiles each way, the descent offers a cell: around
     /// where it is and around where its signals' boxes put it. 6 by default.
     pub reach: u32,
+    /// How many placements to make from the legalised one, each refined
+    /// its own way, keeping the one whose last timing estimate is the
+    /// earliest (or, untimed, whose wirelength is the least). 1 by default;
+    /// 0 is taken as 1.
+    ///
+    /// Walk `k` anneals with seed [`PlaceOptions::seed`]` + k`, or under
+    /// [`Refine::Sweep`] offsets every sequence it draws from by `k` times a
+    /// constant (`Ordered`), so a sweep of several walks still reads no
+    /// seed.
+    pub walks: u32,
 }
 
 /// What improves a legalised placement: [`PlaceOptions::refine`].
@@ -1592,12 +1744,16 @@ pub enum Refine {
     Descend,
     /// The anneal, then [`Refine::Wander`]'s passes from where it ended:
     /// the seed still chooses the placement, but over a narrower spread.
-    /// The 7-series flow's default.
+    /// The 7-series flow's default until [`Refine::Sweep`].
     Both,
     /// The descent, after passes that take a cell's first move under a
     /// falling threshold (`WANDER_THRESHOLDS`) in the wirelength stage:
     /// threshold accepting, in a fixed order, and no seed either.
     Wander,
+    /// The anneal's schedule with its choices made in a fixed order
+    /// (`Ordered`), then [`Refine::Wander`]'s passes: no seed anywhere.
+    /// The 7-series flow's default, with two [`PlaceOptions::walks`].
+    Sweep,
 }
 
 /// A way through a bel into a pin beside it, which Vivado calls a
@@ -1674,6 +1830,7 @@ impl Default for PlaceOptions {
             global_always: false,
             refine: Refine::Anneal,
             reach: 6,
+            walks: 1,
         }
     }
 }
@@ -1812,6 +1969,9 @@ pub struct PlacementReport {
     /// [`PlacementReport::timing`]'s estimates the placement kept is the one
     /// of, when that is not the last.
     pub kept_round: Option<usize>,
+    /// With [`PlaceOptions::walks`] past one, which walk the placement is
+    /// (from 0) and how many there were.
+    pub kept_walk: Option<(u32, u32)>,
     /// The placement's clock regions, when [`PlaceOptions::clock_regions`]
     /// gives them: the most clocks one region is asked to carry, and how
     /// many regions are asked for more than they have lines.
@@ -1902,6 +2062,12 @@ impl PlacementReport {
             "  annealing: {} temperature(s), {} move(s), {} accepted",
             self.temperatures, self.moves.0, self.moves.1
         );
+        if let Some((walk, walks)) = self.kept_walk {
+            let _ = writeln!(
+                out,
+                "  walks: {walks}, the placement kept walk {walk}'s, its estimate the earliest"
+            );
+        }
         if let (Some(first), Some(last)) = (self.schedule.first(), self.schedule.last()) {
             let _ = writeln!(
                 out,
@@ -4154,8 +4320,20 @@ pub fn place_keeping_rules(
     report.hpwl_before = hpwl(netlist, graph, &placement);
     report.hpwl_after = report.hpwl_before;
 
-    if options.anneal {
-        improve(
+    // Each walk from the same legalised placement, and the one whose last
+    // estimate is the earliest kept: see `PlaceOptions::walks`.
+    let walks = options.walks.max(1);
+    let start = (walks > 1).then(|| (placement.clone(), report.clone()));
+    let mut kept: Option<(Option<Vec<u64>>, u64, Placement, PlacementReport)> = None;
+    for walk in 0..walks {
+        let (mut walked, mut walked_report) = match &start {
+            Some((placed, reported)) => (placed.clone(), reported.clone()),
+            None => (
+                std::mem::replace(&mut placement, Placement::new(0, 0)),
+                std::mem::take(&mut report),
+            ),
+        };
+        let estimate = refine_walk(
             netlist,
             graph,
             &info,
@@ -4163,158 +4341,27 @@ pub fn place_keeping_rules(
             &sites_by_kind,
             &shared,
             options,
-            &Weights::default(),
-            &mut placement,
-            &mut report,
-        );
-        clashed(netlist, graph, &placement, "annealing")?;
-        report.hpwl_after = hpwl(netlist, graph, &placement);
-    }
-    // The timing the rounds estimate with: the options', and which
-    // connections the groups above make on the fabric's own wires.
-    let mut local_timing = options.timing.as_ref().map(|timing| PlaceTiming {
-        local: report.local.clone(),
-        ..timing.clone()
-    });
-    if let Some(timing) = local_timing.as_mut() {
-        let order = timing_order(netlist, timing);
-        // The clock's arrival in tiles of wire, which is what the pull
-        // weighs a connection's distance in.
-        #[allow(
-            clippy::cast_possible_truncation,
-            reason = "a few tiles, which f32 holds"
-        )]
-        let clock_tiles: Vec<f32> = if timing.wire.1 > 0.0 {
-            timing
-                .clock
-                .iter()
-                .map(|t| (f64::from(*t) / timing.wire.1) as f32)
-                .collect()
-        } else {
-            Vec::new()
-        };
-        // And each site's register's launch over the earliest's, the same
-        // way: see `PlaceTiming::bel_launch`.
-        let earliest = timing
-            .bel_launch
-            .iter()
-            .copied()
-            .filter(|t| t.is_finite())
-            .fold(f32::INFINITY, f32::min);
-        #[allow(
-            clippy::cast_possible_truncation,
-            reason = "a few tiles, which f32 holds"
-        )]
-        let launch_tiles: Vec<f32> = if timing.wire.1 > 0.0 && earliest.is_finite() {
-            timing
-                .bel_launch
-                .iter()
-                .map(|t| (f64::from(*t - earliest) / timing.wire.1) as f32)
-                .collect()
-        } else {
-            Vec::new()
-        };
-        // Each round refines the last: a narrow window and a cool start,
-        // so that the weights move the critical cells and the rest stays
-        // where the wirelength placement put it.
-        let refine = PlaceOptions {
-            start_window: Some(TIMING_WINDOW),
-            start_acceptance: Some(TIMING_ACCEPTANCE),
-            timing: None,
-            ..options.clone()
-        };
-        let mut held = info.clone();
-        for (instance, place) in held.iter_mut().enumerate() {
-            if timing.frozen.get(instance).copied().unwrap_or(false)
-                && let Some(site) = placement.site_of(instance)
-            {
-                place.allowed = Some(vec![site]);
-            }
-        }
-        // The earliest estimate so far, its round and its placement: see
-        // `PlaceOptions::best_round`. One estimate is earlier than another
-        // by the sum of the logarithms of their domains' longest paths, as
-        // one route is than another.
-        let mut best: Option<(Vec<u64>, usize, Placement)> = None;
-        let earlier = |a: &[u64], b: &[u64]| {
-            a.iter()
-                .zip(b)
-                .filter(|(a, b)| **a > 0 && **b > 0)
-                .map(|(a, b)| (*a as f64 / *b as f64).ln())
-                .sum::<f64>()
-                < 0.0
-        };
-        for _ in 0..timing.rounds {
-            timing.skew_from(&placement);
-            timing.launch_from(netlist, &placement);
-            let (critical, round) = estimate_timing(netlist, graph, &placement, timing, &order);
-            if options.best_round
-                && best
-                    .as_ref()
-                    .is_none_or(|(least, _, _)| earlier(&round.longest_ps, least))
-            {
-                best = Some((
-                    round.longest_ps.clone(),
-                    report.timing.len(),
-                    placement.clone(),
-                ));
-            }
-            report.timing.push(TimingRound {
-                hpwl: hpwl(netlist, graph, &placement),
-                ..round
+            u64::from(walk),
+            &mut walked,
+            &mut walked_report,
+        )?;
+        let wirelength = walked_report.hpwl_after;
+        let better = kept
+            .as_ref()
+            .is_none_or(|(least, shortest, _, _)| match (&estimate, least) {
+                (Some(now), Some(least)) => earlier_than(now, least),
+                _ => wirelength < *shortest,
             });
-            let weights = Weights {
-                nets: vec![16; netlist.signals.len()],
-                pins: connection_weights(&critical.pins, timing),
-                clock: clock_tiles.clone(),
-                launch: launch_tiles.clone(),
-            };
-            if options.anneal {
-                let before = placement.clone();
-                improve(
-                    netlist,
-                    graph,
-                    &held,
-                    &macros,
-                    &sites_by_kind,
-                    &shared,
-                    &refine,
-                    &weights,
-                    &mut placement,
-                    &mut report,
-                );
-                clashed(netlist, graph, &placement, "annealing for time")?;
-                // A round that leaves every cell where it was found nothing
-                // the next would start from anywhere else: the same
-                // placement, so the same weights. On an Apple II for the
-                // Basys 3 the second and third rounds each did exactly
-                // that, a third of the placement's time apiece; on the
-                // ChipWhisperer-Husky Plus every round moves something,
-                // and all three run as before.
-                if placement == before {
-                    break;
-                }
+        if better {
+            if walks > 1 {
+                walked_report.kept_walk = Some((walk, walks));
             }
+            kept = Some((estimate, wirelength, walked, walked_report));
         }
-        timing.skew_from(&placement);
-        timing.launch_from(netlist, &placement);
-        let (_, round) = estimate_timing(netlist, graph, &placement, timing, &order);
-        let last = round.longest_ps.clone();
-        report.timing.push(TimingRound {
-            hpwl: hpwl(netlist, graph, &placement),
-            ..round
-        });
-        // The first estimate is the wirelength placement's, before any
-        // round weighed a path, and is never the one kept: a placement no
-        // round touched is what `timing: None` asks for.
-        if let Some((least, at, kept)) = best
-            && at > 0
-            && earlier(&least, &last)
-        {
-            placement = kept;
-            report.kept_round = Some(at);
-        }
-        report.hpwl_after = hpwl(netlist, graph, &placement);
+    }
+    if let Some((_, _, walked, walked_report)) = kept {
+        placement = walked;
+        report = walked_report;
     }
     if !options.clock_regions.is_empty() {
         report.clock_moves = relieve_clock_regions(
@@ -4374,6 +4421,207 @@ pub fn place_keeping_rules(
         sites_by_kind,
     });
     Ok((placement, report, rules))
+}
+
+/// Whether estimate `a` is earlier than `b`, each the longest path of every
+/// domain in picoseconds: whether the product over the domains both time of
+/// `a`'s path over `b`'s is below one, which is the sum of their logarithms
+/// below zero (`PlaceOptions::best_round`'s test) without a logarithm, whose
+/// last bit libm does not promise.
+fn earlier_than(a: &[u64], b: &[u64]) -> bool {
+    a.iter()
+        .zip(b)
+        .filter(|(a, b)| **a > 0 && **b > 0)
+        .map(|(a, b)| *a as f64 / *b as f64)
+        .product::<f64>()
+        < 1.0
+}
+
+/// What improves a legalised placement, the wirelength stage and then each
+/// timing round, as the walk numbered `walk` makes it ([`PlaceOptions::walks`]).
+/// Returns the last estimate's longest path of each domain, in picoseconds,
+/// or `None` when the placement is not timed.
+#[allow(clippy::too_many_arguments, reason = "the annealer's whole state")]
+fn refine_walk(
+    netlist: &Netlist,
+    graph: &RoutingGraph,
+    info: &[Placeable],
+    macros: &[Macro],
+    sites_by_kind: &BTreeMap<String, Vec<usize>>,
+    shared: &SiteRules,
+    options: &PlaceOptions,
+    walk: u64,
+    placement: &mut Placement,
+    report: &mut PlacementReport,
+) -> Result<Option<Vec<u64>>, PlaceError> {
+    if options.anneal {
+        improve(
+            netlist,
+            graph,
+            info,
+            macros,
+            sites_by_kind,
+            shared,
+            options,
+            &Weights::default(),
+            placement,
+            walk,
+            report,
+        );
+        clashed(netlist, graph, placement, "annealing")?;
+        report.hpwl_after = hpwl(netlist, graph, placement);
+    }
+    // The timing the rounds estimate with: the options', and which
+    // connections the groups above make on the fabric's own wires.
+    let mut estimate = None;
+    let mut local_timing = options.timing.as_ref().map(|timing| PlaceTiming {
+        local: report.local.clone(),
+        ..timing.clone()
+    });
+    if let Some(timing) = local_timing.as_mut() {
+        let order = timing_order(netlist, timing);
+        // The clock's arrival in tiles of wire, which is what the pull
+        // weighs a connection's distance in.
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "a few tiles, which f32 holds"
+        )]
+        let clock_tiles: Vec<f32> = if timing.wire.1 > 0.0 {
+            timing
+                .clock
+                .iter()
+                .map(|t| (f64::from(*t) / timing.wire.1) as f32)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        // And each site's register's launch over the earliest's, the same
+        // way: see `PlaceTiming::bel_launch`.
+        let earliest = timing
+            .bel_launch
+            .iter()
+            .copied()
+            .filter(|t| t.is_finite())
+            .fold(f32::INFINITY, f32::min);
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "a few tiles, which f32 holds"
+        )]
+        let launch_tiles: Vec<f32> = if timing.wire.1 > 0.0 && earliest.is_finite() {
+            timing
+                .bel_launch
+                .iter()
+                .map(|t| (f64::from(*t - earliest) / timing.wire.1) as f32)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        // Each round refines the last: a narrow window and a cool start,
+        // so that the weights move the critical cells and the rest stays
+        // where the wirelength placement put it.
+        let refine = PlaceOptions {
+            start_window: Some(TIMING_WINDOW),
+            start_acceptance: Some(TIMING_ACCEPTANCE),
+            timing: None,
+            ..options.clone()
+        };
+        let mut held = info.to_vec();
+        for (instance, place) in held.iter_mut().enumerate() {
+            if timing.frozen.get(instance).copied().unwrap_or(false)
+                && let Some(site) = placement.site_of(instance)
+            {
+                place.allowed = Some(vec![site]);
+            }
+        }
+        // The earliest estimate so far, its round and its placement: see
+        // `PlaceOptions::best_round`. One estimate is earlier than another
+        // by the sum of the logarithms of their domains' longest paths, as
+        // one route is than another.
+        let mut best: Option<(Vec<u64>, usize, Placement)> = None;
+        let earlier = |a: &[u64], b: &[u64]| {
+            a.iter()
+                .zip(b)
+                .filter(|(a, b)| **a > 0 && **b > 0)
+                .map(|(a, b)| (*a as f64 / *b as f64).ln())
+                .sum::<f64>()
+                < 0.0
+        };
+        for _ in 0..timing.rounds {
+            timing.skew_from(placement);
+            timing.launch_from(netlist, placement);
+            let (critical, round) = estimate_timing(netlist, graph, placement, timing, &order);
+            if options.best_round
+                && best
+                    .as_ref()
+                    .is_none_or(|(least, _, _)| earlier(&round.longest_ps, least))
+            {
+                best = Some((
+                    round.longest_ps.clone(),
+                    report.timing.len(),
+                    placement.clone(),
+                ));
+            }
+            report.timing.push(TimingRound {
+                hpwl: hpwl(netlist, graph, placement),
+                ..round
+            });
+            let weights = Weights {
+                nets: vec![16; netlist.signals.len()],
+                pins: connection_weights(&critical.pins, timing),
+                clock: clock_tiles.clone(),
+                launch: launch_tiles.clone(),
+            };
+            if options.anneal {
+                let before = placement.clone();
+                improve(
+                    netlist,
+                    graph,
+                    &held,
+                    macros,
+                    sites_by_kind,
+                    shared,
+                    &refine,
+                    &weights,
+                    placement,
+                    walk,
+                    report,
+                );
+                clashed(netlist, graph, placement, "annealing for time")?;
+                // A round that leaves every cell where it was found nothing
+                // the next would start from anywhere else: the same
+                // placement, so the same weights. On an Apple II for the
+                // Basys 3 the second and third rounds each did exactly
+                // that, a third of the placement's time apiece; on the
+                // ChipWhisperer-Husky Plus every round moves something,
+                // and all three run as before.
+                if *placement == before {
+                    break;
+                }
+            }
+        }
+        timing.skew_from(placement);
+        timing.launch_from(netlist, placement);
+        let (_, round) = estimate_timing(netlist, graph, placement, timing, &order);
+        let last = round.longest_ps.clone();
+        report.timing.push(TimingRound {
+            hpwl: hpwl(netlist, graph, placement),
+            ..round
+        });
+        // The first estimate is the wirelength placement's, before any
+        // round weighed a path, and is never the one kept: a placement no
+        // round touched is what `timing: None` asks for.
+        estimate = Some(last);
+        if let Some((least, at, kept)) = best
+            && at > 0
+            && estimate.as_ref().is_some_and(|last| earlier(&least, last))
+        {
+            *placement = kept;
+            report.kept_round = Some(at);
+            estimate = Some(least);
+        }
+        report.hpwl_after = hpwl(netlist, graph, placement);
+    }
+    Ok(estimate)
 }
 
 /// The pass that gives the cells on late paths other bels of their tiles
@@ -9048,7 +9296,7 @@ impl KindSites {
     /// *location* in the window and then asks what is there: what the
     /// window has to do is bound the distance a cell moves, and no part
     /// of the schedule reads the shape of the distribution inside it.
-    fn pick(&self, rng: &mut Rng, rect: Rect) -> Option<usize> {
+    fn pick(&self, rng: &mut impl Draw, rect: Rect) -> Option<usize> {
         let first = self.columns.partition_point(|c| *c < rect.x0);
         let last = self.columns.partition_point(|c| *c <= rect.x1);
         if first == last {
@@ -9200,6 +9448,7 @@ fn anneal(
     shared: &SiteRules,
     options: &PlaceOptions,
     weights: &Weights,
+    rng: &mut impl Draw,
     placement: &mut Placement,
     report: &mut PlacementReport,
 ) {
@@ -9210,7 +9459,6 @@ fn anneal(
         return;
     }
     let windows = Windows::build(netlist, graph, sites_by_kind);
-    let mut rng = Rng::new(options.seed);
     let inner = options
         .moves_per_temperature
         .unwrap_or_else(|| moves_for(movable.len(), options.move_effort));
@@ -9266,7 +9514,7 @@ fn anneal(
             &windows,
             shared,
             &movable,
-            &mut rng,
+            rng,
             placement,
             probe_reach,
             &mut scratch,
@@ -9312,7 +9560,7 @@ fn anneal(
                 &windows,
                 shared,
                 &movable,
-                &mut rng,
+                rng,
                 placement,
                 reach,
                 options
@@ -9353,7 +9601,7 @@ fn anneal(
                 if placement.clash().is_some() {
                     return;
                 }
-                if !passes(delta, temperature, &mut rng) {
+                if !rng.passes(delta, temperature) {
                     undo(&mut churn, placement);
                     break 'made;
                 }
@@ -9383,7 +9631,7 @@ fn anneal(
                         if placement.clash().is_some() {
                             return;
                         }
-                        if !passes(delta, temperature, &mut rng) {
+                        if !rng.passes(delta, temperature) {
                             undo(&mut churn, placement);
                             break 'made;
                         }
@@ -9464,8 +9712,27 @@ fn improve(
     options: &PlaceOptions,
     weights: &Weights,
     placement: &mut Placement,
+    walk: u64,
     report: &mut PlacementReport,
 ) {
+    if options.refine == Refine::Sweep {
+        anneal(
+            netlist,
+            graph,
+            info,
+            macros,
+            sites_by_kind,
+            shared,
+            options,
+            weights,
+            &mut Ordered::new(walk),
+            placement,
+            report,
+        );
+        if placement.clash().is_some() {
+            return;
+        }
+    }
     if matches!(options.refine, Refine::Anneal | Refine::Both) {
         anneal(
             netlist,
@@ -9476,6 +9743,7 @@ fn improve(
             shared,
             options,
             weights,
+            &mut Rng::new(options.seed.wrapping_add(walk)),
             placement,
             report,
         );
@@ -9744,16 +10012,16 @@ fn draw_move(
     windows: &Windows,
     shared: &SiteRules,
     movable: &[usize],
-    rng: &mut Rng,
+    rng: &mut impl Draw,
     placement: &mut Placement,
     reach: u32,
     aim: Option<Aim<'_>>,
     scratch: &mut MoveScratch,
 ) -> Option<Move> {
-    let instance = movable[rng.below(movable.len())];
+    let instance = rng.instance(movable);
     let here = placement.site_of(instance)?;
     let (hx, hy) = shared.tiles[here];
-    let directed = aim.filter(|_| rng.below(DIRECTED_EVERY) == 0);
+    let directed = aim.filter(|_| rng.directed());
     if let Some(index) = info[instance].macro_index {
         let m = &macros[index];
         // A macro moves as a whole, so the window is around its anchor
@@ -9874,7 +10142,7 @@ fn propose(
     windows: &Windows,
     shared: &SiteRules,
     movable: &[usize],
-    rng: &mut Rng,
+    rng: &mut impl Draw,
     placement: &mut Placement,
     reach: u32,
     scratch: &mut MoveScratch,
@@ -9898,12 +10166,6 @@ fn propose(
         return Some(candidate);
     }
     evict_blockers(graph, info, shared, placement, candidate)
-}
-
-/// Metropolis's test: downhill always, uphill with a chance that falls as
-/// the climb grows against the temperature.
-fn passes(delta: f64, temperature: f64, rng: &mut Rng) -> bool {
-    delta <= 0.0 || rng.unit() * (temperature + delta) < temperature
 }
 
 /// The move `candidate` again, with the cells on the sites its first
@@ -14729,6 +14991,7 @@ mod tests {
                 &shared,
                 &options,
                 &Weights::default(),
+                &mut Rng::new(options.seed),
                 &mut placement,
                 &mut PlacementReport::default(),
             );
@@ -14975,6 +15238,13 @@ mod tests {
             );
             assert_eq!(report.temperatures, 0, "{refine:?}: an anneal ran");
         }
+        // The sweep anneals, and still reads no seed.
+        let (one, report) = at(1, Refine::Sweep);
+        let (two, _) = at(2, Refine::Sweep);
+        assert_eq!(one, two, "the sweep read the seed");
+        assert!(report.temperatures > 0, "the sweep did not anneal");
+        assert!(report.hpwl_after <= report.hpwl_before, "{report:?}");
+        assert_eq!(report.kept_walk, None, "one walk is not a choice");
         let (_, report) = at(1, Refine::Descend);
         assert_eq!(
             report.spread,
@@ -14984,6 +15254,56 @@ mod tests {
         let (a, _) = at(1, Refine::Anneal);
         let (b, _) = at(2, Refine::Anneal);
         assert_ne!(a, b, "the anneal reads the seed, so this test can fail");
+    }
+
+    /// **Walks: each its own placement, the best kept, and no seed read under
+    /// the sweep.** Untimed, the kept walk is the one of least wirelength, so
+    /// two walks end no longer than the first alone, which is the one walk's
+    /// placement; the report names the walk kept. Would catch a second walk
+    /// that started from the first's end rather than from legalisation (the
+    /// first walk's placement would differ from one walk's), a seed reaching
+    /// a sweep walk, or the choice made the wrong way round; would not catch a
+    /// timed choice made wrongly, which `earlier_than`'s test covers.
+    #[test]
+    fn walks_keep_the_best_and_the_sweeps_read_no_seed() {
+        let (arch, graph) = grid(10, 10);
+        let netlist = chain(40);
+        let at = |seed: u64, walks: u32| {
+            let options = PlaceOptions {
+                seed,
+                global_always: true,
+                refine: Refine::Sweep,
+                walks,
+                ..PlaceOptions::default()
+            };
+            let (placement, report) =
+                place(&netlist, &arch, &graph, &Constraints::new(), &options).unwrap();
+            (placement.to_text(&netlist, &graph), report)
+        };
+        let (one, alone) = at(1, 1);
+        let (two, both) = at(1, 2);
+        let (again, _) = at(9, 2);
+        assert_eq!(two, again, "a walk read the seed");
+        assert!(both.hpwl_after <= alone.hpwl_after, "{both:?}");
+        match both.kept_walk {
+            Some((0, 2)) => assert_eq!(one, two, "the first walk is not one walk's"),
+            Some((1, 2)) => assert!(both.hpwl_after < alone.hpwl_after),
+            other => panic!("kept {other:?}"),
+        }
+    }
+
+    /// One estimate is earlier than another as the product of the ratios of
+    /// their domains' paths says, a domain one of them does not time left
+    /// out.
+    #[test]
+    fn an_estimate_is_earlier_by_the_product_of_its_ratios() {
+        assert!(earlier_than(&[900], &[1000]));
+        assert!(!earlier_than(&[1000], &[1000]));
+        // 0.8 times 1.2 is 0.96: earlier on the whole.
+        assert!(earlier_than(&[800, 1200], &[1000, 1000]));
+        assert!(!earlier_than(&[800, 1300], &[1000, 1000]));
+        // An untimed domain says nothing.
+        assert!(earlier_than(&[900, 0], &[1000, 5]));
     }
 
     /// `near_the_solve` gives a sparse kind the box around its cells that

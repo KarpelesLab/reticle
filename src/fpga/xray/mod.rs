@@ -4636,19 +4636,29 @@ pub const PLACE_EFFORT: usize = 3;
 
 /// What refines this fabric's placements when `--place-refine` does not say
 /// ([`PlaceOptions::refine`](crate::fpga::place::PlaceOptions)), every design
-/// placed globally first: the anneal, then threshold-accepting passes and a
-/// descent, which read no seed. The seed still chooses the placement.
+/// placed globally first: the anneal's schedule with its choices made in a
+/// fixed order (`Refine::Sweep`), then threshold-accepting passes and a
+/// descent. Nothing in it reads `--place-seed`.
 ///
-/// Measured on 2026-12-12 over the 13 designs of `testdata/fpga/vivado/qor`,
-/// `examples/rv32_mcu`, and the Apple II and the NES for the Basys 3, routed
-/// critical paths at three to five seeds: see `docs/fpga-placement.md`, "A
-/// placement the seed does not choose". Over seeds 1 to 3 the anneal alone
-/// spread a design's by 0.25 ns on average; this, by 0.17, its means 1.2 %
-/// earlier (the Apple II's 20.72 ns to 18.64). The seedless `--place-refine
-/// descend` places each design once, 0.3 % earlier than the anneal's mean
-/// over all sixteen but 4.5 % later on the NES, which is why it is not the
-/// default.
-pub const PLACE_REFINE: crate::fpga::place::Refine = crate::fpga::place::Refine::Both;
+/// Until 2026-12-12 it was the seeded anneal followed by those passes
+/// (`Refine::Both`, still `--place-refine both`). Measured over the 13
+/// designs of `testdata/fpga/vivado/qor`, `examples/rv32_mcu`, and the Apple
+/// II and the NES for the Basys 3 (see `docs/fpga-placement.md`, "A
+/// placement no seed chooses"): one walk of the sweep is a draw much as one
+/// seed of the anneal is, its routed critical paths over three walks
+/// averaging the anneal's over three seeds to the third decimal; two walks,
+/// the earlier estimate kept ([`PLACE_WALKS`]), are 0.09 % earlier than the
+/// anneal's mean and earlier on each of the three large designs (the NES
+/// 22.43 ns against a mean of 22.82, the Apple II 18.45 against 18.64).
+pub const PLACE_REFINE: crate::fpga::place::Refine = crate::fpga::place::Refine::Sweep;
+
+/// How many walks this fabric's placement makes when `--place-walks` does not
+/// say ([`PlaceOptions::walks`](crate::fpga::place::PlaceOptions)): two, the
+/// one whose last timing estimate is the earlier kept. It doubles the
+/// placement's time. Only with [`PLACE_REFINE`] itself: a refinement named by
+/// `--place-refine` makes one walk unless `--place-walks` says otherwise, so
+/// that `--place-refine anneal` is the placement it always was.
+pub const PLACE_WALKS: u32 = 2;
 
 /// How many clocks a 7-series clock region's horizontal lines carry
 /// (`HCLK_CK_BUFHCLK0` to `11`), for

@@ -227,15 +227,17 @@ Options:
                      does not reach: primitive inference and LUT covering
                      both happen after generic synthesis is over.
   --report           Print the mapping report to stderr
-  --place-seed <n>   The seed of the placer's random choices. Placements of
-                     one design under different seeds differ, and on a large
-                     design so does what they make of its timing: a way to
-                     try several and keep the best. `--place-refine descend`
-                     or `wander` reads none.
+  --place-seed <n>   The seed of the anneal's random choices
+                     (`--place-refine anneal` or `both`, and the default but
+                     on the 7 series). Placements of one design under
+                     different seeds differ, and on a large design so does
+                     what they make of its timing. The 7 series' default,
+                     `sweep`, reads none, nor do `descend` and `wander`.
   --route-attempts <n>
                      7 series: how many placements to try when a route does
                      not converge, each with the next seed (default 2), and
-                     annealed where the first placement read no seed.
+                     annealed (`both`) where the first placement read no
+                     seed.
                      A placement the router cannot finish costs a build its
                      time rather than its bitstream.
   --route-passes <n> 7 series: the most rip-up and reroute passes before a
@@ -380,18 +382,26 @@ Options:
                      solving and spreading) places: `auto` a design dense
                      enough to need it (the default but on the 7 series),
                      `always` every one (the 7 series' default).
-  --place-refine <anneal|descend|wander|both>
-                     What improves the legalised placement: the seeded
-                     anneal (`anneal`, the default but on the 7 series), a
-                     greedy descent over every site near each cell that
-                     uses no random number (`descend`), passes that take
+  --place-refine <sweep|anneal|both|descend|wander>
+                     What improves the legalised placement: the anneal's
+                     schedule with every choice made in a fixed order and
+                     no random number, then `wander`'s passes (`sweep`, the
+                     7 series' default); the seeded anneal (`anneal`, the
+                     default but on the 7 series); a greedy descent over
+                     every site near each cell (`descend`); passes that take
                      each cell's first move under a falling threshold and
-                     then the descent, no random number either (`wander`),
-                     or the anneal and then those (`both`, the 7 series'
-                     default). `descend` and `wander` place a design the
-                     same way whatever `--place-seed` says.
+                     then the descent (`wander`); or the anneal and then
+                     those (`both`). Only `anneal` and `both` read
+                     `--place-seed`.
   --place-reach <n>  The window, in tiles each way, the descent offers a
                      cell (default 6).
+  --place-walks <n>  How many placements to refine from the legalised one,
+                     keeping the one whose timing estimate is the earliest
+                     (or, untimed, whose wirelength is the least): each
+                     `sweep` walk draws its choices from its own fixed
+                     sequence, each `anneal` from the next seed. 2 under
+                     the 7 series' default refinement, 1 otherwise; each
+                     costs a placement's time.
   --timing           Print how long each stage of the flow took, to
                      stderr. Wall-clock numbers, so they belong in a
                      report and never in a test.
@@ -981,6 +991,7 @@ fn spec_for(usage: &str) -> Spec {
                 "place-global",
                 "place-refine",
                 "place-reach",
+                "place-walks",
                 "timing-endpoints",
                 "routed-netlist",
                 "vivado-placement",
@@ -3618,7 +3629,10 @@ fn pair_options(
 /// the next seed anneals first (`Refine::Both`) where it did not.
 fn seeded(options: &mut reticle::fpga::place::PlaceOptions) {
     use reticle::fpga::place::Refine;
-    if matches!(options.refine, Refine::Descend | Refine::Wander) {
+    if matches!(
+        options.refine,
+        Refine::Descend | Refine::Wander | Refine::Sweep
+    ) {
         options.refine = Refine::Both;
     }
 }
@@ -3702,12 +3716,18 @@ fn place_options(args: &Args) -> Result<reticle::fpga::place::PlaceOptions, Stri
             "descend" => reticle::fpga::place::Refine::Descend,
             "both" => reticle::fpga::place::Refine::Both,
             "wander" => reticle::fpga::place::Refine::Wander,
+            "sweep" => reticle::fpga::place::Refine::Sweep,
             other => {
                 return Err(format!(
-                    "`--place-refine` takes `anneal`, `descend` or `both`, not `{other}`"
+                    "`--place-refine` takes `sweep`, `anneal`, `both`, `descend` or `wander`, not `{other}`"
                 ));
             }
         };
+    }
+    if let Some(text) = args.option("place-walks") {
+        place_options.walks = text.parse::<u32>().ok().filter(|n| *n > 0).ok_or_else(|| {
+            format!("`--place-walks` wants a whole number of one or more, not `{text}`")
+        })?;
     }
     Ok(place_options)
 }
@@ -5069,13 +5089,19 @@ fn write_xc7_bitstream(
     // `xray::PLACE_FLAT_STEPS`.
     options.flat_steps = reticle::fpga::xray::PLACE_FLAT_STEPS;
     options.flat_fraction = reticle::fpga::xray::PLACE_FLAT_FRACTION;
-    // Every design placed globally, then annealed and refined by passes that
-    // read no seed: see `xray::PLACE_REFINE`.
+    // Every design placed globally, then refined by walks that read no seed,
+    // the one whose estimate is the earliest kept: see `xray::PLACE_REFINE`
+    // and `xray::PLACE_WALKS`.
     if args.option("place-global").is_none() {
         options.global_always = true;
     }
+    // A refinement asked for by name makes one walk unless told otherwise,
+    // so that `--place-refine anneal` is the placement it always was.
     if args.option("place-refine").is_none() {
         options.refine = reticle::fpga::xray::PLACE_REFINE;
+        if args.option("place-walks").is_none() {
+            options.walks = reticle::fpga::xray::PLACE_WALKS;
+        }
     }
     // A pad's global buffer goes where the pad's own road reaches: see
     // `PlaceOptions::clock_roads`.

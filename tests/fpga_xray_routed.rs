@@ -168,17 +168,22 @@ fn a_negation_on_the_carry_chain_survives_routing() {
     }
 }
 
-/// **`--place-seed` chooses the placement, the same seed the same one, and
-/// `--place-refine descend` reads no seed.** `dut.v` built twice under one
-/// seed gives one bitstream, and under another a different one; under the
-/// descent, seeds 1 and 7 give one bitstream. Would catch the option ignored
-/// (every seed the same bitstream), the placement depending on anything but
-/// the seed (two runs of one seed differing), or a seed leaking into the
-/// descent; would not catch a seed whose placement is worse, which is what
-/// the option is for finding out. The descent's half is
+/// **`--place-seed` chooses the anneal's placement, the same seed the same
+/// one, and the 7 series' default and `--place-refine descend` read no
+/// seed.** `dut.v` annealed twice under one seed gives one bitstream, and
+/// under another a different one; by default, and under the descent, seeds 1
+/// and 7 give one bitstream each. Would catch the option ignored (every seed
+/// the same bitstream), the placement depending on anything but the seed
+/// (two runs of one seed differing), or a seed leaking into the default's
+/// walks or the descent; would not catch a seed whose placement is worse,
+/// which is what the option is for finding out. The seedless halves are
 /// `place`'s `the_descent_gives_one_placement_whatever_the_seed` through the
-/// whole flow, whose global placement, legalisation and timing rounds that
-/// test does not reach.
+/// whole flow, whose global placement, legalisation, two walks and timing
+/// rounds that test does not reach.
+///
+/// Until 2026-12-12 the default was the seeded anneal followed by the
+/// descent (`both`), and this test pinned the default reading the seed; it
+/// now names the anneal for that half, and pins the default not reading it.
 #[test]
 fn a_placement_seed_chooses_the_placement() {
     let Some(root) = chipdb() else { return };
@@ -224,13 +229,16 @@ fn a_placement_seed_chooses_the_placement() {
         );
         std::fs::read(&bit).unwrap()
     };
+    let anneal = ["--place-refine", "anneal"];
     let (one, again, other) = (
-        build("1", "a", &[]),
-        build("1", "b", &[]),
-        build("7", "a", &[]),
+        build("1", "a", &anneal),
+        build("1", "b", &anneal),
+        build("7", "a", &anneal),
     );
     assert!(one == again, "one seed, two bitstreams");
     assert!(one != other, "two seeds, one bitstream");
+    let (one, other) = (build("1", "a", &[]), build("7", "a", &[]));
+    assert!(one == other, "the default read the seed");
     let descend = ["--place-refine", "descend"];
     let (one, other) = (build("1", "a", &descend), build("7", "a", &descend));
     assert!(one == other, "the descent read the seed");

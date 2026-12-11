@@ -30,9 +30,10 @@
 //! the Basys 3 descends to a wirelength of 49,003 where the anneal reaches
 //! 38,840 on average, and routes 4.5 % later; the thresholds' passes did not
 //! close that (they were worth nothing measurable at a window of 3 tiles). So
-//! the 7-series flow anneals first and descends after (`Refine::Both`), and
-//! the descent alone is there for a build that must not depend on a seed.
-//! See `docs/fpga-placement.md`, "A placement the seed does not choose".
+//! the 7-series flow anneals first, in a fixed order and with no seed
+//! ([`super::Refine::Sweep`]), and descends after. See
+//! `docs/fpga-placement.md`, "A placement the seed does not choose" and "A
+//! placement no seed chooses".
 
 use std::collections::BTreeMap;
 
