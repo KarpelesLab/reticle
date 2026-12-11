@@ -113,7 +113,7 @@ ol.src li:target { background: var(--comb); outline: 1px solid var(--comb-line);
       <span class="brand">reticle viewer</span>
     </header>
     <main class="wide"><h1>part_write.cells.rtl
-  <span class="kind"> 161 lines</span>
+  <span class="kind"> 142 lines</span>
 </h1>
 <ol class="src">
   <li id="L1">top part_write</li>
@@ -125,158 +125,139 @@ ol.src li:target { background: var(--comb); outline: 1px solid var(--comb-line);
   <li id="L7">  net %j u2 wire</li>
   <li id="L8">  net %k u4 wire</li>
   <li id="L9">  net %d u4 wire</li>
-  <li id="L10">  attr init = 16&#39;d0</li>
-  <li id="L11">  net %r u16 wire</li>
-  <li id="L12">  net %r$ff$eq u1 wire</li>
-  <li id="L13">  net %r$ff$eq_2 u1 wire</li>
-  <li id="L14">  net %r$ff$mux u1 wire</li>
-  <li id="L15">  net %r$ff$mux_2 u1 wire</li>
-  <li id="L16">  net %r$ff$mux_3 u1 wire</li>
-  <li id="L17">  net %r$ff$mux_4 u1 wire</li>
-  <li id="L18">  net %r$ff$eq_3 u1 wire</li>
-  <li id="L19">  net %r$ff$mux_5 u1 wire</li>
-  <li id="L20">  net %r$ff$mux_6 u1 wire</li>
-  <li id="L21">  net %r$ff$mux_7 u1 wire</li>
-  <li id="L22">  net %r$ff$mux_8 u1 wire</li>
-  <li id="L23">  net %r$ff$eq_4 u1 wire</li>
-  <li id="L24">  net %r$ff$mux_9 u1 wire</li>
-  <li id="L25">  net %r$ff$mux_10 u1 wire</li>
-  <li id="L26">  net %r$ff$mux_11 u1 wire</li>
-  <li id="L27">  net %r$ff$mux_12 u1 wire</li>
-  <li id="L28">  net %r$ff$eq_5 u1 wire</li>
-  <li id="L29">  net %r$ff$mux_13 u1 wire</li>
-  <li id="L30">  net %r$ff$mux_14 u1 wire</li>
-  <li id="L31">  net %r$ff$mux_15 u1 wire</li>
-  <li id="L32">  net %r$ff$mux_16 u1 wire</li>
-  <li id="L33">  net %r$ff$eq_6 u1 wire</li>
-  <li id="L34">  net %r$ff$not u4 wire</li>
-  <li id="L35">  net %r$ff$mux_17 u1 wire</li>
-  <li id="L36">  net %r$ff$not_2 u3 wire</li>
-  <li id="L37">  net %r$ff$mux_18 u1 wire</li>
-  <li id="L38">  net %r$ff$not_3 u2 wire</li>
-  <li id="L39">  net %r$ff$mux_19 u1 wire</li>
-  <li id="L40">  net %r$ff$not_4 u1 wire</li>
-  <li id="L41">  net %r$ff$mux_20 u1 wire</li>
-  <li id="L42">  net %r$ff$eq_7 u1 wire</li>
-  <li id="L43">  net %r$ff$mux_21 u1 wire</li>
-  <li id="L44">  net %r$ff$mux_22 u1 wire</li>
-  <li id="L45">  net %r$ff$mux_23 u1 wire</li>
-  <li id="L46">  net %r$ff$mux_24 u1 wire</li>
-  <li id="L47">  net %r$ff$eq_8 u1 wire</li>
-  <li id="L48">  net %r$ff$mux_25 u1 wire</li>
-  <li id="L49">  net %r$ff$mux_26 u1 wire</li>
-  <li id="L50">  net %r$ff$mux_27 u1 wire</li>
-  <li id="L51">  net %r$ff$mux_28 u1 wire</li>
-  <li id="L52">  net %r$ff$eq_9 u1 wire</li>
-  <li id="L53">  net %r$ff$mux_29 u1 wire</li>
-  <li id="L54">  net %r$ff$mux_30 u1 wire</li>
-  <li id="L55">  net %r$ff$mux_31 u1 wire</li>
-  <li id="L56">  net %r$ff$mux_32 u1 wire</li>
-  <li id="L57">  net %r$ff$mux_33 u16 wire</li>
-  <li id="L58">  net %r$ff$eq_10 u1 wire</li>
-  <li id="L59">  net %r$ff$mux_34 u14 wire</li>
-  <li id="L60">  net %r$ff$mux_35 u1 wire</li>
-  <li id="L61">  net %r$ff$mux_36 u13 wire</li>
-  <li id="L62">  net %r$ff$mux_37 u1 wire</li>
-  <li id="L63">  net %r$ff$mux_38 u12 wire</li>
-  <li id="L64">  net %r$ff$eq_11 u1 wire</li>
-  <li id="L65">  net %r$ff$mux_39 u10 wire</li>
-  <li id="L66">  net %r$ff$mux_40 u1 wire</li>
-  <li id="L67">  net %r$ff$mux_41 u9 wire</li>
-  <li id="L68">  net %r$ff$mux_42 u1 wire</li>
-  <li id="L69">  net %r$ff$mux_43 u8 wire</li>
-  <li id="L70">  net %r$ff$eq_12 u1 wire</li>
-  <li id="L71">  net %r$ff$mux_44 u6 wire</li>
-  <li id="L72">  net %r$ff$mux_45 u1 wire</li>
-  <li id="L73">  net %r$ff$mux_46 u5 wire</li>
-  <li id="L74">  net %r$ff$mux_47 u1 wire</li>
-  <li id="L75">  net %r$ff$mux_48 u4 wire</li>
-  <li id="L76">  net %r$ff$eq_13 u1 wire</li>
-  <li id="L77">  net %r$ff$mux_49 u2 wire</li>
-  <li id="L78">  net %r$ff$mux_50 u1 wire</li>
-  <li id="L79">  net %r$ff$mux_51 u1 wire</li>
-  <li id="L80">  net %r$ff$mux_52 u1 wire</li>
-  <li id="L81">  net %r$ff$mux_53 u16 wire</li>
-  <li id="L82">  port clk in %clk</li>
-  <li id="L83">  port we in %we</li>
-  <li id="L84">  port i in %i</li>
-  <li id="L85">  port j in %j</li>
-  <li id="L86">  port k in %k</li>
-  <li id="L87">  port d in %d</li>
-  <li id="L88">  port r out %r</li>
-  <li id="L89">  cell r$ff$eq eq (a=%k, b=4&#39;d2) -&gt; (y=%r$ff$eq)</li>
-  <li id="L90">  cell r$ff$eq_2 eq (a=%i[1:0], b=2&#39;d3) -&gt; (y=%r$ff$eq_2)</li>
-  <li id="L91">  cell r$ff$mux mux (a=%r[15:15], b=%d[3:3], s=%r$ff$eq_2) -&gt; (y=%r$ff$mux)</li>
-  <li id="L92">  cell r$ff$mux_2 mux (a=%r[14:14], b=%d[2:2], s=%r$ff$eq_2) -&gt; (y=%r$ff$mux_2)</li>
-  <li id="L93">  cell r$ff$mux_3 mux (a=%r[13:13], b=%d[1:1], s=%r$ff$eq_2) -&gt; (y=%r$ff$mux_3)</li>
-  <li id="L94">  cell r$ff$mux_4 mux (a=%r[12:12], b=%d[0:0], s=%r$ff$eq_2) -&gt; (y=%r$ff$mux_4)</li>
-  <li id="L95">  cell r$ff$eq_3 eq (a=%i[1:0], b=2&#39;d2) -&gt; (y=%r$ff$eq_3)</li>
-  <li id="L96">  cell r$ff$mux_5 mux (a=%r[11:11], b=%d[3:3], s=%r$ff$eq_3) -&gt; (y=%r$ff$mux_5)</li>
-  <li id="L97">  cell r$ff$mux_6 mux (a=%r[10:10], b=%d[2:2], s=%r$ff$eq_3) -&gt; (y=%r$ff$mux_6)</li>
-  <li id="L98">  cell r$ff$mux_7 mux (a=%r[9:9], b=%d[1:1], s=%r$ff$eq_3) -&gt; (y=%r$ff$mux_7)</li>
-  <li id="L99">  cell r$ff$mux_8 mux (a=%r[8:8], b=%d[0:0], s=%r$ff$eq_3) -&gt; (y=%r$ff$mux_8)</li>
-  <li id="L100">  cell r$ff$eq_4 eq (a=%i[1:0], b=2&#39;d1) -&gt; (y=%r$ff$eq_4)</li>
-  <li id="L101">  cell r$ff$mux_9 mux (a=%r[7:7], b=%d[3:3], s=%r$ff$eq_4) -&gt; (y=%r$ff$mux_9)</li>
-  <li id="L102">  cell r$ff$mux_10 mux (a=%r[6:6], b=%d[2:2], s=%r$ff$eq_4) -&gt; (y=%r$ff$mux_10)</li>
-  <li id="L103">  cell r$ff$mux_11 mux (a=%r[5:5], b=%d[1:1], s=%r$ff$eq_4) -&gt; (y=%r$ff$mux_11)</li>
-  <li id="L104">  cell r$ff$mux_12 mux (a=%r[4:4], b=%d[0:0], s=%r$ff$eq_4) -&gt; (y=%r$ff$mux_12)</li>
-  <li id="L105">  cell r$ff$eq_5 eq (a=%i[1:0], b=2&#39;d0) -&gt; (y=%r$ff$eq_5)</li>
-  <li id="L106">  cell r$ff$mux_13 mux (a=%r[3:3], b=%d[3:3], s=%r$ff$eq_5) -&gt; (y=%r$ff$mux_13)</li>
-  <li id="L107">  cell r$ff$mux_14 mux (a=%r[2:2], b=%d[2:2], s=%r$ff$eq_5) -&gt; (y=%r$ff$mux_14)</li>
-  <li id="L108">  cell r$ff$mux_15 mux (a=%r[1:1], b=%d[1:1], s=%r$ff$eq_5) -&gt; (y=%r$ff$mux_15)</li>
-  <li id="L109">  cell r$ff$mux_16 mux (a=%r[0:0], b=%d[0:0], s=%r$ff$eq_5) -&gt; (y=%r$ff$mux_16)</li>
-  <li id="L110">  cell r$ff$eq_6 eq (a=%j, b=2&#39;d3) -&gt; (y=%r$ff$eq_6)</li>
-  <li id="L111">  cell r$ff$not not (a=%d) -&gt; (y=%r$ff$not)</li>
-  <li id="L112">  cell r$ff$mux_17 mux (a=%r[15:15], b=%r$ff$not[3:3], s=%r$ff$eq_6) -&gt; (y=%r$ff$mux_17)</li>
-  <li id="L113">  cell r$ff$not_2 not (a=%d[2:0]) -&gt; (y=%r$ff$not_2)</li>
-  <li id="L114">  cell r$ff$mux_18 mux (a=%r[14:14], b=%r$ff$not_2[2:2], s=%r$ff$eq_6) -&gt; (y=%r$ff$mux_18)</li>
-  <li id="L115">  cell r$ff$not_3 not (a=%d[1:0]) -&gt; (y=%r$ff$not_3)</li>
-  <li id="L116">  cell r$ff$mux_19 mux (a=%r[13:13], b=%r$ff$not_3[1:1], s=%r$ff$eq_6) -&gt; (y=%r$ff$mux_19)</li>
-  <li id="L117">  cell r$ff$not_4 not (a=%d[0:0]) -&gt; (y=%r$ff$not_4)</li>
-  <li id="L118">  cell r$ff$mux_20 mux (a=%r[12:12], b=%r$ff$not_4, s=%r$ff$eq_6) -&gt; (y=%r$ff$mux_20)</li>
-  <li id="L119">  cell r$ff$eq_7 eq (a=%j, b=2&#39;d2) -&gt; (y=%r$ff$eq_7)</li>
-  <li id="L120">  cell r$ff$mux_21 mux (a=%r[11:11], b=%r$ff$not[3:3], s=%r$ff$eq_7) -&gt; (y=%r$ff$mux_21)</li>
-  <li id="L121">  cell r$ff$mux_22 mux (a=%r[10:10], b=%r$ff$not_2[2:2], s=%r$ff$eq_7) -&gt; (y=%r$ff$mux_22)</li>
-  <li id="L122">  cell r$ff$mux_23 mux (a=%r[9:9], b=%r$ff$not_3[1:1], s=%r$ff$eq_7) -&gt; (y=%r$ff$mux_23)</li>
-  <li id="L123">  cell r$ff$mux_24 mux (a=%r[8:8], b=%r$ff$not_4, s=%r$ff$eq_7) -&gt; (y=%r$ff$mux_24)</li>
-  <li id="L124">  cell r$ff$eq_8 eq (a=%j, b=2&#39;d1) -&gt; (y=%r$ff$eq_8)</li>
-  <li id="L125">  cell r$ff$mux_25 mux (a=%r[7:7], b=%r$ff$not[3:3], s=%r$ff$eq_8) -&gt; (y=%r$ff$mux_25)</li>
-  <li id="L126">  cell r$ff$mux_26 mux (a=%r[6:6], b=%r$ff$not_2[2:2], s=%r$ff$eq_8) -&gt; (y=%r$ff$mux_26)</li>
-  <li id="L127">  cell r$ff$mux_27 mux (a=%r[5:5], b=%r$ff$not_3[1:1], s=%r$ff$eq_8) -&gt; (y=%r$ff$mux_27)</li>
-  <li id="L128">  cell r$ff$mux_28 mux (a=%r[4:4], b=%r$ff$not_4, s=%r$ff$eq_8) -&gt; (y=%r$ff$mux_28)</li>
-  <li id="L129">  cell r$ff$eq_9 eq (a=%j, b=2&#39;d0) -&gt; (y=%r$ff$eq_9)</li>
-  <li id="L130">  cell r$ff$mux_29 mux (a=%r[3:3], b=%r$ff$not[3:3], s=%r$ff$eq_9) -&gt; (y=%r$ff$mux_29)</li>
-  <li id="L131">  cell r$ff$mux_30 mux (a=%r[2:2], b=%r$ff$not_2[2:2], s=%r$ff$eq_9) -&gt; (y=%r$ff$mux_30)</li>
-  <li id="L132">  cell r$ff$mux_31 mux (a=%r[1:1], b=%r$ff$not_3[1:1], s=%r$ff$eq_9) -&gt; (y=%r$ff$mux_31)</li>
-  <li id="L133">  cell r$ff$mux_32 mux (a=%r[0:0], b=%r$ff$not_4, s=%r$ff$eq_9) -&gt; (y=%r$ff$mux_32)</li>
-  <li id="L134">  cell r$ff$mux_33 mux (a={%r$ff$mux_17, %r$ff$mux_18, %r$ff$mux_19, %r$ff$mux_20, %r$ff$mux_21, %r$ff$mux_22, %r$ff$mux_23, %r$ff$mux_24, %r$ff$mux_25, %r$ff$mux_26, %r$ff$mux_27, %r$ff$mux_28, %r$ff$mux_29, %r$ff$mux_30, %r$ff$mux_31, %r$ff$mux_32}, b={%r$ff$mux, %r$ff$mux_2, %r$ff$mux_3, %r$ff$mux_4, %r$ff$mux_5, %r$ff$mux_6, %r$ff$mux_7, %r$ff$mux_8, %r$ff$mux_9, %r$ff$mux_10, %r$ff$mux_11, %r$ff$mux_12, %r$ff$mux_13, %r$ff$mux_14, %r$ff$mux_15, %r$ff$mux_16}, s=%we) -&gt; (y=%r$ff$mux_33)</li>
-  <li id="L135">  cell r$ff$eq_10 eq (a=%k[1:0], b=2&#39;d3) -&gt; (y=%r$ff$eq_10)</li>
-  <li id="L136">  cell r$ff$mux_34 mux (a={%r$ff$mux_17, %r$ff$mux_18, %r$ff$mux_19, %r$ff$mux_20, %r$ff$mux_21, %r$ff$mux_22, %r$ff$mux_23, %r$ff$mux_24, %r$ff$mux_25, %r$ff$mux_26, %r$ff$mux_27, %r$ff$mux_28, %r$ff$mux_29, %r$ff$mux_30, %r$ff$mux_31, %r$ff$mux_32}[13:0], b={%r$ff$mux, %r$ff$mux_2, %r$ff$mux_3, %r$ff$mux_4, %r$ff$mux_5, %r$ff$mux_6, %r$ff$mux_7, %r$ff$mux_8, %r$ff$mux_9, %r$ff$mux_10, %r$ff$mux_11, %r$ff$mux_12, %r$ff$mux_13, %r$ff$mux_14, %r$ff$mux_15, %r$ff$mux_16}[13:0], s=%we) -&gt; (y=%r$ff$mux_34)</li>
-  <li id="L137">  cell r$ff$mux_35 mux (a=%r$ff$mux_34[13:13], b=%d[1:1], s=%r$ff$eq_10) -&gt; (y=%r$ff$mux_35)</li>
-  <li id="L138">  cell r$ff$mux_36 mux (a={%r$ff$mux_17, %r$ff$mux_18, %r$ff$mux_19, %r$ff$mux_20, %r$ff$mux_21, %r$ff$mux_22, %r$ff$mux_23, %r$ff$mux_24, %r$ff$mux_25, %r$ff$mux_26, %r$ff$mux_27, %r$ff$mux_28, %r$ff$mux_29, %r$ff$mux_30, %r$ff$mux_31, %r$ff$mux_32}[12:0], b={%r$ff$mux, %r$ff$mux_2, %r$ff$mux_3, %r$ff$mux_4, %r$ff$mux_5, %r$ff$mux_6, %r$ff$mux_7, %r$ff$mux_8, %r$ff$mux_9, %r$ff$mux_10, %r$ff$mux_11, %r$ff$mux_12, %r$ff$mux_13, %r$ff$mux_14, %r$ff$mux_15, %r$ff$mux_16}[12:0], s=%we) -&gt; (y=%r$ff$mux_36)</li>
-  <li id="L139">  cell r$ff$mux_37 mux (a=%r$ff$mux_36[12:12], b=%d[0:0], s=%r$ff$eq_10) -&gt; (y=%r$ff$mux_37)</li>
-  <li id="L140">  cell r$ff$mux_38 mux (a={%r$ff$mux_17, %r$ff$mux_18, %r$ff$mux_19, %r$ff$mux_20, %r$ff$mux_21, %r$ff$mux_22, %r$ff$mux_23, %r$ff$mux_24, %r$ff$mux_25, %r$ff$mux_26, %r$ff$mux_27, %r$ff$mux_28, %r$ff$mux_29, %r$ff$mux_30, %r$ff$mux_31, %r$ff$mux_32}[11:0], b={%r$ff$mux, %r$ff$mux_2, %r$ff$mux_3, %r$ff$mux_4, %r$ff$mux_5, %r$ff$mux_6, %r$ff$mux_7, %r$ff$mux_8, %r$ff$mux_9, %r$ff$mux_10, %r$ff$mux_11, %r$ff$mux_12, %r$ff$mux_13, %r$ff$mux_14, %r$ff$mux_15, %r$ff$mux_16}[11:0], s=%we) -&gt; (y=%r$ff$mux_38)</li>
-  <li id="L141">  cell r$ff$eq_11 eq (a=%k[1:0], b=2&#39;d2) -&gt; (y=%r$ff$eq_11)</li>
-  <li id="L142">  cell r$ff$mux_39 mux (a={%r$ff$mux_17, %r$ff$mux_18, %r$ff$mux_19, %r$ff$mux_20, %r$ff$mux_21, %r$ff$mux_22, %r$ff$mux_23, %r$ff$mux_24, %r$ff$mux_25, %r$ff$mux_26, %r$ff$mux_27, %r$ff$mux_28, %r$ff$mux_29, %r$ff$mux_30, %r$ff$mux_31, %r$ff$mux_32}[9:0], b={%r$ff$mux, %r$ff$mux_2, %r$ff$mux_3, %r$ff$mux_4, %r$ff$mux_5, %r$ff$mux_6, %r$ff$mux_7, %r$ff$mux_8, %r$ff$mux_9, %r$ff$mux_10, %r$ff$mux_11, %r$ff$mux_12, %r$ff$mux_13, %r$ff$mux_14, %r$ff$mux_15, %r$ff$mux_16}[9:0], s=%we) -&gt; (y=%r$ff$mux_39)</li>
-  <li id="L143">  cell r$ff$mux_40 mux (a=%r$ff$mux_39[9:9], b=%d[1:1], s=%r$ff$eq_11) -&gt; (y=%r$ff$mux_40)</li>
-  <li id="L144">  cell r$ff$mux_41 mux (a={%r$ff$mux_17, %r$ff$mux_18, %r$ff$mux_19, %r$ff$mux_20, %r$ff$mux_21, %r$ff$mux_22, %r$ff$mux_23, %r$ff$mux_24, %r$ff$mux_25, %r$ff$mux_26, %r$ff$mux_27, %r$ff$mux_28, %r$ff$mux_29, %r$ff$mux_30, %r$ff$mux_31, %r$ff$mux_32}[8:0], b={%r$ff$mux, %r$ff$mux_2, %r$ff$mux_3, %r$ff$mux_4, %r$ff$mux_5, %r$ff$mux_6, %r$ff$mux_7, %r$ff$mux_8, %r$ff$mux_9, %r$ff$mux_10, %r$ff$mux_11, %r$ff$mux_12, %r$ff$mux_13, %r$ff$mux_14, %r$ff$mux_15, %r$ff$mux_16}[8:0], s=%we) -&gt; (y=%r$ff$mux_41)</li>
-  <li id="L145">  cell r$ff$mux_42 mux (a=%r$ff$mux_41[8:8], b=%d[0:0], s=%r$ff$eq_11) -&gt; (y=%r$ff$mux_42)</li>
-  <li id="L146">  cell r$ff$mux_43 mux (a={%r$ff$mux_17, %r$ff$mux_18, %r$ff$mux_19, %r$ff$mux_20, %r$ff$mux_21, %r$ff$mux_22, %r$ff$mux_23, %r$ff$mux_24, %r$ff$mux_25, %r$ff$mux_26, %r$ff$mux_27, %r$ff$mux_28, %r$ff$mux_29, %r$ff$mux_30, %r$ff$mux_31, %r$ff$mux_32}[7:0], b={%r$ff$mux, %r$ff$mux_2, %r$ff$mux_3, %r$ff$mux_4, %r$ff$mux_5, %r$ff$mux_6, %r$ff$mux_7, %r$ff$mux_8, %r$ff$mux_9, %r$ff$mux_10, %r$ff$mux_11, %r$ff$mux_12, %r$ff$mux_13, %r$ff$mux_14, %r$ff$mux_15, %r$ff$mux_16}[7:0], s=%we) -&gt; (y=%r$ff$mux_43)</li>
-  <li id="L147">  cell r$ff$eq_12 eq (a=%k[1:0], b=2&#39;d1) -&gt; (y=%r$ff$eq_12)</li>
-  <li id="L148">  cell r$ff$mux_44 mux (a={%r$ff$mux_17, %r$ff$mux_18, %r$ff$mux_19, %r$ff$mux_20, %r$ff$mux_21, %r$ff$mux_22, %r$ff$mux_23, %r$ff$mux_24, %r$ff$mux_25, %r$ff$mux_26, %r$ff$mux_27, %r$ff$mux_28, %r$ff$mux_29, %r$ff$mux_30, %r$ff$mux_31, %r$ff$mux_32}[5:0], b={%r$ff$mux, %r$ff$mux_2, %r$ff$mux_3, %r$ff$mux_4, %r$ff$mux_5, %r$ff$mux_6, %r$ff$mux_7, %r$ff$mux_8, %r$ff$mux_9, %r$ff$mux_10, %r$ff$mux_11, %r$ff$mux_12, %r$ff$mux_13, %r$ff$mux_14, %r$ff$mux_15, %r$ff$mux_16}[5:0], s=%we) -&gt; (y=%r$ff$mux_44)</li>
-  <li id="L149">  cell r$ff$mux_45 mux (a=%r$ff$mux_44[5:5], b=%d[1:1], s=%r$ff$eq_12) -&gt; (y=%r$ff$mux_45)</li>
-  <li id="L150">  cell r$ff$mux_46 mux (a={%r$ff$mux_17, %r$ff$mux_18, %r$ff$mux_19, %r$ff$mux_20, %r$ff$mux_21, %r$ff$mux_22, %r$ff$mux_23, %r$ff$mux_24, %r$ff$mux_25, %r$ff$mux_26, %r$ff$mux_27, %r$ff$mux_28, %r$ff$mux_29, %r$ff$mux_30, %r$ff$mux_31, %r$ff$mux_32}[4:0], b={%r$ff$mux, %r$ff$mux_2, %r$ff$mux_3, %r$ff$mux_4, %r$ff$mux_5, %r$ff$mux_6, %r$ff$mux_7, %r$ff$mux_8, %r$ff$mux_9, %r$ff$mux_10, %r$ff$mux_11, %r$ff$mux_12, %r$ff$mux_13, %r$ff$mux_14, %r$ff$mux_15, %r$ff$mux_16}[4:0], s=%we) -&gt; (y=%r$ff$mux_46)</li>
-  <li id="L151">  cell r$ff$mux_47 mux (a=%r$ff$mux_46[4:4], b=%d[0:0], s=%r$ff$eq_12) -&gt; (y=%r$ff$mux_47)</li>
-  <li id="L152">  cell r$ff$mux_48 mux (a={%r$ff$mux_17, %r$ff$mux_18, %r$ff$mux_19, %r$ff$mux_20, %r$ff$mux_21, %r$ff$mux_22, %r$ff$mux_23, %r$ff$mux_24, %r$ff$mux_25, %r$ff$mux_26, %r$ff$mux_27, %r$ff$mux_28, %r$ff$mux_29, %r$ff$mux_30, %r$ff$mux_31, %r$ff$mux_32}[3:0], b={%r$ff$mux, %r$ff$mux_2, %r$ff$mux_3, %r$ff$mux_4, %r$ff$mux_5, %r$ff$mux_6, %r$ff$mux_7, %r$ff$mux_8, %r$ff$mux_9, %r$ff$mux_10, %r$ff$mux_11, %r$ff$mux_12, %r$ff$mux_13, %r$ff$mux_14, %r$ff$mux_15, %r$ff$mux_16}[3:0], s=%we) -&gt; (y=%r$ff$mux_48)</li>
-  <li id="L153">  cell r$ff$eq_13 eq (a=%k[1:0], b=2&#39;d0) -&gt; (y=%r$ff$eq_13)</li>
-  <li id="L154">  cell r$ff$mux_49 mux (a={%r$ff$mux_17, %r$ff$mux_18, %r$ff$mux_19, %r$ff$mux_20, %r$ff$mux_21, %r$ff$mux_22, %r$ff$mux_23, %r$ff$mux_24, %r$ff$mux_25, %r$ff$mux_26, %r$ff$mux_27, %r$ff$mux_28, %r$ff$mux_29, %r$ff$mux_30, %r$ff$mux_31, %r$ff$mux_32}[1:0], b={%r$ff$mux, %r$ff$mux_2, %r$ff$mux_3, %r$ff$mux_4, %r$ff$mux_5, %r$ff$mux_6, %r$ff$mux_7, %r$ff$mux_8, %r$ff$mux_9, %r$ff$mux_10, %r$ff$mux_11, %r$ff$mux_12, %r$ff$mux_13, %r$ff$mux_14, %r$ff$mux_15, %r$ff$mux_16}[1:0], s=%we) -&gt; (y=%r$ff$mux_49)</li>
-  <li id="L155">  cell r$ff$mux_50 mux (a=%r$ff$mux_49[1:1], b=%d[1:1], s=%r$ff$eq_13) -&gt; (y=%r$ff$mux_50)</li>
-  <li id="L156">  cell r$ff$mux_51 mux (a=%r$ff$mux_32, b=%r$ff$mux_16, s=%we) -&gt; (y=%r$ff$mux_51)</li>
-  <li id="L157">  cell r$ff$mux_52 mux (a=%r$ff$mux_51, b=%d[0:0], s=%r$ff$eq_13) -&gt; (y=%r$ff$mux_52)</li>
-  <li id="L158">  cell r$ff$mux_53 mux (a=%r$ff$mux_33, b={%r$ff$mux_33[15:14], %r$ff$mux_35, %r$ff$mux_37, %r$ff$mux_38[11:10], %r$ff$mux_40, %r$ff$mux_42, %r$ff$mux_43[7:6], %r$ff$mux_45, %r$ff$mux_47, %r$ff$mux_48[3:2], %r$ff$mux_50, %r$ff$mux_52}, s=%r$ff$eq) -&gt; (y=%r$ff$mux_53)</li>
-  <li id="L159">  cell r$ff dff pos (clk=%clk, d=%r$ff$mux_53) -&gt; (q=%r)</li>
-  <li id="L160">end</li>
-  <li id="L161"></li>
+  <li id="L10">  net %r u16 wire</li>
+  <li id="L11">  attr init = 2&#39;d0</li>
+  <li id="L12">  net %r$14 u2 wire</li>
+  <li id="L13">  attr init = 2&#39;d0</li>
+  <li id="L14">  net %r$12 u2 wire</li>
+  <li id="L15">  attr init = 2&#39;d0</li>
+  <li id="L16">  net %r$10 u2 wire</li>
+  <li id="L17">  attr init = 2&#39;d0</li>
+  <li id="L18">  net %r$8 u2 wire</li>
+  <li id="L19">  attr init = 2&#39;d0</li>
+  <li id="L20">  net %r$6 u2 wire</li>
+  <li id="L21">  attr init = 2&#39;d0</li>
+  <li id="L22">  net %r$4 u2 wire</li>
+  <li id="L23">  attr init = 2&#39;d0</li>
+  <li id="L24">  net %r$2 u2 wire</li>
+  <li id="L25">  attr init = 2&#39;d0</li>
+  <li id="L26">  net %r$0 u2 wire</li>
+  <li id="L27">  net %r$ff$not u4 wire</li>
+  <li id="L28">  net %r$ff$mux u1 wire</li>
+  <li id="L29">  net %r$ff$not_2 u3 wire</li>
+  <li id="L30">  net %r$ff$mux_2 u1 wire</li>
+  <li id="L31">  net %r$ff$eq u1 wire</li>
+  <li id="L32">  net %r$ff$eq_2 u1 wire</li>
+  <li id="L33">  net %r$ff$mux_3 u1 wire</li>
+  <li id="L34">  net %r$ff$12$eq u1 wire</li>
+  <li id="L35">  net %r$ff$12$eq_2 u1 wire</li>
+  <li id="L36">  net %r$ff$12$not u2 wire</li>
+  <li id="L37">  net %r$ff$12$mux u1 wire</li>
+  <li id="L38">  net %r$ff$12$mux_2 u1 wire</li>
+  <li id="L39">  net %r$ff$12$mux_3 u1 wire</li>
+  <li id="L40">  net %r$ff$12$not_2 u1 wire</li>
+  <li id="L41">  net %r$ff$12$mux_4 u1 wire</li>
+  <li id="L42">  net %r$ff$12$mux_5 u1 wire</li>
+  <li id="L43">  net %r$ff$12$mux_6 u1 wire</li>
+  <li id="L44">  net %r$ff$12$or u1 wire</li>
+  <li id="L45">  net %r$ff$12$mux_7 u1 wire</li>
+  <li id="L46">  net %r$ff$10$eq u1 wire</li>
+  <li id="L47">  net %r$ff$10$eq_2 u1 wire</li>
+  <li id="L48">  net %r$ff$10$mux u1 wire</li>
+  <li id="L49">  net %r$ff$8$eq u1 wire</li>
+  <li id="L50">  net %r$ff$8$mux u1 wire</li>
+  <li id="L51">  net %r$ff$8$mux_2 u1 wire</li>
+  <li id="L52">  net %r$ff$8$mux_3 u1 wire</li>
+  <li id="L53">  net %r$ff$8$mux_4 u1 wire</li>
+  <li id="L54">  net %r$ff$8$or u1 wire</li>
+  <li id="L55">  net %r$ff$8$mux_5 u1 wire</li>
+  <li id="L56">  net %r$ff$6$eq u1 wire</li>
+  <li id="L57">  net %r$ff$6$eq_2 u1 wire</li>
+  <li id="L58">  net %r$ff$6$mux u1 wire</li>
+  <li id="L59">  net %r$ff$4$eq u1 wire</li>
+  <li id="L60">  net %r$ff$4$mux u1 wire</li>
+  <li id="L61">  net %r$ff$4$mux_2 u1 wire</li>
+  <li id="L62">  net %r$ff$4$mux_3 u1 wire</li>
+  <li id="L63">  net %r$ff$4$mux_4 u1 wire</li>
+  <li id="L64">  net %r$ff$4$or u1 wire</li>
+  <li id="L65">  net %r$ff$4$mux_5 u1 wire</li>
+  <li id="L66">  net %r$ff$2$eq u1 wire</li>
+  <li id="L67">  net %r$ff$2$eq_2 u1 wire</li>
+  <li id="L68">  net %r$ff$2$mux u1 wire</li>
+  <li id="L69">  net %r$ff$0$eq u1 wire</li>
+  <li id="L70">  net %r$ff$0$mux u1 wire</li>
+  <li id="L71">  net %r$ff$0$mux_2 u1 wire</li>
+  <li id="L72">  net %r$ff$0$mux_3 u1 wire</li>
+  <li id="L73">  net %r$ff$0$mux_4 u1 wire</li>
+  <li id="L74">  net %r$ff$0$or u1 wire</li>
+  <li id="L75">  net %r$ff$0$mux_5 u1 wire</li>
+  <li id="L76">  port clk in %clk</li>
+  <li id="L77">  port we in %we</li>
+  <li id="L78">  port i in %i</li>
+  <li id="L79">  port j in %j</li>
+  <li id="L80">  port k in %k</li>
+  <li id="L81">  port d in %d</li>
+  <li id="L82">  port r out %r</li>
+  <li id="L83">  assign %r = {%r$14, %r$12, %r$10, %r$8, %r$6, %r$4, %r$2, %r$0}</li>
+  <li id="L84">  cell r$ff$not not (a=%d) -&gt; (y=%r$ff$not)</li>
+  <li id="L85">  cell r$ff$mux mux (a=%r$ff$not[3:3], b=%d[3:3], s=%we) -&gt; (y=%r$ff$mux)</li>
+  <li id="L86">  cell r$ff$not_2 not (a=%d[2:0]) -&gt; (y=%r$ff$not_2)</li>
+  <li id="L87">  cell r$ff$mux_2 mux (a=%r$ff$not_2[2:2], b=%d[2:2], s=%we) -&gt; (y=%r$ff$mux_2)</li>
+  <li id="L88">  cell r$ff$eq eq (a=%i[1:0], b=2&#39;d3) -&gt; (y=%r$ff$eq)</li>
+  <li id="L89">  cell r$ff$eq_2 eq (a=%j, b=2&#39;d3) -&gt; (y=%r$ff$eq_2)</li>
+  <li id="L90">  cell r$ff$mux_3 mux (a=%r$ff$eq_2, b=%r$ff$eq, s=%we) -&gt; (y=%r$ff$mux_3)</li>
+  <li id="L91">  cell r$ff dff pos en (clk=%clk, d={%r$ff$mux, %r$ff$mux_2}, en=%r$ff$mux_3) -&gt; (q=%r$14)</li>
+  <li id="L92">  cell r$ff$12$eq eq (a=%k, b=4&#39;d2) -&gt; (y=%r$ff$12$eq)</li>
+  <li id="L93">  cell r$ff$12$eq_2 eq (a=%k[1:0], b=2&#39;d3) -&gt; (y=%r$ff$12$eq_2)</li>
+  <li id="L94">  cell r$ff$12$not not (a=%d[1:0]) -&gt; (y=%r$ff$12$not)</li>
+  <li id="L95">  cell r$ff$12$mux mux (a=%r$ff$12$not[1:1], b=%d[1:1], s=%we) -&gt; (y=%r$ff$12$mux)</li>
+  <li id="L96">  cell r$ff$12$mux_2 mux (a=%r$ff$12$mux, b=%d[1:1], s=%r$ff$12$eq_2) -&gt; (y=%r$ff$12$mux_2)</li>
+  <li id="L97">  cell r$ff$12$mux_3 mux (a=%r$ff$12$mux, b=%r$ff$12$mux_2, s=%r$ff$12$eq) -&gt; (y=%r$ff$12$mux_3)</li>
+  <li id="L98">  cell r$ff$12$not_2 not (a=%d[0:0]) -&gt; (y=%r$ff$12$not_2)</li>
+  <li id="L99">  cell r$ff$12$mux_4 mux (a=%r$ff$12$not_2, b=%d[0:0], s=%we) -&gt; (y=%r$ff$12$mux_4)</li>
+  <li id="L100">  cell r$ff$12$mux_5 mux (a=%r$ff$12$mux_4, b=%d[0:0], s=%r$ff$12$eq_2) -&gt; (y=%r$ff$12$mux_5)</li>
+  <li id="L101">  cell r$ff$12$mux_6 mux (a=%r$ff$12$mux_4, b=%r$ff$12$mux_5, s=%r$ff$12$eq) -&gt; (y=%r$ff$12$mux_6)</li>
+  <li id="L102">  cell r$ff$12$or or (a=%r$ff$12$eq_2, b=%r$ff$mux_3) -&gt; (y=%r$ff$12$or)</li>
+  <li id="L103">  cell r$ff$12$mux_7 mux (a=%r$ff$mux_3, b=%r$ff$12$or, s=%r$ff$12$eq) -&gt; (y=%r$ff$12$mux_7)</li>
+  <li id="L104">  cell r$ff$12 dff pos en (clk=%clk, d={%r$ff$12$mux_3, %r$ff$12$mux_6}, en=%r$ff$12$mux_7) -&gt; (q=%r$12)</li>
+  <li id="L105">  cell r$ff$10$eq eq (a=%i[1:0], b=2&#39;d2) -&gt; (y=%r$ff$10$eq)</li>
+  <li id="L106">  cell r$ff$10$eq_2 eq (a=%j, b=2&#39;d2) -&gt; (y=%r$ff$10$eq_2)</li>
+  <li id="L107">  cell r$ff$10$mux mux (a=%r$ff$10$eq_2, b=%r$ff$10$eq, s=%we) -&gt; (y=%r$ff$10$mux)</li>
+  <li id="L108">  cell r$ff$10 dff pos en (clk=%clk, d={%r$ff$mux, %r$ff$mux_2}, en=%r$ff$10$mux) -&gt; (q=%r$10)</li>
+  <li id="L109">  cell r$ff$8$eq eq (a=%k[1:0], b=2&#39;d2) -&gt; (y=%r$ff$8$eq)</li>
+  <li id="L110">  cell r$ff$8$mux mux (a=%r$ff$12$mux, b=%d[1:1], s=%r$ff$8$eq) -&gt; (y=%r$ff$8$mux)</li>
+  <li id="L111">  cell r$ff$8$mux_2 mux (a=%r$ff$12$mux, b=%r$ff$8$mux, s=%r$ff$12$eq) -&gt; (y=%r$ff$8$mux_2)</li>
+  <li id="L112">  cell r$ff$8$mux_3 mux (a=%r$ff$12$mux_4, b=%d[0:0], s=%r$ff$8$eq) -&gt; (y=%r$ff$8$mux_3)</li>
+  <li id="L113">  cell r$ff$8$mux_4 mux (a=%r$ff$12$mux_4, b=%r$ff$8$mux_3, s=%r$ff$12$eq) -&gt; (y=%r$ff$8$mux_4)</li>
+  <li id="L114">  cell r$ff$8$or or (a=%r$ff$8$eq, b=%r$ff$10$mux) -&gt; (y=%r$ff$8$or)</li>
+  <li id="L115">  cell r$ff$8$mux_5 mux (a=%r$ff$10$mux, b=%r$ff$8$or, s=%r$ff$12$eq) -&gt; (y=%r$ff$8$mux_5)</li>
+  <li id="L116">  cell r$ff$8 dff pos en (clk=%clk, d={%r$ff$8$mux_2, %r$ff$8$mux_4}, en=%r$ff$8$mux_5) -&gt; (q=%r$8)</li>
+  <li id="L117">  cell r$ff$6$eq eq (a=%i[1:0], b=2&#39;d1) -&gt; (y=%r$ff$6$eq)</li>
+  <li id="L118">  cell r$ff$6$eq_2 eq (a=%j, b=2&#39;d1) -&gt; (y=%r$ff$6$eq_2)</li>
+  <li id="L119">  cell r$ff$6$mux mux (a=%r$ff$6$eq_2, b=%r$ff$6$eq, s=%we) -&gt; (y=%r$ff$6$mux)</li>
+  <li id="L120">  cell r$ff$6 dff pos en (clk=%clk, d={%r$ff$mux, %r$ff$mux_2}, en=%r$ff$6$mux) -&gt; (q=%r$6)</li>
+  <li id="L121">  cell r$ff$4$eq eq (a=%k[1:0], b=2&#39;d1) -&gt; (y=%r$ff$4$eq)</li>
+  <li id="L122">  cell r$ff$4$mux mux (a=%r$ff$12$mux, b=%d[1:1], s=%r$ff$4$eq) -&gt; (y=%r$ff$4$mux)</li>
+  <li id="L123">  cell r$ff$4$mux_2 mux (a=%r$ff$12$mux, b=%r$ff$4$mux, s=%r$ff$12$eq) -&gt; (y=%r$ff$4$mux_2)</li>
+  <li id="L124">  cell r$ff$4$mux_3 mux (a=%r$ff$12$mux_4, b=%d[0:0], s=%r$ff$4$eq) -&gt; (y=%r$ff$4$mux_3)</li>
+  <li id="L125">  cell r$ff$4$mux_4 mux (a=%r$ff$12$mux_4, b=%r$ff$4$mux_3, s=%r$ff$12$eq) -&gt; (y=%r$ff$4$mux_4)</li>
+  <li id="L126">  cell r$ff$4$or or (a=%r$ff$4$eq, b=%r$ff$6$mux) -&gt; (y=%r$ff$4$or)</li>
+  <li id="L127">  cell r$ff$4$mux_5 mux (a=%r$ff$6$mux, b=%r$ff$4$or, s=%r$ff$12$eq) -&gt; (y=%r$ff$4$mux_5)</li>
+  <li id="L128">  cell r$ff$4 dff pos en (clk=%clk, d={%r$ff$4$mux_2, %r$ff$4$mux_4}, en=%r$ff$4$mux_5) -&gt; (q=%r$4)</li>
+  <li id="L129">  cell r$ff$2$eq eq (a=%i[1:0], b=2&#39;d0) -&gt; (y=%r$ff$2$eq)</li>
+  <li id="L130">  cell r$ff$2$eq_2 eq (a=%j, b=2&#39;d0) -&gt; (y=%r$ff$2$eq_2)</li>
+  <li id="L131">  cell r$ff$2$mux mux (a=%r$ff$2$eq_2, b=%r$ff$2$eq, s=%we) -&gt; (y=%r$ff$2$mux)</li>
+  <li id="L132">  cell r$ff$2 dff pos en (clk=%clk, d={%r$ff$mux, %r$ff$mux_2}, en=%r$ff$2$mux) -&gt; (q=%r$2)</li>
+  <li id="L133">  cell r$ff$0$eq eq (a=%k[1:0], b=2&#39;d0) -&gt; (y=%r$ff$0$eq)</li>
+  <li id="L134">  cell r$ff$0$mux mux (a=%r$ff$12$mux, b=%d[1:1], s=%r$ff$0$eq) -&gt; (y=%r$ff$0$mux)</li>
+  <li id="L135">  cell r$ff$0$mux_2 mux (a=%r$ff$12$mux, b=%r$ff$0$mux, s=%r$ff$12$eq) -&gt; (y=%r$ff$0$mux_2)</li>
+  <li id="L136">  cell r$ff$0$mux_3 mux (a=%r$ff$12$mux_4, b=%d[0:0], s=%r$ff$0$eq) -&gt; (y=%r$ff$0$mux_3)</li>
+  <li id="L137">  cell r$ff$0$mux_4 mux (a=%r$ff$12$mux_4, b=%r$ff$0$mux_3, s=%r$ff$12$eq) -&gt; (y=%r$ff$0$mux_4)</li>
+  <li id="L138">  cell r$ff$0$or or (a=%r$ff$0$eq, b=%r$ff$2$mux) -&gt; (y=%r$ff$0$or)</li>
+  <li id="L139">  cell r$ff$0$mux_5 mux (a=%r$ff$2$mux, b=%r$ff$0$or, s=%r$ff$12$eq) -&gt; (y=%r$ff$0$mux_5)</li>
+  <li id="L140">  cell r$ff$0 dff pos en (clk=%clk, d={%r$ff$0$mux_2, %r$ff$0$mux_4}, en=%r$ff$0$mux_5) -&gt; (q=%r$0)</li>
+  <li id="L141">end</li>
+  <li id="L142"></li>
 </ol>
     </main>
   </body>
