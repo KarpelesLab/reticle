@@ -202,7 +202,18 @@ module n64_core #(
     // `tests/n64_blkdev.rs` sets it to 1. BLK_BLOCKS is the device's buffer
     // in 512-byte blocks and the most a single transfer moves.
     parameter BLKDEV           = 0,
-    parameter BLK_BLOCKS       = 2
+    parameter BLK_BLOCKS       = 2,
+    // The cartridge save SRAM (`n64_cartsave`) in cartridge domain 2, at
+    // physical 0x0800_0000: the common battery-backed save chip a game's
+    // data persists in. SAVE_KIB is its size in kibibytes; at the default 0
+    // no chip is fitted and domain 2 is the PI's open bus, so the cartridge
+    // bus reaches the ROM cart unchanged and the core is byte-for-byte the
+    // one without it — exactly as BLKDEV gates the block device. When
+    // nonzero, `n64_cartsave` claims the SAVE_KIB window from 0x0800_0000 and
+    // everything else falls through to the ROM cart. The storage infers as
+    // block RAM, not flip-flops, and is not on the save vector.
+    // `tests/n64_cartsave.rs` sets it to 32.
+    parameter SAVE_KIB         = 0
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -1185,6 +1196,60 @@ module n64_core #(
     end
     endgenerate
 
+    // The cartridge bus between the save-SRAM mux (if any) and the ROM
+    // cartridge. At SAVE_KIB = 0 it is the block-device mux's `cc_*` bus
+    // unchanged.
+    wire        cs_req, cs_we, cs_ready, cs_none;
+    wire [31:1] cs_addr;
+    wire [15:0] cs_wdata, cs_rdata;
+
+    // The optional cartridge save SRAM on the cartridge bus. At the default
+    // SAVE_KIB = 0 the bus reaches the ROM cart directly and the core is
+    // byte-for-byte the one without it, exactly as the block-device mux above
+    // leaves the ROM cart untouched when off. When nonzero, `n64_cartsave`
+    // claims the domain-2 window from 0x0800_0000 (SAVE_KIB kibibytes) and
+    // answers it, and every other address falls through to the ROM cart,
+    // which never sees the window. `n64_cartsave` is named only in the branch
+    // SAVE_KIB selects, so the default build does not need the file.
+    generate
+    if (SAVE_KIB <= 0) begin : g_no_save
+        assign cs_req   = cc_req;
+        assign cs_we    = cc_we;
+        assign cs_addr  = cc_addr;
+        assign cs_wdata = cc_wdata;
+        assign cc_ready = cs_ready;
+        assign cc_none  = cs_none;
+        assign cc_rdata = cs_rdata;
+    end else begin : g_save
+        // The domain-2 save window, the SAVE_KIB kibibytes from 0x0800_0000,
+        // on the halfword cartridge address (`cart_addr` is the byte address
+        // with bit 0 dropped). `n64_cartsave` decodes the same window itself;
+        // this routes only it to the chip and falls the rest through to the
+        // ROM cart, the way the block-device mux routes its 13FE window.
+        localparam [31:1] SAVE_LO = 31'h0400_0000;             // 0x0800_0000 >> 1
+        localparam [31:1] SAVE_HI = SAVE_LO + SAVE_KIB * 512;  // exclusive, halfwords
+        wire        in_save = (cc_addr >= SAVE_LO) && (cc_addr < SAVE_HI);
+        wire        sv_ready, sv_none;
+        wire [15:0] sv_rdata;
+
+        assign cs_req   = cc_req && !in_save;
+        assign cs_we    = cc_we;
+        assign cs_addr  = cc_addr;
+        assign cs_wdata = cc_wdata;
+
+        n64_cartsave #(.SAVE_KIB(SAVE_KIB)) save (
+            .clk(clk), .rst_n(core_rst_n),
+            .cart_req(cc_req && in_save), .cart_we(cc_we),
+            .cart_addr(cc_addr), .cart_wdata(cc_wdata),
+            .cart_ready(sv_ready), .cart_none(sv_none), .cart_rdata(sv_rdata)
+        );
+
+        assign cc_ready = in_save ? sv_ready : cs_ready;
+        assign cc_none  = in_save ? sv_none  : cs_none;
+        assign cc_rdata = in_save ? sv_rdata : cs_rdata;
+    end
+    endgenerate
+
     // The ROM cartridge, chosen by ROM_SOURCE. At the default 0 it is
     // `n64_cart` on SDRAM client port 1, exactly as before, and the SD
     // pins are tied off; at 1 it is `n64_cart_sd` with an `sd_host`, the
@@ -1195,9 +1260,9 @@ module n64_core #(
     if (ROM_SOURCE == 0) begin : g_rom_sdram
         n64_cart cart (
             .clk(clk), .rst_n(core_rst_n),
-            .cart_req(cc_req), .cart_we(cc_we), .cart_addr(cc_addr),
-            .cart_wdata(cc_wdata), .cart_ready(cc_ready),
-            .cart_none(cc_none), .cart_rdata(cc_rdata),
+            .cart_req(cs_req), .cart_we(cs_we), .cart_addr(cs_addr),
+            .cart_wdata(cs_wdata), .cart_ready(cs_ready),
+            .cart_none(cs_none), .cart_rdata(cs_rdata),
             .s_cmd_valid(k_cmd_valid), .s_cmd_ready(k_cmd_ready),
             .s_cmd_addr(k_cmd_addr), .s_rd_valid(k_rd_valid),
             .s_rd_data(k_rd_data),
@@ -1231,9 +1296,9 @@ module n64_core #(
         ) cart (
             .clk(clk), .rst_n(core_rst_n), .s_rst_n(rst_n),
             .rom_base_lba(rom_base_lba),
-            .cart_req(cc_req), .cart_we(cc_we), .cart_addr(cc_addr),
-            .cart_wdata(cc_wdata), .cart_ready(cc_ready),
-            .cart_none(cc_none), .cart_rdata(cc_rdata),
+            .cart_req(cs_req), .cart_we(cs_we), .cart_addr(cs_addr),
+            .cart_wdata(cs_wdata), .cart_ready(cs_ready),
+            .cart_none(cs_none), .cart_rdata(cs_rdata),
             .h_cmd_valid(hc_valid), .h_cmd_ready(hc_ready),
             .h_cmd_lba(hc_lba), .h_cmd_count(hc_count),
             .h_data(hh_data), .h_valid(hh_valid), .h_ready(hh_ready),
