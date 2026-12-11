@@ -3055,3 +3055,209 @@ msg:    .ascii \"AI     @\"
         "{span} clocks for seven periods"
     );
 }
+
+// ---------------------------------------------------------------------------
+// The PIF's reset button and boot watchdog, wired into the processor
+// ---------------------------------------------------------------------------
+//
+// `n64_si` drives the VR4300's pre-NMI (Cause.IP4, Int2 — the save-your-data
+// window) and NMI (the reset line) from the reset button and the boot
+// watchdog, behind its `RESET`/`WATCHDOG` parameters. `n64_core` carries
+// those out as `SI_RESET`/`SI_WATCHDOG`/`WD_CYCLES`, a `reset_btn` input, and
+// the two lines into the processor; with both off the processor's `.nmi` is
+// exactly `1'b0` and its Int2 zero, so the console is byte-for-byte the one
+// without them (every test above builds the defaults and is unchanged). These
+// hold the wiring directly, which the executor cannot: it models no reset
+// button or watchdog (`tests/n64/machine.rs`'s `irq` is Cause.IP2 alone), so
+// this is RTL-only and not a lockstep.
+
+/// The reset exception vector the VR4300 fetches from on an NMI
+/// (`vr4300`'s `RESET_PC`): kseg1, so no TLB.
+const RESET_PC: u64 = 0xFFFF_FFFF_BFC0_0000;
+
+/// A 32-bit address as the processor's sign-extended 64-bit one.
+fn sext(addr: u32) -> u64 {
+    u64::from(addr)
+        | if addr >> 31 == 1 {
+            0xFFFF_FFFF_0000_0000
+        } else {
+            0
+        }
+}
+
+/// Arms the PIF's reset button (writes 0x08 to the command byte, which also
+/// terminates boot), installs an Int2 interrupt handler at the general
+/// exception vector that records a marker in RDRAM and spins, enables
+/// interrupts for IP4 only, and spins. The marker shows the pre-NMI window
+/// reached the processor as Int2; the handler not returning leaves the window
+/// held so the release's NMI is what moves the processor on.
+fn arm_and_wait() -> Image {
+    let body = "
+main:   la    t0, handler                  # install the Int2 handler at 0x180
+        li    t1, 0xA0000180
+        li    t2, 8
+hcpy:   lw    t3, 0(t0)
+        sw    t3, 0(t1)
+        addiu t0, t0, 4
+        addiu t1, t1, 4
+        addiu t2, t2, -1
+        bnez  t2, hcpy
+        nop
+
+        li    t0, 0xBFC007FC               # arm the reset button: 0x08 into
+        li    t1, 0x08                      #   the PIF command byte
+        sw    t1, 0(t0)
+        li    t0, 0xA4800000               # clear the SI interrupt it raised
+        sw    zero, 0x18(t0)
+
+        mfc0  t0, 12                        # enable interrupts: IE and IM4
+        li    t1, 0x1001                    #   (bit 0, and Cause.IP4's bit 12)
+        or    t0, t0, t1
+        mtc0  t0, 12
+spin:   b     spin
+        nop
+
+handler:
+        li    k0, 0xA0300000               # a marker, then spin (no eret), so
+        li    k1, 0xACED                    #   the pre-NMI window stays held
+        sw    k1, 0(k0)
+hhold:  b     hhold
+        nop
+";
+    program(body, &[])
+}
+
+#[test]
+fn the_reset_button_warns_then_resets_the_processor() {
+    if !example() {
+        return;
+    }
+    // A console that builds the reset button (and not the watchdog).
+    let design = feature_console(&[("SI_RESET", "1")]);
+    let program = arm_and_wait();
+    let rom = rom_image(ENTRY, &program);
+    let stub = boot_stub(u32::try_from(program.words.len() * 4).expect("small"));
+    let mut console = Console::new(&design, sdram(), &stub, &rom, Setup::default());
+
+    // Run until the program has armed the button, enabled interrupts and
+    // reached its spin loop.
+    let spin = sext(program.symbol("spin"));
+    console.run_until(80_000, "the program's spin loop", |c| {
+        c.last.is_some_and(|s| s.pc == spin)
+    });
+    for _ in 0..50 {
+        console.clock();
+    }
+
+    let pre = console.core_net("si_pre_nmi");
+    let nmi = console.core_net("si_nmi");
+    let irq = console.core_net("cpu_irq_in");
+    // Idle: both lines low, nothing on the interrupt pins but what the RCP
+    // drives, and nothing trapped yet.
+    assert_eq!(console.get(pre), 0, "pre-NMI is set before the press");
+    assert_eq!(console.get(nmi), 0, "NMI is set before the press");
+    assert_eq!(console.traps, 0, "a trap before the press");
+
+    // The press: `pre_nmi` opens and holds, it sits on Cause.IP4, and the
+    // Int2 handler runs — the save-your-data window reached the processor.
+    console.input("reset_btn", 1);
+    let mut saw_pre = false;
+    for _ in 0..600 {
+        console.clock();
+        if console.get(pre) == 1 {
+            saw_pre = true;
+        }
+        if console.rdram_word(0x30_0000) == 0xACED {
+            break;
+        }
+    }
+    assert!(saw_pre, "the press did not open the pre-NMI window");
+    assert_eq!(console.get(pre), 1, "the pre-NMI window did not stay held");
+    assert_eq!(console.get(nmi), 0, "the NMI fired before the release");
+    assert_eq!(
+        (console.get(irq) >> 2) & 1,
+        1,
+        "the pre-NMI is not on the processor's Int2 (Cause.IP4)"
+    );
+    assert_eq!(
+        console.rdram_word(0x30_0000),
+        0xACED,
+        "the Int2 handler did not run"
+    );
+    assert!(console.traps >= 1, "the Int2 interrupt was not taken");
+
+    // The release: `nmi` pulses, `pre_nmi` falls, and the processor takes the
+    // NMI — it fetches from the reset vector in the boot ROM.
+    console.input("reset_btn", 0);
+    let traps_before = console.traps;
+    let mut saw_nmi = false;
+    let mut took_reset = false;
+    for _ in 0..400 {
+        console.clock();
+        if console.get(nmi) == 1 {
+            saw_nmi = true;
+        }
+        if console.last.is_some_and(|s| s.pc == RESET_PC) {
+            took_reset = true;
+            break;
+        }
+    }
+    assert!(saw_nmi, "the release did not pulse the NMI");
+    assert_eq!(console.get(pre), 0, "the pre-NMI window did not fall");
+    assert!(
+        console.traps > traps_before,
+        "the processor took no trap on the NMI"
+    );
+    assert!(
+        took_reset,
+        "the processor did not fetch from the reset vector after the NMI"
+    );
+}
+
+/// A program that does nothing but spin, so it never traps on its own: the
+/// watchdog is the only thing that can move it to the reset vector.
+fn just_spin() -> Image {
+    program("main:   b main\n        nop\n", &[])
+}
+
+#[test]
+fn the_boot_watchdog_resets_a_console_that_never_terminates_boot() {
+    if !example() {
+        return;
+    }
+    // The boot stub never writes 0x08 to the PIF command byte (it seeds only
+    // the CIC bytes), so `booting` never clears and the watchdog always
+    // reaches its timeout. Built with a short one (`WD_CYCLES`), it fires and
+    // holds the NMI; built without the watchdog, nothing drives the NMI.
+    let program = just_spin();
+    let rom = rom_image(ENTRY, &program);
+    let stub = boot_stub(u32::try_from(program.words.len() * 4).expect("small"));
+
+    // With the watchdog: the NMI goes high and the processor takes a trap it
+    // otherwise never would.
+    let armed = feature_console(&[("SI_WATCHDOG", "1"), ("WD_CYCLES", "4000")]);
+    let mut c = Console::new(&armed, sdram(), &stub, &rom, Setup::default());
+    let nmi = c.core_net("si_nmi");
+    let mut fired = false;
+    for _ in 0..8_000 {
+        c.clock();
+        if c.get(nmi) == 1 {
+            fired = true;
+        }
+    }
+    assert!(fired, "the watchdog never held the NMI");
+    assert!(
+        c.traps >= 1,
+        "the watchdog's NMI never reached the processor"
+    );
+
+    // Without it: the NMI is never driven and nothing traps, in the same run.
+    let bare = feature_console(&[]);
+    let mut c = Console::new(&bare, sdram(), &stub, &rom, Setup::default());
+    let nmi = c.core_net("si_nmi");
+    for _ in 0..8_000 {
+        c.clock();
+        assert_eq!(c.get(nmi), 0, "the NMI fired with no watchdog built");
+    }
+    assert_eq!(c.traps, 0, "a trap with no watchdog built");
+}

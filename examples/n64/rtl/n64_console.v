@@ -68,6 +68,18 @@ module n64_console #(
     parameter EEPROM           = 0,
     parameter RTC              = 0,
     parameter CPAK             = 0,
+    // The PIF's reset button and boot watchdog, passed straight to
+    // `n64_core`. Both default OFF, and with both off the processor's NMI is
+    // exactly `1'b0` and its INT2 line zero, so the console is byte-for-byte
+    // the one without them. `n64_core`'s header documents each.
+    //   SI_RESET    the `reset_btn` input below, and the PIF's pre-NMI (INT2)
+    //               and NMI driven from it.
+    //   SI_WATCHDOG the five-second boot watchdog that resets the VR4300 if
+    //               boot never terminates.
+    //   WD_CYCLES   the watchdog's timeout in `clk` cycles (SI_WATCHDOG only).
+    parameter SI_RESET         = 0,
+    parameter SI_WATCHDOG      = 0,
+    parameter WD_CYCLES        = 312_500_000,
     // The cartridge ROM's source, passed to `n64_core`: 0 the SDRAM image
     // (the default), 1 an SD card, 2 an SD card cached in the SDRAM the
     // console does not use. The SD parameters below do nothing at 0, and
@@ -177,6 +189,12 @@ module n64_console #(
     input  wire [7:0]  pad2_x,
     input  wire [7:0]  pad2_y,
 
+    // The console reset button, carried through to `n64_core` and read only
+    // when `SI_RESET` is set; a board ties it low otherwise. At the default
+    // `SI_RESET = 0` it prunes and the console is byte-for-byte the one
+    // without it.
+    input  wire        reset_btn,
+
     // The SD card, when ROM_SOURCE = 1 (passed straight to `n64_core`);
     // tied off otherwise. `rom_base_lba` is the ROM file's first block on
     // the card, driven by the board. A board wraps `sd_cmd_o`/`sd_cmd_oe`
@@ -242,6 +260,7 @@ module n64_console #(
         .VCLK_NUM(VCLK_NUM), .VCLK_DEN(VCLK_DEN), .RSP_STUB(RSP_STUB),
         .FPU(FPU), .RSP(RSP), .CACHE(CACHE), .RDP(RDP), .SS_ENABLE(SS_ENABLE),
         .PAD2(PAD2), .EEPROM(EEPROM), .RTC(RTC), .CPAK(CPAK),
+        .SI_RESET(SI_RESET), .SI_WATCHDOG(SI_WATCHDOG), .WD_CYCLES(WD_CYCLES),
         .ROM_SOURCE(ROM_SOURCE), .SD_ROM_BYTES(SD_ROM_BYTES),
         .SD_CACHE_BITS(SD_CACHE_BITS), .SD_CNT_W(SD_CNT_W),
         .SD_CLK_HZ(SD_CLK_HZ), .SD_HIGH_SPEED(SD_HIGH_SPEED),
@@ -279,7 +298,9 @@ module n64_console #(
         // `pad2_*` ports. `n64_core` reads them only when `PAD2` is set and
         // prunes them otherwise.
         .pad2_present(pad2_present), .pad2_buttons(pad2_buttons),
-        .pad2_x(pad2_x), .pad2_y(pad2_y)
+        .pad2_x(pad2_x), .pad2_y(pad2_y),
+        // The reset button, read only when SI_RESET is set.
+        .reset_btn(reset_btn)
     );
 
     sdram_burst #(

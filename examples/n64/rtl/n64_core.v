@@ -144,6 +144,25 @@ module n64_core #(
     parameter EEPROM           = 0,
     parameter RTC              = 0,
     parameter CPAK             = 0,
+    // The PIF's reset button and boot watchdog, held behind `n64_si`'s own
+    // `RESET`/`WATCHDOG` parameters and exposed here so a board can build
+    // them. Both default OFF, and with both off `n64_si`'s `pre_nmi`/`nmi`
+    // outputs fold to zero (`n64_si`'s header proves it), so the processor's
+    // `.nmi` is exactly `1'b0` and its INT2 line exactly zero — the console
+    // is byte-for-byte the one without them. Neither adds a flip-flop to the
+    // save vector (the reset/watchdog flops are not in `n64_si`'s `ss_o`), so
+    // SS_SI_W is unchanged.
+    //   SI_RESET    the console reset button: a `reset_btn` input, and the
+    //               PIF's pre-NMI (INT2, the save-your-data window) and NMI
+    //               (the CPU reset line) driven from it.
+    //   SI_WATCHDOG the five-second boot watchdog: if the boot code does not
+    //               write 0x08 (terminate boot) within WD_CYCLES of reset,
+    //               the PIF holds the NMI and resets the VR4300.
+    //   WD_CYCLES   the watchdog's timeout in `clk` cycles (only meaningful
+    //               with SI_WATCHDOG); a board tunes it, a test shortens it.
+    parameter SI_RESET         = 0,
+    parameter SI_WATCHDOG      = 0,
+    parameter WD_CYCLES        = 312_500_000,
     // The cartridge ROM's source: 0 the ROM image in the SDRAM
     // (`n64_cart`, the default and what every test here builds), 1 an SD
     // card (`n64_cart_sd`), which holds a ROM bigger than the SDRAM can
@@ -272,6 +291,13 @@ module n64_core #(
     input  wire [15:0] pad2_buttons,
     input  wire [7:0]  pad2_x,
     input  wire [7:0]  pad2_y,
+
+    // The console reset button, read only when `SI_RESET` is set (a board
+    // ties it low otherwise). High while the button is held; `n64_si` opens
+    // the pre-NMI (INT2) window on the press and pulses the NMI on the
+    // release. At the default `SI_RESET = 0` the wire is unused and prunes,
+    // so the console is byte-for-byte the one without it.
+    input  wire        reset_btn,
 
     // The SD card the ROM is streamed from, when ROM_SOURCE = 1; held in
     // reset and tied off otherwise, so the default build never drives it.
@@ -596,6 +622,15 @@ module n64_core #(
     wire [4:0]  dbg_reg;
     wire [63:0] dbg_data;
 
+    // The SI's pre-NMI and NMI (driven below), and the processor's five
+    // external-interrupt lines: Int0 (IP2) the RCP's, Int2 (IP4) the reset
+    // button's pre-NMI, the rest unused. Both SI outputs are zero unless
+    // SI_RESET/SI_WATCHDOG build them, so `cpu_irq_in` is `{4'd0, cpu_irq}`
+    // and `si_nmi` is `1'b0` at the defaults.
+    wire        si_pre_nmi;
+    wire        si_nmi;
+    wire [4:0]  cpu_irq_in = {2'd0, si_pre_nmi, 1'b0, cpu_irq};
+
     // PREFETCH = 2 is the pipelined front end: at the console's 62.5 MHz
     // (16 ns) it closes timing on every placement seed, where the plain
     // overlap (1) has a seed over 16 ns — see vr4300's README, "The
@@ -609,9 +644,13 @@ module n64_core #(
         .bus_fetch(bus_fetch), .bus_be(bus_be), .bus_wdata(bus_wdata),
         .bus_ready(bus_ready), .bus_rdata(bus_rdata),
         .bus_len(bus_len), .bus_size(bus_size), .bus_lo(bus_lo),
-        // Int0 is the RCP's. Int1 is the cartridge's and Int2 the reset
-        // button's warning; nothing drives them here.
-        .irq({4'd0, cpu_irq}), .nmi(1'b0), .count_tick(count_tick),
+        // `irq` is Cause.IP6..IP2 (vr4300's header): bit 0 is IP2 (Int0, the
+        // RCP's, `cpu_irq`), bit 1 IP3 (Int1, the cartridge's — nothing
+        // drives it here), bit 2 IP4 (Int2, the reset button's pre-NMI). The
+        // SI drives `si_pre_nmi` onto Int2 and `si_nmi` onto the NMI line;
+        // both fold to zero at SI_RESET = SI_WATCHDOG = 0, so this is then
+        // exactly `{4'd0, cpu_irq}` and `.nmi(1'b0)` as before.
+        .irq(cpu_irq_in), .nmi(si_nmi), .count_tick(count_tick),
         .dbg_step(dbg_step), .dbg_trap(dbg_trap), .dbg_pc(dbg_pc),
         .dbg_reg(dbg_reg), .dbg_data(dbg_data),
         // `ce` low is the save-state pause; a restore is done with `ce`
@@ -1017,7 +1056,9 @@ module n64_core #(
 
     n64_si #(
         .SS_ENABLE(SS_ENABLE),
-        .PAD2(PAD2), .EEPROM(EEPROM), .RTC(RTC), .CPAK(CPAK)
+        .PAD2(PAD2), .EEPROM(EEPROM), .RTC(RTC), .CPAK(CPAK),
+        // The reset button and the boot watchdog, off by default.
+        .RESET(SI_RESET), .WATCHDOG(SI_WATCHDOG), .WD_CYCLES(WD_CYCLES)
     ) si (
         .clk(clk), .rst_n(core_rst_n),
         .ss_o(si_ss_o), .ss_i(si_ss_i), .ss_we(core_we),
@@ -1029,6 +1070,9 @@ module n64_core #(
         .pif_req(bus_req && sel_pif), .pif_we(bus_we), .pif_addr(bus_addr[5:2]),
         .pif_wdata(bus_wdata), .pif_ready(pif_ready), .pif_rdata(pif_rdata),
         .rom_lock(rom_lock),
+        // The reset button and the PIF's pre-NMI (INT2) and NMI from it.
+        // Both outputs fold to zero at SI_RESET = SI_WATCHDOG = 0.
+        .reset_btn(reset_btn), .pre_nmi(si_pre_nmi), .nmi(si_nmi),
         .cmd_valid(q_cmd_valid), .cmd_ready(r_cmd_ready[P_SI]), .cmd_we(q_cmd_we),
         .cmd_addr(q_cmd_addr), .cmd_len(q_cmd_len),
         .wr_valid(q_wr_valid), .wr_ready(r_wr_ready[P_SI]),
