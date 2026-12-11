@@ -1724,28 +1724,71 @@ fn hold_pmux(
         return Some(View::Load(mk_slice(m, e, at + w - 1, at, span)));
     }
     // The enable: an arm's select and its own enable, the default's when
-    // no select is set.
-    let mut terms = Vec::new();
+    // no select is set — or, where fewer arms hold than load, the
+    // complement of the arms that hold. A `case` of twenty arms of which
+    // one keeps a bit (an 8-bit register whose shift right keeps its sign)
+    // holds on one select, where loading is the OR of nineteen: the first
+    // is the enable the register then gets, the second was a cone as large
+    // as the `case` for a bit. The selects are one-hot or the `pmux` is
+    // `x`, so the two agree wherever the result is not a don't-care.
+    let loads = views
+        .iter()
+        .chain(std::iter::once(&default))
+        .filter(|v| matches!(v, View::Load(_) | View::Cond(..)))
+        .count();
+    let holding = views
+        .iter()
+        .chain(std::iter::once(&default))
+        .filter(|v| matches!(v, View::Hold | View::Cond(..)))
+        .count();
+    let complement = holding < loads;
+    // The arms that load (or hold, for the complement) whatever the bits
+    // are (`plain`) apart from those under an enable of their own
+    // (`gated`, grouped by that enable): the runs of one register share
+    // the first, and built apart it is one tree for all of them, which
+    // structural hashing then merges. Arms under one enable — a write
+    // after the `case`, which every arm that does not write the register
+    // leaves in place — are the OR of their selects under it, not an AND
+    // an arm.
+    let mut plain = Vec::new();
+    let mut gated: Vec<(ExprId, Vec<ExprId>)> = Vec::new();
+    let mut gate = |en: ExprId, pick: ExprId| match gated.iter_mut().find(|(e, _)| *e == en) {
+        Some((_, picks)) => picks.push(pick),
+        None => gated.push((en, vec![pick])),
+    };
     for (i, v) in (0u32..).zip(views.iter()) {
         let pick = mk_slice(m, sel, i, i, span);
-        match v {
-            View::Load(_) => terms.push(pick),
-            View::Cond(en, _) => terms.push(mk_and(m, pick, *en, span)),
-            View::Hold | View::DontCare => {}
+        match (v, complement) {
+            (View::Load(_), false) | (View::Hold, true) => plain.push(pick),
+            (View::Cond(en, _), _) => gate(*en, pick),
+            _ => {}
         }
     }
-    match default {
-        View::Load(_) | View::Cond(..) => {
-            let any = mk_unary(m, UnaryOp::ReduceOr, sel, span);
-            let none = mk_not(m, any, span);
-            terms.push(match default {
-                View::Cond(en, _) => mk_and(m, none, en, span),
-                _ => none,
-            });
+    let default_counts = match default {
+        View::Load(_) => !complement,
+        View::Hold => complement,
+        View::Cond(..) => true,
+        View::DontCare => false,
+    };
+    if default_counts {
+        let any = mk_unary(m, UnaryOp::ReduceOr, sel, span);
+        let none = mk_not(m, any, span);
+        match default {
+            View::Cond(en, _) => gate(en, none),
+            _ => plain.push(none),
         }
-        View::Hold | View::DontCare => {}
+    }
+    let mut terms = Vec::with_capacity(1 + gated.len());
+    if !plain.is_empty() {
+        terms.push(mk_or_tree(m, &plain, span));
+    }
+    for (en, picks) in gated {
+        let any = mk_or_tree(m, &picks, span);
+        let en = if complement { mk_not(m, en, span) } else { en };
+        terms.push(mk_and(m, any, en, span));
     }
     let en = mk_or_tree(m, &terms, span);
+    let en = if complement { mk_not(m, en, span) } else { en };
     // Every arm that loads loading one value — `rec_w[31:24]` in ten
     // states, or one state's word beside don't-cares — is that value, and
     // no `pmux` at all.
@@ -1925,7 +1968,7 @@ fn split_by_hold(
 }
 
 /// Removes registers whose output nothing reads.
-fn remove_unused(m: &mut Module) -> u64 {
+pub(crate) fn remove_unused(m: &mut Module) -> u64 {
     let expr_refs = expr_net_refs(m);
     let root_refs = root_net_refs(m);
     let mut doomed = Vec::new();

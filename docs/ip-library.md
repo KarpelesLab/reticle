@@ -3324,25 +3324,25 @@ exactly what this table is for.
 | `rv64imac` | `rv64imac` | MUL_FAST=0 | iCE40 HX1K | 953 x SB_CARRY, 2931 x SB_DFFER, 4 x SB_DFFES, 386 x SB_DFFR, 1 x SB_GB, 1807 x SB_IO, 13924 x SB_LUT4, 8 x SB_RAM40_4K | 72 |
 | `rv64imac` | `rv64imac` | MUL_FAST=0 | ECP5 45F | 501 x CCU2C, 1 x DCCA, 8 x DP16KD, 13287 x LUT4, 3321 x TRELLIS_FF, 1807 x TRELLIS_IO | 72 |
 | `mos6502` | `mos6502` | DECIMAL_MODE=1 | LUT4 | 31 x dff, 1859 x lut | 18 |
-| `mos6502` | `mos6502` | DECIMAL_MODE=1 | LUT6 | 31 x dff, 1399 x lut | 17 |
-| `mos6502` | `mos6502` | DECIMAL_MODE=1 | iCE40 HX1K | 186 x SB_CARRY, 138 x SB_DFFER, 3 x SB_DFFES, 2 x SB_DFFR, 1 x SB_GB, 345 x SB_IO, 1915 x SB_LUT4 | 16 |
-| `mos6502` | `mos6502` | DECIMAL_MODE=1 | ECP5 45F | 124 x CCU2C, 1 x DCCA, 1727 x LUT4, 143 x TRELLIS_FF, 345 x TRELLIS_IO | 16 |
-| `mos6502` | `mos6502` | DECIMAL_MODE=0 | LUT4 | 31 x dff, 1796 x lut | 18 |
-| `mos6502` | `mos6502` | DECIMAL_MODE=0 | LUT6 | 31 x dff, 1357 x lut | 17 |
-| `mos6502` | `mos6502` | DECIMAL_MODE=0 | iCE40 HX1K | 132 x SB_CARRY, 138 x SB_DFFER, 3 x SB_DFFES, 2 x SB_DFFR, 1 x SB_GB, 345 x SB_IO, 1827 x SB_LUT4 | 16 |
-| `mos6502` | `mos6502` | DECIMAL_MODE=0 | ECP5 45F | 88 x CCU2C, 1 x DCCA, 1694 x LUT4, 143 x TRELLIS_FF, 345 x TRELLIS_IO | 16 |
-| `mos6502` | `mos6502` | DECIMAL_MODE=0, UNOFFICIAL=1 | LUT4 | 31 x dff, 2260 x lut | 24 |
-| `mos6502` | `mos6502` | DECIMAL_MODE=0, UNOFFICIAL=1 | LUT6 | 31 x dff, 1844 x lut | 23 |
-| `mos6502` | `mos6502` | DECIMAL_MODE=0, UNOFFICIAL=1 | iCE40 HX1K | 132 x SB_CARRY, 138 x SB_DFFER, 3 x SB_DFFES, 2 x SB_DFFR, 1 x SB_GB, 345 x SB_IO, 2299 x SB_LUT4 | 23 |
-| `mos6502` | `mos6502` | DECIMAL_MODE=0, UNOFFICIAL=1 | ECP5 45F | 88 x CCU2C, 1 x DCCA, 2168 x LUT4, 143 x TRELLIS_FF, 345 x TRELLIS_IO | 23 |
-| `z80` | `z80` | UNDOCUMENTED_FLAGS=1 | LUT4 | 50 x dff, 4434 x lut | 19 |
-| `z80` | `z80` | UNDOCUMENTED_FLAGS=1 | LUT6 | 50 x dff, 3732 x lut | 18 |
-| `z80` | `z80` | UNDOCUMENTED_FLAGS=1 | iCE40 HX1K | 318 x SB_CARRY, 254 x SB_DFFESR, 49 x SB_DFFESS, 2 x SB_DFFSR, 1 x SB_DFFSS, 1 x SB_GB, 63 x SB_IO, 4398 x SB_LUT4 | 17 |
-| `z80` | `z80` | UNDOCUMENTED_FLAGS=1 | ECP5 45F | 198 x CCU2C, 1 x DCCA, 4171 x LUT4, 306 x TRELLIS_FF, 63 x TRELLIS_IO | 17 |
-| `z80` | `z80` | UNDOCUMENTED_FLAGS=0 | LUT4 | 50 x dff, 4393 x lut | 19 |
-| `z80` | `z80` | UNDOCUMENTED_FLAGS=0 | LUT6 | 50 x dff, 3709 x lut | 18 |
-| `z80` | `z80` | UNDOCUMENTED_FLAGS=0 | iCE40 HX1K | 311 x SB_CARRY, 254 x SB_DFFESR, 49 x SB_DFFESS, 2 x SB_DFFSR, 1 x SB_DFFSS, 1 x SB_GB, 63 x SB_IO, 4360 x SB_LUT4 | 17 |
-| `z80` | `z80` | UNDOCUMENTED_FLAGS=0 | ECP5 45F | 193 x CCU2C, 1 x DCCA, 4135 x LUT4, 306 x TRELLIS_FF, 63 x TRELLIS_IO | 17 |
+| `mos6502` | `mos6502` | DECIMAL_MODE=1 | LUT6 | 31 x dff, 1402 x lut | 17 |
+| `mos6502` | `mos6502` | DECIMAL_MODE=1 | iCE40 HX1K | 186 x SB_CARRY, 138 x SB_DFFER, 3 x SB_DFFES, 2 x SB_DFFR, 1 x SB_GB, 345 x SB_IO, 1888 x SB_LUT4 | 16 |
+| `mos6502` | `mos6502` | DECIMAL_MODE=1 | ECP5 45F | 124 x CCU2C, 1 x DCCA, 1715 x LUT4, 143 x TRELLIS_FF, 345 x TRELLIS_IO | 16 |
+| `mos6502` | `mos6502` | DECIMAL_MODE=0 | LUT4 | 31 x dff, 1794 x lut | 18 |
+| `mos6502` | `mos6502` | DECIMAL_MODE=0 | LUT6 | 31 x dff, 1360 x lut | 17 |
+| `mos6502` | `mos6502` | DECIMAL_MODE=0 | iCE40 HX1K | 132 x SB_CARRY, 138 x SB_DFFER, 3 x SB_DFFES, 2 x SB_DFFR, 1 x SB_GB, 345 x SB_IO, 1795 x SB_LUT4 | 16 |
+| `mos6502` | `mos6502` | DECIMAL_MODE=0 | ECP5 45F | 88 x CCU2C, 1 x DCCA, 1682 x LUT4, 143 x TRELLIS_FF, 345 x TRELLIS_IO | 16 |
+| `mos6502` | `mos6502` | DECIMAL_MODE=0, UNOFFICIAL=1 | LUT4 | 31 x dff, 2248 x lut | 24 |
+| `mos6502` | `mos6502` | DECIMAL_MODE=0, UNOFFICIAL=1 | LUT6 | 31 x dff, 1843 x lut | 23 |
+| `mos6502` | `mos6502` | DECIMAL_MODE=0, UNOFFICIAL=1 | iCE40 HX1K | 132 x SB_CARRY, 138 x SB_DFFER, 3 x SB_DFFES, 2 x SB_DFFR, 1 x SB_GB, 345 x SB_IO, 2270 x SB_LUT4 | 23 |
+| `mos6502` | `mos6502` | DECIMAL_MODE=0, UNOFFICIAL=1 | ECP5 45F | 88 x CCU2C, 1 x DCCA, 2148 x LUT4, 143 x TRELLIS_FF, 345 x TRELLIS_IO | 23 |
+| `z80` | `z80` | UNDOCUMENTED_FLAGS=1 | LUT4 | 50 x dff, 4421 x lut | 19 |
+| `z80` | `z80` | UNDOCUMENTED_FLAGS=1 | LUT6 | 50 x dff, 3683 x lut | 18 |
+| `z80` | `z80` | UNDOCUMENTED_FLAGS=1 | iCE40 HX1K | 318 x SB_CARRY, 254 x SB_DFFESR, 49 x SB_DFFESS, 2 x SB_DFFSR, 1 x SB_DFFSS, 1 x SB_GB, 63 x SB_IO, 4371 x SB_LUT4 | 17 |
+| `z80` | `z80` | UNDOCUMENTED_FLAGS=1 | ECP5 45F | 198 x CCU2C, 1 x DCCA, 4220 x LUT4, 306 x TRELLIS_FF, 63 x TRELLIS_IO | 17 |
+| `z80` | `z80` | UNDOCUMENTED_FLAGS=0 | LUT4 | 50 x dff, 4381 x lut | 19 |
+| `z80` | `z80` | UNDOCUMENTED_FLAGS=0 | LUT6 | 50 x dff, 3652 x lut | 18 |
+| `z80` | `z80` | UNDOCUMENTED_FLAGS=0 | iCE40 HX1K | 311 x SB_CARRY, 254 x SB_DFFESR, 49 x SB_DFFESS, 2 x SB_DFFSR, 1 x SB_DFFSS, 1 x SB_GB, 63 x SB_IO, 4332 x SB_LUT4 | 17 |
+| `z80` | `z80` | UNDOCUMENTED_FLAGS=0 | ECP5 45F | 193 x CCU2C, 1 x DCCA, 4180 x LUT4, 306 x TRELLIS_FF, 63 x TRELLIS_IO | 17 |
 | `armv4t` | `armv4t` | TRACE=0 | LUT4 | 40 x dff, 4874 x lut, 1 x memory 32x32, 3 x memrd, 1 x memwr | 43 |
 | `armv4t` | `armv4t` | TRACE=0 | LUT6 | 40 x dff, 4112 x lut, 1 x memory 32x32, 3 x memrd, 1 x memwr | 40 |
 | `armv4t` | `armv4t` | TRACE=0 | iCE40 HX1K | 486 x SB_CARRY, 1303 x SB_DFFE, 131 x SB_DFFER, 2 x SB_DFFES, 6 x SB_DFFR, 2 x SB_DFFS, 1 x SB_GB, 416 x SB_IO, 8407 x SB_LUT4 | 25 |
@@ -3351,18 +3351,18 @@ exactly what this table is for.
 | `armv4t` | `armv4t` | TRACE=1 | LUT6 | 54 x dff, 4246 x lut, 1 x memory 32x32, 3 x memrd, 1 x memwr | 40 |
 | `armv4t` | `armv4t` | TRACE=1 | iCE40 HX1K | 486 x SB_CARRY, 1303 x SB_DFFE, 231 x SB_DFFER, 2 x SB_DFFES, 115 x SB_DFFR, 2 x SB_DFFS, 1 x SB_GB, 416 x SB_IO, 8522 x SB_LUT4 | 25 |
 | `armv4t` | `armv4t` | TRACE=1 | ECP5 45F | 265 x CCU2C, 1 x DCCA, 4546 x LUT4, 48 x TRELLIS_DPR16X4, 629 x TRELLIS_FF, 416 x TRELLIS_IO | 24 |
-| `w65c816` | `w65c816` | (defaults) | LUT4 | 34 x dff, 3985 x lut | 24 |
-| `w65c816` | `w65c816` | (defaults) | LUT6 | 34 x dff, 3258 x lut | 22 |
-| `w65c816` | `w65c816` | (defaults) | iCE40 HX1K | 403 x SB_CARRY, 203 x SB_DFFER, 11 x SB_DFFES, 1 x SB_DFFR, 1 x SB_GB, 487 x SB_IO, 4043 x SB_LUT4 | 15 |
-| `w65c816` | `w65c816` | (defaults) | ECP5 45F | 280 x CCU2C, 1 x DCCA, 3571 x LUT4, 215 x TRELLIS_FF, 487 x TRELLIS_IO | 13 |
-| `spc700` | `spc700` | (defaults) | LUT4 | 23 x dff, 2167 x lut | 22 |
-| `spc700` | `spc700` | (defaults) | LUT6 | 23 x dff, 1731 x lut | 23 |
-| `spc700` | `spc700` | (defaults) | iCE40 HX1K | 212 x SB_CARRY, 96 x SB_DFFER, 1 x SB_DFFES, 1 x SB_GB, 235 x SB_IO, 2079 x SB_LUT4 | 18 |
-| `spc700` | `spc700` | (defaults) | ECP5 45F | 137 x CCU2C, 1 x DCCA, 1980 x LUT4, 97 x TRELLIS_FF, 235 x TRELLIS_IO | 16 |
-| `cpu5a22` | `cpu5a22` | (defaults) | LUT4 | 110 x dff, 5589 x lut, 12 x memory 8x8, 12 x memrd, 12 x memwr | 24 |
-| `cpu5a22` | `cpu5a22` | (defaults) | LUT6 | 110 x dff, 4778 x lut, 12 x memory 8x8, 12 x memrd, 12 x memwr | 21 |
-| `cpu5a22` | `cpu5a22` | (defaults) | iCE40 HX1K | 502 x SB_CARRY, 488 x SB_DFFER, 71 x SB_DFFES, 42 x SB_DFFR, 4 x SB_DFFS, 1 x SB_GB, 1540 x SB_IO, 5577 x SB_LUT4, 12 x memory 8x8, 12 x memrd, 12 x memwr | 15 |
-| `cpu5a22` | `cpu5a22` | (defaults) | ECP5 45F | 345 x CCU2C, 1 x DCCA, 5039 x LUT4, 605 x TRELLIS_FF, 1540 x TRELLIS_IO, 12 x memory 8x8, 12 x memrd, 12 x memwr | 13 |
+| `w65c816` | `w65c816` | (defaults) | LUT4 | 34 x dff, 3974 x lut | 24 |
+| `w65c816` | `w65c816` | (defaults) | LUT6 | 34 x dff, 3237 x lut | 22 |
+| `w65c816` | `w65c816` | (defaults) | iCE40 HX1K | 403 x SB_CARRY, 203 x SB_DFFER, 11 x SB_DFFES, 1 x SB_DFFR, 1 x SB_GB, 487 x SB_IO, 4027 x SB_LUT4 | 15 |
+| `w65c816` | `w65c816` | (defaults) | ECP5 45F | 280 x CCU2C, 1 x DCCA, 3584 x LUT4, 215 x TRELLIS_FF, 487 x TRELLIS_IO | 13 |
+| `spc700` | `spc700` | (defaults) | LUT4 | 23 x dff, 2151 x lut | 22 |
+| `spc700` | `spc700` | (defaults) | LUT6 | 23 x dff, 1726 x lut | 23 |
+| `spc700` | `spc700` | (defaults) | iCE40 HX1K | 212 x SB_CARRY, 96 x SB_DFFER, 1 x SB_DFFES, 1 x SB_GB, 235 x SB_IO, 2063 x SB_LUT4 | 18 |
+| `spc700` | `spc700` | (defaults) | ECP5 45F | 137 x CCU2C, 1 x DCCA, 1963 x LUT4, 97 x TRELLIS_FF, 235 x TRELLIS_IO | 16 |
+| `cpu5a22` | `cpu5a22` | (defaults) | LUT4 | 110 x dff, 5577 x lut, 12 x memory 8x8, 12 x memrd, 12 x memwr | 24 |
+| `cpu5a22` | `cpu5a22` | (defaults) | LUT6 | 110 x dff, 4757 x lut, 12 x memory 8x8, 12 x memrd, 12 x memwr | 21 |
+| `cpu5a22` | `cpu5a22` | (defaults) | iCE40 HX1K | 502 x SB_CARRY, 488 x SB_DFFER, 71 x SB_DFFES, 42 x SB_DFFR, 4 x SB_DFFS, 1 x SB_GB, 1540 x SB_IO, 5564 x SB_LUT4, 12 x memory 8x8, 12 x memrd, 12 x memwr | 15 |
+| `cpu5a22` | `cpu5a22` | (defaults) | ECP5 45F | 345 x CCU2C, 1 x DCCA, 5021 x LUT4, 605 x TRELLIS_FF, 1540 x TRELLIS_IO, 12 x memory 8x8, 12 x memrd, 12 x memwr | 13 |
 | `sd_host` | `sd_host` | (defaults) | LUT4 | 47 x dff, 1163 x lut | 9 |
 | `sd_host` | `sd_host` | (defaults) | LUT6 | 47 x dff, 965 x lut | 10 |
 | `sd_host` | `sd_host` | (defaults) | iCE40 HX1K | 314 x SB_DFFER, 6 x SB_DFFES, 4 x SB_DFFR, 5 x SB_DFFS, 1 x SB_GB, 135 x SB_IO, 1166 x SB_LUT4 | 9 |
@@ -3375,10 +3375,10 @@ exactly what this table is for.
 | `spiflash_xip` | `spiflash_xip` | CLK_DIV=2, READ_CMD=8'h03, DUMMY_CYCLES=0 | LUT6 | 9 x dff, 166 x lut | 4 |
 | `spiflash_xip` | `spiflash_xip` | CLK_DIV=2, READ_CMD=8'h03, DUMMY_CYCLES=0 | iCE40 HX1K | 7 x SB_CARRY, 97 x SB_DFFER, 3 x SB_DFFES, 8 x SB_DFFR, 1 x SB_GB, 140 x SB_IO, 175 x SB_LUT4 | 4 |
 | `spiflash_xip` | `spiflash_xip` | CLK_DIV=2, READ_CMD=8'h03, DUMMY_CYCLES=0 | ECP5 45F | 5 x CCU2C, 1 x DCCA, 174 x LUT4, 108 x TRELLIS_FF, 140 x TRELLIS_IO | 4 |
-| `sdram_ctrl` | `sdram_ctrl` | CLK_MHZ=50, CAS_LATENCY=2 | LUT4 | 39 x dff, 420 x lut | 7 |
+| `sdram_ctrl` | `sdram_ctrl` | CLK_MHZ=50, CAS_LATENCY=2 | LUT4 | 39 x dff, 421 x lut | 7 |
 | `sdram_ctrl` | `sdram_ctrl` | CLK_MHZ=50, CAS_LATENCY=2 | LUT6 | 39 x dff, 342 x lut | 6 |
-| `sdram_ctrl` | `sdram_ctrl` | CLK_MHZ=50, CAS_LATENCY=2 | iCE40 HX1K | 24 x SB_CARRY, 180 x SB_DFFER, 3 x SB_DFFR, 36 x SB_DFFS, 1 x SB_GB, 121 x SB_IO, 413 x SB_LUT4 | 7 |
-| `sdram_ctrl` | `sdram_ctrl` | CLK_MHZ=50, CAS_LATENCY=2 | ECP5 45F | 16 x CCU2C, 1 x DCCA, 412 x LUT4, 1 x ODDRX1F, 219 x TRELLIS_FF, 121 x TRELLIS_IO | 7 |
+| `sdram_ctrl` | `sdram_ctrl` | CLK_MHZ=50, CAS_LATENCY=2 | iCE40 HX1K | 24 x SB_CARRY, 180 x SB_DFFER, 3 x SB_DFFR, 36 x SB_DFFS, 1 x SB_GB, 121 x SB_IO, 414 x SB_LUT4 | 7 |
+| `sdram_ctrl` | `sdram_ctrl` | CLK_MHZ=50, CAS_LATENCY=2 | ECP5 45F | 16 x CCU2C, 1 x DCCA, 413 x LUT4, 1 x ODDRX1F, 219 x TRELLIS_FF, 121 x TRELLIS_IO | 7 |
 | `hyperram_ctrl` | `hyperram_ctrl` | ADDR_WIDTH=22, CK_DELAY=100 | LUT4 | 26 x dff, 213 x lut | 6 |
 | `hyperram_ctrl` | `hyperram_ctrl` | ADDR_WIDTH=22, CK_DELAY=100 | LUT6 | 26 x dff, 185 x lut | 5 |
 | `hyperram_ctrl` | `hyperram_ctrl` | ADDR_WIDTH=22, CK_DELAY=100 | iCE40 HX1K | 13 x SB_CARRY, 102 x SB_DFFER, 4 x SB_DFFES, 11 x SB_DFFR, 1 x SB_DFFS, 1 x SB_GB, 91 x SB_IO, 213 x SB_LUT4 | 7 |
@@ -3400,7 +3400,7 @@ exactly what this table is for.
 | `mjpeg_enc` | `jpeg_fdct` | (defaults) | iCE40 HX1K | 344 x SB_CARRY, 490 x SB_DFFER, 1 x SB_GB, 26 x SB_IO, 1647 x SB_LUT4, 1 x SB_RAM40_4K | 10 |
 | `mjpeg_enc` | `jpeg_fdct` | (defaults) | ECP5 45F | 189 x CCU2C, 1 x DCCA, 1 x DP16KD, 1423 x LUT4, 490 x TRELLIS_FF, 26 x TRELLIS_IO | 10 |
 | `mjpeg_enc` | `jpeg_quant` | (defaults) | LUT4 | 16 x dff, 298 x lut, 1 x memory 64x12, 1 x memory 64x8, 2 x memrd, 2 x memwr | 18 |
-| `mjpeg_enc` | `jpeg_quant` | (defaults) | LUT6 | 16 x dff, 159 x lut, 1 x memory 64x12, 1 x memory 64x8, 2 x memrd, 2 x memwr | 14 |
+| `mjpeg_enc` | `jpeg_quant` | (defaults) | LUT6 | 16 x dff, 151 x lut, 1 x memory 64x12, 1 x memory 64x8, 2 x memrd, 2 x memwr | 14 |
 | `mjpeg_enc` | `jpeg_quant` | (defaults) | iCE40 HX1K | 40 x SB_CARRY, 38 x SB_DFFER, 1 x SB_GB, 45 x SB_IO, 304 x SB_LUT4, 2 x SB_RAM40_4K | 11 |
 | `mjpeg_enc` | `jpeg_quant` | (defaults) | ECP5 45F | 25 x CCU2C, 1 x DCCA, 2 x DP16KD, 291 x LUT4, 38 x TRELLIS_FF, 45 x TRELLIS_IO | 10 |
 | `mjpeg_enc` | `jpeg_entropy` | (defaults) | LUT4 | 17 x dff, 685 x lut, 1 x memory 512x21, 1 x memrd, 1 x memwr | 14 |
@@ -3408,7 +3408,7 @@ exactly what this table is for.
 | `mjpeg_enc` | `jpeg_entropy` | (defaults) | iCE40 HX1K | 45 x SB_CARRY, 115 x SB_DFFER, 1 x SB_GB, 59 x SB_IO, 728 x SB_LUT4, 3 x SB_RAM40_4K | 15 |
 | `mjpeg_enc` | `jpeg_entropy` | (defaults) | ECP5 45F | 31 x CCU2C, 1 x DCCA, 3 x DP16KD, 715 x LUT4, 115 x TRELLIS_FF, 59 x TRELLIS_IO | 13 |
 | `mjpeg_enc` | `mjpeg_enc` | WIDTH=640, HEIGHT=480 | LUT4 | 98 x dff, 3644 x lut, 1 x memory 2048x8, 1 x memory 512x21, 1 x memory 64x12, 1 x memory 64x13, 1 x memory 64x8, 5 x memrd, 5 x memwr | 18 |
-| `mjpeg_enc` | `mjpeg_enc` | WIDTH=640, HEIGHT=480 | LUT6 | 98 x dff, 2880 x lut, 1 x memory 2048x8, 1 x memory 512x21, 1 x memory 64x12, 1 x memory 64x13, 1 x memory 64x8, 5 x memrd, 5 x memwr | 18 |
+| `mjpeg_enc` | `mjpeg_enc` | WIDTH=640, HEIGHT=480 | LUT6 | 98 x dff, 2873 x lut, 1 x memory 2048x8, 1 x memory 512x21, 1 x memory 64x12, 1 x memory 64x13, 1 x memory 64x8, 5 x memrd, 5 x memwr | 18 |
 | `mjpeg_enc` | `mjpeg_enc` | WIDTH=640, HEIGHT=480 | iCE40 HX1K | 672 x SB_CARRY, 2 x SB_DFFE, 880 x SB_DFFER, 2 x SB_DFFES, 4 x SB_DFFR, 1 x SB_GB, 43 x SB_IO, 3455 x SB_LUT4, 10 x SB_RAM40_4K | 19 |
 | `mjpeg_enc` | `mjpeg_enc` | WIDTH=640, HEIGHT=480 | ECP5 45F | 397 x CCU2C, 1 x DCCA, 7 x DP16KD, 3028 x LUT4, 886 x TRELLIS_FF, 43 x TRELLIS_IO | 14 |
 | `adpcm_ima` | `adpcm_ima_enc` | (defaults) | LUT4 | 12 x dff, 800 x lut | 15 |
@@ -3479,10 +3479,10 @@ exactly what this table is for.
 | `usb_proxy` | `usb_hub_proxy_ulpi` | VID=16'h1209, PID=16'h0001 | LUT6 | 212 x dff, 2606 x lut, 1 x memory 2x8, 1 x memory 64x8, 2 x memrd, 2 x memwr | 9 |
 | `usb_proxy` | `usb_hub_proxy_ulpi` | VID=16'h1209, PID=16'h0001 | iCE40 HX1K | 190 x SB_CARRY, 528 x SB_DFFE, 870 x SB_DFFER, 91 x SB_DFFES, 38 x SB_DFFR, 1 x SB_GB, 87 x SB_IO, 4012 x SB_LUT4 | 10 |
 | `usb_proxy` | `usb_hub_proxy_ulpi` | VID=16'h1209, PID=16'h0001 | ECP5 45F | 122 x CCU2C, 1 x DCCA, 2866 x LUT4, 10 x TRELLIS_DPR16X4, 999 x TRELLIS_FF, 87 x TRELLIS_IO | 10 |
-| `usb_hid_host` | `usb_hid_host` | (defaults) | LUT4 | 324 x dff, 4240 x lut | 22 |
-| `usb_hid_host` | `usb_hid_host` | (defaults) | LUT6 | 324 x dff, 3511 x lut | 20 |
-| `usb_hid_host` | `usb_hid_host` | (defaults) | iCE40 HX1K | 404 x SB_CARRY, 1259 x SB_DFFER, 37 x SB_DFFES, 27 x SB_DFFR, 1 x SB_GB, 190 x SB_IO, 4394 x SB_LUT4 | 23 |
-| `usb_hid_host` | `usb_hid_host` | (defaults) | ECP5 45F | 263 x CCU2C, 1 x DCCA, 3908 x LUT4, 1 x MULT18X18D, 1323 x TRELLIS_FF, 190 x TRELLIS_IO | 11 |
+| `usb_hid_host` | `usb_hid_host` | (defaults) | LUT4 | 324 x dff, 4243 x lut | 22 |
+| `usb_hid_host` | `usb_hid_host` | (defaults) | LUT6 | 324 x dff, 3510 x lut | 20 |
+| `usb_hid_host` | `usb_hid_host` | (defaults) | iCE40 HX1K | 404 x SB_CARRY, 1259 x SB_DFFER, 37 x SB_DFFES, 27 x SB_DFFR, 1 x SB_GB, 190 x SB_IO, 4397 x SB_LUT4 | 23 |
+| `usb_hid_host` | `usb_hid_host` | (defaults) | ECP5 45F | 263 x CCU2C, 1 x DCCA, 3910 x LUT4, 1 x MULT18X18D, 1323 x TRELLIS_FF, 190 x TRELLIS_IO | 11 |
 | `sha256` | `sha256_core` | (defaults) | LUT4 | 7 x dff, 3043 x lut | 39 |
 | `sha256` | `sha256_core` | (defaults) | LUT6 | 7 x dff, 2013 x lut | 33 |
 | `sha256` | `sha256_core` | (defaults) | iCE40 HX1K | 568 x SB_CARRY, 902 x SB_DFFER, 136 x SB_DFFES, 1 x SB_DFFR, 1 x SB_GB, 270 x SB_IO, 2393 x SB_LUT4 | 9 |
