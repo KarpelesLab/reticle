@@ -1441,6 +1441,714 @@ fn a_program_runs_more_of_the_rsp_vector_unit() {
     );
 }
 
+/// A program that runs the RSP vector unit's **saturating clamps**, its
+/// single-lane **`VMOV`**, **`VSAR`** reading the accumulator's three
+/// parts, and the **half- and quarter-broadcast** element selectors — the
+/// items `a_program_runs_more_of_the_rsp_vector_unit` left for
+/// `tests/ip_n64_rsp.rs`, now driven through the console and each pinned
+/// to a vector worked out by hand.
+///
+/// With VCO cleared first (so no carry-in):
+/// * `VADD P, Q` and `VSUB P, Q`, where P and Q are chosen so each clamps
+///   both ways: `0x7FFF + 0x7FFF` and `0x4000 + 0x4000` saturate to
+///   `0x7FFF`, `0x8000 + 0x8000` and `0x8000 + 0xFFFF` to `0x8000`;
+///   `0x7FFF − 0x8000` to `0x7FFF` and `0x8000 − 0x7FFF` to `0x8000`;
+/// * `VMULF M, M` with `M = 0x8000` (−1 in Q0.15) everywhere, whose
+///   `−1 × −1` rounds to `0x8000_8000` in the accumulator and clamps to
+///   `0x7FFF` — the unit's signed-fraction saturation;
+/// * `VMOV v6[3], v5[0]` copies one lane (lane 3 of B into a register
+///   holding C) and leaves the other seven;
+/// * `VMUDH X, Y` leaves `(X·Y) << 16` in the accumulator and `VSAR`
+///   reads its high (`0x0001`), middle (`0x2340`) and low (`0x0000`)
+///   thirds with elements 8, 9 and 10;
+/// * `VADD Z, B[e]` with Z zero broadcasts B through the half selector
+///   (`e = 2`) and two quarter selectors (`e = 4`, `e = 5`), so a lane
+///   takes `B[(i&6)|0]`, `B[(i&4)|0]` and `B[(i&4)|1]`.
+///
+/// "VU3 ok" prints only if every one of those forty result words matched
+/// the hand table, held step for step to the executor.
+fn rsp_vector3_program() -> Image {
+    let microcode = assemble(
+        "
+        ctc2  zero, 0               # VCO = 0
+        addiu t0, zero, 0x00        # &P
+        addiu t1, zero, 0x10        # &Q
+        addiu t2, zero, 0x20        # &M = 0x8000 (−1 in Q0.15)
+        addiu t3, zero, 0x30        # &X
+        addiu t4, zero, 0x40        # &Y
+        addiu t5, zero, 0x50        # &B (broadcast source)
+        addiu t6, zero, 0x60        # &C (VMOV destination's other lanes)
+        addiu t7, zero, 0x70        # &Z = 0
+        lqv   v0, 0(t0)
+        lqv   v1, 0(t1)
+        lqv   v2, 0(t2)
+        lqv   v3, 0(t3)
+        lqv   v4, 0(t4)
+        lqv   v5, 0(t5)
+        lqv   v6, 0(t6)
+        lqv   v7, 0(t7)
+        vadd  v8, v0, v1            # clamps, both ways
+        vsub  v9, v0, v1           # clamps, both ways
+        vmulf v10, v2, v2          # −1 × −1 saturates to 0x7FFF
+        vmov  v6[3], v5[0]         # lane 3 of C <- B[3]; the rest stay C
+        vmudh v11, v3, v4          # accumulator = (X·Y) << 16
+        vsar  v12, v0, v0[8]       # accumulator bits 47:32
+        vsar  v13, v0, v0[9]       # accumulator bits 31:16
+        vsar  v14, v0, v0[10]      # accumulator bits 15:0
+        vadd  v15, v7, v5[2]       # half broadcast of B
+        vadd  v16, v7, v5[4]       # quarter broadcast of B
+        vadd  v17, v7, v5[5]       # quarter broadcast of B (odd)
+        addiu s0, zero, 0x100
+        sqv   v8, 0(s0)
+        sqv   v9, 1(s0)
+        sqv   v10, 2(s0)
+        sqv   v6, 3(s0)
+        sqv   v12, 4(s0)
+        sqv   v13, 5(s0)
+        sqv   v14, 6(s0)
+        sqv   v15, 7(s0)
+        sqv   v16, 8(s0)
+        sqv   v17, 9(s0)
+        break
+",
+        0,
+        &[],
+    )
+    .expect("the RSP vector3 microcode assembles");
+    let words: Vec<String> = microcode
+        .words
+        .iter()
+        .map(|w| format!("{w:#010x}"))
+        .collect();
+
+    let body = format!(
+        "
+main:
+# Copy the microcode into IMEM.
+        la    t0, ucode
+        li    t1, 0xA4001000
+        li    t2, {nwords}
+uc:     lw    t3, 0(t0)
+        sw    t3, 0(t1)
+        addiu t0, t0, 4
+        addiu t1, t1, 4
+        addiu t2, t2, -1
+        bnez  t2, uc
+        nop
+
+# Fill DMEM with the eight operand vectors (thirty-two words).
+        la    t0, operands
+        li    t1, 0xA4000000
+        li    t2, 32
+op:     lw    t3, 0(t0)
+        sw    t3, 0(t1)
+        addiu t0, t0, 4
+        addiu t1, t1, 4
+        addiu t2, t2, -1
+        bnez  t2, op
+        nop
+
+# Run the RSP.
+        li    t0, 0xA4080000
+        sw    zero, 0(t0)
+        li    t0, 0xA4040010
+        li    t1, 1
+        sw    t1, 0(t0)
+
+        li    t2, 80
+wait:   addiu t2, t2, -1
+        bnez  t2, wait
+        nop
+
+poll:   lw    t1, 0(t0)
+        andi  t1, t1, 1
+        beqz  t1, poll
+        nop
+
+# Check the forty result words against the hand table.
+        la    t4, expect
+        li    t0, 0xA4000100
+        li    t2, 40
+chk:    lw    t5, 0(t0)
+        lw    t6, 0(t4)
+        bne   t5, t6, bad
+        nop
+        addiu t0, t0, 4
+        addiu t4, t4, 4
+        addiu t2, t2, -1
+        bnez  t2, chk
+        nop
+
+        la    a0, ok
+        b     show
+        nop
+bad:    la    a0, no
+show:   li    a1, 7
+        jal   print
+        nop
+done:   b     done
+        nop
+ok:     .ascii \"VU3 ok\\n\"
+no:     .ascii \"VU3 no\\n\"
+operands:
+        .word 0x7FFF7FFF, 0x80008000, 0x40007FFF, 0x80008000   # P
+        .word 0x7FFF0001, 0x8000FFFF, 0x40008000, 0x7FFF8000   # Q
+        .word 0x80008000, 0x80008000, 0x80008000, 0x80008000   # M = -1
+        .word 0x12341234, 0x12341234, 0x12341234, 0x12341234   # X
+        .word 0x00100010, 0x00100010, 0x00100010, 0x00100010   # Y
+        .word 0x00B000B1, 0x00B200B3, 0x00B400B5, 0x00B600B7   # B
+        .word 0x00C000C1, 0x00C200C3, 0x00C400C5, 0x00C600C7   # C
+        .word 0x00000000, 0x00000000, 0x00000000, 0x00000000   # Z
+expect:
+        .word 0x7FFF7FFF, 0x80008000, 0x7FFFFFFF, 0xFFFF8000   # VADD
+        .word 0x00007FFE, 0x00008001, 0x00007FFF, 0x80000000   # VSUB
+        .word 0x7FFF7FFF, 0x7FFF7FFF, 0x7FFF7FFF, 0x7FFF7FFF   # VMULF
+        .word 0x00C000C1, 0x00C200B3, 0x00C400C5, 0x00C600C7   # VMOV lane 3
+        .word 0x00010001, 0x00010001, 0x00010001, 0x00010001   # VSAR high
+        .word 0x23402340, 0x23402340, 0x23402340, 0x23402340   # VSAR mid
+        .word 0x00000000, 0x00000000, 0x00000000, 0x00000000   # VSAR low
+        .word 0x00B000B0, 0x00B200B2, 0x00B400B4, 0x00B600B6   # B[2] half
+        .word 0x00B000B0, 0x00B000B0, 0x00B400B4, 0x00B400B4   # B[4] quarter
+        .word 0x00B100B1, 0x00B100B1, 0x00B500B5, 0x00B500B5   # B[5] quarter
+ucode:  .word {ucode}
+",
+        nwords = words.len(),
+        ucode = words.join(", "),
+    );
+    assemble(&format!("{PRELUDE}\n{body}"), ENTRY, &[])
+        .unwrap_or_else(|e| panic!("the RSP vector3 program: {e}"))
+}
+
+#[test]
+fn a_program_runs_the_rsp_saturating_clamps_and_more() {
+    if !example() {
+        return;
+    }
+    let program = rsp_vector3_program();
+    let (out, clocks) = program_in_lockstep(&program, "VU3 ok\n", 400_000);
+    // "VU3 ok" prints only if the saturating VADD/VSUB (both clamp
+    // directions), VMULF's −1×−1 saturation, the single-lane VMOV, VSAR's
+    // three accumulator reads and the half- and quarter-broadcast
+    // selectors all produced the exact halfwords worked out by hand, and
+    // the forty result words agree with the executor step for step. What
+    // it does not catch: VMULU/VMACU and the other accumulate clamps, the
+    // clips and reciprocals (the next test), broadcast elements it does
+    // not use, and a fault both the RTL and the executor share away from
+    // the hand values — `tests/ip_n64_rsp.rs` sweeps the full arithmetic
+    // corpus.
+    println!(
+        "the RSP clamps, VMOV, VSAR and broadcasts ran {} events in {clocks} clocks",
+        out.agreed
+    );
+}
+
+/// A program that runs the RSP vector unit's **clips**: `VCH` and `VCR`
+/// each clamp a lane of `vs` to plus-and-minus the matching lane of `vt`,
+/// and `VCL` completes a thirty-two-bit clip that `VCH` begins on the
+/// high halves. Each result is worked out by hand from the unit's rules
+/// (`tests/n64/rsp.rs`) and held, step for step, to the executor.
+///
+/// `VCH v0, v1` and `VCR v0, v1` run on the same operands, which span
+/// every branch — `vs` and `vt` of the same sign and of opposite signs,
+/// `vs` inside the range and past each bound — so their outputs differ
+/// where the two clips differ (lanes 1 and 2, where `VCR` clamps to the
+/// ones'-complement of `vt` and `VCH` to its negation). Then a genuine
+/// thirty-two-bit clip: `VCH` on the high halves of four signed 32-bit
+/// values against `±0x3000` sets the flags, and `VCL` on the low halves
+/// produces the low sixteen bits of each clamped value —
+/// `0x1_5000 → +0x3000`, `0x1000` kept, `-0x1_5000 → -0x3000` (low
+/// `0xD000`), `-0x1000` kept (low `0xF000`) — so the `VCL` word depends on
+/// the `VCH` that preceded it and is not merely a repeat of it.
+fn rsp_clip_program() -> Image {
+    let microcode = assemble(
+        "
+        ctc2  zero, 0               # VCO = 0 (VCH sets its own anyway)
+        addiu t0, zero, 0x00        # &VS  (for VCH/VCR)
+        addiu t1, zero, 0x10        # &VT
+        addiu t2, zero, 0x20        # &VS_HI (32-bit clip, high halves)
+        addiu t3, zero, 0x30        # &VS_LO (low halves)
+        addiu t4, zero, 0x40        # &VT_HI
+        addiu t5, zero, 0x50        # &VT_LO
+        lqv   v0, 0(t0)
+        lqv   v1, 0(t1)
+        lqv   v2, 0(t2)
+        lqv   v3, 0(t3)
+        lqv   v4, 0(t4)
+        lqv   v5, 0(t5)
+        vch   v6, v0, v1           # clip vs to +/- vt (negation bound)
+        vcr   v7, v0, v1           # clip vs to +/- vt (ones'-complement)
+        vch   v8, v2, v4           # 32-bit clip, high halves: sets flags
+        vcl   v9, v3, v5           # 32-bit clip, low halves: uses them
+        addiu s0, zero, 0x100
+        sqv   v6, 0(s0)
+        sqv   v7, 1(s0)
+        sqv   v8, 2(s0)
+        sqv   v9, 3(s0)
+        break
+",
+        0,
+        &[],
+    )
+    .expect("the RSP clip microcode assembles");
+    let words: Vec<String> = microcode
+        .words
+        .iter()
+        .map(|w| format!("{w:#010x}"))
+        .collect();
+
+    let body = format!(
+        "
+main:
+        la    t0, ucode
+        li    t1, 0xA4001000
+        li    t2, {nwords}
+uc:     lw    t3, 0(t0)
+        sw    t3, 0(t1)
+        addiu t0, t0, 4
+        addiu t1, t1, 4
+        addiu t2, t2, -1
+        bnez  t2, uc
+        nop
+
+        la    t0, operands
+        li    t1, 0xA4000000
+        li    t2, 24
+op:     lw    t3, 0(t0)
+        sw    t3, 0(t1)
+        addiu t0, t0, 4
+        addiu t1, t1, 4
+        addiu t2, t2, -1
+        bnez  t2, op
+        nop
+
+        li    t0, 0xA4080000
+        sw    zero, 0(t0)
+        li    t0, 0xA4040010
+        li    t1, 1
+        sw    t1, 0(t0)
+
+        li    t2, 80
+wait:   addiu t2, t2, -1
+        bnez  t2, wait
+        nop
+
+poll:   lw    t1, 0(t0)
+        andi  t1, t1, 1
+        beqz  t1, poll
+        nop
+
+        la    t4, expect
+        li    t0, 0xA4000100
+        li    t2, 16
+chk:    lw    t5, 0(t0)
+        lw    t6, 0(t4)
+        bne   t5, t6, bad
+        nop
+        addiu t0, t0, 4
+        addiu t4, t4, 4
+        addiu t2, t2, -1
+        bnez  t2, chk
+        nop
+
+        la    a0, ok
+        b     show
+        nop
+bad:    la    a0, no
+show:   li    a1, 7
+        jal   print
+        nop
+done:   b     done
+        nop
+ok:     .ascii \"VCP ok\\n\"
+no:     .ascii \"VCP no\\n\"
+operands:
+        .word 0x00030002, 0xFFFB0003, 0x0005FFFB, 0x000A0003   # VS
+        .word 0xFFFDFFFD, 0x00030003, 0xFFFDFFFD, 0x00030003   # VT
+        .word 0x00010000, 0xFFFEFFFF, 0x00010000, 0xFFFEFFFF   # VS_HI
+        .word 0x50001000, 0xB000F000, 0x50001000, 0xB000F000   # VS_LO
+        .word 0x00000000, 0x00000000, 0x00000000, 0x00000000   # VT_HI
+        .word 0x30003000, 0x30003000, 0x30003000, 0x30003000   # VT_LO
+expect:
+        .word 0x00030003, 0xFFFD0003, 0x0005FFFB, 0x00030003   # VCH
+        .word 0x00030002, 0xFFFC0003, 0x0005FFFB, 0x00030003   # VCR
+        .word 0x00000000, 0x00000000, 0x00000000, 0x00000000   # VCH high
+        .word 0x30001000, 0xD000F000, 0x30001000, 0xD000F000   # VCL low
+ucode:  .word {ucode}
+",
+        nwords = words.len(),
+        ucode = words.join(", "),
+    );
+    assemble(&format!("{PRELUDE}\n{body}"), ENTRY, &[])
+        .unwrap_or_else(|e| panic!("the RSP clip program: {e}"))
+}
+
+#[test]
+fn a_program_runs_the_rsp_clips() {
+    if !example() {
+        return;
+    }
+    let program = rsp_clip_program();
+    let (out, clocks) = program_in_lockstep(&program, "VCP ok\n", 400_000);
+    // "VCP ok" prints only if VCH and VCR clipped to the exact halfwords
+    // worked out by hand (and differed where the two clips differ), and
+    // VCL completed a 32-bit clip whose low words depend on VCH's flags —
+    // all held to the executor step for step. What it does not catch: the
+    // VCE equal-to-ones' corner of VCL that these operands do not reach,
+    // and a fault both machines share away from the hand values —
+    // `tests/ip_n64_rsp.rs` sweeps the clips over the full corpus.
+    println!("the RSP clips ran {} events in {clocks} clocks", out.agreed);
+}
+
+/// A program that runs the RSP vector unit's **reciprocals** — `VRCP`,
+/// `VRCPL`, `VRCPH` and `VRSQ`, `VRSQL`, `VRSQH` — through the console,
+/// pinned at the two inputs whose results the unit's algorithm fixes
+/// without its lookup table: zero, where every reciprocal returns
+/// `0x7FFF_FFFF`, and `-32768`, where it returns `0xFFFF_0000`
+/// (`tests/n64/rsp.rs`, `Rsp::reciprocal`).
+///
+/// A single-precision reciprocal leaves its low sixteen bits in the
+/// destination lane and its high sixteen in the divide-out latch, which
+/// the paired `…H` form reads back; the double-precision `VRCPL`/`VRSQL`
+/// take the high half from a preceding `…H` and the low half from their
+/// own operand. So `VRCP 0` then `VRCPH` recover `0xFFFF` and `0x7FFF`,
+/// `VRCP -32768` then `VRCPH` recover `0x0000` and `0xFFFF`, the two
+/// square-root forms the same, and a `VRCPH`/`VRCPL` (and `VRSQH`/`VRSQL`)
+/// pair over a zero doubleword leaves `0xFFFF` low. Every one of the
+/// twelve result words is worked out by hand and held to the executor
+/// step for step.
+///
+/// The table-driven results for other inputs are **not** pinned here —
+/// they rest on the reciprocal tables, which `tests/ip_n64_rsp.rs` holds
+/// to the executor over all 65 536 inputs of each; what this adds is that
+/// the reciprocal instructions decode and run, and hit those two
+/// algorithmic special cases, with the RSP embedded in the console.
+fn rsp_reciprocal_program() -> Image {
+    let microcode = assemble(
+        "
+        addiu t0, zero, 0x00        # &IN  (lane 0 = 0, lane 1 = -32768)
+        addiu t7, zero, 0x10        # &Z   (zeros, to clear the result regs)
+        lqv   v0, 0(t0)
+        lqv   v2, 0(t7)             # v2 = 0: single-precision low halves
+        lqv   v3, 0(t7)             # v3 = 0: the paired high halves
+        lqv   v4, 0(t7)             # v4 = 0: double-precision results
+        vrcp  v2[0], v0[0]          # 1 / 0  -> low  0xFFFF; latch 0x7FFF
+        vrcph v3[0], v0[0]          #           high 0x7FFF
+        vrcp  v2[1], v0[1]          # 1 / -32768 -> low 0x0000; latch 0xFFFF
+        vrcph v3[1], v0[1]          #           high 0xFFFF
+        vrsq  v2[2], v0[0]          # rsqrt 0 -> low 0xFFFF; latch 0x7FFF
+        vrsqh v3[2], v0[0]          #           high 0x7FFF
+        vrsq  v2[3], v0[1]          # rsqrt -32768 -> low 0x0000; latch 0xFFFF
+        vrsqh v3[3], v0[1]          #           high 0xFFFF
+        vrcph v4[0], v0[0]          # double VRCP: take high (0), read latch
+        vrcpl v4[1], v0[0]          #   low half 0 -> 1 / 0 low 0xFFFF
+        vrsqh v4[2], v0[0]          # double VRSQ: take high (0), read latch
+        vrsql v4[3], v0[0]          #   low half 0 -> rsqrt 0 low 0xFFFF
+        addiu s0, zero, 0x100
+        sqv   v2, 0(s0)
+        sqv   v3, 1(s0)
+        sqv   v4, 2(s0)
+        break
+",
+        0,
+        &[],
+    )
+    .expect("the RSP reciprocal microcode assembles");
+    let words: Vec<String> = microcode
+        .words
+        .iter()
+        .map(|w| format!("{w:#010x}"))
+        .collect();
+
+    let body = format!(
+        "
+main:
+        la    t0, ucode
+        li    t1, 0xA4001000
+        li    t2, {nwords}
+uc:     lw    t3, 0(t0)
+        sw    t3, 0(t1)
+        addiu t0, t0, 4
+        addiu t1, t1, 4
+        addiu t2, t2, -1
+        bnez  t2, uc
+        nop
+
+        la    t0, operands
+        li    t1, 0xA4000000
+        li    t2, 8
+op:     lw    t3, 0(t0)
+        sw    t3, 0(t1)
+        addiu t0, t0, 4
+        addiu t1, t1, 4
+        addiu t2, t2, -1
+        bnez  t2, op
+        nop
+
+        li    t0, 0xA4080000
+        sw    zero, 0(t0)
+        li    t0, 0xA4040010
+        li    t1, 1
+        sw    t1, 0(t0)
+
+        li    t2, 80
+wait:   addiu t2, t2, -1
+        bnez  t2, wait
+        nop
+
+poll:   lw    t1, 0(t0)
+        andi  t1, t1, 1
+        beqz  t1, poll
+        nop
+
+        la    t4, expect
+        li    t0, 0xA4000100
+        li    t2, 12
+chk:    lw    t5, 0(t0)
+        lw    t6, 0(t4)
+        bne   t5, t6, bad
+        nop
+        addiu t0, t0, 4
+        addiu t4, t4, 4
+        addiu t2, t2, -1
+        bnez  t2, chk
+        nop
+
+        la    a0, ok
+        b     show
+        nop
+bad:    la    a0, no
+show:   li    a1, 7
+        jal   print
+        nop
+done:   b     done
+        nop
+ok:     .ascii \"RCP ok\\n\"
+no:     .ascii \"RCP no\\n\"
+operands:
+        .word 0x00008000, 0x00000000, 0x00000000, 0x00000000   # IN
+        .word 0x00000000, 0x00000000, 0x00000000, 0x00000000   # Z
+expect:
+        .word 0xFFFF0000, 0xFFFF0000, 0x00000000, 0x00000000   # lows
+        .word 0x7FFFFFFF, 0x7FFFFFFF, 0x00000000, 0x00000000   # highs
+        .word 0xFFFFFFFF, 0x7FFFFFFF, 0x00000000, 0x00000000   # double
+ucode:  .word {ucode}
+",
+        nwords = words.len(),
+        ucode = words.join(", "),
+    );
+    assemble(&format!("{PRELUDE}\n{body}"), ENTRY, &[])
+        .unwrap_or_else(|e| panic!("the RSP reciprocal program: {e}"))
+}
+
+#[test]
+fn a_program_runs_the_rsp_reciprocals() {
+    if !example() {
+        return;
+    }
+    let program = rsp_reciprocal_program();
+    let (out, clocks) = program_in_lockstep(&program, "RCP ok\n", 400_000);
+    // "RCP ok" prints only if VRCP/VRCPL/VRCPH and VRSQ/VRSQL/VRSQH
+    // decoded and ran, and the two algorithmic special cases (input 0 and
+    // -32768) left the exact 0x7FFF_FFFF and 0xFFFF_0000 worked out by
+    // hand, with the single- and double-precision latch hand-off between
+    // the low and high forms — all held to the executor step for step.
+    // What it does not catch: the table-driven reciprocal of any other
+    // input, which rests on the shared reading of the tables and is held
+    // exhaustively only in `tests/ip_n64_rsp.rs`.
+    println!(
+        "the RSP reciprocals ran {} events in {clocks} clocks",
+        out.agreed
+    );
+}
+
+/// A program that runs the RSP's **vector loads and stores other than
+/// `LQV`/`SQV`/`LDV`/`SDV`** — the byte-into-each-lane loads `LPV`, `LUV`
+/// and `LHV`, the packed `LFV`, the load-right `LRV`, and the rotating
+/// `SWV` and transposing `STV` stores — against a byte pattern worked out
+/// by hand and held, step for step, to the executor.
+///
+/// DMEM holds the sixteen bytes `01 02 … 10`. From them:
+/// * `LPV` puts each of the first eight bytes in a lane's high byte
+///   (`<< 8`), `LUV` and `LHV` shift by seven, and `LHV` takes every
+///   other byte;
+/// * `LFV` packs four bytes into alternating lanes;
+/// * `LRV` from an address twelve past the line loads those twelve bytes
+///   into the register's tail, leaving the first four zero;
+/// * `SWV` writes all sixteen bytes of the `LPV` result starting three
+///   past an eight-byte boundary, so they wrap within it;
+/// * `STV` writes lane *k* of register `v8+k` — eight registers each
+///   holding a distinct constant — so the sixteen bytes are a transpose.
+///
+/// The RSP copies the `SWV` and `STV` results next to the loads, and the
+/// processor checks all twenty-eight result words against the hand table.
+fn rsp_loadstore_program() -> Image {
+    let microcode = assemble(
+        "
+        addiu t0, zero, 0x00        # &pattern (01..10)
+        addiu t1, zero, 0x0C        # LRV address: twelve into the line
+        addiu t2, zero, 0x203       # SWV address: three past a boundary
+        addiu t3, zero, 0x300       # STV address
+        addiu t5, zero, 0x200       # the SWV result, to read back
+        addiu t6, zero, 0x80        # the eight STV source registers
+        addiu t7, zero, 0x10        # zeros, to clear the partial-load dests
+        lqv   v6, 0(t7)
+        lqv   v7, 0(t7)
+        lpv   v1, 0(t0)
+        luv   v2, 0(t0)
+        lhv   v3, 0(t0)
+        lfv   v6, 0(t0)
+        lrv   v7, 0(t1)
+        lqv   v8, 0(t6)
+        lqv   v9, 1(t6)
+        lqv   v10, 2(t6)
+        lqv   v11, 3(t6)
+        lqv   v12, 4(t6)
+        lqv   v13, 5(t6)
+        lqv   v14, 6(t6)
+        lqv   v15, 7(t6)
+        swv   v1, 0(t2)
+        stv   v8, 0(t3)
+        lqv   v20, 0(t5)
+        lqv   v21, 0(t3)
+        addiu s0, zero, 0x100
+        sqv   v1, 0(s0)
+        sqv   v2, 1(s0)
+        sqv   v3, 2(s0)
+        sqv   v6, 3(s0)
+        sqv   v7, 4(s0)
+        sqv   v20, 5(s0)
+        sqv   v21, 6(s0)
+        break
+",
+        0,
+        &[],
+    )
+    .expect("the RSP load/store microcode assembles");
+    let words: Vec<String> = microcode
+        .words
+        .iter()
+        .map(|w| format!("{w:#010x}"))
+        .collect();
+
+    let body = format!(
+        "
+main:
+        la    t0, ucode
+        li    t1, 0xA4001000
+        li    t2, {nwords}
+uc:     lw    t3, 0(t0)
+        sw    t3, 0(t1)
+        addiu t0, t0, 4
+        addiu t1, t1, 4
+        addiu t2, t2, -1
+        bnez  t2, uc
+        nop
+
+        la    t0, operands
+        li    t1, 0xA4000000
+        li    t2, 64
+op:     lw    t3, 0(t0)
+        sw    t3, 0(t1)
+        addiu t0, t0, 4
+        addiu t1, t1, 4
+        addiu t2, t2, -1
+        bnez  t2, op
+        nop
+
+        li    t0, 0xA4080000
+        sw    zero, 0(t0)
+        li    t0, 0xA4040010
+        li    t1, 1
+        sw    t1, 0(t0)
+
+        li    t2, 100
+wait:   addiu t2, t2, -1
+        bnez  t2, wait
+        nop
+
+poll:   lw    t1, 0(t0)
+        andi  t1, t1, 1
+        beqz  t1, poll
+        nop
+
+        la    t4, expect
+        li    t0, 0xA4000100
+        li    t2, 28
+chk:    lw    t5, 0(t0)
+        lw    t6, 0(t4)
+        bne   t5, t6, bad
+        nop
+        addiu t0, t0, 4
+        addiu t4, t4, 4
+        addiu t2, t2, -1
+        bnez  t2, chk
+        nop
+
+        la    a0, ok
+        b     show
+        nop
+bad:    la    a0, no
+show:   li    a1, 7
+        jal   print
+        nop
+done:   b     done
+        nop
+ok:     .ascii \"VLS ok\\n\"
+no:     .ascii \"VLS no\\n\"
+operands:
+        .word 0x01020304, 0x05060708, 0x090A0B0C, 0x0D0E0F10   # 0x00: pattern
+        .word 0x00000000, 0x00000000, 0x00000000, 0x00000000   # 0x10
+        .word 0x00000000, 0x00000000, 0x00000000, 0x00000000   # 0x20
+        .word 0x00000000, 0x00000000, 0x00000000, 0x00000000   # 0x30
+        .word 0x00000000, 0x00000000, 0x00000000, 0x00000000   # 0x40
+        .word 0x00000000, 0x00000000, 0x00000000, 0x00000000   # 0x50
+        .word 0x00000000, 0x00000000, 0x00000000, 0x00000000   # 0x60
+        .word 0x00000000, 0x00000000, 0x00000000, 0x00000000   # 0x70
+        .word 0x00E000E0, 0x00E000E0, 0x00E000E0, 0x00E000E0   # 0x80: v8
+        .word 0x00E100E1, 0x00E100E1, 0x00E100E1, 0x00E100E1   # 0x90: v9
+        .word 0x00E200E2, 0x00E200E2, 0x00E200E2, 0x00E200E2   # 0xA0: v10
+        .word 0x00E300E3, 0x00E300E3, 0x00E300E3, 0x00E300E3   # 0xB0: v11
+        .word 0x00E400E4, 0x00E400E4, 0x00E400E4, 0x00E400E4   # 0xC0: v12
+        .word 0x00E500E5, 0x00E500E5, 0x00E500E5, 0x00E500E5   # 0xD0: v13
+        .word 0x00E600E6, 0x00E600E6, 0x00E600E6, 0x00E600E6   # 0xE0: v14
+        .word 0x00E700E7, 0x00E700E7, 0x00E700E7, 0x00E700E7   # 0xF0: v15
+expect:
+        .word 0x01000200, 0x03000400, 0x05000600, 0x07000800   # LPV
+        .word 0x00800100, 0x01800200, 0x02800300, 0x03800400   # LUV
+        .word 0x00800180, 0x02800380, 0x04800580, 0x06800780   # LHV
+        .word 0x00800280, 0x04800680, 0x00000000, 0x00000000   # LFV
+        .word 0x00000000, 0x01020304, 0x05060708, 0x090A0B0C   # LRV
+        .word 0x00080001, 0x00020003, 0x00040005, 0x00060007   # SWV
+        .word 0x00E000E1, 0x00E200E3, 0x00E400E5, 0x00E600E7   # STV
+ucode:  .word {ucode}
+",
+        nwords = words.len(),
+        ucode = words.join(", "),
+    );
+    assemble(&format!("{PRELUDE}\n{body}"), ENTRY, &[])
+        .unwrap_or_else(|e| panic!("the RSP load/store program: {e}"))
+}
+
+#[test]
+fn a_program_runs_the_rsp_vector_loads_and_stores() {
+    if !example() {
+        return;
+    }
+    let program = rsp_loadstore_program();
+    let (out, clocks) = program_in_lockstep(&program, "VLS ok\n", 400_000);
+    // "VLS ok" prints only if LPV, LUV, LHV, LFV and LRV loaded, and SWV
+    // and STV stored, the exact byte patterns worked out by hand, and the
+    // twenty-eight result words agree with the executor step for step.
+    // What it does not catch: these kinds at element offsets other than
+    // zero and at every misalignment, and LTV (the load transpose), which
+    // `tests/ip_n64_rsp.rs` sweeps; and a fault both machines share away
+    // from the hand bytes.
+    println!(
+        "the RSP vector loads and stores ran {} events in {clocks} clocks",
+        out.agreed
+    );
+}
+
 /// A program that runs CP1 instructions through the console's memory.
 ///
 /// It loads two single-precision constants from RDRAM with `LWC1`, does
@@ -1879,6 +2587,454 @@ fn a_program_exercises_fpu_exceptions() {
     // cause polled, the signalling-NaN compares, and the long formats.
     println!(
         "the FPU raised and reported its exceptions in {} events, {clocks} clocks",
+        out.agreed
+    );
+}
+
+/// A program that exercises the FPU's **long (W / L 64-bit integer)
+/// formats** through the console: the conversions into and out of them
+/// and the directed `ROUND`/`TRUNC`/`CEIL`/`FLOOR` to them.
+///
+/// It needs no floating-point bit pattern worked out by hand: every float
+/// is built from an integer with `CVT.*.L`, and every result checked is
+/// an integer read back whole. A long loaded with `LDC1` is widened to a
+/// double (`CVT.D.L`) and narrowed back (`CVT.L.D`) to the same long; a
+/// long is widened to a single (`CVT.S.L`), narrowed to a word
+/// (`CVT.W.S`) and to a long (`CVT.L.S`); and `2.5` and `3.5`, built as
+/// `5.0/2.0` and `7.0/2.0`, are rounded to a long each way —
+/// `ROUND` to nearest-even (`2`, `4`), `TRUNC` toward zero (`2`), `CEIL`
+/// toward `+∞` (`3`, and `−2` from `−2.5`), `FLOOR` toward `−∞` (`2`, and
+/// `−3` from `−2.5`) — and `2.5`/`−2.5` are rounded to a word with
+/// `ROUND.W.S` and `TRUNC.W.S`. Each integer is pinned by hand and the
+/// run held to the executor step for step.
+fn fpu_long_program() -> Image {
+    let body = "
+main:
+        la    t0, lconsts
+        la    t1, out
+
+# CVT.D.L then CVT.L.D round-trips the long 1234567 (0x12D687).
+        ldc1  f0, 24(t0)
+        cvt.d.l f2, f0
+        cvt.l.d f4, f2
+        sdc1  f4, 0(t1)
+        lw    t2, 0(t1)
+        bne   t2, zero, bad
+        nop
+        lw    t2, 4(t1)
+        li    t3, 0x0012D687
+        bne   t2, t3, bad
+        nop
+
+# CVT.S.L, CVT.W.S and CVT.L.S on the long 12345 (0x3039).
+        ldc1  f6, 32(t0)
+        cvt.s.l f8, f6
+        cvt.w.s f10, f8
+        mfc1  t2, f10
+        li    t3, 0x3039
+        bne   t2, t3, bad
+        nop
+        cvt.l.s f12, f8
+        sdc1  f12, 0(t1)
+        lw    t2, 0(t1)
+        bne   t2, zero, bad
+        nop
+        lw    t2, 4(t1)
+        li    t3, 0x3039
+        bne   t2, t3, bad
+        nop
+
+# Build 2.5 = 5.0 / 2.0 and 3.5 = 7.0 / 2.0, round to a long each way.
+        ldc1  f14, 0(t0)
+        cvt.d.l f14, f14               # 5.0
+        ldc1  f16, 8(t0)
+        cvt.d.l f16, f16               # 2.0
+        ctc1  zero, 31                 # round to nearest
+        div.d f18, f14, f16            # 2.5
+
+        round.l.d f20, f18             # nearest even -> 2
+        sdc1  f20, 0(t1)
+        lw    t2, 0(t1)
+        bne   t2, zero, bad
+        nop
+        lw    t2, 4(t1)
+        li    t3, 2
+        bne   t2, t3, bad
+        nop
+
+        trunc.l.d f20, f18             # toward zero -> 2
+        sdc1  f20, 0(t1)
+        lw    t2, 4(t1)
+        li    t3, 2
+        bne   t2, t3, bad
+        nop
+
+        ceil.l.d f20, f18              # toward +inf -> 3
+        sdc1  f20, 0(t1)
+        lw    t2, 4(t1)
+        li    t3, 3
+        bne   t2, t3, bad
+        nop
+
+        floor.l.d f20, f18             # toward -inf -> 2
+        sdc1  f20, 0(t1)
+        lw    t2, 4(t1)
+        li    t3, 2
+        bne   t2, t3, bad
+        nop
+
+        neg.d f22, f18                 # -2.5
+        floor.l.d f20, f22             # toward -inf -> -3
+        sdc1  f20, 0(t1)
+        lw    t2, 0(t1)
+        li    t3, 0xFFFFFFFF
+        bne   t2, t3, bad
+        nop
+        lw    t2, 4(t1)
+        li    t3, 0xFFFFFFFD
+        bne   t2, t3, bad
+        nop
+        ceil.l.d f20, f22              # toward +inf -> -2
+        sdc1  f20, 0(t1)
+        lw    t2, 4(t1)
+        li    t3, 0xFFFFFFFE
+        bne   t2, t3, bad
+        nop
+
+        ldc1  f14, 16(t0)
+        cvt.d.l f14, f14               # 7.0
+        div.d f26, f14, f16            # 3.5
+        round.l.d f20, f26             # nearest even -> 4
+        sdc1  f20, 0(t1)
+        lw    t2, 4(t1)
+        li    t3, 4
+        bne   t2, t3, bad
+        nop
+
+# ROUND.W.S and TRUNC.W.S on 2.5 and -2.5 (built as singles).
+        cvt.s.d f24, f18               # single 2.5
+        round.w.s f28, f24             # nearest even -> 2
+        mfc1  t2, f28
+        li    t3, 2
+        bne   t2, t3, bad
+        nop
+        neg.s f25, f24                 # single -2.5
+        trunc.w.s f28, f25             # toward zero -> -2
+        mfc1  t2, f28
+        li    t3, -2
+        bne   t2, t3, bad
+        nop
+
+        la    a0, ok
+        b     show
+        nop
+bad:    la    a0, no
+show:   li    a1, 6
+        jal   print
+        nop
+done:   b     done
+        nop
+ok:     .ascii \"FL ok\\n\"
+no:     .ascii \"FL no\\n\"
+lconsts:
+        .word 0x00000000, 0x00000005   # long 5
+        .word 0x00000000, 0x00000002   # long 2
+        .word 0x00000000, 0x00000007   # long 7
+        .word 0x00000000, 0x0012D687   # long 1234567
+        .word 0x00000000, 0x00003039   # long 12345
+out:    .word 0, 0
+";
+    assemble(&format!("{PRELUDE}\n{body}"), ENTRY, &[])
+        .unwrap_or_else(|e| panic!("the FPU long program: {e}"))
+}
+
+#[test]
+fn a_program_exercises_the_long_fpu_formats() {
+    if !example() {
+        return;
+    }
+    let program = fpu_long_program();
+    let (out, clocks) = program_in_lockstep(&program, "FL ok\n", 400_000);
+    // "FL ok" prints only if CVT.D.L/CVT.L.D round-tripped a long, CVT.S.L
+    // /CVT.W.S/CVT.L.S converted another, and ROUND/TRUNC/CEIL/FLOOR to a
+    // long and to a word rounded 2.5, 3.5 and -2.5 the one way each mode
+    // rounds — every integer pinned by hand and held to the executor step
+    // for step. What it does not catch: the out-of-range operand that
+    // makes CVT.L an unimplemented trap (held in the exceptions tests'
+    // relatives and `tests/ip_vr4300.rs`), and a fault both the RTL and
+    // the executor share away from the hand integers.
+    println!(
+        "the FPU long formats ran {} CP1-bearing events in {clocks} clocks",
+        out.agreed
+    );
+}
+
+/// A program that exercises the FPU's **flush-to-zero (FCSR.FS)** path and
+/// the **enabled-exception trap-on-raise** path through the console.
+///
+/// A tiny result — `2^-126 × 0.5 = 2^-127`, below the smallest normal
+/// single — is produced three ways: with `FS` set and round-to-nearest it
+/// flushes to `+0`; with `FS` set and round-toward-`+∞` it becomes the
+/// smallest normal number `0x0080_0000`; both leave the Underflow and
+/// Inexact causes and neither traps. With `FS` clear the same tiny result
+/// is the unimplemented operation, which always traps — caught by a
+/// handler the program installs that steps over it so the cause can be
+/// read. Then the enabled-trap path: with Invalid enabled, `0.0/0.0`
+/// takes the trap and leaves its destination register untouched; with
+/// Division enabled, `1.0/0.0` likewise. Every cause and every result is
+/// worked out by hand, the traps included, and held to the executor step
+/// for step.
+fn fpu_flush_program() -> Image {
+    let body = "
+main:
+        la    t0, handler
+        li    t1, 0xA0000180
+        lw    t2, 0(t0)
+        sw    t2, 0(t1)
+        lw    t2, 4(t0)
+        sw    t2, 4(t1)
+        lw    t2, 8(t0)
+        sw    t2, 8(t1)
+        lw    t2, 12(t0)
+        sw    t2, 12(t1)
+
+        la    t0, fconsts
+        li    t6, 0x3F000             # the cause field, bits 17:12
+
+# 1. FS + round to nearest: the tiny result flushes to +0, no trap.
+        li    t4, 0x01000000          # FS
+        ctc1  t4, 31
+        lwc1  f0, 0(t0)               # 2^-126, the smallest normal single
+        lwc1  f1, 4(t0)               # 0.5
+        mul.s f2, f0, f1              # 2^-127: tiny
+        mfc1  t1, f2
+        bne   t1, zero, bad
+        nop
+        cfc1  t1, 31
+        and   t1, t1, t6
+        li    t2, 0x3000              # Underflow | Inexact
+        bne   t1, t2, bad
+        nop
+
+# 2. FS + round toward +inf: the tiny result becomes the smallest normal.
+        li    t4, 0x01000002          # FS | RM = toward +inf
+        ctc1  t4, 31
+        mul.s f4, f0, f1
+        mfc1  t1, f4
+        li    t2, 0x00800000
+        bne   t1, t2, bad
+        nop
+        cfc1  t1, 31
+        and   t1, t1, t6
+        li    t2, 0x3000
+        bne   t1, t2, bad
+        nop
+
+# 3. FS clear: the tiny result is the unimplemented operation, which traps.
+        ctc1  zero, 31
+        mul.s f6, f0, f1              # traps; the handler steps over it
+        cfc1  t1, 31
+        and   t1, t1, t6
+        li    t2, 0x20000             # Unimplemented
+        bne   t1, t2, bad
+        nop
+
+# 4. Invalid enabled: 0.0 / 0.0 takes the trap and does not write fd.
+        li    t4, 0x800               # enable Invalid
+        ctc1  t4, 31
+        lwc1  f8, 8(t0)               # 0.0
+        lwc1  f10, 12(t0)             # a sentinel, 1.0, in the destination
+        div.s f10, f8, f8            # 0/0, Invalid, enabled -> trap
+        cfc1  t1, 31
+        and   t1, t1, t6
+        li    t2, 0x10000             # Invalid cause
+        bne   t1, t2, bad
+        nop
+        mfc1  t1, f10                 # the destination kept its sentinel
+        li    t2, 0x3F800000
+        bne   t1, t2, bad
+        nop
+
+# 5. Division enabled: 1.0 / 0.0 takes the trap and does not write fd.
+        li    t4, 0x400               # enable Division
+        ctc1  t4, 31
+        lwc1  f12, 12(t0)             # 1.0
+        lwc1  f14, 12(t0)             # sentinel
+        div.s f14, f12, f8           # 1/0, Division, enabled -> trap
+        cfc1  t1, 31
+        and   t1, t1, t6
+        li    t2, 0x8000              # Division cause
+        bne   t1, t2, bad
+        nop
+        mfc1  t1, f14
+        li    t2, 0x3F800000
+        bne   t1, t2, bad
+        nop
+
+        la    a0, ok
+        b     show
+        nop
+bad:    la    a0, no
+show:   li    a1, 6
+        jal   print
+        nop
+done:   b     done
+        nop
+handler:
+        mfc0  k0, 14
+        addiu k0, k0, 4
+        mtc0  k0, 14
+        eret
+ok:     .ascii \"FU ok\\n\"
+no:     .ascii \"FU no\\n\"
+fconsts:.word 0x00800000, 0x3F000000, 0x00000000, 0x3F800000
+";
+    assemble(&format!("{PRELUDE}\n{body}"), ENTRY, &[])
+        .unwrap_or_else(|e| panic!("the FPU flush program: {e}"))
+}
+
+#[test]
+fn a_program_exercises_fpu_underflow_and_enabled_traps() {
+    if !example() {
+        return;
+    }
+    let program = fpu_flush_program();
+    let (out, clocks) = program_in_lockstep(&program, "FU ok\n", 400_000);
+    // "FU ok" prints only if a tiny result flushed to +0 under FS and
+    // round-to-nearest, became the smallest normal under FS and round
+    // toward +inf (both leaving Underflow|Inexact and neither trapping),
+    // trapped as the unimplemented operation with FS clear, and the
+    // enabled Invalid and Division exceptions each took the trap through
+    // the installed handler and left their destination untouched — every
+    // cause and result pinned by hand and held to the executor step for
+    // step, the traps included. What it does not catch: the enabled
+    // Overflow, Underflow and Inexact traps (only Invalid and Division are
+    // taken here), and a fault both machines share away from the hand
+    // values.
+    println!(
+        "the FPU flush-to-zero and enabled traps ran {} events in {clocks} clocks",
+        out.agreed
+    );
+}
+
+/// A program that exercises the FPU's **signalling-NaN compares** through
+/// the console, where the VR4300 does not follow IEEE's quiet/signalling
+/// convention: a NaN whose top fraction bit is **set** makes every
+/// compare raise Invalid, and a predicate with its signalling bit set
+/// (`c.seq`, `c.lt`, …) raises Invalid on any unordered compare whatever
+/// the NaN (`tests/n64/fpu.rs`, measured against n64-systemtest).
+///
+/// So with a "quiet" NaN `0x7FC0_0000` (top fraction bit set) and a
+/// "signalling" NaN `0x7FA0_0000` (top bit clear):
+/// * `c.eq.s` (non-signalling) against the quiet NaN raises Invalid;
+/// * `c.eq.s` against the signalling NaN does **not**;
+/// * `c.seq.s` (signalling) against the signalling NaN raises Invalid;
+/// * `c.lt.s` (signalling) against the quiet NaN raises Invalid;
+/// * `c.lt.s` of two ordered numbers raises nothing and sets the flag.
+///
+/// Every cause bit and the condition flag each compare leaves is pinned
+/// by hand and the run held to the executor step for step. Enabled
+/// exceptions are left off, so the causes are read with `CFC1` and the
+/// flag taken each way with `BC1T`/`BC1F`, no trap.
+fn fpu_snan_program() -> Image {
+    let body = "
+main:
+        la    t0, nconsts
+        li    t6, 0x3F000             # the cause field, bits 17:12
+        lwc1  f0, 0(t0)               # quiet NaN  0x7FC00000 (top frac set)
+        lwc1  f1, 4(t0)               # signalling 0x7FA00000 (top frac clear)
+        lwc1  f2, 8(t0)               # 1.0
+        lwc1  f3, 12(t0)              # 2.0
+
+# 1. A non-signalling compare against the quiet NaN raises Invalid.
+        ctc1  zero, 31
+        c.eq.s f0, f2
+        bc1t  bad                     # unordered: the flag is false
+        nop
+        cfc1  t1, 31
+        and   t1, t1, t6
+        li    t2, 0x10000
+        bne   t1, t2, bad
+        nop
+
+# 2. The same against the signalling NaN raises nothing.
+        ctc1  zero, 31
+        c.eq.s f1, f2
+        bc1t  bad                     # flag false
+        nop
+        cfc1  t1, 31
+        and   t1, t1, t6
+        bne   t1, zero, bad
+        nop
+
+# 3. A signalling predicate against the signalling NaN raises Invalid.
+        ctc1  zero, 31
+        c.seq.s f1, f2
+        bc1t  bad                     # flag false
+        nop
+        cfc1  t1, 31
+        and   t1, t1, t6
+        li    t2, 0x10000
+        bne   t1, t2, bad
+        nop
+
+# 4. A signalling predicate against the quiet NaN raises Invalid.
+        ctc1  zero, 31
+        c.lt.s f0, f2
+        bc1t  bad                     # flag false
+        nop
+        cfc1  t1, 31
+        and   t1, t1, t6
+        li    t2, 0x10000
+        bne   t1, t2, bad
+        nop
+
+# 5. An ordered signalling compare raises nothing and sets the flag.
+        ctc1  zero, 31
+        c.lt.s f2, f3                 # 1.0 < 2.0
+        bc1f  bad                     # flag true
+        nop
+        cfc1  t1, 31
+        and   t1, t1, t6
+        bne   t1, zero, bad
+        nop
+
+        la    a0, ok
+        b     show
+        nop
+bad:    la    a0, no
+show:   li    a1, 6
+        jal   print
+        nop
+done:   b     done
+        nop
+ok:     .ascii \"FN ok\\n\"
+no:     .ascii \"FN no\\n\"
+nconsts:.word 0x7FC00000, 0x7FA00000, 0x3F800000, 0x40000000
+";
+    assemble(&format!("{PRELUDE}\n{body}"), ENTRY, &[])
+        .unwrap_or_else(|e| panic!("the FPU signalling-NaN program: {e}"))
+}
+
+#[test]
+fn a_program_compares_signalling_nans() {
+    if !example() {
+        return;
+    }
+    let program = fpu_snan_program();
+    let (out, clocks) = program_in_lockstep(&program, "FN ok\n", 400_000);
+    // "FN ok" prints only if the VR4300's compare rules held: a top-bit
+    // -set NaN made even a non-signalling c.eq raise Invalid, a
+    // signalling predicate raised Invalid on any unordered compare, a
+    // top-bit-clear NaN against a non-signalling predicate raised nothing,
+    // and an ordered compare set the flag with no cause — each pinned by
+    // hand (cause and flag) and held to the executor step for step. What
+    // it does not catch: the compares taken as traps with Invalid enabled
+    // (the flush/trap test takes Invalid as a trap for a different op),
+    // the double-precision compares, and a fault both machines share away
+    // from the hand values.
+    println!(
+        "the FPU signalling-NaN compares ran {} events in {clocks} clocks",
         out.agreed
     );
 }
