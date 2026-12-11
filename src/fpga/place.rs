@@ -9462,7 +9462,7 @@ fn improve(
     placement: &mut Placement,
     report: &mut PlacementReport,
 ) {
-    if options.refine != Refine::Descend {
+    if matches!(options.refine, Refine::Anneal | Refine::Both) {
         anneal(
             netlist,
             graph,
@@ -14936,8 +14936,12 @@ mod tests {
     }
 
     /// **The descent does not read the seed.** Placed globally and refined
-    /// by `descend`, a forty-cell chain lands on the same sites at two seeds,
-    /// and the descent ends no longer than legalisation left it. The anneal
+    /// by `descend`, with or without the thresholds' passes before it, a
+    /// forty-cell chain lands on the same sites at two seeds, no anneal runs,
+    /// and the placement ends no longer than legalisation left it. The
+    /// `temperatures` assertion is the one that would have caught `Wander`
+    /// annealing first, as it did for a day: the seed then reached it only
+    /// through the anneal, and a seed sweep of the 7-series flow found it. The anneal
     /// on the same netlist at the same two seeds does not agree with itself,
     /// which is what makes the first assertion worth having: a seed that
     /// leaked into the descent's path, through the anneal or the probe, would
@@ -14957,11 +14961,17 @@ mod tests {
                 place(&netlist, &arch, &graph, &Constraints::new(), &options).unwrap();
             (placement.to_text(&netlist, &graph), report)
         };
-        let (one, report) = at(1, Refine::Descend);
-        let (two, _) = at(2, Refine::Descend);
-        assert_eq!(one, two);
-        assert!(report.hpwl_after <= report.hpwl_before, "{report:?}");
-        assert_eq!(report.temperatures, 0, "no anneal ran");
+        for refine in [Refine::Descend, Refine::Wander] {
+            let (one, report) = at(1, refine);
+            let (two, _) = at(2, refine);
+            assert_eq!(one, two, "{refine:?}");
+            assert!(
+                report.hpwl_after <= report.hpwl_before,
+                "{refine:?}: {report:?}"
+            );
+            assert_eq!(report.temperatures, 0, "{refine:?}: an anneal ran");
+        }
+        let (_, report) = at(1, Refine::Descend);
         assert_eq!(
             report.spread,
             vec![("lut".to_owned(), 40)],
