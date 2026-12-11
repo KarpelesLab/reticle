@@ -105,6 +105,16 @@ git -C husky/fpga/tracewhisperer submodule update --init
 examples/husky/build.sh husky /tmp/husky
 ```
 
+`build.sh` passes `--no-timing-driven` since 11 December 2026, when a
+7-series design with a clock's period, as `husky.rcf` gives this one,
+became timing-driven by default (`docs/fpga.md`, "Timing-driven by
+default on the 7 series"): every figure below for `build.sh` was measured
+on the build placed and routed without regard to time, and the flag asks
+for that build. Whether the bitstream is byte for byte the one recorded
+was not checked for this design, only for the card bench's.
+`build_plus.sh` passes `--timing-driven` and was timing-driven when every
+Husky Plus figure was measured; it is unchanged.
+
 The design fits and places as of 2026-10-19, in four to five minutes;
 whether it routes is the open question, and the section at the end says
 what is known.

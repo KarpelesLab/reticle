@@ -54,6 +54,15 @@
 # a slice holds eight rather than four, which packs and routes this design
 # differently, and that has not been on a board; see docs/fpga-vivado-parity.md,
 # "Eight flip-flops a slice".
+# `--no-timing-driven` for the same reason as well: since 2026-12-11 a
+# 7-series build whose design has a clock's period, as husky.rcf gives this
+# one, is placed and routed for time unless told not to, and every build of
+# this script that was measured, on a board or by its hash in
+# docs/fpga-vivado-parity.md, was placed and routed without regard to time.
+# The flag is the build of before (docs/fpga.md, "Timing-driven by default
+# on the 7 series"); that this design's bitstream is unchanged by it was not
+# checked, only that the card bench's is. build_plus.sh was timing-driven
+# all along and says so.
 set -eu
 
 husky=${1:?usage: build.sh <chipwhisperer-husky-fpga checkout> <output dir>}
@@ -65,7 +74,7 @@ reticle=${RETICLE:-reticle}
 mkdir -p "$out"
 exec "$reticle" fpga \
     --wide-muxes off --memories legacy --delay-model legacy --synthesis legacy \
-    --srl-min 0 --route-throughs off \
+    --srl-min 0 --route-throughs off --no-timing-driven \
     --device xc7a35t-ftg256 \
     --top cwhusky_top \
     --define INTERVAL_MATCHING=1 --define ESAD --define BB_LIMIT \

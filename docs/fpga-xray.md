@@ -1,5 +1,21 @@
 # A real Xilinx 7-series fabric, and a real `.bit`
 
+> **Every build recorded here before 11 December 2026 was placed and
+> routed without regard to time unless it says `--timing-driven`.** Since
+> that day a 7-series `reticle fpga --bitstream` build whose design has a
+> clock's period is timing-driven by default, and `--no-timing-driven` is
+> how to get the build these sections measured (`docs/fpga.md`,
+> "Timing-driven by default on the 7 series"). The command lines below that
+> reproduce a recorded bitstream or figure of a clocked design now say
+> `--no-timing-driven`; the ones that say `--timing-driven` were
+> timing-driven when measured and are unchanged; a design with no period
+> (`sw_led`, `pmod_bidir`) builds as it did either way.
+> `examples/husky/build.sh` passes `--no-timing-driven` for the same
+> reason, and `build_plus.sh` `--timing-driven`, as it always has. What
+> was CHECKED that the flag gives the old build: one design, the card
+> bench, byte for byte against the flow before the change
+> (`docs/fpga.md`). Nothing recorded below was re-measured for this note.
+
 ## A status word whose fields came back moved, and what it is not
 
 **EXPLAINED AND FIXED, 9 October 2026: it was the clock.** A global clock
@@ -1720,15 +1736,21 @@ reticle fpga --device xc7a35t-cpg236 \
 # few seconds longer:
 reticle fpga --device xc7a35t-cpg236 \
     --constraints examples/basys3/blink.rcf \
-    --bitstream blink.bit --report \
+    --bitstream blink.bit --report --no-timing-driven \
     examples/basys3/blink.v
 
 # and the PLL, which nothing has run on a part yet (see "The PLL"):
 reticle fpga --device xc7a35t-cpg236 \
     --constraints examples/basys3/pll_blink.rcf \
-    --bitstream pll_blink.bit --report \
+    --bitstream pll_blink.bit --report --no-timing-driven \
     examples/basys3/pll_blink.v
 ```
+
+`--no-timing-driven` on the two clocked ones (since 11 December 2026):
+both have a clock's period (`blink.rcf`'s `create_clock`, `pll_blink.v`'s
+`clock_mhz`), so without it they would now be placed and routed for
+time, which is not the build `blink.v` was watched on the part with.
+`sw_led.v` has no clock and builds the same either way.
 
 `--chipdb <dir>` names the database explicitly; `RETICLE_CHIPDB` is the
 fallback; the cache comes after both, and a download after that unless
@@ -2796,9 +2818,13 @@ would pass with the table wrong.
 ```sh
 reticle fpga --device xc7a35t-cpg236 \
     --constraints examples/basys3/lutram.rcf \
-    --bitstream lutram.bit \
+    --bitstream lutram.bit --no-timing-driven \
     examples/basys3/lutram.v
 ```
+
+(`--no-timing-driven` since 11 December 2026: `lutram.rcf` declares a
+clock, so the build without it is now timing-driven and not the one this
+section describes.)
 
 `SW0..SW3` is the write address, `SW4..SW7` the word, `SW8..SW11` the read
 address; `BTNC` writes while held; `LD0..LD3` show the word at the read
@@ -3029,8 +3055,15 @@ header lists what each kind of failure would look like on the LEDs.
 ```sh
 reticle fpga examples/basys3/bram_rom.v --device xc7a35t-cpg236 \
     --constraints examples/basys3/bram_rom.rcf \
-    --bitstream /tmp/bram_rom.bit --output-dir /tmp
+    --bitstream /tmp/bram_rom.bit --output-dir /tmp --no-timing-driven
 ```
+
+(The notes below were printed on 2026-10-08, by a build with no regard to
+time; `bram_rom.rcf`'s 10 ns clock makes today's build without
+`--no-timing-driven` a timing-driven one, whose counts were not measured.
+`tests/fpga_xray_bram.rs` places through the library, which is not
+timing-driven unless asked, so what it asserts below is still the untimed
+build.)
 
 ```
 note: 17 of 17 signal(s) with a reader routed
@@ -7912,9 +7945,16 @@ is left alone). Mapping makes it eight `CARRY4`. Built with
 ```sh
 reticle fpga --device xc7a35t-cpg236 \
     --constraints examples/basys3/blink_carry.rcf \
-    --bitstream blink_carry.bit \
+    --bitstream blink_carry.bit --no-timing-driven \
     examples/basys3/blink_carry.v
 ```
+
+(`--no-timing-driven` since 11 December 2026, when a design with a
+period, as `blink_carry.rcf` gives this one, became timing-driven by
+default: the counts below are the untimed build's. `tests/fpga_xray_carry.rs`
+still asserts them of that build, since it places through the library,
+which is timing-driven only when asked; the command line's default
+build's counts were not measured.)
 
 it places, routes every signal that has a reader (105 of them; the other
 25 are carry-out bits nothing reads), and **every one of the 2560 bits it
