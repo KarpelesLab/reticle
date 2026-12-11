@@ -135,6 +135,27 @@ fn v_register(text: &str) -> Result<u32, String> {
         .ok_or_else(|| format!("`{text}` is not a vector register"))
 }
 
+/// A vector register with an optional element in brackets: `v3`, which is
+/// element zero, or `v3[2]`, whose bracketed value is a four-bit element.
+/// The element is the broadcast of a COP2 arithmetic instruction (bits
+/// 24:21) and the lane window of a vector load or store (bits 10:7); both
+/// select it from the same written-out syntax.
+fn v_register_element(text: &str, symbols: &BTreeMap<String, u64>) -> Result<(u32, u32), String> {
+    let text = text.trim();
+    let Some(open) = text.find('[') else {
+        return Ok((v_register(text)?, 0));
+    };
+    let close = text
+        .rfind(']')
+        .ok_or_else(|| format!("`{text}` is missing its `]`"))?;
+    let reg = v_register(&text[..open])?;
+    let e = eval(text[open + 1..close].trim(), symbols)?;
+    if e > 15 {
+        return Err(format!("element {e} does not fit four bits"));
+    }
+    Ok((reg, shift_amount(e)))
+}
+
 /// The format field of a CP1 arithmetic instruction: single, double,
 /// word or long.
 fn fp_format(name: &str) -> Option<u32> {
@@ -762,16 +783,17 @@ fn encode(line: &Line, symbols: &BTreeMap<String, u64>) -> Result<Vec<u32>, Stri
             };
             i_type(0x11, 0x08, cc, branch(0)?)
         }
-        // The RSP's vector unit: COP2 arithmetic, `op vd, vs, vt`, element
-        // zero (a whole-vector operation). COP2's opcode is 0x12; bit 25
-        // of the instruction marks the vector half, and the element field
-        // (bits 24:21) sits in the low four bits of that same five-bit
-        // field, so an element of zero is the constant `0x10` there. The
-        // func codes are the RSP vector unit's (`ip/cpu/n64_rsp`).
+        // The RSP's vector unit: COP2 arithmetic, `op vd, vs, vt` or
+        // `op vd, vs, vt[e]`. COP2's opcode is 0x12; bit 25 of the
+        // instruction marks the vector half, and the element field (bits
+        // 24:21) sits in the low four bits of that same five-bit field, so
+        // an element of zero is the constant `0x10` there and an element
+        // `e` is `0x10 | e`. The func codes are the RSP vector unit's
+        // (`ip/cpu/n64_rsp`).
         "vmulf" | "vmulu" | "vmudl" | "vmudm" | "vmudn" | "vmudh" | "vmacf" | "vmacu" | "vmadl"
-        | "vmadm" | "vmadn" | "vmadh" | "vadd" | "vsub" | "vaddc" | "vsubc" | "vand" | "vnand"
-        | "vor" | "vnor" | "vxor" | "vnxor" | "vlt" | "veq" | "vne" | "vge" | "vcl" | "vch"
-        | "vcr" | "vmrg" => {
+        | "vmadm" | "vmadn" | "vmadh" | "vadd" | "vsub" | "vabs" | "vaddc" | "vsubc" | "vand"
+        | "vnand" | "vor" | "vnor" | "vxor" | "vnxor" | "vlt" | "veq" | "vne" | "vge" | "vcl"
+        | "vch" | "vcr" | "vmrg" => {
             need(3)?;
             let func = match m {
                 "vmulf" => 0,
@@ -788,6 +810,7 @@ fn encode(line: &Line, symbols: &BTreeMap<String, u64>) -> Result<Vec<u32>, Stri
                 "vmadh" => 15,
                 "vadd" => 16,
                 "vsub" => 17,
+                "vabs" => 19,
                 "vaddc" => 20,
                 "vsubc" => 21,
                 "vlt" => 32,
@@ -805,19 +828,42 @@ fn encode(line: &Line, symbols: &BTreeMap<String, u64>) -> Result<Vec<u32>, Stri
                 "vxor" => 44,
                 _ => 45,
             };
+            let (vt, e) = v_register_element(&a[2], symbols)?;
             (0x12 << 26)
-                | (0x10 << 21)
-                | (vreg(2)? << 16)
+                | ((0x10 | e) << 21)
+                | (vt << 16)
                 | (vreg(1)? << 11)
                 | (vreg(0)? << 6)
                 | func
         }
-        // The quadword vector load and store (LQV, SQV): a sixteen-byte
-        // lane window, element zero. `offset` is the element offset the
-        // hardware scales (<<4 for a quadword), and fits seven signed bits.
-        "lqv" | "sqv" => {
+        // The vector loads and stores, `op vt[e], offset(base)`. The
+        // mnemonic's last two letters give the access kind (bits 15:11):
+        // b/s/l/d a byte, halfword, word or doubleword; q a quadword lane
+        // window; r the bytes before the address; p/u/h a byte into each
+        // lane; f, w and t the packed and transposed forms. The element
+        // (bits 10:7) is the lane the first byte lands at or comes from.
+        // `offset` fits seven signed bits and the hardware scales it by the
+        // access (`ip/cpu/n64_rsp`, "Loads and stores").
+        "lbv" | "lsv" | "llv" | "ldv" | "lqv" | "lrv" | "lpv" | "luv" | "lhv" | "lfv" | "ltv"
+        | "sbv" | "ssv" | "slv" | "sdv" | "sqv" | "srv" | "spv" | "suv" | "shv" | "sfv" | "swv"
+        | "stv" => {
             need(2)?;
-            let op: u32 = if m == "lqv" { 0x32 } else { 0x3A };
+            let op: u32 = if m.starts_with('l') { 0x32 } else { 0x3A };
+            let kind: u32 = match &m[1..] {
+                "bv" => 0,
+                "sv" => 1,
+                "lv" => 2,
+                "dv" => 3,
+                "qv" => 4,
+                "rv" => 5,
+                "pv" => 6,
+                "uv" => 7,
+                "hv" => 8,
+                "fv" => 9,
+                "wv" => 10,
+                _ => 11,
+            };
+            let (vt, e) = v_register_element(&a[0], symbols)?;
             let (offset, base) = memory(&a[1], symbols)?;
             // `memory` has already reduced the offset to sixteen
             // two's-complement bits; read its sign for the range check.
@@ -830,8 +876,12 @@ fn encode(line: &Line, symbols: &BTreeMap<String, u64>) -> Result<Vec<u32>, Stri
             if !(-64..=63).contains(&signed) {
                 return Err(format!("{signed} does not fit the seven-bit vector offset"));
             }
-            // kind 4 is the quadword form; element 0 sits in bits 10:7.
-            (op << 26) | (base << 21) | (vreg(0)? << 16) | (4 << 11) | (offset & 0x7F) as u32
+            (op << 26)
+                | (base << 21)
+                | (vt << 16)
+                | (kind << 11)
+                | (e << 7)
+                | (offset & 0x7F) as u32
         }
         // Moves between a general register and COP2 (element zero):
         // `mtc2`/`mfc2` name a vector register, `ctc2`/`cfc2` a control
