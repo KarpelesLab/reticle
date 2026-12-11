@@ -278,6 +278,7 @@ class SpikeChoices(model.Hart):
         self.must_evaluate = False    # the last instruction obliges it
         self.fs = 0
         self.spike_seed = None
+        self.trig_off = set()         # triggers last written with tdata1 = 0
         self.__init_svadu()
 
     ADUE = 1 << 61
@@ -312,6 +313,16 @@ class SpikeChoices(model.Hart):
             value = self.spike_seed
         elif addr == model.CSR["menvcfg"] and value is not None:
             value |= self.adue
+        elif (addr == model.CSR["tdata1"] and value is not None
+              and self.tselect in self.trig_off):
+            # A trigger written with 0 reads back as type 15, "disabled":
+            # Sdtrig's tdata1 says writing 0 "must result in a trigger that
+            # is disabled. If this trigger supports multiple types, then the
+            # hardware should disable it by changing type to 15." Spike's
+            # support types 2-6 and 15 (its tinfo, 0x100807c); the model's
+            # only type 2, so its disabled trigger is a type 2 with no
+            # match bits. Measured: a write of 0 reads 0xf000000000000000.
+            value = 0xF << 60
         elif addr == model.CSR["marchid"]:
             # Spike's marchid; the model's is 0, 'not implemented' (C7).
             value = 5
@@ -334,11 +345,42 @@ class SpikeChoices(model.Hart):
             # may return anything. The model keeps bit 63 and a four-bit
             # code (C9); Spike keeps what was written.
             setattr(self, "mcause" if addr == model.CSR["mcause"] else "scause", value & M64)
+        if addr == model.CSR["tdata1"] and self.trig_n and self.tselect < self.trig_n:
+            if value & M64:
+                self.trig_off.discard(self.tselect)
+            else:
+                self.trig_off.add(self.tselect)
         if addr == model.CSR["menvcfg"] and self.svadu:
             # Svadu: the hart updates A and D only while ADUE is set, and
             # behaves as Svade otherwise.
             self.adue = value & self.ADUE
             self.cfg.ad = "hw" if self.adue else "svade"
+
+    # -- triggers (Sdtrig, N24) ---------------------------------------------
+
+    def trig_quiet(self):
+        """Spike's answer to Sdtrig's reentrancy question ("Native
+        Triggers": a hart "should implement one of the following two
+        solutions"): the first, measured by running -- an action-0 trigger
+        does not match in M while mstatus.MIE is 0, nor, with medeleg[3]
+        set, in S while SIE is 0. Spike has no `tcontrol` (the second
+        solution; reading it is an illegal instruction) and lets medeleg[3]
+        be set. The model and the RTL core implement neither (N24), which
+        the "should" permits. Every trigger here has action 0 (the model
+        forces it, and so does Spike without a debug module)."""
+        if self.prv == model.PRV_M:
+            return not self.mstatus & model.ST_MIE
+        if self.prv == model.PRV_S and self.medeleg & 1 << model.EXC_BREAK:
+            return not self.mstatus & model.ST_SIE
+        return False
+
+    def check_triggers_exec(self):
+        if not self.trig_quiet():
+            model.Hart.check_triggers_exec(self)
+
+    def check_triggers_mem(self, va, is_store, size, value):
+        if not self.trig_quiet():
+            model.Hart.check_triggers_mem(self, va, is_store, size, value)
 
     def pending_interrupt(self):
         if self.hold:
@@ -492,8 +534,8 @@ def kept(lines, path, cap=KEEP_LINES):
             yield line
 
 
-def spike_command(spike, elf_path, isa, limit):
-    return [spike, "--isa=" + isa, "--pmpregions=0", "--no-dm", "--triggers=0",
+def spike_command(spike, elf_path, isa, limit, triggers=0):
+    return [spike, "--isa=" + isa, "--pmpregions=0", "--no-dm", "--triggers=%d" % triggers,
             "-m0:%#x,%#x:%#x" % (gen.SPIKE_ROM, gen.SPIKE_ROM_END, RAM_SIZE - gen.SPIKE_ROM_END),
             "-l", "--log-commits", "--instructions=%d" % limit, elf_path]
 
@@ -505,6 +547,13 @@ def isa_for(letters, ad, zkr=False):
     `zkr` kind, as the RTL core's EXT_ZKR."""
     isa = "rv64i" + "".join(x for x in "mac" if x in letters)
     isa += "_zicsr_zifencei_zicntr_zihpm"
+    # Svinval, Svnapot and Svpbmt: the model has all three, always (N17,
+    # N18, N19), and so does the RTL core. Without them Spike's
+    # menvcfg.PBMTE is read-only zero where the model's is writable, which
+    # `mc_mix` showed (a write of PBMTE read back 0 in Spike); the manual's
+    # `menvcfg` section makes PBMTE read-only zero only "if Svpbmt is not
+    # implemented". Added 2026-12-11.
+    isa += "_svinval_svnapot_svpbmt"
     if "z" in letters:
         isa += "_zmmul"
     if zkr:
@@ -565,10 +614,11 @@ def compare(name, words, header, spike, workdir, limit=400_000, keep=False):
     letters = header.get("config", "mac")
     ad = header.get("ad", "svade")
     zkr = header.get("zkr", False)
+    triggers = header.get("triggers", 0)
     elf_path = os.path.join(workdir, name + ".elf")
     with open(elf_path, "wb") as handle:
         handle.write(program_elf(words))
-    cmd = spike_command(spike, elf_path, isa_for(letters, ad, zkr), SPIKE_LIMIT)
+    cmd = spike_command(spike, elf_path, isa_for(letters, ad, zkr), SPIKE_LIMIT, triggers)
     # Spike's log is read as it is written and never held: the comparison
     # stops reading at the model's halt (or the first mismatches) and
     # kills Spike, which would otherwise spin in the program's halt loop.
@@ -579,7 +629,8 @@ def compare(name, words, header, spike, workdir, limit=400_000, keep=False):
         if keep:
             lines = kept(lines, os.path.join(workdir, name + ".spike.log"))
         state = {}
-        run_model(res, words, letters, ad, parse_spike(lines, state), state, limit, zkr)
+        run_model(res, words, letters, ad, parse_spike(lines, state), state, limit, zkr,
+                  triggers)
     finally:
         proc.kill()
         proc.wait()
@@ -587,9 +638,9 @@ def compare(name, words, header, spike, workdir, limit=400_000, keep=False):
     return res
 
 
-def run_model(res, words, letters, ad, events, state, limit, zkr=False):
+def run_model(res, words, letters, ad, events, state, limit, zkr=False, triggers=0):
     """Steps the model in step with Spike's `events`, into `res`."""
-    cfg = model.Config(letters, ad=ad, asid_bits=16, lr_exact=True, zkr=zkr)
+    cfg = model.Config(letters, ad=ad, asid_bits=16, lr_exact=True, zkr=zkr, triggers=triggers)
     plat = SpikePlatform()
     for index, word in words.items():
         plat.write(4 * index, 4, word)
@@ -697,7 +748,8 @@ def differences(theirs, mine, hart, res):
 def corpus_variants():
     for name, kind, seed, letters, ad, size in gen.CORPUS:
         words = gen.build(kind, seed, letters, size, ad, "spike")
-        yield name, words, {"config": letters, "ad": ad, "zkr": kind == "zkr"}
+        yield name, words, {"config": letters, "ad": ad, "zkr": kind == "zkr",
+                      "triggers": 2 if kind == "trig" else 0}
 
 
 def fresh_variants(first, count):
@@ -717,7 +769,8 @@ def fresh_variants(first, count):
             # that does not reach): a generator limit, not a comparison.
             yield name, None, str(why)
             continue
-        yield name, words, {"config": letters, "ad": ad, "zkr": kind == "zkr"}
+        yield name, words, {"config": letters, "ad": ad, "zkr": kind == "zkr",
+                      "triggers": 2 if kind == "trig" else 0}
 
 
 def report(res):
