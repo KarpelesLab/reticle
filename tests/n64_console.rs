@@ -22,6 +22,7 @@
 //! | `a_program_draws_a_framebuffer_and_it_is_scanned_out` | a program writes a 12 x 5 framebuffer and sets the VI up; every pixel out of `vid_*` is compared, by the cycle it comes in, with a frame computed here; the VI's interrupt reaches the processor |
 //! | `the_console_filter_reworks_a_framebuffer_as_it_is_scanned_out` | the same framebuffer on a console built with the VI's coverage filter on (`VI_FILTER = 1`), de-dither + bilinear resample + gamma enabled; every pixel out of `vid_*` is the *filtered* frame computed here (the executor models only the raw scan-out), and the raw frame is shown not to match, so the filter is proven wired into the console |
 //! | `the_rdp_fills_a_rectangle_and_it_is_scanned_out` | a program hands `n64_rdp` a list in RDRAM — colour image, scissor, fill mode, fill colour, a rectangle, SYNC_FULL — and waits for the DP interrupt through MI; the framebuffer in RDRAM is then the one the executor's RDP draws from the same ROM, pixel for pixel, the rectangle where the list put it; every pixel out of `vid_*` is that frame; and MI_MODE's bit 11 clears the interrupt |
+//! | `the_filter_antialiases_an_rdp_edge_in_the_console` | the RDP draws an anti-aliased triangle whose edge carries partial coverage into RDRAM's ninth bits, on the filter console (`VI_FILTER = 1`) with anti-alias and divot on; the RTL RDP's colour and ninth bits match the executor's, and every pixel out of `vid_*` is the VI's coverage-dependent anti-alias + divot — a hand model over the executor's picture — proving that path wired in-console, which the fill above (full coverage only) could not |
 //! | `a_full_width_line_is_fetched_inside_its_line` | 640 pixels a line on a line as long as NTSC's, at sixteen and at thirty-two bits: every row is fetched before its line with nothing else using RDRAM, the VI reading the ninth bits of the first and not of the second; prints the clocks a row takes |
 //! | `a_program_reads_a_controller_and_finds_the_rsp_halted` | a joybus frame copied into PIF RAM and back by SI DMA returns the pad wires' state; the stub in the RSP's place answers; the PIF locks the boot ROM |
 //! | `a_program_plays_a_buffer_and_the_samples_come_out` | eight samples of the program's own come out of `aud_*`, in order and on time, with the AI's interrupt at the start |
@@ -2381,6 +2382,412 @@ list:   .word 0x3F10000B, FB              # SET_COLOR_IMAGE: 16 bits, 12 wide
         got.insert(key, [values[0], values[1], values[2]]);
     }
     assert_eq!(got, want, "the frame scanned out");
+}
+
+/// The RDP command list the filter test below draws: a fill of the whole
+/// 12 x 5 framebuffer to a ground colour (bit 0 clear, so its coverage
+/// reads as nothing), then a flat-shaded anti-aliased triangle over part
+/// of it in 1-cycle mode. The triangle has a vertical left edge at x = 1,
+/// a bottom edge at y = 4.5 and a sloped hypotenuse from (1, 0.5) to
+/// (10.9, 4.5); image read is on and the ground's zero coverage leaves the
+/// clamp destination writing each pixel's own coverage, so the interior is
+/// full (7) and the hypotenuse carries partial coverage into the ninth
+/// bits. The coefficients are built exactly as `tests/n64/rdp_corpus.rs`'s
+/// `edges` builds a real triangle's, so the walker draws it the way the
+/// corpus already holds the RTL to.
+fn edge_triangle_list() -> Vec<u64> {
+    const W: u64 = 12;
+    const H: u64 = 5;
+    const FB: u64 = 0x0010_0000;
+    let op = |n: u64| n << 56;
+    // X is s11.16, the slope s11.16 a whole scanline; Y is in quarter
+    // pixels. The three corners, sorted by Y as the edge builder wants.
+    let v = [
+        (1i64 << 16, 2i64),           // (1.0, 0.5)
+        (1i64 << 16, 18i64),          // (1.0, 4.5)
+        ((109i64 << 16) / 10, 18i64), // (10.9, 4.5)
+    ];
+    let slope = |a: (i64, i64), b: (i64, i64)| {
+        if b.1 == a.1 {
+            0
+        } else {
+            ((b.0 - a.0) * 4 / (b.1 - a.1)).clamp(-(1 << 29), (1 << 29) - 1)
+        }
+    };
+    let (dh, dm, dl) = (slope(v[0], v[2]), slope(v[0], v[1]), slope(v[1], v[2]));
+    let back = v[0].1 & 3;
+    let xh = v[0].0 - dh * back / 4;
+    let xm = v[0].0 - dm * back / 4;
+    let left = xh + dh * (v[1].1 - (v[0].1 & !3)) / 4 < v[1].0;
+    // A field's low bits as the command carries them: masking a possibly
+    // negative coefficient to its field width leaves a non-negative value
+    // (the high bits of the mask are zero), its two's-complement low bits.
+    let q = |y: i64| u64::try_from(y & 0x3FFF).expect("fourteen bits");
+    let x = |v: i64, d: i64| {
+        u64::try_from(v & 0x0FFF_FFFF).expect("28 bits") << 32
+            | u64::try_from(d & 0x3FFF_FFFF).expect("30 bits")
+    };
+    let ground: u64 = 0x294A; // bit 0 clear: coverage reads as nothing
+    let prim: u64 = 0xF840_08FF; // (31, 8, 1) in 5 bits, alpha 255
+    vec![
+        op(0x3F) | 2 << 51 | (W - 1) << 32 | FB, // SET_COLOR_IMAGE: 16 bits, 12 wide
+        op(0x2D) | (W << 2) << 12 | (H << 2),    // SET_SCISSOR: 0,0 to 12,5
+        op(0x2F) | 3 << 52,                      // SET_OTHER_MODES: fill
+        op(0x37) | ground << 16 | ground,        // SET_FILL_COLOR
+        op(0x36) | ((W << 2) - 1) << 44 | ((H << 2) - 1) << 32, // FILL_RECTANGLE: all of it
+        // SET_OTHER_MODES: 1-cycle, dither none, image read, anti-alias,
+        // coverage destination clamp.
+        op(0x2F) | 3 << 38 | 3 << 36 | 1 << 6 | 1 << 3,
+        op(0x3C) | 3 << 6 | 3, // SET_COMBINE_MODE: output is PRIM colour
+        op(0x3A) | prim,       // SET_PRIM_COLOR
+        // The triangle (op 8, no shade/texture/depth), its edges and slopes.
+        op(8) | u64::from(left) << 55 | q(v[2].1) << 32 | q(v[1].1) << 16 | q(v[0].1),
+        x(v[1].0, dl),
+        x(xh, dh),
+        x(xm, dm),
+        op(0x29), // SYNC_FULL
+    ]
+}
+
+#[test]
+fn the_filter_antialiases_an_rdp_edge_in_the_console() {
+    if !example() {
+        return;
+    }
+    // The coverage-dependent half of the VI's filter — anti-alias and
+    // divot — driven in the console off the one thing that writes RDRAM's
+    // ninth bits there: the RDP. `the_console_filter_reworks_a_framebuffer`
+    // above could exercise only the coverage-*independent* stages, because
+    // the console has no CPU path to the ninth bits and a fill writes full
+    // coverage, never an edge. Here the program hands `n64_rdp` a list
+    // (`edge_triangle_list`) that fills the 12 x 5 framebuffer and then
+    // draws an anti-aliased triangle whose hypotenuse carries partial
+    // coverage (0 < cvg < 7) into the ninth bits; the console is the filter
+    // build (`VI_FILTER = 1`) and the program turns anti-alias and divot on
+    // in VI_CTRL (AA_MODE 0, divot bit 4) with de-dither, gamma and gamma-
+    // dither off and a whole-pixel X_SCALE so the resample is the identity.
+    // What scans out is then the three-tap anti-alias and divot median
+    // applied to the RDP's picture, and nothing else.
+    //
+    // How it is held, and what that is worth:
+    //
+    // * The *coverage and colour* the RDP leaves in RDRAM are read from the
+    //   executor's RDP (`tests/n64/rdp.rs`), which is the RTL RDP's own
+    //   specification — one reading, shared with the RTL — exactly as
+    //   `the_rdp_fills_a_rectangle_and_it_is_scanned_out` does. They are not
+    //   hand-derived here: the per-pixel eight-sample coverage of the edge
+    //   walker is what `tests/n64/rdp_corpus.rs` holds the RTL to. This test
+    //   re-proves, for this triangle, that the console's RTL RDP writes the
+    //   same colour *and the same ninth bits* as the executor, pixel for
+    //   pixel.
+    // * The *VI anti-alias and divot* are a hand model below, computed in
+    //   the RTL's integer widths and order. That model is the same reading
+    //   of `n64_vi.v` as the RTL and as `tests/ip_n64_vi.rs` (one reader
+    //   wrote all three), so it does not independently check the filter
+    //   arithmetic — `tests/ip_n64_vi.rs` is where that arithmetic is held
+    //   at the block level with a coverage-supplying port.
+    //
+    // So what this *does* catch, that nothing before it could: that the
+    // console's coverage-dependent filter path is wired end to end — that
+    // `VI_FILTER` reaches `n64_vi`, that `n64_rdram` carries the ninth bits
+    // the RDP wrote back to the VI (`rd_data[17:16]` and the colour's low
+    // bit, reassembled as `pcvg`), and that partial coverage — not just the
+    // full coverage a fill writes — drives anti-alias and divot on the real
+    // picture through the console's memory and arbiter. It does NOT catch an
+    // error shared by the executor's RDP and the RTL RDP (the corpus and
+    // `tests/n64_rdp_angrylion.rs` are that), nor an error shared by this
+    // hand model and `n64_vi.v`, nor that this filter is a console's — there
+    // is no public capture of the N64 filter; see `ip/video/n64_vi/rtl/n64_vi.v`.
+    const W: u32 = 12;
+    const H: u32 = 5;
+    const LINE: u64 = 400;
+    // TYPE 2 (16 bits, on) | AA_MODE 0 (anti-alias and resample on) | divot
+    // (bit 4); de-dither (16), gamma (3) and gamma-dither (2) clear.
+    const VI_CTRL: u32 = 2 | 1 << 4;
+    let list = edge_triangle_list();
+    let mut words = String::new();
+    for w in &list {
+        words.push_str(&format!(
+            "        .word {:#010x}, {:#010x}\n",
+            u32::try_from(w >> 32).expect("high word"),
+            u32::try_from(w & 0xFFFF_FFFF).expect("low word"),
+        ));
+    }
+    let n_words = u32::try_from(list.len() * 2).expect("a small list");
+    let body = format!(
+        "
+        .equ  VI_BASE, 0xA4400000
+        .equ  DP_BASE, 0xA4100000
+        .equ  FB,      0x00100000
+        .equ  LIST,    0x00101000
+
+main:   move  s0, zero
+        la    t0, list
+        li    t1, 0xA0000000 + LIST
+        li    t2, {n_words}
+copy:   lw    t3, 0(t0)
+        sw    t3, 0(t1)
+        addiu t0, t0, 4
+        addiu t1, t1, 4
+        addiu t2, t2, -1
+        bnez  t2, copy
+        nop
+
+        li    t3, MI_BASE
+        li    t1, 0x0800                  # set the DP's mask
+        sw    t1, 0x0C(t3)
+        li    t0, DP_BASE
+        li    t1, LIST
+        sw    t1, 0x00(t0)                # DP_START
+        li    t1, LIST + {end}
+        sw    t1, 0x04(t0)                # DP_END: go
+drawn:  mfc0  t1, 13
+        andi  t1, t1, 0x0400
+        beqz  t1, drawn
+        nop
+        lw    t1, 0x08(t3)                # MI_INTERRUPT: the DP's bit
+        li    t2, 0x20
+        beq   t1, t2, dp_ok
+        nop
+        ori   s0, s0, 1
+dp_ok:  li    t1, 0x0800                  # MI_MODE: clear the DP interrupt
+        sw    t1, 0x00(t3)
+        li    t1, 0x0400                  # clear the DP's mask
+        sw    t1, 0x0C(t3)
+
+        li    t0, VI_BASE
+        li    t1, FB
+        sw    t1, 0x04(t0)                # VI_ORIGIN
+        li    t1, 12
+        sw    t1, 0x08(t0)                # VI_WIDTH
+        li    t1, 2
+        sw    t1, 0x0C(t0)                # VI_V_INTR
+        li    t1, 0x00010004
+        sw    t1, 0x14(t0)                # VI_BURST
+        li    t1, 19
+        sw    t1, 0x18(t0)                # VI_V_TOTAL: ten lines
+        li    t1, 399
+        sw    t1, 0x1C(t0)                # VI_H_TOTAL: a hundred pixels
+        li    t1, 0x000A0016
+        sw    t1, 0x24(t0)                # VI_H_VIDEO: pixels 10 to 22
+        li    t1, 0x00060010
+        sw    t1, 0x28(t0)                # VI_V_VIDEO: half-lines 6 to 16
+        li    t1, 0x400
+        sw    t1, 0x30(t0)                # VI_X_SCALE: one, so the resample is identity
+        li    t1, 0x400
+        sw    t1, 0x34(t0)                # VI_Y_SCALE: one
+        li    t1, {ctrl}
+        sw    t1, 0x00(t0)                # VI_CTRL: filter on, anti-alias + divot
+
+        li    t3, MI_BASE
+        li    t1, 0x0080                  # set the VI's mask
+        sw    t1, 0x0C(t3)
+wait:   mfc0  t1, 13
+        andi  t1, t1, 0x0400
+        beqz  t1, wait
+        nop
+        sw    zero, 0x10(t0)              # clear the VI interrupt
+        la    a0, msg
+        lw    t2, 4(a0)
+        addu  t2, t2, s0
+        sw    t2, 4(a0)
+        li    a1, 8
+        jal   print
+        nop
+done:   b     done
+        nop
+msg:    .ascii \"DPFILT @\"
+list:
+{words}",
+        end = list.len() * 8,
+        ctrl = VI_CTRL,
+    );
+    let program = program(&body, &[]);
+    let mut ids = (0, 0, 0);
+    let mut console = boot_with_design(design_filter(), &program, "DPFILT @", 300_000, |c| {
+        ids = (
+            c.watch("vid_valid", &["vid_r", "vid_g", "vid_b"]),
+            c.watch("vid_frame", &[]),
+            c.watch("vi_late", &[]),
+        );
+    });
+    let (pixel, frame, late) = ids;
+    for _ in 0..3 * 10 * LINE {
+        console.clock();
+    }
+    console.check_sdram();
+    assert_eq!(console.traps, 0, "an exception was taken");
+
+    // The same cartridge on the executor, whose RDP is the RTL's
+    // specification: the colour and the ninth-bit coverage it leaves in
+    // RDRAM are the picture the VI filters.
+    let rom = rom_image(ENTRY, &program);
+    let mut m = Machine::new(&rom);
+    m.boot_direct();
+    for _ in 0..300_000 {
+        if m.text().len() >= 8 {
+            break;
+        }
+        m.step();
+    }
+    assert_eq!(m.text(), "DPFILT @", "the executor's own verdict");
+    let pixel_of = |word: u32, n: u32| (word >> (16 * (1 - (n & 1)))) & 0xFFFF;
+    // Colour word and three-bit coverage ({colour's low bit, the two ninth
+    // bits}) of each framebuffer pixel, from the executor.
+    let mut fb_word = [0u32; (W * H) as usize];
+    let mut fb_cvg = [0u32; (W * H) as usize];
+    for n in 0..W * H {
+        let a = 0x0010_0000 + 2 * n;
+        let word = pixel_of(m.bus.rdram_word(0x0010_0000 + 2 * (n & !1)), n);
+        let ninth = u32::from(m.bus.rdp.ninth(a)) << 1 | u32::from(m.bus.rdp.ninth(a + 1));
+        fb_word[n as usize] = word;
+        fb_cvg[n as usize] = (word & 1) << 2 | ninth;
+    }
+
+    // The console's RTL RDP wrote that same picture: every pixel's colour
+    // and its two ninth bits (kept a byte a word in the SDRAM's 4 MiB after
+    // RDRAM, as `the_rdp_fills_a_rectangle` reads them) agree with the
+    // executor's. This is the RTL-versus-executor check, re-proved for this
+    // triangle and its partial coverage.
+    for n in 0..W * H {
+        let a = 0x0010_0000 + 2 * n;
+        let held = u32::from(console.rdram_byte(a)) << 8 | u32::from(console.rdram_byte(a + 1));
+        assert_eq!(
+            held,
+            fb_word[n as usize],
+            "pixel {},{} colour",
+            n % W,
+            n / W
+        );
+        let word = a / 2;
+        let theirs = fb_cvg[n as usize] & 3; // the two ninth bits
+        let stored = console.sdram.mem.get(&(0x40_0000 + word / 2)).copied();
+        let ours = match stored {
+            Some(pair) => u32::from(if word & 1 == 0 { pair >> 8 } else { pair }) & 3,
+            None => 0,
+        };
+        assert_eq!(ours, theirs, "pixel {},{} ninth bits", n % W, n / W);
+    }
+
+    // Hand-pinned shape of the coverage the triangle left (read from the
+    // executor, so this guards against the list drifting, not against a
+    // shared RDP error): the interior is full, the hypotenuse is partial,
+    // and the far corner is untouched ground.
+    let cvg_at = |x: u32, y: u32| fb_cvg[(y * W + x) as usize];
+    assert_eq!(cvg_at(2, 2), 7, "an interior pixel is full coverage");
+    assert_eq!(cvg_at(3, 1), 3, "an edge pixel's partial coverage");
+    assert_eq!(cvg_at(6, 2), 1, "an edge pixel's partial coverage");
+    assert_eq!(cvg_at(8, 3), 3, "an edge pixel's partial coverage");
+    assert_eq!(cvg_at(0, 0), 0, "a ground pixel has no coverage");
+    let partial = (0..W * H)
+        .filter(|&n| (1..7).contains(&fb_cvg[n as usize]))
+        .count();
+    assert!(partial >= 5, "only {partial} partial-coverage pixels");
+
+    // The VI's anti-alias and divot as a hand model, in the RTL's widths
+    // and order (`filt_s1_ch`, `filt_s2_ch`, `med8` of `n64_vi.v`): over the
+    // twelve fetched columns of each row, with de-dither off and the
+    // resample the identity, stage one blends an edge pixel (0 < cvg < 7)
+    // toward the mean of its two raw neighbours by weight (cvg + 1)/8, and
+    // stage two replaces an edge pixel (cvg < 7) with the per-channel median
+    // of the stage-one centre and its two *raw* neighbours. The fetched
+    // run's edges take the pixel itself for the missing neighbour.
+    let wide5 = |c: u32| {
+        let c = c & 31;
+        c << 3 | c >> 2
+    };
+    let raw = |n: usize| {
+        let w = fb_word[n];
+        [wide5(w >> 11), wide5(w >> 6), wide5(w >> 1)]
+    };
+    let s1 = |l: u32, m: u32, r: u32, cvg: u32| {
+        // de-dither off, so the centre passes through to the anti-alias.
+        if cvg != 7 && cvg != 0 {
+            let bg = (l + r + 1) >> 1;
+            (m * (cvg + 1) + bg * (7 - cvg)) >> 3
+        } else {
+            m
+        }
+    };
+    let med = |a: u32, b: u32, c: u32| a + b + c - a.min(b).min(c) - a.max(b).max(c);
+    // The filtered colour of a row's column, given de-dither off, anti-alias
+    // and divot on, for a coverage that may be forced (the baseline below).
+    let filtered = |row: u32, col: u32, forced: Option<u32>| -> [u64; 3] {
+        let n = |c: u32| (row * W + c) as usize;
+        let lcol = col.saturating_sub(1);
+        let rcol = if col == W - 1 { col } else { col + 1 };
+        let cvg = forced.unwrap_or(fb_cvg[n(col)]);
+        let (lraw, craw, rraw) = (raw(n(lcol)), raw(n(col)), raw(n(rcol)));
+        let mut out = [0u64; 3];
+        for ch in 0..3 {
+            let x1 = s1(lraw[ch], craw[ch], rraw[ch], cvg);
+            out[ch] = u64::from(if cvg != 7 {
+                med(lraw[ch], x1, rraw[ch])
+            } else {
+                x1
+            });
+        }
+        out
+    };
+    let mut want = std::collections::BTreeMap::new();
+    for row in 0..H {
+        let line = 3 + row; // half-lines 6 to 14 are lines 3 to 7 of the field
+        for x in 10..22u32 {
+            want.insert((line, x), filtered(row, x - 10, None));
+        }
+    }
+
+    let starts: Vec<u64> = console
+        .log
+        .iter()
+        .filter(|e| e.1 == frame)
+        .map(|e| e.0)
+        .collect();
+    let n = starts.len();
+    assert!(n >= 3, "{n} fields began");
+    let (from, to) = (starts[n - 2], starts[n - 1]);
+    assert_eq!(to - from, 10 * LINE, "a field is ten lines");
+    assert!(
+        console.log.iter().all(|e| e.1 != late || e.0 < from),
+        "a row came late"
+    );
+    let mut got = std::collections::BTreeMap::new();
+    for (cycle, which, values) in &console.log {
+        if *which != pixel || *cycle <= from || *cycle > to {
+            continue;
+        }
+        // The resample and gamma stages lag the pixel by two, as in
+        // `the_console_filter_reworks_a_framebuffer`; the frame pulse does
+        // not.
+        let d = cycle - from - 3;
+        assert_eq!(d % LINE % 4, 0, "a pixel off the pixel clock");
+        let key = (
+            u32::try_from(d / LINE).expect("a line"),
+            u32::try_from(d % LINE / 4).expect("a pixel"),
+        );
+        got.insert(key, [values[0], values[1], values[2]]);
+    }
+    assert_eq!(got.len(), want.len(), "60 pixels a field");
+    assert_eq!(
+        got, want,
+        "the anti-aliased, divot-filtered frame scanned out"
+    );
+
+    // And the coverage genuinely drove it: with every pixel's coverage
+    // forced to full, anti-alias and divot both fold to the identity, so the
+    // picture would be the raw RDP framebuffer. It is not what came out —
+    // the partial coverage on the edge changed the picture.
+    let mut baseline = std::collections::BTreeMap::new();
+    for row in 0..H {
+        let line = 3 + row;
+        for x in 10..22u32 {
+            baseline.insert((line, x), filtered(row, x - 10, Some(7)));
+        }
+    }
+    assert_ne!(
+        got, baseline,
+        "the coverage filter left the picture as the raw framebuffer"
+    );
 }
 
 #[test]
