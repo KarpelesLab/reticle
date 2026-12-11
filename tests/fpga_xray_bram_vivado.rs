@@ -335,6 +335,8 @@ fn build_one(root: &str, name: &str) -> Built {
     let routed = out.join(format!("{name}.routed.v"));
     let run = Command::new(env!("CARGO_BIN_EXE_reticle"))
         .args(["fpga", "--device", DEVICE, "--chipdb", root, "--top", name])
+        // Untimed, as written: docs/fpga.md, "Timing-driven by default".
+        .arg("--no-timing-driven")
         .arg("--constraints")
         .arg(dir.join(format!("{name}.rcf")))
         .arg("--output-dir")
@@ -1102,6 +1104,8 @@ fn legacy_block_rams_map_as_before() {
         std::fs::create_dir_all(&out).unwrap();
         let run = Command::new(env!("CARGO_BIN_EXE_reticle"))
             .args(["fpga", "--device", DEVICE, "--chipdb", &root, "--report"])
+            // Untimed, as written: docs/fpga.md, "Timing-driven by default".
+            .arg("--no-timing-driven")
             .args(["--top", "bram_fifo", "--memories", memories])
             .arg("--constraints")
             .arg(qor.join("bram_fifo.rcf"))

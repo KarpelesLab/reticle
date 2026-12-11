@@ -265,6 +265,8 @@ fn the_husky_clock_managers_are_the_ones_vivado_wrote() {
     let run = Command::new(env!("CARGO_BIN_EXE_reticle"))
         .args([
             "fpga",
+            // Untimed, as written: docs/fpga.md, "Timing-driven by default".
+            "--no-timing-driven",
             "--device",
             "xc7a35t-ftg256",
             "--chipdb",
@@ -356,6 +358,8 @@ fn a_clock_the_flow_buffers_reaches_the_register_ports_too() {
     let run = Command::new(env!("CARGO_BIN_EXE_reticle"))
         .args([
             "fpga",
+            // Untimed, as written: docs/fpga.md, "Timing-driven by default".
+            "--no-timing-driven",
             "--device",
             "xc7a35t-ftg256",
             "--chipdb",

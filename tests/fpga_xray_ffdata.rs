@@ -95,6 +95,8 @@ fn a_flip_flops_constant_data_is_tied_on_its_bypass_input() {
     let bit = build.join("ffdata.bit");
     let run = Command::new(env!("CARGO_BIN_EXE_reticle"))
         .args(["fpga", "--device", "xc7a100t-ftg256", "--chipdb", &root])
+        // Untimed, as written: docs/fpga.md, "Timing-driven by default".
+        .arg("--no-timing-driven")
         .arg("--constraints")
         .arg(&pins)
         .arg("--output-dir")

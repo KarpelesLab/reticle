@@ -213,6 +213,8 @@ fn build(root: &str, name: &str) -> Built {
     let bit = out.join(format!("{name}.bit"));
     let run = Command::new(env!("CARGO_BIN_EXE_reticle"))
         .args(["fpga", "--device", DEVICE, "--chipdb", root, "--top", name])
+        // Untimed, as written: docs/fpga.md, "Timing-driven by default".
+        .arg("--no-timing-driven")
         .arg("--constraints")
         .arg(dir.join(format!("{name}.rcf")))
         .arg("--output-dir")
@@ -673,6 +675,8 @@ fn a_plain_bufr_stays_on_a_global_buffer_by_default() {
     let bit = out.join("bufr_plain.bit");
     let run = Command::new(env!("CARGO_BIN_EXE_reticle"))
         .args(["fpga", "--device", DEVICE, "--chipdb", &root])
+        // Untimed, as written: docs/fpga.md, "Timing-driven by default".
+        .arg("--no-timing-driven")
         .args(["--top", "bufr_plain", "--constraints"])
         .arg(dir.join("bufr_plain.rcf"))
         .arg("--output-dir")

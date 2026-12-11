@@ -363,6 +363,8 @@ fn build(root: &str, name: &str) -> Vec<Slice> {
     let bit = out.join(format!("{name}.bit"));
     let run = Command::new(env!("CARGO_BIN_EXE_reticle"))
         .args(["fpga", "--device", DEVICE, "--chipdb", root, "--top", name])
+        // Untimed, as written: docs/fpga.md, "Timing-driven by default".
+        .arg("--no-timing-driven")
         .arg("--constraints")
         .arg(dir.join(format!("{name}.rcf")))
         .arg("--output-dir")

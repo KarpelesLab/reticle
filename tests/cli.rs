@@ -1673,6 +1673,8 @@ fn place_effort_changes_a_seven_series_placement() {
         let bit = dir.join(name);
         let mut args = vec![
             "fpga",
+            // Untimed, as written: docs/fpga.md, "Timing-driven by default".
+            "--no-timing-driven",
             "examples/basys3/blink.v",
             "--device",
             "xc7a35t-cpg236",

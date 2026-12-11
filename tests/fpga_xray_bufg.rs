@@ -120,6 +120,8 @@ fn build() -> Option<Vec<(String, String)>> {
     let run = Command::new(env!("CARGO_BIN_EXE_reticle"))
         .args([
             "fpga",
+            // Untimed, as written: docs/fpga.md, "Timing-driven by default".
+            "--no-timing-driven",
             "--device",
             "xc7a35t-ftg256",
             "--chipdb",
@@ -397,6 +399,8 @@ fn probe(root: &str, top: &str) -> Vec<(String, String)> {
     let bit = out.join(format!("{top}.bit"));
     let run = Command::new(env!("CARGO_BIN_EXE_reticle"))
         .args(["fpga", "--device", "xc7a35t-ftg256", "--chipdb", root])
+        // Untimed, as written: docs/fpga.md, "Timing-driven by default".
+        .arg("--no-timing-driven")
         .args(["--top", top, "--constraints"])
         .arg(dir.join(format!("{top}.rcf")))
         .arg("--output-dir")

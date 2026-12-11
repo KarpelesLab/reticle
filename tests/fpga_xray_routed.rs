@@ -71,6 +71,8 @@ fn routed_agrees_with_rtl(name: &str, seed: Option<&str>) -> Option<String> {
     let run = Command::new(env!("CARGO_BIN_EXE_reticle"))
         .args([
             "fpga",
+            // Untimed, as written: docs/fpga.md, "Timing-driven by default".
+            "--no-timing-driven",
             "--device",
             "xc7a35t-cpg236",
             "--chipdb",
@@ -177,6 +179,8 @@ fn a_placement_seed_chooses_the_placement() {
         let done = Command::new(env!("CARGO_BIN_EXE_reticle"))
             .args([
                 "fpga",
+                // Untimed, as written: docs/fpga.md, "Timing-driven by default".
+                "--no-timing-driven",
                 "--device",
                 "xc7a35t-cpg236",
                 "--chipdb",
@@ -243,6 +247,8 @@ fn a_route_that_does_not_converge_is_placed_again() {
     let done = Command::new(env!("CARGO_BIN_EXE_reticle"))
         .args([
             "fpga",
+            // Untimed, as written: docs/fpga.md, "Timing-driven by default".
+            "--no-timing-driven",
             "--device",
             "xc7a35t-cpg236",
             "--chipdb",

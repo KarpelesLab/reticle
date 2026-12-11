@@ -251,6 +251,8 @@ fn decode_reads_a_bitstream_back() {
     let built = Command::new(env!("CARGO_BIN_EXE_reticle"))
         .args([
             "fpga",
+            // Untimed, as written: docs/fpga.md, "Timing-driven by default".
+            "--no-timing-driven",
             "--device",
             "xc7a100t-ftg256",
             "--quiet",

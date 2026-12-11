@@ -331,6 +331,8 @@ fn build(root: &str, name: &str) -> Built {
     };
     let mut run = Command::new(env!("CARGO_BIN_EXE_reticle"));
     run.args(["fpga", "--device", DEVICE, "--chipdb", root, "--top", name])
+        // Untimed, as written: docs/fpga.md, "Timing-driven by default".
+        .arg("--no-timing-driven")
         .arg("--constraints")
         .arg(constraints)
         .arg("--output-dir")

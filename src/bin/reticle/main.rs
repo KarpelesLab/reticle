@@ -312,7 +312,7 @@ Options:
                      wirelength does at each. For iterating on hardware,
                      not for the bitstream you keep.
   --place-rounds <last|best>
-                     With --timing-driven: which of the placement's timing
+                     On a timing-driven build: which of the placement's timing
                      rounds it ends on, the last (the default) or the one
                      whose estimate was the earliest.
   --vivado-placement <f.tcl>
@@ -463,19 +463,30 @@ Writing a bitstream for the ZCU104 (xczu7ev-ffvc1156):
                      column: 31 (the default, 11 520 lookup tables) up to
                      36 (26 880), for a design that does not fit. A wider
                      fabric takes longer to load and route.
-  --timing-driven    UltraScale+: weigh each connection's delay against
-                     congestion, by its criticality, and run at least four
-                     routing passes; docs/fpga-uray.md says what it did on
-                     the part. 7 series: weigh each signal's wirelength by
-                     its estimated criticality in its clock's domain, for
-                     a few rounds after the wirelength placement, and
-                     print what each round estimated. The delays are a
-                     model, not a measurement, in both. Without it, a
-                     7-series or iCE40 build with a clock's period is
-                     still timed after routing, and a clock that misses
-                     its period is warning F0410 (docs/fpga.md, 'Timing
-                     after routing'); placement and routing are not
-                     changed by it.
+  --timing-driven    Place and route for time. 7 series: weigh each
+                     signal's wirelength by its estimated criticality in
+                     its clock's domain, for a few rounds after the
+                     wirelength placement, print what each round
+                     estimated, and route each connection by its delay's
+                     criticality. This is the default for a 7-series design
+                     with a clock's period (a create_clock, or a PLL or
+                     MMCM the flow derives one through); the flag still
+                     drives a design with none. iCE40 (with the timing
+                     file) and UltraScale+: only with this flag. On the
+                     UltraScale+ it weighs each connection's delay against
+                     congestion and runs at least four routing passes;
+                     docs/fpga-uray.md says what it did on the part. The
+                     delays are a model, not a measurement, everywhere.
+  --no-timing-driven Place and route for wirelength and congestion alone,
+                     as a build without --timing-driven was before
+                     December 2026: on the 7 series up to about four
+                     times quicker on the designs measured, for
+                     iterating, and a design with a fast clock may then
+                     miss it on the part. A build with a
+                     clock's period is still timed after routing, and a
+                     clock that misses its period is warning F0410
+                     (docs/fpga.md, 'Timing after routing'). A no-op where
+                     the build is not timing-driven anyway.
   --pins-at-entry    UltraScale+: place and route logic the processor
                      connects to beside where its wires enter the fabric,
                      not at the processor's tile. Builds much faster. A
@@ -965,6 +976,7 @@ fn spec_for(usage: &str) -> Spec {
                 "place-wide-moves",
                 "place-hot-start",
                 "timing-driven",
+                "no-timing-driven",
                 "pins-at-entry",
                 "bin-file",
                 "raw-bitfile",
@@ -1252,6 +1264,45 @@ fn named_top(design: &Design, name: &str) -> Option<reticle::ir::ModuleId> {
         .strip_prefix(name)
         .is_some_and(|rest| rest.starts_with('$'))
         .then_some(top)
+}
+
+/// What a build was asked about placing and routing for time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TimingDriven {
+    /// Neither flag: the backend's default. On the 7 series that is
+    /// timing-driven for a design with a clock's period and not for one
+    /// without; on every other family it is not timing-driven.
+    Default,
+    /// `--timing-driven`: placed and routed for time, a period or not.
+    On,
+    /// `--no-timing-driven`: placed and routed for wirelength and
+    /// congestion alone, as a build without `--timing-driven` was before
+    /// the 7 series' default changed.
+    Off,
+}
+
+impl TimingDriven {
+    /// Whether a 7-series build is timing-driven, given whether its design
+    /// has a clock's period: by default exactly when it has one.
+    fn resolve(self, has_period: bool) -> bool {
+        match self {
+            TimingDriven::Default => has_period,
+            TimingDriven::On => true,
+            TimingDriven::Off => false,
+        }
+    }
+}
+
+/// `--timing-driven` or `--no-timing-driven`, and never both.
+fn timing_driven(args: &Args) -> Result<TimingDriven, String> {
+    match (args.flag("timing-driven"), args.flag("no-timing-driven")) {
+        (true, true) => Err(
+            "`--timing-driven` and `--no-timing-driven` ask for opposite things; give one".into(),
+        ),
+        (true, false) => Ok(TimingDriven::On),
+        (false, true) => Ok(TimingDriven::Off),
+        (false, false) => Ok(TimingDriven::Default),
+    }
 }
 
 /// Whether `--memories legacy` asked for the memory mapping from before
@@ -3685,6 +3736,9 @@ fn write_ice40_bitstream(
     // The timing figures beside the chip database, when they are there:
     // with them every build reports each clock's longest path, and
     // `--timing-driven` places and routes by them. See `icestorm::timing`.
+    // Not by default, a period or not, unlike the 7 series: see
+    // `TimingDriven` and docs/fpga.md, "Timing after routing".
+    let driven = timing_driven(args)? == TimingDriven::On;
     let timing_file = root.join(timing_name);
     if let Ok(text) = std::fs::read_to_string(&timing_file) {
         let mut timing = reticle::fpga::icestorm::timing::TimingDb::parse(&text)
@@ -3692,8 +3746,8 @@ fn write_ice40_bitstream(
         timing.lut_setup =
             reticle::fpga::icestorm::timing::TimingDb::lut_setup_for(&device.speed_grade);
         fabric.timing = Some(timing);
-        fabric.timing_driven = args.flag("timing-driven");
-    } else if args.flag("timing-driven") {
+        fabric.timing_driven = driven;
+    } else if driven {
         return Err(format!(
             "`--timing-driven` needs the timing figures, `{}`, which are not there",
             timing_file.display()
@@ -4428,7 +4482,9 @@ fn write_uray_bitstream(
             oracle: &oracle,
             place: &place,
             east,
-            timing: args.flag("timing-driven"),
+            // Not by default: this router's model has no period to drive
+            // toward. See `TimingDriven`.
+            timing: timing_driven(args)? == TimingDriven::On,
             on_iteration: args.flag("timing").then_some(print_iteration as fn(&_)),
             pins_at_entry: args.flag("pins-at-entry"),
             endpoints: if args.option("timing-endpoints").is_some() {
@@ -4993,15 +5049,26 @@ fn write_xc7_bitstream(
     // Every build with a clock's period is timed after its route, and one
     // that misses is warned of (`fpga::period`): a placement made without
     // regard to time can miss a fast clock on the part while every other
-    // check passes, and did (`docs/card-bench.md`, December 2026). Only
-    // `--timing-driven` hands the timing to the placement and the router;
-    // without it the same timing is kept aside, `analysis`, and changes
-    // nothing they do.
-    let timing_driven = args.flag("timing-driven");
+    // check passes, and did (`docs/card-bench.md`, December 2026). So a
+    // build with a period is placed and routed for it by default too, and
+    // `--no-timing-driven` keeps the same timing aside, `analysis`, where it
+    // changes nothing the placer and the router do: the build of before.
+    // `--timing-driven` drives a design with no period as well, as it
+    // always has. See `TimingDriven`.
+    let asked = timing_driven(args)?;
     let mut analysis: Option<reticle::fpga::place::PlaceTiming> = None;
     let (mut timing, names) =
         reticle::fpga::xray::place_timing(design, top, &netlist, constraints, delay_model, grade);
-    let domains = if timing_driven || timing.periods.iter().any(|p| *p > 0.0) {
+    let has_period = timing.periods.iter().any(|p| *p > 0.0);
+    let timing_driven = asked.resolve(has_period);
+    if asked == TimingDriven::Default && timing_driven {
+        eprintln!(
+            "note: placed and routed for time, the default for a design with a clock's period; \
+             `--no-timing-driven` builds without regard to it, quicker (docs/fpga.md, \
+             'Timing after routing')"
+        );
+    }
+    let domains = if timing_driven || has_period {
         // When the clock reaches each site, with the fitted model: see
         // `PlaceTiming::clock`.
         if delay_model == reticle::fpga::xray::DelayModel::Vivado {

@@ -254,6 +254,8 @@ fn a_counter_in_the_rows_only_the_xc7a200t_has_builds_and_decodes() {
     let run = Command::new(env!("CARGO_BIN_EXE_reticle"))
         .args([
             "fpga",
+            // Untimed, as written: docs/fpga.md, "Timing-driven by default".
+            "--no-timing-driven",
             "--device",
             DEVICE,
             "--chipdb",

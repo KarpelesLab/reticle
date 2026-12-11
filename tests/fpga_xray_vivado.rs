@@ -403,6 +403,8 @@ fn the_vivado_placement_covers_every_cell_and_net() {
     std::fs::create_dir_all(&out).unwrap();
     let run = Command::new(env!("CARGO_BIN_EXE_reticle"))
         .args(["fpga", "--device", "xc7a100t-ftg256", "--chipdb", &root])
+        // Untimed, as written: docs/fpga.md, "Timing-driven by default".
+        .arg("--no-timing-driven")
         .args(["--top", "gray_cdc", "--constraints"])
         .arg(qor.join("gray_cdc.rcf"))
         .arg("--output-dir")
@@ -494,6 +496,8 @@ fn a_carry_lanes_constant_generate_is_written_as_its_tables_lower_half() {
     std::fs::create_dir_all(&out).unwrap();
     let run = Command::new(env!("CARGO_BIN_EXE_reticle"))
         .args(["fpga", "--device", "xc7a100t-ftg256", "--chipdb", &root])
+        // Untimed, as written: docs/fpga.md, "Timing-driven by default".
+        .arg("--no-timing-driven")
         .args(["--top", "carry_counter", "--constraints"])
         .arg(dir.join("carry_counter.rcf"))
         .arg("--output-dir")
@@ -606,6 +610,8 @@ fn a_carry_lanes_constant_generate_is_tied_on_the_bypass_as_vivado_ties_it() {
     std::fs::create_dir_all(&out).unwrap();
     let run = Command::new(env!("CARGO_BIN_EXE_reticle"))
         .args(["fpga", "--device", "xc7a100t-ftg256", "--chipdb", &root])
+        // Untimed, as written: docs/fpga.md, "Timing-driven by default".
+        .arg("--no-timing-driven")
         .args(["--top", "carry_counter", "--report", "--constraints"])
         .arg(dir.join("carry_counter.rcf"))
         .arg("--output-dir")
@@ -703,6 +709,8 @@ fn export(root: &str, top: &str, rcf: &Path, source: &Path, extra: &[&str], out:
     std::fs::create_dir_all(&out).unwrap();
     let run = Command::new(env!("CARGO_BIN_EXE_reticle"))
         .args(["fpga", "--device", "xc7a100t-ftg256", "--chipdb", root])
+        // Untimed, as written: docs/fpga.md, "Timing-driven by default".
+        .arg("--no-timing-driven")
         .args(["--top", top, "--report", "--constraints"])
         .arg(rcf)
         .args(extra)

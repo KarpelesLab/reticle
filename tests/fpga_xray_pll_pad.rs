@@ -118,6 +118,8 @@ fn a_pad_straight_into_a_pll_marks_its_road_used() {
     let run = Command::new(env!("CARGO_BIN_EXE_reticle"))
         .args([
             "fpga",
+            // Untimed, as written: docs/fpga.md, "Timing-driven by default".
+            "--no-timing-driven",
             "--device",
             DEVICE,
             "--chipdb",

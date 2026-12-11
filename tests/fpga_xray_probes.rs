@@ -379,6 +379,8 @@ fn reticles(root: &str, device: &str, part: &str, top: &str) -> Result<Vec<Strin
     // buffers, for a reason the Husky Plus's build gives (`xray::regional`).
     let run = Command::new(env!("CARGO_BIN_EXE_reticle"))
         .args(["fpga", "--device", device, "--chipdb", root])
+        // Untimed, as written: docs/fpga.md, "Timing-driven by default".
+        .arg("--no-timing-driven")
         .args(["--regional-clocks", "on", "--top", top, "--constraints"])
         .arg(rcf)
         .arg("--output-dir")

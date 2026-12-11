@@ -176,6 +176,8 @@ fn build(root: &str, design: &str) -> Result<Built, String> {
     let run = Command::new(env!("CARGO_BIN_EXE_reticle"))
         .args([
             "fpga",
+            // Untimed, as written: docs/fpga.md, "Timing-driven by default".
+            "--no-timing-driven",
             "--device",
             "xc7a100t-ftg256",
             "--chipdb",
@@ -1078,6 +1080,8 @@ fn a_design_with_no_chain_is_unchanged() {
         let run = Command::new(env!("CARGO_BIN_EXE_reticle"))
             .args([
                 "fpga",
+                // Untimed, as written: docs/fpga.md, "Timing-driven by default".
+                "--no-timing-driven",
                 "--device",
                 "xc7a100t-ftg256",
                 "--chipdb",

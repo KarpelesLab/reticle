@@ -1133,6 +1133,8 @@ fn build_source(
     let run = reticle()
         .args([
             "fpga",
+            // Untimed, as written: docs/fpga.md, "Timing-driven by default".
+            "--no-timing-driven",
             "--device",
             "xc7a100t-ftg256",
             "--quiet",

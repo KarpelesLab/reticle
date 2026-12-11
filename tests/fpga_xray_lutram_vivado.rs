@@ -269,6 +269,8 @@ fn build_one(root: &str, name: &str, extra: &[&str]) -> Built {
     let routed = out.join(format!("{name}.routed.v"));
     let run = Command::new(env!("CARGO_BIN_EXE_reticle"))
         .args(["fpga", "--device", DEVICE, "--chipdb", root, "--top", name])
+        // Untimed, as written: docs/fpga.md, "Timing-driven by default".
+        .arg("--no-timing-driven")
         .args(extra)
         .arg("--constraints")
         .arg(dir.join(format!("{name}.rcf")))
@@ -986,6 +988,8 @@ fn legacy_memories_map_as_before() {
         let bit = out.join(format!("{name}.bit"));
         let run = Command::new(env!("CARGO_BIN_EXE_reticle"))
             .args(["fpga", "--device", DEVICE, "--chipdb", &root, "--report"])
+            // Untimed, as written: docs/fpga.md, "Timing-driven by default".
+            .arg("--no-timing-driven")
             .args(["--top", name, "--memories", "legacy"])
             .arg("--constraints")
             .arg(qor.join(format!("{name}.rcf")))

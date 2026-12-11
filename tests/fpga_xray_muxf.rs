@@ -283,6 +283,8 @@ fn build_one(root: &str, name: &str) -> Built {
     let routed = out.join(format!("{name}.routed.v"));
     let run = Command::new(env!("CARGO_BIN_EXE_reticle"))
         .args(["fpga", "--device", DEVICE, "--chipdb", root, "--top", name])
+        // Untimed, as written: docs/fpga.md, "Timing-driven by default".
+        .arg("--no-timing-driven")
         .arg("--constraints")
         .arg(dir.join(format!("{name}.rcf")))
         .arg("--output-dir")
@@ -825,6 +827,8 @@ fn a_design_that_saves_nothing_is_not_moved() {
             let bit = out.join(format!("{name}.bit"));
             let run = Command::new(env!("CARGO_BIN_EXE_reticle"))
                 .args(["fpga", "--device", DEVICE, "--chipdb", &root, "--report"])
+                // Untimed, as written: docs/fpga.md, "Timing-driven by default".
+                .arg("--no-timing-driven")
                 .args(["--top", name, "--wide-muxes", flag])
                 .arg("--constraints")
                 .arg(dir.join(format!("{name}.rcf")))

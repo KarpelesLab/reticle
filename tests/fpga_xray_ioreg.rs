@@ -448,6 +448,8 @@ fn build(name: &str, root: &str) -> Result<Vec<String>, String> {
     let bit = out.join(format!("{name}.bit"));
     let built = Command::new(env!("CARGO_BIN_EXE_reticle"))
         .args(["fpga", "--device", DEVICE, "--quiet", "--offline"])
+        // Untimed, as written: docs/fpga.md, "Timing-driven by default".
+        .arg("--no-timing-driven")
         .arg("--chipdb")
         .arg(root)
         .args(["--top", name, "--constraints"])

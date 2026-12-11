@@ -546,6 +546,8 @@ fn a_region_without_its_clock_row_is_given_it() {
     .unwrap();
     let run = std::process::Command::new(env!("CARGO_BIN_EXE_reticle"))
         .args(["fpga", "--device", DEVICE, "--offline", "--chipdb", &root])
+        // Untimed, as written: docs/fpga.md, "Timing-driven by default".
+        .arg("--no-timing-driven")
         .args(["--region", "0,86,114,156"])
         .arg("--constraints")
         .arg(&rcf)
