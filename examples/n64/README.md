@@ -1628,9 +1628,23 @@ interrupt line cut; the 4 MiB limit removed.
   `a_program_compares_signalling_nans` holds the VR4300's compare rules
   for a top-fraction-bit-set NaN and the signalling predicates (286
   events). All are held to the executor step for step.)*
-* **Most of a PIF**: no CIC challenge, no five-second watchdog, no
-  reset button. A second controller, a Controller Pak, and the cartridge
-  channel's EEPROM and real-time clock were in this line too. They are
+* **Most of a PIF**: no CIC challenge. The five-second boot watchdog and
+  the reset button were in this line too; they are built in `n64_si`
+  behind parameters (`WATCHDOG`, `RESET`, both default off, so the block
+  stays byte-for-byte the one without them) and proved in
+  `tests/ip_n64_si.rs` (`the_boot_watchdog_halts_unless_boot_terminates_in_time`
+  compares two runs against a cycle count, `the_reset_button_drives_pre_nmi_then_nmi_and_unlocks_the_rom`).
+  The watchdog holds the NMI if the boot code does not write `0x08`
+  within `WD_CYCLES` (5 s at 62.5 MHz by default); the reset button, once
+  armed by that same `0x08`, opens the pre-NMI window on a press and
+  pulses the NMI and unlocks the PIF ROM on release. `n64_si` has
+  `pre_nmi`/`nmi` outputs for these, but `n64_core` does not carry them
+  out yet, so wiring them to the VR4300's INT2 and reset line is a
+  follow-up. The CIC challenge stays unbuilt: the n64brew PIF-NUS page
+  does not give its challenge/response algorithm, so there is nothing
+  here to check an RTL copy against. A second controller, a Controller
+  Pak, and the cartridge channel's EEPROM and real-time clock were in
+  this line too. They are
   built: `n64_si` has held each behind a parameter, and `n64_core` now
   carries those parameters out (`PAD2`, `EEPROM`, `RTC`, `CPAK`, all
   default off so the console stays byte-for-byte the one without them)
