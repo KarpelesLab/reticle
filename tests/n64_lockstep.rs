@@ -1081,6 +1081,366 @@ fn a_program_runs_the_rsp_vector_unit() {
     );
 }
 
+/// A program that loads the RSP's microcode and its operands into IMEM and
+/// DMEM with the **RSP's own DMA** rather than by the processor writing the
+/// memories, starts it with its **BREAK interrupt** armed, and sees that
+/// interrupt reach MI after it halts.
+///
+/// The microcode is the scalar one of `rsp_program` (it sums the numbers 1
+/// to 8 and stores 36 at DMEM `0x40`, then `BREAK`s). The processor stages
+/// the microcode and the operands into RDRAM through the uncached segment
+/// — so they are in RDRAM, not a dirty cache line, when the DMA reads it —
+/// then programs an SP DMA of the microcode into IMEM and a second of the
+/// operands into DMEM, each polled to completion through SP_DMA_BUSY (a
+/// timed register the lockstep lets differ). It arms the break interrupt
+/// in the same SP_STATUS write that clears HALT, waits, polls HALT, reads
+/// the sum back and checks it against 36, and reads MI_INTERRUPT and checks
+/// the SP bit the BREAK raised.
+fn rsp_dma_program() -> Image {
+    let microcode = assemble(
+        "
+        addiu t0, zero, 0
+        addiu t1, zero, 0
+        addiu t2, zero, 8
+loop:   lw    t3, 0(t1)
+        addu  t0, t0, t3
+        addiu t1, t1, 4
+        addiu t2, t2, -1
+        bnez  t2, loop
+        nop
+        sw    t0, 0x40(zero)
+        break
+",
+        0,
+        &[],
+    )
+    .expect("the RSP DMA microcode assembles");
+    let ucode: Vec<String> = microcode
+        .words
+        .iter()
+        .map(|w| format!("{w:#010x}"))
+        .collect();
+
+    const SUM: u64 = 36;
+
+    let body = format!(
+        "
+main:
+# Stage the microcode into RDRAM at phys 0x300000, through the uncached
+# segment so it is in RDRAM when the DMA reads it.
+        la    t0, ucode
+        li    t1, 0xA0300000
+        li    t2, {nwords}
+stm:    lw    t3, 0(t0)
+        sw    t3, 0(t1)
+        addiu t0, t0, 4
+        addiu t1, t1, 4
+        addiu t2, t2, -1
+        bnez  t2, stm
+        nop
+
+# Stage the eight operands (1..8) into RDRAM at phys 0x301000.
+        li    t1, 0xA0301000
+        li    t3, 1
+        li    t2, 8
+sto:    sw    t3, 0(t1)
+        addiu t1, t1, 4
+        addiu t3, t3, 1
+        addiu t2, t2, -1
+        bnez  t2, sto
+        nop
+
+# SP DMA the microcode from RDRAM 0x300000 into IMEM.
+        li    t0, 0xA4040000           # SP_MEM_ADDR
+        li    t1, 0x1000               # IMEM, offset 0
+        sw    t1, 0(t0)
+        li    t1, 0x00300000           # SP_DRAM_ADDR
+        sw    t1, 4(t0)
+        li    t1, {imem_len}           # SP_RD_LEN = bytes - 1
+        sw    t1, 8(t0)
+dma1:   lw    t1, 0x18(t0)             # SP_DMA_BUSY
+        bnez  t1, dma1
+        nop
+
+# SP DMA the operands from RDRAM 0x301000 into DMEM.
+        li    t1, 0x0000               # DMEM, offset 0
+        sw    t1, 0(t0)
+        li    t1, 0x00301000
+        sw    t1, 4(t0)
+        li    t1, 31                   # eight words
+        sw    t1, 8(t0)
+dma2:   lw    t1, 0x18(t0)
+        bnez  t1, dma2
+        nop
+
+# Point the RSP at IMEM, then clear HALT and arm the break interrupt in one
+# write.
+        li    t0, 0xA4080000           # SP_PC
+        sw    zero, 0(t0)
+        li    t0, 0xA4040010           # SP_STATUS
+        li    t1, 0x101                 # clear HALT (bit 0) and set INTR-on-BREAK (bit 8)
+        sw    t1, 0(t0)
+
+# Let enough processor steps pass for the executor's RSP to finish.
+        li    t2, 64
+wait:   addiu t2, t2, -1
+        bnez  t2, wait
+        nop
+
+# See it halted.
+poll:   lw    t1, 0(t0)                # SP_STATUS
+        andi  t1, t1, 1                 # HALT
+        beqz  t1, poll
+        nop
+
+# The sum it stored.
+        li    t0, 0xA4000040
+        lw    v0, 0(t0)
+        li    t1, {SUM}
+        bne   v0, t1, bad
+        nop
+
+# The BREAK interrupt reached MI.
+        li    t0, MI_BASE
+        lw    t1, 8(t0)                 # MI_INTERRUPT
+        andi  t1, t1, 1                 # the SP bit
+        beqz  t1, bad
+        nop
+
+        la    a0, ok
+        b     show
+        nop
+bad:    la    a0, no
+show:   li    a1, 7
+        jal   print
+        nop
+done:   b     done
+        nop
+ok:     .ascii \"DMA ok\\n\"
+no:     .ascii \"DMA no\\n\"
+ucode:  .word {ucode}
+",
+        nwords = ucode.len(),
+        imem_len = ucode.len() * 4 - 1,
+        ucode = ucode.join(", "),
+    );
+    assemble(&format!("{PRELUDE}\n{body}"), ENTRY, &[])
+        .unwrap_or_else(|e| panic!("the RSP DMA program: {e}"))
+}
+
+#[test]
+fn a_program_dmas_microcode_and_takes_the_rsp_interrupt() {
+    if !example() {
+        return;
+    }
+    let program = rsp_dma_program();
+    let (out, clocks) = program_in_lockstep(&program, "DMA ok\n", 400_000);
+    // "DMA ok" prints only if the RSP's DMA loaded IMEM and DMEM out of
+    // RDRAM (the processor never wrote either memory), the microcode then
+    // summed to the hand-computed 36, and the BREAK with its interrupt armed
+    // raised the SP bit of MI_INTERRUPT — every retired processor
+    // instruction held to the executor, with only the timed SP_DMA_BUSY,
+    // SP_STATUS and MI_INTERRUPT polls let differ. What it does not cover:
+    // the DMA's own byte-level corners (skip/wrap, misalignment), which
+    // `tests/ip_n64_rsp.rs` holds the RSP to alone; the interrupt reaching
+    // the processor's Cause through MI's mask (it is read from MI, not taken
+    // as a CPU interrupt here); and single-step.
+    println!(
+        "the RSP DMA'd its microcode, ran it and interrupted on BREAK: {} events, {clocks} clocks",
+        out.agreed
+    );
+}
+
+/// A program that runs more of the RSP's vector unit than
+/// `a_program_runs_the_rsp_vector_unit`: a **multiply-accumulate** chain
+/// (`VMUDH` then `VMADH`), an **element broadcast** (`VADD` of a vector and
+/// one lane of another), a logical op (`VXOR`), a compare that writes VCC
+/// (`VLT`) and a merge that reads it (`VMRG`). Every result is worked out
+/// by hand and stored with `SQV` for the processor to check.
+///
+/// With A = [1..8], B = [10,20,…,80], C = [1,…,1]:
+/// * `VADD v0, B[0]` broadcasts B's lane 0 (10) to every lane: A + 10 =
+///   [11,12,…,18];
+/// * `VMUDH` leaves A·B = [10,40,90,160,250,360,490,640] in the middle of
+///   the accumulator and the register; `VMADH` adds A·C = A, so the next
+///   register is A·B + A = [11,42,93,164,255,366,497,648];
+/// * `VXOR` of two bit patterns P and Q, lane by lane;
+/// * `VLT` of A and B writes the smaller of each lane (all of A, since
+///   A < B everywhere) and sets every VCC bit;
+/// * `VMRG` with that VCC picks the first source in every lane: P;
+/// * `LDV` reads A back eight bytes at a time into the low and high halves
+///   of a register (the second with element 8), and `SDV` writes those two
+///   halves out, so both round-trip to A.
+fn rsp_vector2_program() -> Image {
+    let microcode = assemble(
+        "
+        ctc2  zero, 0               # VCO = 0
+        addiu t0, zero, 0x00        # &A
+        addiu t1, zero, 0x10        # &B
+        addiu t2, zero, 0x20        # &C
+        addiu t3, zero, 0x30        # &P
+        addiu t4, zero, 0x40        # &Q
+        lqv   v0, 0(t0)
+        lqv   v1, 0(t1)
+        lqv   v2, 0(t2)
+        lqv   v3, 0(t3)
+        lqv   v4, 0(t4)
+        vadd  v5, v0, v1[8]         # A + broadcast(B, lane 0) = A + 10
+        vmudh v6, v0, v1            # A * B, into the accumulator and v6
+        vmadh v7, v0, v2            # + A * C: v7 = A*B + A
+        vxor  v8, v3, v4            # P ^ Q
+        vlt   v9, v0, v1            # min lane-wise = A; VCC all ones
+        vmrg  v10, v3, v4           # VCC picks P everywhere
+        ldv   v11, 0(t0)            # A[0..3] into lanes 0..3
+        ldv   v11[8], 1(t0)         # A[4..7] into lanes 4..7 (offset 1 << 3 = 8)
+        addiu s0, zero, 0x50
+        addiu s1, zero, 0x60
+        addiu s2, zero, 0x70
+        addiu s3, zero, 0x80
+        addiu s4, zero, 0x90
+        addiu s5, zero, 0xA0
+        addiu s6, zero, 0xB0
+        addiu s7, zero, 0xC0
+        sqv   v5, 0(s0)
+        sqv   v6, 0(s1)
+        sqv   v7, 0(s2)
+        sqv   v8, 0(s3)
+        sqv   v9, 0(s4)
+        sqv   v10, 0(s5)
+        sqv   v11, 0(s6)            # the LDV round-trip = A
+        sdv   v11, 0(s7)            # A[0..3] as a doubleword
+        sdv   v11[8], 1(s7)         # A[4..7] as a doubleword (offset 1 << 3 = 8)
+        break
+",
+        0,
+        &[],
+    )
+    .expect("the RSP vector2 microcode assembles");
+    let words: Vec<String> = microcode
+        .words
+        .iter()
+        .map(|w| format!("{w:#010x}"))
+        .collect();
+
+    let body = format!(
+        "
+main:
+# Copy the microcode into IMEM.
+        la    t0, ucode
+        li    t1, 0xA4001000
+        li    t2, {nwords}
+uc:     lw    t3, 0(t0)
+        sw    t3, 0(t1)
+        addiu t0, t0, 4
+        addiu t1, t1, 4
+        addiu t2, t2, -1
+        bnez  t2, uc
+        nop
+
+# Fill DMEM with the five operand vectors (twenty words).
+        la    t0, operands
+        li    t1, 0xA4000000
+        li    t2, 20
+op:     lw    t3, 0(t0)
+        sw    t3, 0(t1)
+        addiu t0, t0, 4
+        addiu t1, t1, 4
+        addiu t2, t2, -1
+        bnez  t2, op
+        nop
+
+# Run the RSP.
+        li    t0, 0xA4080000
+        sw    zero, 0(t0)
+        li    t0, 0xA4040010
+        li    t1, 1
+        sw    t1, 0(t0)
+
+        li    t2, 80
+wait:   addiu t2, t2, -1
+        bnez  t2, wait
+        nop
+
+poll:   lw    t1, 0(t0)
+        andi  t1, t1, 1
+        beqz  t1, poll
+        nop
+
+# Check the thirty-two result words against the hand table.
+        la    t4, expect
+        li    t0, 0xA4000050
+        li    t2, 32
+chk:    lw    t5, 0(t0)
+        lw    t6, 0(t4)
+        bne   t5, t6, bad
+        nop
+        addiu t0, t0, 4
+        addiu t4, t4, 4
+        addiu t2, t2, -1
+        bnez  t2, chk
+        nop
+
+        la    a0, ok
+        b     show
+        nop
+bad:    la    a0, no
+show:   li    a1, 7
+        jal   print
+        nop
+done:   b     done
+        nop
+ok:     .ascii \"VU2 ok\\n\"
+no:     .ascii \"VU2 no\\n\"
+operands:
+        .word 0x00010002, 0x00030004, 0x00050006, 0x00070008   # A = 1..8
+        .word 0x000A0014, 0x001E0028, 0x0032003C, 0x00460050   # B = 10..80
+        .word 0x00010001, 0x00010001, 0x00010001, 0x00010001   # C = 1
+        .word 0xF0F00FF0, 0xFFFF0000, 0x12345678, 0xAAAA5555   # P
+        .word 0x0F0FF00F, 0x1234FFFF, 0x12341234, 0x5555AAAA   # Q
+expect:
+        .word 0x000B000C, 0x000D000E, 0x000F0010, 0x00110012   # A + 10
+        .word 0x000A0028, 0x005A00A0, 0x00FA0168, 0x01EA0280   # A * B
+        .word 0x000B002A, 0x005D00A4, 0x00FF016E, 0x01F10288   # A*B + A
+        .word 0xFFFFFFFF, 0xEDCBFFFF, 0x0000444C, 0xFFFFFFFF   # P ^ Q
+        .word 0x00010002, 0x00030004, 0x00050006, 0x00070008   # min = A
+        .word 0xF0F00FF0, 0xFFFF0000, 0x12345678, 0xAAAA5555   # merge = P
+        .word 0x00010002, 0x00030004, 0x00050006, 0x00070008   # LDV round-trip = A
+        .word 0x00010002, 0x00030004, 0x00050006, 0x00070008   # SDV round-trip = A
+ucode:  .word {ucode}
+",
+        nwords = words.len(),
+        ucode = words.join(", "),
+    );
+    assemble(&format!("{PRELUDE}\n{body}"), ENTRY, &[])
+        .unwrap_or_else(|e| panic!("the RSP vector2 program: {e}"))
+}
+
+#[test]
+fn a_program_runs_more_of_the_rsp_vector_unit() {
+    if !example() {
+        return;
+    }
+    let program = rsp_vector2_program();
+    let (out, clocks) = program_in_lockstep(&program, "VU2 ok\n", 400_000);
+    // "VU2 ok" prints only if the multiply-accumulate chain, the element
+    // broadcast, the logical op, the VCC-writing compare, the VCC-reading
+    // merge and the LDV/SDV doubleword round-trips all produced the exact
+    // halfwords worked out by hand, and the thirty-two result words read
+    // back agree with the executor step for step (a divergence in any of
+    // them is not a timed register and ends the run). What it does not
+    // cover: the saturating clamps (these values do not overflow a
+    // halfword), the reciprocals and VMOV, the clips (VCH/VCL/VCR) and VSAR,
+    // the half- and quarter-broadcast elements (2..7), and the vector loads
+    // and stores other than LQV/SQV/LDV/SDV — `tests/ip_n64_rsp.rs` sweeps
+    // all of those against the executor. As with the other RSP tests, the
+    // RTL and executor are one reading; the hand halfwords are what make
+    // these ops independent of it.
+    println!(
+        "more of the RSP vector unit ran and halted: {} events agreed in {clocks} clocks",
+        out.agreed
+    );
+}
+
 /// A program that runs CP1 instructions through the console's memory.
 ///
 /// It loads two single-precision constants from RDRAM with `LWC1`, does
@@ -1177,6 +1537,348 @@ fn a_program_exercises_the_fpu() {
     // bit patterns are what make the check independent of that reading.
     println!(
         "the FPU ran {} CP1-bearing events in {clocks} clocks",
+        out.agreed
+    );
+}
+
+/// A program that runs CP1 **double-precision** arithmetic and the two
+/// **rounding modes** a division that does not divide evenly shows.
+///
+/// The doubles are loaded with `LDC1`, added, subtracted, multiplied and
+/// divided, each result stored back with `SDC1` and read as two integers
+/// so the whole 64-bit pattern is pinned to a number worked out by hand;
+/// a single is widened to a double and a double narrowed to a single with
+/// `CVT`. Then, with FCSR's rounding-mode field set to each of its four
+/// values in turn, `1.0 / 3.0` and `-1.0 / 3.0` are computed in single
+/// precision: the two results together name which mode was in force, and
+/// all eight bit patterns are worked out by hand. "DP ok" prints only if
+/// every one matched, so this is the double unit and the rounding modes
+/// held to those exact numbers and, step for step, to the executor.
+fn fpu_double_program() -> Image {
+    // Double-precision bit patterns (IEEE 754), all exact:
+    //   3.0 = 4008_0000_0000_0000   5.0 = 4014_0000_0000_0000
+    //   8.0 = 4020_0000_0000_0000  15.0 = 402E_0000_0000_0000
+    //   2.0 = 4000_0000_0000_0000   4.0 = 4010_0000_0000_0000
+    // Single 1/3 rounds to 3EAAAAAB and truncates to 3EAAAAAA; -1/3 to
+    // BEAAAAAB and BEAAAAAA. With RN both round to …AB; RZ both to …AA; RP
+    // (toward +inf) the positive to …AB and the negative to …AA; RM
+    // (toward -inf) the other way.
+    let body = "
+main:
+# Double-precision arithmetic, through LDC1/SDC1.
+        la    t0, dconsts
+        ldc1  f0, 0(t0)                # 3.0
+        ldc1  f2, 8(t0)                # 5.0
+        add.d f4, f0, f2               # 8.0
+        mul.d f6, f0, f2               # 15.0
+        sub.d f8, f2, f0               # 2.0
+        div.d f10, f4, f8              # 8.0 / 2.0 = 4.0
+        la    t1, dout
+
+        sdc1  f4, 0(t1)
+        lw    t2, 0(t1)
+        li    t3, 0x40200000           # 8.0, high word
+        bne   t2, t3, bad
+        nop
+        lw    t2, 4(t1)
+        bne   t2, zero, bad            # 8.0, low word is zero
+        nop
+        sdc1  f6, 0(t1)
+        lw    t2, 0(t1)
+        li    t3, 0x402E0000           # 15.0
+        bne   t2, t3, bad
+        nop
+        lw    t2, 4(t1)
+        bne   t2, zero, bad
+        nop
+        sdc1  f8, 0(t1)
+        lw    t2, 0(t1)
+        li    t3, 0x40000000           # 2.0
+        bne   t2, t3, bad
+        nop
+        sdc1  f10, 0(t1)
+        lw    t2, 0(t1)
+        li    t3, 0x40100000           # 4.0
+        bne   t2, t3, bad
+        nop
+        lw    t2, 4(t1)
+        bne   t2, zero, bad
+        nop
+
+# CVT.D.S of single 3.0, and CVT.S.D of double 8.0.
+        la    t0, sconsts
+        lwc1  f12, 0(t0)               # single 3.0
+        cvt.d.s f14, f12               # double 3.0
+        sdc1  f14, 0(t1)
+        lw    t2, 0(t1)
+        li    t3, 0x40080000
+        bne   t2, t3, bad
+        nop
+        lw    t2, 4(t1)
+        bne   t2, zero, bad
+        nop
+        cvt.s.d f16, f4                # single 8.0 from double 8.0
+        swc1  f16, 0(t1)
+        lw    t2, 0(t1)
+        li    t3, 0x41000000
+        bne   t2, t3, bad
+        nop
+
+# The four rounding modes on a division that is inexact.
+        la    t0, sconsts
+        lwc1  f20, 4(t0)               # 1.0
+        lwc1  f22, 0(t0)               # 3.0
+        lwc1  f24, 8(t0)               # -1.0
+
+        li    t4, 0                    # round to nearest
+        ctc1  t4, 31
+        div.s f26, f20, f22
+        mfc1  t1, f26
+        li    t2, 0x3EAAAAAB
+        bne   t1, t2, bad
+        nop
+        div.s f28, f24, f22
+        mfc1  t1, f28
+        li    t2, 0xBEAAAAAB
+        bne   t1, t2, bad
+        nop
+
+        li    t4, 1                    # round toward zero
+        ctc1  t4, 31
+        div.s f26, f20, f22
+        mfc1  t1, f26
+        li    t2, 0x3EAAAAAA
+        bne   t1, t2, bad
+        nop
+        div.s f28, f24, f22
+        mfc1  t1, f28
+        li    t2, 0xBEAAAAAA
+        bne   t1, t2, bad
+        nop
+
+        li    t4, 2                    # round toward +infinity
+        ctc1  t4, 31
+        div.s f26, f20, f22
+        mfc1  t1, f26
+        li    t2, 0x3EAAAAAB
+        bne   t1, t2, bad
+        nop
+        div.s f28, f24, f22
+        mfc1  t1, f28
+        li    t2, 0xBEAAAAAA
+        bne   t1, t2, bad
+        nop
+
+        li    t4, 3                    # round toward -infinity
+        ctc1  t4, 31
+        div.s f26, f20, f22
+        mfc1  t1, f26
+        li    t2, 0x3EAAAAAA
+        bne   t1, t2, bad
+        nop
+        div.s f28, f24, f22
+        mfc1  t1, f28
+        li    t2, 0xBEAAAAAB
+        bne   t1, t2, bad
+        nop
+
+        la    a0, ok
+        b     show
+        nop
+bad:    la    a0, no
+show:   li    a1, 6
+        jal   print
+        nop
+done:   b     done
+        nop
+ok:     .ascii \"DP ok\\n\"
+no:     .ascii \"DP no\\n\"
+sconsts:.word 0x40400000, 0x3F800000, 0xBF800000   # 3.0, 1.0, -1.0 (single)
+dconsts:.word 0x40080000, 0x00000000               # 3.0 (double)
+        .word 0x40140000, 0x00000000               # 5.0
+dout:   .word 0, 0
+";
+    assemble(&format!("{PRELUDE}\n{body}"), ENTRY, &[])
+        .unwrap_or_else(|e| panic!("the FPU double program: {e}"))
+}
+
+#[test]
+fn a_program_exercises_double_precision_and_rounding() {
+    if !example() {
+        return;
+    }
+    let program = fpu_double_program();
+    let (out, clocks) = program_in_lockstep(&program, "DP ok\n", 400_000);
+    // "DP ok" prints only if double ADD/SUB/MUL/DIV produced the exact
+    // 64-bit patterns worked out by hand (read back whole through SDC1 and
+    // two integer loads), CVT widened and narrowed exactly, and the four
+    // rounding-mode selections each rounded 1/3 and -1/3 the one way that
+    // mode rounds — pinned to eight single-precision patterns and held, step
+    // for step, to the executor. What it does not cover: the exceptions,
+    // denormals and NaNs (`a_program_exercises_fpu_exceptions` does those),
+    // the long (64-bit integer) formats, and operations other than the four
+    // and the two conversions used. As with the single-precision test, the
+    // RTL's FPU and the executor's are one reading of the model; the hand
+    // patterns are what make the check independent of it.
+    println!(
+        "the FPU double unit and the rounding modes ran {} CP1-bearing events in {clocks} clocks",
+        out.agreed
+    );
+}
+
+/// A program that raises each of the floating-point **exceptions** the
+/// VR4300 can take without trapping, reads FCSR's cause field back with
+/// `CFC1` and checks it against the bits the operation should set, and
+/// pins the result each leaves; then a quiet **NaN** operand, whose result
+/// is the part's own NaN; then a **denormal** operand, which is the
+/// *unimplemented operation* the part always traps on, caught by a handler
+/// the program installs that steps over it so the cause can be read.
+///
+/// Every value is worked out by hand, so "FEX ok" prints only if the FPU
+/// raised exactly those exceptions and left exactly those results, and the
+/// whole run is held to the executor step for step — the trap included,
+/// which both machines take at the same instruction.
+fn fpu_exception_program() -> Image {
+    // FCSR cause field is bits 17:12: Inexact 0x1000, Underflow 0x2000,
+    // Overflow 0x4000, Division 0x8000, Invalid 0x10000, Unimplemented
+    // 0x20000. The part's single NaN is 7FBFFFFF, +inf is 7F800000.
+    let body = "
+main:
+# Install an exception handler at 8000_0180 (BEV=0), reached through its
+# uncached alias, that steps over whatever trapped and returns.
+        la    t0, handler
+        li    t1, 0xA0000180
+        lw    t2, 0(t0)
+        sw    t2, 0(t1)
+        lw    t2, 4(t0)
+        sw    t2, 4(t1)
+        lw    t2, 8(t0)
+        sw    t2, 8(t1)
+        lw    t2, 12(t0)
+        sw    t2, 12(t1)
+
+        la    t0, fconsts
+        li    t6, 0x3F000             # the cause field, bits 17:12
+
+# Invalid: 0.0 / 0.0 is the part's NaN, with the Invalid cause.
+        ctc1  zero, 31
+        lwc1  f0, 0(t0)               # 0.0
+        div.s f2, f0, f0
+        cfc1  t1, 31
+        and   t1, t1, t6
+        li    t2, 0x10000
+        bne   t1, t2, bad
+        nop
+        mfc1  t1, f2
+        li    t2, 0x7FBFFFFF
+        bne   t1, t2, bad
+        nop
+
+# Division by zero: 1.0 / 0.0 is +inf, with the Division cause.
+        ctc1  zero, 31
+        lwc1  f4, 4(t0)               # 1.0
+        div.s f6, f4, f0
+        cfc1  t1, 31
+        and   t1, t1, t6
+        li    t2, 0x8000
+        bne   t1, t2, bad
+        nop
+        mfc1  t1, f6
+        li    t2, 0x7F800000
+        bne   t1, t2, bad
+        nop
+
+# Overflow: 2^64 * 2^64 is +inf, with Overflow and Inexact.
+        ctc1  zero, 31
+        lwc1  f8, 8(t0)               # 2^64
+        mul.s f10, f8, f8
+        cfc1  t1, 31
+        and   t1, t1, t6
+        li    t2, 0x5000              # Overflow | Inexact
+        bne   t1, t2, bad
+        nop
+        mfc1  t1, f10
+        li    t2, 0x7F800000
+        bne   t1, t2, bad
+        nop
+
+# Inexact: 1.0 / 3.0 sets only the Inexact cause.
+        ctc1  zero, 31
+        lwc1  f12, 12(t0)             # 3.0
+        div.s f14, f4, f12
+        cfc1  t1, 31
+        and   t1, t1, t6
+        li    t2, 0x1000
+        bne   t1, t2, bad
+        nop
+
+# A quiet NaN operand: Invalid, and the part's NaN out.
+        ctc1  zero, 31
+        lwc1  f16, 16(t0)             # 7FC00000, a quiet NaN
+        add.s f18, f16, f4
+        cfc1  t1, 31
+        and   t1, t1, t6
+        li    t2, 0x10000
+        bne   t1, t2, bad
+        nop
+        mfc1  t1, f18
+        li    t2, 0x7FBFFFFF
+        bne   t1, t2, bad
+        nop
+
+# A denormal operand: the unimplemented operation, which always traps. The
+# handler steps over the ADD; the CFC1 after it reads the cause it left,
+# since nothing between clears it.
+        ctc1  zero, 31
+        lwc1  f20, 20(t0)             # 00000001, the smallest denormal
+        add.s f22, f20, f4
+        cfc1  t1, 31
+        and   t1, t1, t6
+        li    t2, 0x20000             # Unimplemented
+        bne   t1, t2, bad
+        nop
+
+        la    a0, ok
+        b     show
+        nop
+bad:    la    a0, no
+show:   li    a1, 7
+        jal   print
+        nop
+done:   b     done
+        nop
+handler:
+        mfc0  k0, 14
+        addiu k0, k0, 4
+        mtc0  k0, 14
+        eret
+ok:     .ascii \"FEX ok\\n\"
+no:     .ascii \"FEX no\\n\"
+fconsts:.word 0x00000000, 0x3F800000, 0x5F800000, 0x40400000
+        .word 0x7FC00000, 0x00000001
+";
+    assemble(&format!("{PRELUDE}\n{body}"), ENTRY, &[])
+        .unwrap_or_else(|e| panic!("the FPU exception program: {e}"))
+}
+
+#[test]
+fn a_program_exercises_fpu_exceptions() {
+    if !example() {
+        return;
+    }
+    let program = fpu_exception_program();
+    let (out, clocks) = program_in_lockstep(&program, "FEX ok\n", 400_000);
+    // "FEX ok" prints only if Invalid, Division-by-zero, Overflow and
+    // Inexact each set exactly their cause bits and left exactly the result
+    // worked out by hand, a quiet-NaN operand propagated the part's NaN, and
+    // a denormal operand took the unimplemented-operation trap — the handler
+    // the program installs stepping over it — with the Unimplemented cause.
+    // Every retired instruction, and the trap, agree with the executor. What
+    // it does not cover: the Underflow/flush-to-zero path (FS and a tiny
+    // result), exceptions left enabled so the trap is taken rather than the
+    // cause polled, the signalling-NaN compares, and the long formats.
+    println!(
+        "the FPU raised and reported its exceptions in {} events, {clocks} clocks",
         out.agreed
     );
 }
