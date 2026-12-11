@@ -5,7 +5,9 @@
 //! applies each op in order; [`State::commit`] applies the memory writes
 //! the clock edge queued and copies the next-state block over the
 //! current-state block in one `copy_within`, which is what makes a
-//! cycle-based simulator correct without an event queue.
+//! cycle-based simulator correct without an event queue. With several
+//! clock domains, [`State::take_edges`] finds which of them an edge fires,
+//! and only their operations run and only their registers are committed.
 //!
 //! Every op has a one-word fast path, because that is the case that
 //! decides the speed: the vast majority of nets in a real design are 64
@@ -30,6 +32,8 @@ use std::cmp::Ordering;
 
 use crate::ir::{BinaryOp, ReportSeverity, Span, UnaryOp};
 use crate::logic::Logic;
+
+use crate::ir::Polarity;
 
 use super::prog::{MemBits, MemLayout, Op, Program, Slot};
 use super::words;
@@ -123,7 +127,14 @@ pub(crate) struct State {
     observing: bool,
     /// Set by an [`Op::ResetEdge`] that fired.
     fired: bool,
+    /// Bit 0 of each clock at the last edge, by [`Program::clocks`].
+    clock_was: Vec<bool>,
+    /// Which domains the edge being run fires, by [`Program::domains`].
+    firing: Vec<bool>,
 }
+
+/// The domain of a [`Group`] that runs at every edge.
+const EVERY_EDGE: u32 = u32::MAX;
 
 /// How many operations a [`Group`] holds at most.
 const GROUP_OPS: usize = 48;
@@ -161,6 +172,10 @@ struct Group {
     always: bool,
     /// `snap` is what the group last ran from.
     valid: bool,
+    /// The clock domain the group's operations belong to, or
+    /// [`EVERY_EDGE`]: a group of a domain the edge does not fire is not
+    /// run, and is not counted as skipped either.
+    domain: u32,
     hot: u8,
     coast: u8,
 }
@@ -252,16 +267,23 @@ fn writers_of(prog: &Program) -> Vec<u8> {
     count
 }
 
-/// Cuts an operation list into groups. `driven` is given every word a
-/// group that may be skipped writes.
-fn groups_of(prog: &Program, ops: &[Op], writers: &[u8], driven: &mut [bool]) -> Vec<Group> {
+/// Cuts the operations `range` of a list into groups of `domain`.
+/// `driven` is given every word a group that may be skipped writes.
+fn groups_of(
+    prog: &Program,
+    ops: &[Op],
+    range: std::ops::Range<usize>,
+    domain: u32,
+    writers: &[u8],
+    driven: &mut [bool],
+) -> Vec<Group> {
     let state = prog.state_cur..prog.state_cur + prog.state_len;
     let mut out = Vec::new();
     let mut reads = Vec::new();
     let mut written = std::collections::HashSet::new();
-    let mut start = 0;
-    while start < ops.len() {
-        let end = (start + GROUP_OPS).min(ops.len());
+    let mut start = range.start;
+    while start < range.end {
+        let end = (start + GROUP_OPS).min(range.end);
         let mut support: Vec<u32> = Vec::new();
         let mut mems: Vec<u32> = Vec::new();
         let mut always = false;
@@ -301,6 +323,7 @@ fn groups_of(prog: &Program, ops: &[Op], writers: &[u8], driven: &mut [bool]) ->
             mems: mems.into_boxed_slice(),
             always,
             valid: false,
+            domain,
             hot: 0,
             coast: 0,
         });
@@ -314,7 +337,8 @@ fn groups_of(prog: &Program, ops: &[Op], writers: &[u8], driven: &mut [bool]) ->
 pub(crate) enum List {
     /// The combinational region.
     Comb,
-    /// The clock edge.
+    /// The clock edge: the operations of every domain
+    /// [`State::take_edges`] or [`State::fire_all`] last chose.
     Seq,
 }
 
@@ -373,8 +397,38 @@ impl State {
     pub(crate) fn new(prog: &Program) -> State {
         let mut driven = vec![false; prog.init.len()];
         let writers = writers_of(prog);
-        let comb_groups = groups_of(prog, &prog.comb, &writers, &mut driven);
-        let seq_groups = groups_of(prog, &prog.seq, &writers, &mut driven);
+        let comb_groups = groups_of(
+            prog,
+            &prog.comb,
+            0..prog.comb.len(),
+            EVERY_EDGE,
+            &writers,
+            &mut driven,
+        );
+        let mut seq_groups = groups_of(
+            prog,
+            &prog.seq,
+            0..prog.seq_common,
+            EVERY_EDGE,
+            &writers,
+            &mut driven,
+        );
+        for (d, domain) in prog.domains.iter().enumerate() {
+            let d = u32::try_from(d).expect("domain index fits");
+            seq_groups.extend(groups_of(
+                prog,
+                &prog.seq,
+                domain.ops.clone(),
+                d,
+                &writers,
+                &mut driven,
+            ));
+        }
+        let clock_was = prog
+            .clocks
+            .iter()
+            .map(|c| prog.init[c.off as usize] & 1 == 1)
+            .collect();
         State {
             regs: prog.init.clone(),
             mems: prog.mems.iter().map(|m| m.init.clone()).collect(),
@@ -391,7 +445,47 @@ impl State {
             forced: false,
             observing: false,
             fired: false,
+            clock_was,
+            firing: vec![true; prog.domains.len()],
         }
+    }
+
+    /// Notes every clock's current value as the one the next edge is
+    /// taken from, without firing anything.
+    pub(crate) fn note_clocks(&mut self, prog: &Program) {
+        for (was, slot) in self.clock_was.iter_mut().zip(&prog.clocks) {
+            *was = self.regs[slot.off as usize] & 1 == 1;
+        }
+    }
+
+    /// Chooses every domain for the next [`List::Seq`] run and commit:
+    /// the edge of a design with one clock, whatever its value.
+    pub(crate) fn fire_all(&mut self, prog: &Program) {
+        self.firing.fill(true);
+        self.note_clocks(prog);
+    }
+
+    /// Compares every clock with its value at the last edge and chooses
+    /// the domains a change fires, as the event simulator's edge test
+    /// does on bit 0: a rise is `0 -> 1`, a fall `1 -> 0`. Clocks that
+    /// change together fire their domains together, so every domain reads
+    /// the state from before any of them commits. True when one fired.
+    pub(crate) fn take_edges(&mut self, prog: &Program) -> bool {
+        let mut any = false;
+        for (fire, domain) in self.firing.iter_mut().zip(&prog.domains) {
+            *fire = domain.triggers.iter().any(|(c, polarity)| {
+                let was = self.clock_was[*c];
+                let now = self.regs[prog.clocks[*c].off as usize] & 1 == 1;
+                match polarity {
+                    Polarity::Pos => !was && now,
+                    Polarity::Neg => was && !now,
+                    Polarity::Any => was != now,
+                }
+            });
+            any |= *fire;
+        }
+        self.note_clocks(prog);
+        any
     }
 
     /// Turns the skipping of unchanged groups on or off.
@@ -500,6 +594,9 @@ impl State {
             List::Seq => (&prog.seq, std::mem::take(&mut self.seq_groups)),
         };
         for g in &mut groups {
+            if g.domain != EVERY_EDGE && !self.firing[g.domain as usize] {
+                continue;
+            }
             let run = if g.always || !self.skip {
                 true
             } else if g.coast > 0 {
@@ -555,11 +652,23 @@ impl State {
     /// current.
     pub(crate) fn commit(&mut self, prog: &Program) {
         self.apply_pending(prog);
-        if prog.state_len > 0 {
+        if prog.state_len == 0 {
+            return;
+        }
+        if self.firing.iter().all(|f| *f) {
             self.regs.copy_within(
                 prog.state_next..prog.state_next + prog.state_len,
                 prog.state_cur,
             );
+            return;
+        }
+        for (fire, domain) in self.firing.iter().zip(&prog.domains) {
+            if *fire && !domain.state.is_empty() {
+                self.regs.copy_within(
+                    prog.state_next + domain.state.start..prog.state_next + domain.state.end,
+                    prog.state_cur + domain.state.start,
+                );
+            }
         }
     }
 
@@ -1158,6 +1267,9 @@ mod tests {
         Program {
             comb: Vec::new(),
             seq: Vec::new(),
+            seq_common: 0,
+            domains: Vec::new(),
+            clocks: Vec::new(),
             late: Vec::new(),
             resets: 0,
             late_conds: 0,

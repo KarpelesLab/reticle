@@ -36,7 +36,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use reticle::ir::{Design, PortDir};
+use reticle::ir::{Design, Polarity, PortDir};
 use reticle::logic::Logic;
 use reticle::sim::compiled::{CompileOptions, CompiledSim, Ineligible, ProgramStats, check};
 use reticle::sim::{MemHandle, NetHandle, SimOptions, Simulator};
@@ -182,22 +182,43 @@ struct Covered {
     cycles: u64,
     nets: usize,
     mem_elems: usize,
+    /// The compiled engine's state at the end is not the one it started
+    /// in: something happened.
+    moved: bool,
 }
 
-/// Runs `top` of `design` through both engines for `cycles` cycles and
-/// compares every net and every memory element after each one.
+/// Both engines on one design, lined up on the same start.
+struct Pair<'d> {
+    sim: Simulator<'d>,
+    csim: CompiledSim<'d>,
+    nets: Vec<(String, NetHandle)>,
+    mems: Vec<(String, MemHandle)>,
+    mem_elems: usize,
+    /// The input ports of the top that are not clocks, with their widths.
+    inputs: Vec<(NetHandle, u32)>,
+    /// The clock nets the testbench drives, each once.
+    clocks: Vec<NetHandle>,
+}
+
+/// Checks `top` of `design` and starts both engines from the same state.
 ///
 /// Returns `Err` with the obstacles when the design does not qualify.
-fn compare(subject: &Subject, cycles: u64, seed: u64) -> Result<Covered, Vec<Ineligible>> {
+fn line_up(subject: &Subject) -> Result<Pair<'_>, Vec<Ineligible>> {
     let options = CompileOptions {
         top: Some(subject.top.clone()),
         zero_init: true,
         ..CompileOptions::default()
     };
     let plan = check(&subject.design, options)?;
-    let clock_rising = plan.clock_rising();
+    let mut all_clocks: Vec<NetHandle> = plan.clocks().into_iter().map(|(h, _)| h).collect();
+    all_clocks.dedup();
     let mut csim = plan.compile();
-    let clock = csim.clock();
+    // A clock out of logic is not driven; its inputs are.
+    let clocks: Vec<NetHandle> = all_clocks
+        .iter()
+        .copied()
+        .filter(|h| csim.is_settable(*h))
+        .collect();
 
     let mut sim = Simulator::new(
         &subject.design,
@@ -247,7 +268,7 @@ fn compare(subject: &Subject, cycles: u64, seed: u64) -> Result<Covered, Vec<Ine
         }
     }
 
-    // The top module's input ports, minus the clock, are what the
+    // The top module's input ports, minus the clocks, are what the
     // testbench drives.
     let top_module = subject
         .design
@@ -263,88 +284,195 @@ fn compare(subject: &Subject, cycles: u64, seed: u64) -> Result<Covered, Vec<Ine
             let handle = sim.net(&format!("{}.{name}", subject.top))?;
             Some(handle)
         })
-        .filter(|h| Some(*h) != clock)
+        .filter(|h| !clocks.contains(h))
         .map(|h| {
             let width = sim.get(h).width();
             (h, width)
         })
         .collect();
+    Ok(Pair {
+        sim,
+        csim,
+        nets,
+        mems,
+        mem_elems,
+        inputs,
+        clocks,
+    })
+}
+
+impl Pair<'_> {
+    /// Asserts that every net, and every memory element if `with_mems`,
+    /// is the same in both engines.
+    fn agree(&mut self, label: &str, when: &str, with_mems: bool) {
+        for (name, h) in &self.nets {
+            let want = self.sim.get(*h);
+            if want.width() == 0 {
+                continue;
+            }
+            let got = self.csim.get(*h);
+            assert!(
+                same(&want, &got),
+                "{label}: net {name} diverged {when}\n  event    = {want}\n  compiled = {got}",
+            );
+        }
+        if !with_mems {
+            return;
+        }
+        for (name, mh) in &self.mems {
+            for i in 0..self.sim.mem_len(*mh) {
+                let index = u64::try_from(i).expect("memory index fits");
+                let want = self.sim.get_mem(*mh, index).expect("in range");
+                let got = self.csim.get_mem(*mh, index).expect("in range");
+                assert!(
+                    same(&want, &got),
+                    "{label}: {name}[{i}] diverged {when}\n  event    = {want}\n  compiled = {got}",
+                );
+            }
+        }
+    }
+
+    /// Drives every non-clock input with a random value, in both engines.
+    fn drive_inputs(&mut self, rng: &mut Rng) {
+        for (h, width) in &self.inputs {
+            let value = rng.bits(*width);
+            self.sim.set(*h, value.clone());
+            self.csim.set(*h, value);
+        }
+    }
+}
+
+/// Runs `top` of `design` through both engines for `cycles` cycles and
+/// compares every net and every memory element after each one.
+///
+/// A design with one clock edge is driven as a one-clock testbench drives
+/// compiled mode: the inputs while the clock is idle, then
+/// [`CompiledSim::step`]. A design with several goes to [`compare_clocks`].
+///
+/// Returns `Err` with the obstacles when the design does not qualify.
+fn compare(subject: &Subject, cycles: u64, seed: u64) -> Result<Covered, Vec<Ineligible>> {
+    let mut pair = line_up(subject)?;
+    let clock = pair.csim.clock();
+    let edges = pair.csim.clocks();
+    if edges.len() > 1 || edges.iter().any(|(_, p)| *p == Polarity::Any) {
+        return Ok(run_clocks(pair, &subject.label, cycles, seed));
+    }
+    let clock_rising = pair.csim.clocks().first().map(|(_, p)| *p == Polarity::Pos);
 
     let (idle, active) = match clock_rising {
         Some(false) => (Logic::ones(1), Logic::zero(1)),
         _ => (Logic::zero(1), Logic::ones(1)),
     };
+    let start = pair.csim.digest(true);
     let mut rng = Rng::new(seed);
     let mut ran = 0;
     for cycle in 0..cycles {
-        for (h, width) in &inputs {
-            let value = rng.bits(*width);
-            sim.set(*h, value.clone());
-            csim.set(*h, value);
-        }
+        pair.drive_inputs(&mut rng);
         // Before the edge: the settle has to agree, which is what decides
         // what the edge captures.
         if let Some(clk) = clock {
-            sim.set(clk, idle.clone());
-            csim.set(clk, idle.clone());
-            sim.run_for(1);
-        } else {
-            sim.run_for(1);
+            pair.sim.set(clk, idle.clone());
+            pair.csim.set(clk, idle.clone());
         }
-        csim.settle();
-        for (name, h) in &nets {
-            let want = sim.get(*h);
-            if want.width() == 0 {
-                continue;
-            }
-            let got = csim.get(*h);
-            assert!(
-                same(&want, &got),
-                "{}: net {name} diverged before the edge of cycle {cycle}\n  event    = {want}\n  compiled = {got}",
-                subject.label
-            );
-        }
+        pair.sim.run_for(1);
+        pair.csim.settle();
+        pair.agree(
+            &subject.label,
+            &format!("before the edge of cycle {cycle}"),
+            false,
+        );
         if let Some(clk) = clock {
-            sim.set(clk, active.clone());
-            csim.set(clk, active.clone());
+            pair.sim.set(clk, active.clone());
+            pair.csim.set(clk, active.clone());
         }
-        sim.run_for(1);
-        csim.step();
+        pair.sim.run_for(1);
+        pair.csim.step();
         ran = cycle + 1;
-
-        for (name, h) in &nets {
-            let want = sim.get(*h);
-            if want.width() == 0 {
-                continue;
-            }
-            let got = csim.get(*h);
-            assert!(
-                same(&want, &got),
-                "{}: net {name} diverged at cycle {cycle}\n  event    = {want}\n  compiled = {got}",
-                subject.label
-            );
-        }
-        for (name, mh) in &mems {
-            for i in 0..sim.mem_len(*mh) {
-                let index = u64::try_from(i).expect("memory index fits");
-                let want = sim.get_mem(*mh, index).expect("in range");
-                let got = csim.get_mem(*mh, index).expect("in range");
-                assert!(
-                    same(&want, &got),
-                    "{}: {name}[{i}] diverged at cycle {cycle}\n  event    = {want}\n  compiled = {got}",
-                    subject.label
-                );
-            }
-        }
-        if sim.finished() || csim.finished() {
+        pair.agree(&subject.label, &format!("at cycle {cycle}"), true);
+        if pair.sim.finished() || pair.csim.finished() {
             break;
         }
     }
     Ok(Covered {
         cycles: ran,
-        nets: nets.len(),
-        mem_elems,
+        nets: pair.nets.len(),
+        mem_elems: pair.mem_elems,
+        moved: pair.csim.digest(true) != start,
     })
+}
+
+/// Runs `top` of `design` through both engines for `slots` time slots,
+/// driving the clocks as the testbench of a multi-clock design does:
+/// [`CompiledSim::set`] on each clock and [`CompiledSim::advance`].
+///
+/// A quarter of the slots change every non-clock input and no clock; the
+/// rest flip each clock with even odds (at least one), so two or more
+/// clocks often change in one slot: simultaneous edges, rising and
+/// falling mixed. Every net and memory element is compared after every
+/// slot. Inputs never change in the slot of a clock edge, where the event
+/// simulator's answer would depend on the order it runs processes in.
+fn compare_clocks(subject: &Subject, slots: u64, seed: u64) -> Result<Covered, Vec<Ineligible>> {
+    Ok(run_clocks(line_up(subject)?, &subject.label, slots, seed))
+}
+
+/// The run of [`compare_clocks`], on a pair already lined up.
+fn run_clocks(mut pair: Pair<'_>, label: &str, slots: u64, seed: u64) -> Covered {
+    let start = pair.csim.digest(true);
+    let mut rng = Rng::new(seed);
+    let mut ran = 0;
+    let clocks = pair.clocks.clone();
+    let mut together = 0u64;
+    for slot in 0..slots {
+        let what = if clocks.is_empty() || rng.next_u64().is_multiple_of(4) {
+            pair.drive_inputs(&mut rng);
+            "inputs".to_owned()
+        } else {
+            let mut flip: Vec<bool> = clocks
+                .iter()
+                .map(|_| rng.next_u64().is_multiple_of(2))
+                .collect();
+            if !flip.contains(&true) {
+                let one = usize::try_from(rng.next_u64() % clocks.len() as u64).expect("fits");
+                flip[one] = true;
+            }
+            let mut names = Vec::new();
+            for (clk, f) in clocks.iter().zip(&flip) {
+                if !*f {
+                    continue;
+                }
+                let now = pair.sim.get(*clk);
+                let next = Logic::from_bool(two_state(&now).to_u64() == Some(0));
+                pair.sim.set(*clk, next.clone());
+                pair.csim.set(*clk, next);
+                names.push(pair.sim.net_name(*clk).to_owned());
+            }
+            if names.len() > 1 {
+                together += 1;
+            }
+            names.join(" and ")
+        };
+        pair.sim.run_for(1);
+        pair.csim.advance();
+        ran = slot + 1;
+        pair.agree(
+            label,
+            &format!("in slot {slot}, which changed {what}"),
+            true,
+        );
+        if pair.sim.finished() || pair.csim.finished() {
+            break;
+        }
+    }
+    assert!(
+        clocks.len() < 2 || ran < 100 || together > 0,
+        "{label}: no two clocks ever changed together"
+    );
+    Covered {
+        cycles: ran,
+        nets: pair.nets.len(),
+        mem_elems: pair.mem_elems,
+        moved: pair.csim.digest(true) != start,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -373,6 +501,71 @@ fn the_two_engines_agree_on_every_eligible_design() {
         "only {checked} corpus designs qualified; the eligibility check has become too strict"
     );
     println!("{checked} designs, {cycles} cycles, {comparisons} value comparisons");
+}
+
+/// The one-clock designs of the corpus again, driven the way a
+/// multi-clock testbench drives compiled mode: the clock set like any
+/// input and [`CompiledSim::advance`] taking whichever edge that made,
+/// so a falling edge of a rising-edge design must do nothing, and a
+/// slot of input changes alone must too.
+///
+/// It would catch `advance` firing on the wrong edge or on none, or
+/// leaving a register uncommitted; it would not catch anything that only
+/// several clocks can show, which is the next test's.
+#[test]
+fn advancing_one_clock_by_hand_agrees_with_the_event_simulator() {
+    let mut checked = 0;
+    for (i, subject) in corpus().iter().enumerate() {
+        let seed = 0xADA0_0000 + u64::try_from(i).expect("corpus fits");
+        if let Ok(covered) = compare_clocks(subject, 600, seed) {
+            assert!(covered.cycles >= 1);
+            checked += 1;
+        }
+    }
+    assert!(checked >= 15, "only {checked} corpus designs qualified");
+}
+
+/// Every module of `testdata/sim/compiled/multi_clock.rtl` through both
+/// engines for twenty thousand time slots each, the clocks flipped at
+/// random so that edges of different clocks, and both edges of one, keep
+/// landing in the same slot.
+///
+/// It would catch a domain run on another domain's edge, a register
+/// committed when its domain did not fire (or not committed when it
+/// did), a domain that sees another's commit from the same slot, a value
+/// shared between two domains' edges by common subexpression elimination,
+/// a process on two edges run twice when both come together, and a
+/// generated clock's edge (from a gate on an input) missed in a slot of
+/// input changes. It would not catch an input changed in the slot of an
+/// edge, which the event simulator itself answers by process order, nor
+/// two domains writing one memory element in the same slot, which none of
+/// these modules does.
+#[test]
+fn several_clocks_agree_under_random_stimulus() {
+    let design = parse_rtl(&testdata("testdata/sim/compiled/multi_clock.rtl"))
+        .expect("testdata/sim/compiled/multi_clock.rtl parses");
+    let tops: Vec<String> = design
+        .modules
+        .iter()
+        .map(|(_, m)| m.name.to_string())
+        .collect();
+    assert_eq!(tops.len(), 6);
+    for (i, top) in tops.iter().enumerate() {
+        let subject = Subject {
+            label: format!("multi_clock.rtl:{top}"),
+            design: design.clone(),
+            top: top.clone(),
+        };
+        let pair = line_up(&subject).unwrap_or_else(|p| panic!("{top} is not eligible: {p:?}"));
+        assert!(
+            pair.csim.clocks().len() >= 2,
+            "{top} has one clock edge: {:?}",
+            pair.csim.clocks()
+        );
+        let covered = run_clocks(pair, &subject.label, 20_000, 0x2C1C_0000 + i as u64);
+        assert_eq!(covered.cycles, 20_000, "{top} stopped early");
+        assert!(covered.moved, "{top}: nothing moved");
+    }
 }
 
 #[test]
@@ -476,8 +669,10 @@ fn library(top: &str) -> Option<Design> {
     }
 }
 
-/// The blocks worth trying: everything in `ip/` that is not a multi-clock
-/// design by construction.
+/// The blocks worth trying: the small ones of `ip/`. `cdc_pulse`,
+/// `ram_sdp` and `fifo_async` have two clocks each, and were refused until
+/// compiled mode had clock domains; they are run as [`compare_clocks`]
+/// runs them.
 #[cfg(feature = "verilog")]
 const BLOCKS: &[&str] = &[
     "uart_tx",
@@ -529,7 +724,138 @@ fn the_two_engines_agree_on_the_eligible_ip_blocks() {
         "only {} IP blocks qualified for compiled mode",
         qualified.len()
     );
+    for two_clocks in ["cdc_pulse", "ram_sdp", "fifo_async"] {
+        assert!(
+            qualified.contains(&two_clocks),
+            "{two_clocks} has two clocks and should run in compiled mode"
+        );
+    }
     println!("IP blocks in compiled mode: {}", qualified.join(", "));
+}
+
+/// `ip/memory/fifo_async` with its resets released, written and read at
+/// random on two clocks that drift against each other (each flips in a
+/// slot with its own odds, so their edges keep landing together and
+/// apart), both engines compared after every slot.
+///
+/// The corpus-style run drives the resets at random too, which keeps
+/// the FIFO near empty; this one asserts that words were written, read
+/// and that the FIFO went full and empty, so the Gray-code pointers
+/// crossing the two domains were exercised. It would catch a read domain
+/// that sees the write domain's commit from the same slot (the pointer
+/// synchronisers would be a stage short), and a domain committed when it
+/// did not fire. It would not catch an input changed in the slot of an
+/// edge, which the testbench here never does.
+#[cfg(feature = "verilog")]
+#[test]
+fn a_dual_clock_fifo_agrees_while_it_carries_data() {
+    let design = library("fifo_async").expect("fifo_async elaborates");
+    let subject = Subject {
+        label: "ip:fifo_async".to_owned(),
+        design,
+        top: "fifo_async".to_owned(),
+    };
+    let mut pair =
+        line_up(&subject).unwrap_or_else(|p| panic!("fifo_async is not eligible: {p:?}"));
+    let net = |pair: &Pair<'_>, name: &str| {
+        pair.sim
+            .net(&format!("fifo_async.{name}"))
+            .unwrap_or_else(|| panic!("no net {name}"))
+    };
+    let wr_clk = net(&pair, "wr_clk");
+    let rd_clk = net(&pair, "rd_clk");
+    let wr_en = net(&pair, "wr_en");
+    let rd_en = net(&pair, "rd_en");
+    let wr_data = net(&pair, "wr_data");
+    let wr_full = net(&pair, "wr_full");
+    let rd_empty = net(&pair, "rd_empty");
+    let width = pair.sim.get(wr_data).width();
+    let drive = |pair: &mut Pair<'_>, h: NetHandle, v: Logic| {
+        pair.sim.set(h, v.clone());
+        pair.csim.set(h, v);
+    };
+    // Reset both sides, then release.
+    for name in ["wr_rst_n", "rd_rst_n"] {
+        let h = net(&pair, name);
+        drive(&mut pair, h, Logic::zero(1));
+    }
+    pair.sim.run_for(1);
+    pair.csim.advance();
+    pair.agree(&subject.label, "in reset", true);
+    for name in ["wr_rst_n", "rd_rst_n"] {
+        let h = net(&pair, name);
+        drive(&mut pair, h, Logic::ones(1));
+    }
+    pair.sim.run_for(1);
+    pair.csim.advance();
+
+    let mut rng = Rng::new(0xF1F0_0001);
+    let (mut writes, mut reads, mut fulls, mut empties, mut together) = (0, 0, 0, 0, 0);
+    for slot in 0..40_000u32 {
+        // Inputs in a slot of their own; the write side favours writing in
+        // the first half and reading in the second, so it fills and drains.
+        if slot % 3 == 0 {
+            let fill = (slot / 4_000) % 2 == 0;
+            let (pw, pr) = if fill { (3, 1) } else { (1, 3) };
+            let w = rng.next_u64() % 4 < pw;
+            let r = rng.next_u64() % 4 < pr;
+            drive(&mut pair, wr_en, Logic::from_bool(w));
+            drive(&mut pair, rd_en, Logic::from_bool(r));
+            drive(&mut pair, wr_data, rng.bits(width));
+            pair.sim.run_for(1);
+            pair.csim.advance();
+            pair.agree(
+                &subject.label,
+                &format!("after the inputs of slot {slot}"),
+                false,
+            );
+            continue;
+        }
+        let flip_wr = !rng.next_u64().is_multiple_of(3);
+        let flip_rd = rng.next_u64() % 5 < 2;
+        if flip_wr && flip_rd {
+            together += 1;
+        }
+        let rising_wr = flip_wr && pair.sim.get(wr_clk).to_u64() == Some(0);
+        let rising_rd = flip_rd && pair.sim.get(rd_clk).to_u64() == Some(0);
+        if rising_wr && pair.csim.get(wr_en).to_u64() == Some(1) {
+            if pair.csim.get(wr_full).to_u64() == Some(1) {
+                fulls += 1;
+            } else {
+                writes += 1;
+            }
+        }
+        if rising_rd && pair.csim.get(rd_en).to_u64() == Some(1) {
+            if pair.csim.get(rd_empty).to_u64() == Some(1) {
+                empties += 1;
+            } else {
+                reads += 1;
+            }
+        }
+        for (clk, flip) in [(wr_clk, flip_wr), (rd_clk, flip_rd)] {
+            if flip {
+                let v = pair.sim.get(clk).to_u64() == Some(0);
+                drive(&mut pair, clk, Logic::from_bool(v));
+            }
+        }
+        pair.sim.run_for(1);
+        pair.csim.advance();
+        pair.agree(
+            &subject.label,
+            &format!("after the edges of slot {slot}"),
+            true,
+        );
+    }
+    println!(
+        "fifo_async: {writes} writes, {reads} reads, {fulls} writes refused full, \
+         {empties} reads refused empty, {together} slots with both clocks"
+    );
+    assert!(writes > 1_000 && reads > 1_000, "too little traffic");
+    assert!(
+        fulls > 0 && empties > 0,
+        "the FIFO never filled or never drained"
+    );
+    assert!(together > 1_000);
 }
 
 #[test]
@@ -562,9 +888,15 @@ fn the_eligibility_census_is_the_one_in_the_golden_file() {
                 } else {
                     String::new()
                 };
+                let edges = plan.clocks().len();
+                let clocks = if edges > 1 {
+                    format!(", {edges} clock edges")
+                } else {
+                    String::new()
+                };
                 let _ = writeln!(
                     report,
-                    "  {top}: eligible ({} comb ops, {} edge ops{resets}, {} registers, {} bits)",
+                    "  {top}: eligible ({} comb ops, {} edge ops{resets}, {} registers, {} bits{clocks})",
                     s.comb_ops, s.seq_ops, s.registers, s.state_bits
                 );
             }
@@ -1015,6 +1347,9 @@ fn measure(subject: &Subject, cycles: u64) -> Option<(f64, f64, ProgramStats)> {
         ..CompileOptions::default()
     };
     let plan = check(&subject.design, options).ok()?;
+    if plan.clocks().len() > 1 {
+        return measure_clocks(subject, cycles);
+    }
     let stats = plan.stats();
     let clock_rising = plan.clock_rising();
     let mut csim = plan.compile();
@@ -1082,8 +1417,104 @@ fn measure(subject: &Subject, cycles: u64) -> Option<(f64, f64, ProgramStats)> {
     Some((event, compiled, stats))
 }
 
+/// Time slots per second for both engines on a design with several
+/// clocks: each slot flips the first clock, and clock `i` also in one slot
+/// out of `i + 1`, so the others run slower and their edges keep landing
+/// with the first's; the inputs change every fourth slot, in a slot of
+/// their own. One slot is one `advance` and one `run_for(1)`.
+fn measure_clocks(subject: &Subject, slots: u64) -> Option<(f64, f64, ProgramStats)> {
+    let options = CompileOptions {
+        top: Some(subject.top.clone()),
+        zero_init: true,
+        ..CompileOptions::default()
+    };
+    let plan = check(&subject.design, options).ok()?;
+    let stats = plan.stats();
+    let mut clocks: Vec<NetHandle> = plan.clocks().into_iter().map(|(h, _)| h).collect();
+    clocks.dedup();
+    let mut csim = plan.compile();
+    clocks.retain(|h| csim.is_settable(*h));
+    let inputs: Vec<(NetHandle, u32)> = drivable(subject, &csim)
+        .into_iter()
+        .filter(|(h, _)| !clocks.contains(h))
+        .collect();
+    let mut rng = Rng::new(7);
+    let vectors: Vec<Vec<Logic>> = (0..256)
+        .map(|_| inputs.iter().map(|(_, w)| rng.bits(*w)).collect())
+        .collect();
+    let flips = |slot: u64, i: usize| -> bool {
+        let i = u64::try_from(i).unwrap_or(0);
+        i == 0 || slot.is_multiple_of(i + 1)
+    };
+
+    let mut level = vec![false; clocks.len()];
+    let mut compiled = f64::INFINITY;
+    for _ in 0..REPEATS {
+        let start = Instant::now();
+        for c in 0..slots {
+            if c % 4 == 3 {
+                let v = &vectors[usize::try_from(c / 4).unwrap_or(0) % vectors.len()];
+                for ((h, _), value) in inputs.iter().zip(v) {
+                    csim.set(*h, value.clone());
+                }
+            } else {
+                for (i, clk) in clocks.iter().enumerate() {
+                    if flips(c, i) {
+                        level[i] = !level[i];
+                        csim.set(*clk, Logic::from_bool(level[i]));
+                    }
+                }
+            }
+            csim.advance();
+        }
+        compiled = compiled.min(start.elapsed().as_secs_f64());
+    }
+
+    let mut sim = Simulator::new(
+        &subject.design,
+        SimOptions {
+            top: Some(subject.top.clone()),
+            ..SimOptions::default()
+        },
+    )
+    .ok()?;
+    sim.run_until(0);
+    let handles: Vec<NetHandle> = inputs
+        .iter()
+        .filter_map(|(h, _)| sim.net(csim.net_name(*h)))
+        .collect();
+    let sim_clocks: Vec<NetHandle> = clocks
+        .iter()
+        .filter_map(|h| sim.net(csim.net_name(*h)))
+        .collect();
+    let mut level = vec![false; sim_clocks.len()];
+    let mut event = f64::INFINITY;
+    for _ in 0..REPEATS {
+        let start = Instant::now();
+        for c in 0..slots {
+            if c % 4 == 3 {
+                let v = &vectors[usize::try_from(c / 4).unwrap_or(0) % vectors.len()];
+                for (h, value) in handles.iter().zip(v) {
+                    sim.set(*h, value.clone());
+                }
+            } else {
+                for (i, clk) in sim_clocks.iter().enumerate() {
+                    if flips(c, i) {
+                        level[i] = !level[i];
+                        sim.set(*clk, Logic::from_bool(level[i]));
+                    }
+                }
+            }
+            sim.run_for(1);
+        }
+        event = event.min(start.elapsed().as_secs_f64());
+    }
+    Some((event, compiled, stats))
+}
+
 /// Cycles per second for both engines, on the designs named in
-/// `docs/simulation.md`.
+/// `docs/simulation.md`; for a design with several clocks, time slots
+/// per second ([`measure_clocks`]).
 ///
 /// Ignored because it is slow and because a timing number in CI is a
 /// flake. Run it with
@@ -1125,6 +1556,7 @@ fn cycles_per_second() {
         ("spi_master", 200_000),
         ("i2c_master", 200_000),
         ("axil_gpio", 200_000),
+        ("fifo_async", 400_000),
     ] {
         let Some(design) = library(top) else { continue };
         subjects.push((

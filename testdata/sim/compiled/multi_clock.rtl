@@ -1,0 +1,200 @@
+// Designs with more than one clock edge, for compiled fast mode, run
+// through both engines by `tests/sim_compiled.rs`: by the corpus sweep,
+// which toggles a random subset of the clocks in each time slot (so two
+// clocks often change together), and by
+// `several_clocks_agree_under_random_stimulus`, which also changes an
+// input in the time slot of an edge.
+//
+// Every one of these was refused before the engine had clock domains
+// ("clocked on a second clock"), and ran on the event simulator only.
+
+// Two clocks and everything that crosses between them: a counter on `a`
+// whose top bit is synchronised into `b` by two flip-flops, a memory
+// written at `a`'s edge and read at `b`'s, both combinationally and
+// through a register, and a reset on `a`'s side only.
+module cross
+  net %a u1 wire
+  net %b u1 wire
+  net %rst_n u1 wire
+  net %en u1 wire
+  net %we u1 wire
+  net %waddr u3 wire
+  net %raddr u3 wire
+  net %wdata u8 wire
+  net %count u4 reg
+  net %s0 u1 reg
+  net %s1 u1 reg
+  net %acc u8 reg
+  net %rdata u8 reg
+  net %peek u8 wire
+  port a in %a
+  port b in %b
+  port rst_n in %rst_n
+  port en in %en
+  port we in %we
+  port waddr in %waddr
+  port raddr in %raddr
+  port wdata in %wdata
+  port count out %count
+  port s1 out %s1
+  port acc out %acc
+  port rdata out %rdata
+  port peek out %peek
+  memory @mem 8 x u8
+  assign %peek = @mem[%raddr]
+  process side_a seq posedge %a async negedge %rst_n
+    if lnot(%rst_n)
+      %count <= 4'd0
+    else
+      if %en
+        %count <= add(%count, 4'd1)
+      end
+      if %we
+        memwrite @mem[%waddr] = add(%wdata, {4'd0, %count})
+      end
+    end
+  end
+  process sync_b seq posedge %b
+    %s0 <= %count[3:3]
+    %s1 <= %s0
+  end
+  process side_b seq posedge %b
+    %acc <= add(%acc, {7'd0, %s1})
+    %rdata <= add(@mem[%raddr], %acc)
+  end
+end
+
+// Both edges of one net: a register on each, one process on both edges,
+// and one on every change, which for one bit is the same thing.
+module ddr
+  net %c u1 wire
+  net %d u4 wire
+  net %r u4 reg
+  net %f u4 reg
+  net %n u4 reg
+  net %m u4 reg
+  net %sum u4 wire
+  port c in %c
+  port d in %d
+  port r out %r
+  port f out %f
+  port n out %n
+  port m out %m
+  port sum out %sum
+  assign %sum = add(%r, %f)
+  process rise seq posedge %c
+    %r <= add(%d, %f)
+  end
+  process fall seq negedge %c
+    %f <= xor(%d, %r)
+  end
+  process both seq posedge %c, negedge %c
+    %n <= add(%n, %sum)
+  end
+  process any seq %c
+    %m <= sub(%m, %d)
+  end
+end
+
+// A clock out of combinational logic on inputs: `g` rises when `c` rises
+// with `en` high, or when `en` rises with `c` high, which is an edge in a
+// time slot where only an input changed.
+module gated
+  net %c u1 wire
+  net %en u1 wire
+  net %d u4 wire
+  net %g u1 wire
+  net %q u4 reg
+  net %p u4 reg
+  port c in %c
+  port en in %en
+  port d in %d
+  port q out %q
+  port p out %p
+  assign %g = and(%c, %en)
+  process on_g seq posedge %g
+    %q <= add(%q, %d)
+  end
+  process on_c seq posedge %c
+    %p <= xor(%p, %q)
+  end
+end
+
+// Three clocks, and a process that runs on either of two of them: it
+// fires once when both rise together.
+module three
+  net %a u1 wire
+  net %b u1 wire
+  net %c u1 wire
+  net %d u4 wire
+  net %qa u4 reg
+  net %qb u4 reg
+  net %qc u4 reg
+  net %either u4 reg
+  port a in %a
+  port b in %b
+  port c in %c
+  port d in %d
+  port qa out %qa
+  port qb out %qb
+  port qc out %qc
+  port either out %either
+  process pa seq posedge %a
+    %qa <= add(%qa, %d)
+  end
+  process pb seq negedge %b
+    %qb <= add(%qa, %qc)
+  end
+  process pc seq posedge %c
+    %qc <= xor(%qb, %d)
+  end
+  process pe seq posedge %a, posedge %b
+    %either <= add(%either, 4'd1)
+  end
+end
+
+// The cell form on two clocks, one of them falling, with an asynchronous
+// reset on one side.
+module cells
+  net %a u1 wire
+  net %b u1 wire
+  net %rst_n u1 wire
+  net %d u4 wire
+  net %x u4 wire
+  net %y u4 wire
+  net %z u4 wire
+  port a in %a
+  port b in %b
+  port rst_n in %rst_n
+  port d in %d
+  port x out %x
+  port y out %y
+  port z out %z
+  cell x$ff dff pos arst neg 4'd5 (clk=%a, d=add(%x, %d), rst=%rst_n) -> (q=%x)
+  cell y$ff dff neg (clk=%b, d=xor(%x, %y)) -> (q=%y)
+  cell z$ff dff pos (clk=%b, d=%x) -> (q=%z)
+end
+
+// The same expression at two clocks' edges. Lowering shares a value it
+// has computed before; a value computed at `a`'s edge is not there when
+// only `b`'s runs, so the two must each compute their own.
+module shared
+  net %a u1 wire
+  net %b u1 wire
+  net %d u8 wire
+  net %e u8 wire
+  net %x u8 reg
+  net %y u8 reg
+  port a in %a
+  port b in %b
+  port d in %d
+  port e in %e
+  port x out %x
+  port y out %y
+  process pa seq posedge %a
+    %x <= mul(add(%d, %e), %x)
+  end
+  process pb seq posedge %b
+    %y <= add(add(%d, %e), %y)
+  end
+end

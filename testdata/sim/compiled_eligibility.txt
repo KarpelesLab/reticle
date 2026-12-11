@@ -88,6 +88,14 @@ testdata/sim/compiled/corner.rtl
   reductions: eligible (6 comb ops, 2 edge ops, 2 reset ops, 1 registers, 4 bits)
   elements: eligible (1 comb ops, 4 edge ops, 1 registers, 32 bits)
 
+testdata/sim/compiled/multi_clock.rtl
+  cross: eligible (1 comb ops, 23 edge ops, 3 reset ops, 5 registers, 22 bits, 2 clock edges)
+  ddr: eligible (1 comb ops, 8 edge ops, 4 registers, 16 bits, 3 clock edges)
+  gated: eligible (1 comb ops, 4 edge ops, 2 registers, 8 bits, 2 clock edges)
+  three: eligible (0 comb ops, 8 edge ops, 4 registers, 16 bits, 4 clock edges)
+  cells: eligible (0 comb ops, 7 edge ops, 3 reset ops, 3 registers, 12 bits, 3 clock edges)
+  shared: eligible (0 comb ops, 6 edge ops, 2 registers, 16 bits, 2 clock edges)
+
 testdata/synth/adder_tree.cells.rtl
   adder_tree: eligible (14 comb ops, 0 edge ops, 0 registers, 0 bits)
 

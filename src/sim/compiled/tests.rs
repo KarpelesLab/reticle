@@ -6,7 +6,7 @@
 //! reasons a design is refused, and the shapes of program the lowering
 //! produces.
 
-use crate::ir::Design;
+use crate::ir::{Design, Polarity};
 use crate::logic::Logic;
 use crate::source::SourceMap;
 
@@ -211,34 +211,139 @@ end
     assert!(has(&problems, &Reason::Tristate));
 }
 
+/// Two clocks used to be refused outright (`SeveralClocks`); they run
+/// now, each register moving only on its own clock's edges, and the two
+/// together when both change in one call.
 #[test]
-fn two_clocks_and_a_generated_clock_are_refused() {
-    let problems = refuse(
+fn two_clocks_each_move_their_own_registers() {
+    let design = parse(
         "\
 module two
   net %c1 u1 wire
   net %c2 u1 wire
-  net %d u1 wire
-  net %q1 u1 reg
-  net %q2 u1 reg
+  net %d u4 wire
+  net %q1 u4 reg
+  net %q2 u4 reg
   port c1 in %c1
   port c2 in %c2
   port d in %d
+  port q1 out %q1
+  port q2 out %q2
   process a seq posedge %c1
     %q1 <= %d
   end
-  process b seq posedge %c2
+  process b seq negedge %c2
     %q2 <= %q1
   end
 end
 ",
     );
-    assert!(
-        problems
-            .iter()
-            .any(|p| matches!(p.reason, Reason::SeveralClocks(_)))
+    let mut sim = CompiledSim::new(&design, options()).unwrap();
+    let net = |sim: &CompiledSim<'_>, n: &str| sim.net(&format!("two.{n}")).unwrap();
+    let (c1, c2, d, q1, q2) = (
+        net(&sim, "c1"),
+        net(&sim, "c2"),
+        net(&sim, "d"),
+        net(&sim, "q1"),
+        net(&sim, "q2"),
     );
+    assert_eq!(sim.clock(), None);
+    assert_eq!(sim.clocks(), [(c1, Polarity::Pos), (c2, Polarity::Neg)]);
+    let bit = Logic::from_bool;
+    // No clock moved: nothing is taken.
+    sim.set(d, Logic::from_u64(5, 4));
+    assert!(sim.advance());
+    assert_eq!(sim.get(q1).to_u64(), Some(0));
+    // c1 rises: q1 takes d, q2 does not move.
+    sim.set(c1, bit(true));
+    sim.advance();
+    assert_eq!(sim.get(q1).to_u64(), Some(5));
+    assert_eq!(sim.get(q2).to_u64(), Some(0));
+    // c2 rises, which is not q2's edge.
+    sim.set(c2, bit(true));
+    sim.advance();
+    assert_eq!(sim.get(q2).to_u64(), Some(0));
+    // c1 falls and c2 falls together, with a new d: q2 takes q1 as it
+    // was before this slot, and q1 does not move.
+    sim.set(d, Logic::from_u64(9, 4));
+    sim.set(c1, bit(false));
+    sim.set(c2, bit(false));
+    sim.advance();
+    assert_eq!(sim.get(q1).to_u64(), Some(5));
+    assert_eq!(sim.get(q2).to_u64(), Some(5));
+    // c1 rises, and c2 rises and falls again before the call: only the
+    // last value counts, so q2 sees no edge.
+    sim.set(c1, bit(true));
+    sim.set(c2, bit(true));
+    sim.set(c2, bit(false));
+    sim.advance();
+    assert_eq!(sim.get(q1).to_u64(), Some(9));
+    assert_eq!(sim.get(q2).to_u64(), Some(5));
+    // `step` on a design with two clocks is `advance`: no clock moved.
+    sim.step();
+    assert_eq!(sim.get(q2).to_u64(), Some(5));
+    assert_eq!(sim.time(), 6);
+}
 
+/// Both edges of one net, in two processes and in one.
+#[test]
+fn both_edges_of_one_clock() {
+    let design = parse(
+        "\
+module ddr
+  net %c u1 wire
+  net %d u4 wire
+  net %r u4 reg
+  net %f u4 reg
+  net %n u4 reg
+  port c in %c
+  port d in %d
+  port r out %r
+  port f out %f
+  port n out %n
+  process rise seq posedge %c
+    %r <= %d
+  end
+  process fall seq negedge %c
+    %f <= %d
+  end
+  process both seq posedge %c, negedge %c
+    %n <= add(%n, 4'd1)
+  end
+end
+",
+    );
+    let mut sim = CompiledSim::new(&design, options()).unwrap();
+    let net = |sim: &CompiledSim<'_>, n: &str| sim.net(&format!("ddr.{n}")).unwrap();
+    let (c, d, r, f, n) = (
+        net(&sim, "c"),
+        net(&sim, "d"),
+        net(&sim, "r"),
+        net(&sim, "f"),
+        net(&sim, "n"),
+    );
+    assert_eq!(sim.clocks(), [(c, Polarity::Pos), (c, Polarity::Neg)]);
+    for (i, level) in [true, false, true, false].into_iter().enumerate() {
+        let v = u64::try_from(i).unwrap() + 3;
+        sim.set(d, Logic::from_u64(v, 4));
+        sim.set(c, Logic::from_bool(level));
+        sim.advance();
+        let (want_r, want_f) = match i {
+            0 => (3, 0),
+            1 => (3, 4),
+            2 => (5, 4),
+            _ => (5, 6),
+        };
+        assert_eq!(sim.get(r).to_u64(), Some(want_r), "edge {i}");
+        assert_eq!(sim.get(f).to_u64(), Some(want_f), "edge {i}");
+        assert_eq!(sim.get(n).to_u64(), Some(v - 2), "edge {i}");
+    }
+}
+
+#[test]
+fn a_generated_clock_is_refused() {
+    // A divider: `div` changes at the commit of `c`'s edge, and the event
+    // simulator runs `b` after that commit in the same time slot.
     let problems = refuse(
         "\
 module gen
@@ -257,11 +362,31 @@ module gen
 end
 ",
     );
-    assert!(
-        problems
-            .iter()
-            .any(|p| matches!(p.reason, Reason::SeveralClocks(_) | Reason::GeneratedClock))
+    assert!(has(&problems, &Reason::GeneratedClock), "{problems:?}");
+    assert!(problems.iter().any(|p| p.object == "gen.div"));
+
+    // The same through a gate, which still comes out of a register.
+    let problems = refuse(
+        "\
+module gated
+  net %c u1 wire
+  net %en u1 reg
+  net %g u1 wire
+  net %q u1 reg
+  net %d u1 wire
+  port c in %c
+  port d in %d
+  assign %g = and(%c, %en)
+  process a seq posedge %c
+    %en <= %d
+  end
+  process b seq posedge %g
+    %q <= %d
+  end
+end
+",
     );
+    assert!(has(&problems, &Reason::GeneratedClock), "{problems:?}");
 }
 
 #[test]

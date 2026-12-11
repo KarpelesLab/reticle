@@ -7,10 +7,13 @@
 //!   from the current register values and the current inputs settles every
 //!   combinational net exactly once — no event queue, no fixed-point loop,
 //!   because the order was computed at compile time.
-//! * `seq` is what happens at the clock edge: the next value of every
+//! * `seq` is what happens at a clock edge: the next value of every
 //!   register, every memory write and every surviving side effect
 //!   (`$display`, an immediate assertion, `$finish`). It only *computes*;
-//!   nothing it produces is visible until the commit.
+//!   nothing it produces is visible until the commit. It is cut into
+//!   [`Domain`]s, one per set of clock edges a process or cell runs on,
+//!   and an edge runs only the domains it fires; the side effects of
+//!   combinational processes come first and run at every edge.
 //! * `late` is the asynchronous resets: run after `comb`, each one finds
 //!   out whether its reset has become active since it last looked and, if
 //!   so, forces its registers to their reset values. When that changes a
@@ -26,8 +29,12 @@
 //! State is laid out so the commit is one `copy_within`: the current values
 //! of every register occupy `[state_cur, state_cur + state_len)` and their
 //! next values `[state_next, state_next + state_len)`, element for element.
+//! The registers of one domain are contiguous in both blocks, so an edge
+//! that fires only some domains commits one `copy_within` for each.
 
-use crate::ir::{BinaryOp, ReportSeverity, Span, UnaryOp};
+use std::ops::Range;
+
+use crate::ir::{BinaryOp, Polarity, ReportSeverity, Span, UnaryOp};
 use crate::sim::elab::InstId;
 
 use super::words;
@@ -341,13 +348,37 @@ pub(crate) struct MemLayout {
     pub(crate) init: Vec<u64>,
 }
 
+/// One clock domain: the clocked processes and cells that run on the same
+/// set of clock edges, their part of `seq` and their registers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Domain {
+    /// Its operations, a range of [`Program::seq`].
+    pub(crate) ops: Range<usize>,
+    /// Its registers, as words counted from the start of either state
+    /// block.
+    pub(crate) state: Range<usize>,
+    /// What fires it, any one being enough: a clock, as an index into
+    /// [`Program::clocks`], and the edge of it.
+    pub(crate) triggers: Vec<(usize, Polarity)>,
+}
+
 /// The straight-line program a compiled run executes.
 #[derive(Clone, Debug)]
 pub(crate) struct Program {
     /// The combinational region, in topological order.
     pub(crate) comb: Vec<Op>,
-    /// The clock edge: next-state computation and side effects.
+    /// The clock edges: next-state computation and side effects. The
+    /// first [`Program::seq_common`] ops run at every edge; the rest
+    /// belong to the [`Program::domains`].
     pub(crate) seq: Vec<Op>,
+    /// How many ops at the head of `seq` run at every edge: the side
+    /// effects of combinational processes.
+    pub(crate) seq_common: usize,
+    /// The clock domains, in the order their ops follow in `seq`.
+    pub(crate) domains: Vec<Domain>,
+    /// Where each clock net's settled value is; bit 0 is what an edge is
+    /// taken on, as in the event simulator.
+    pub(crate) clocks: Vec<Slot>,
     /// The asynchronous resets, run after `comb`; see [`Op::ResetEdge`].
     pub(crate) late: Vec<Op>,
     /// The number of [`Op::ResetEdge`]s in `late`, which bounds how many

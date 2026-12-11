@@ -4,7 +4,7 @@
 //! The event-driven simulator in [`sim`](crate::sim) is the reference: it
 //! is 4-state, it has delays, and it settles each time slot by running a
 //! queue to quiescence. That generality costs a lot on the designs it is
-//! used on most — synchronous logic driven by one clock, where the answer
+//! used on most — synchronous logic driven by clocks, where the answer
 //! to "what happens this cycle" does not need a queue at all. This module
 //! is the other trade: it proves a design is cycle-based and two-state
 //! safe, lowers it once to a flat list of operations over a register file
@@ -69,6 +69,35 @@
 //! cycles does `n` settles, not `2n`. Nothing allocates in the steady
 //! state except a `$display` that actually produces text.
 //!
+//! # Several clocks
+//!
+//! Every clocked process and cell belongs to a *clock domain*: the set of
+//! clock edges it runs on, usually one (`posedge clk`), sometimes more
+//! (`posedge a or posedge b`, or both edges of one net). A domain's
+//! operations are one stretch of the edge list and its registers one run
+//! of the state block, so an edge runs and commits only the domains it
+//! fires. With one domain, [`CompiledSim::step`] fires it, as above. With
+//! several, the testbench drives the clocks as it would on the event
+//! simulator and calls [`CompiledSim::advance`], which compares bit 0 of
+//! every clock with its value at the last call:
+//!
+//! 1. **Settle**, as above: a clock out of logic on inputs (`clk & en`)
+//!    gets its value here.
+//! 2. **Edges.** A clock that went `0 -> 1` fires its rising-edge domains,
+//!    `1 -> 0` its falling-edge ones. Clocks that changed in the same
+//!    call are simultaneous edges.
+//! 3. **Edge and commit** of the fired domains only. Every fired domain
+//!    computes from the state before any of them commits, and they all
+//!    commit together — what the event simulator does in one time slot,
+//!    where every process the edges woke runs before any non-blocking
+//!    assignment lands.
+//!
+//! A clock that the design's own state produces (a divider, or a gate on
+//! a register) is refused: it would change at another domain's commit,
+//! and the event simulator would then run its processes in a later delta
+//! of the same slot, after that commit — a cascade this model does not
+//! have.
+//!
 //! # Asynchronous resets
 //!
 //! A reset is the one thing in a synchronous design that happens between
@@ -120,16 +149,17 @@
 //! | `get_mem`, `set_mem`, `mem_len` | same | none |
 //! | `run_for(ticks)` | `run_cycles(n)` | a cycle, not a tick |
 //! | `step()` | `step()` | one clock edge, not one time slot |
-//! | `time()` | `time()` | cycles, not ticks |
+//! | `run_for(1)` after setting the clocks | `advance()` | the edges of every clock set since the last call, in one time slot |
+//! | `time()` | `time()` | steps and advances, not ticks |
 //! | `output`, `take_output`, `messages`, `take_messages`, `status`, `finished` | same | none |
 //!
 //! # Eligibility
 //!
 //! [`check`] decides, and says exactly why when the answer is no; its
 //! docs have the table of requirements. The short version: every process
-//! is combinational, clocked or a time-zero initialiser; there is one
-//! clock, driven from outside; nothing is level-sensitive; every bit has
-//! one driver; and no `x` or `z` matters.
+//! is combinational, clocked or a time-zero initialiser; every clock is
+//! driven from outside, directly or through logic on inputs; nothing is
+//! level-sensitive; every bit has one driver; and no `x` or `z` matters.
 //!
 //! # What fast mode does not do
 //!
@@ -160,10 +190,14 @@
 //!   implemented, and a caller that needs a waveform should use the event
 //!   simulator.
 //! - **Side effects once per cycle.** A `$display` or an immediate
-//!   assertion runs once per [`CompiledSim::step`], whichever kind of
-//!   process it is in. The event simulator runs the ones in a
+//!   assertion in a clocked process runs at each edge of its domain; one
+//!   in a combinational process runs once per [`CompiledSim::step`] or
+//!   [`CompiledSim::advance`]. The event simulator runs the ones in a
 //!   combinational process once per delta cycle the process is triggered
-//!   in, which may be several times in a cycle or none at all.
+//!   in, which may be several times in a cycle or none at all. When
+//!   simultaneous edges fire several domains, their output comes domain
+//!   by domain, where the event simulator's comes in the order it runs
+//!   the processes.
 //!
 //! What *is* here besides the run: `$display` and `$write` (formatted by
 //! the same code the event simulator uses, so the text is identical),

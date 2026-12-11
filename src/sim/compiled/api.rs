@@ -36,7 +36,8 @@ pub struct Plan<'d> {
     /// Whether a signal owns its slot, so writing it is meaningful.
     pub(crate) settable: Vec<bool>,
     pub(crate) state_sigs: Vec<SigId>,
-    pub(crate) clock: Option<(SigId, Polarity)>,
+    /// Every clock edge some process or cell runs on, sorted.
+    pub(crate) clocks: Vec<(SigId, Polarity)>,
     pub(crate) stats: ProgramStats,
     pub(crate) output: String,
 }
@@ -56,15 +57,34 @@ impl<'d> Plan<'d> {
         self.stats
     }
 
-    /// The design's single clock, or `None` for a design with no clocked
-    /// storage at all.
+    /// The design's clock, when it has exactly one clock edge: `None` for
+    /// a design with no clocked storage at all, and for one with several
+    /// clocks or both edges of one ([`Plan::clocks`] lists those).
     pub fn clock(&self) -> Option<NetHandle> {
-        self.clock.map(|(s, _)| NetHandle(s))
+        match self.clocks.as_slice() {
+            [(s, _)] => Some(NetHandle(*s)),
+            _ => None,
+        }
     }
 
-    /// True when the clock's active edge is the rising one.
+    /// True when the clock's active edge is the rising one; `None` when
+    /// [`Plan::clock`] is.
     pub fn clock_rising(&self) -> Option<bool> {
-        self.clock.map(|(_, p)| p == Polarity::Pos)
+        match self.clocks.as_slice() {
+            [(_, p)] => Some(*p == Polarity::Pos),
+            _ => None,
+        }
+    }
+
+    /// Every clock edge some clocked process or cell runs on, as the net
+    /// and the edge ([`Polarity::Any`] for a process that runs on every
+    /// change of a one-bit net), sorted by net. A net appears twice when
+    /// both of its edges are used.
+    pub fn clocks(&self) -> Vec<(NetHandle, Polarity)> {
+        self.clocks
+            .iter()
+            .map(|(s, p)| (NetHandle(*s), *p))
+            .collect()
     }
 
     /// The name of the top instance.
@@ -86,7 +106,13 @@ impl<'d> Plan<'d> {
 
     /// Turns the plan into a runnable engine.
     pub fn compile(self) -> CompiledSim<'d> {
-        let state = State::new(&self.prog);
+        let mut state = State::new(&self.prog);
+        // A clock out of combinational logic has its time-zero value only
+        // once the logic has run; the first edge is taken from that.
+        if !self.prog.clocks.is_empty() {
+            state.run(&self.prog, super::engine::List::Comb);
+            state.note_clocks(&self.prog);
+        }
         let output = self.output.clone();
         CompiledSim {
             plan: self,
@@ -148,9 +174,15 @@ impl<'d> CompiledSim<'d> {
         self.plan.stats
     }
 
-    /// The design's clock, or `None` for a purely combinational design.
+    /// The design's clock when it has exactly one clock edge; see
+    /// [`Plan::clock`].
     pub fn clock(&self) -> Option<NetHandle> {
         self.plan.clock()
+    }
+
+    /// Every clock edge the design runs on; see [`Plan::clocks`].
+    pub fn clocks(&self) -> Vec<(NetHandle, Polarity)> {
+        self.plan.clocks()
     }
 
     /// The name of the top instance, the first component of every
@@ -194,7 +226,8 @@ impl<'d> CompiledSim<'d> {
         self.plan.sim.instance_paths()
     }
 
-    /// The number of clock cycles run so far.
+    /// The number of [`CompiledSim::step`]s and [`CompiledSim::advance`]s
+    /// run so far: with one clock and `step`, clock cycles.
     ///
     /// This is the compiled engine's clock: there are no ticks, so a
     /// testbench that needs wall-clock times keeps them itself.
@@ -323,8 +356,43 @@ impl<'d> CompiledSim<'d> {
 
     /// Runs one clock cycle: settle, compute the next state, commit.
     ///
+    /// With one clock domain — one clock edge, or the processes that all
+    /// run on the same set of edges — this takes an edge of it whatever
+    /// value the clock net holds, so a testbench need not drive the clock
+    /// at all. A design with several has no one edge to take, and `step`
+    /// is [`CompiledSim::advance`]: the testbench drives the clocks.
+    ///
     /// Returns false when the run is over (`$finish` or `$stop`).
     pub fn step(&mut self) -> bool {
+        self.edge(self.plan.prog.domains.len() <= 1)
+    }
+
+    /// Runs one time slot in which the clocks may have changed: settles,
+    /// takes every clock edge since the last `step` or `advance`, and
+    /// commits.
+    ///
+    /// This is the multi-clock form of [`CompiledSim::step`]. The
+    /// testbench drives every clock net with [`CompiledSim::set`] as it
+    /// would on the event simulator, and each call compares bit 0 of
+    /// every clock with its value at the last call: a rise fires the
+    /// processes and cells on that rising edge, a fall those on the
+    /// falling one. Clocks that changed together are simultaneous edges,
+    /// as they are in one time slot of the event simulator: every domain
+    /// they fire reads the state from before any of them commits, and all
+    /// of them commit together, as non-blocking assignments do. A call
+    /// in which no clock changed is a time slot of input changes only.
+    ///
+    /// Only the last value before the call counts: a clock set high and
+    /// low again between two calls has no edge.
+    ///
+    /// Returns false when the run is over (`$finish` or `$stop`).
+    pub fn advance(&mut self) -> bool {
+        self.edge(false)
+    }
+
+    /// One edge: of every domain if `all`, else of the ones the clocks'
+    /// changes fire.
+    fn edge(&mut self, all: bool) -> bool {
         if self.status == Status::Stopped {
             self.status = Status::Running;
         }
@@ -349,6 +417,11 @@ impl<'d> CompiledSim<'d> {
         }
         {
             let CompiledSim { plan, state, .. } = self;
+            if all {
+                state.fire_all(&plan.prog);
+            } else {
+                state.take_edges(&plan.prog);
+            }
             state.effects.clear();
             state.run(&plan.prog, super::engine::List::Seq);
         }

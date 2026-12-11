@@ -59,7 +59,7 @@ use crate::sim::value::{elem_count, elem_width, flat_width};
 use super::check::{Ineligible, Reason};
 use super::engine::State;
 use super::prog::{
-    MemBits, MemLayout, Message, MsgArg, Op, Program, ProgramStats, Slot, known_words,
+    Domain, MemBits, MemLayout, Message, MsgArg, Op, Program, ProgramStats, Slot, known_words,
 };
 use super::words;
 
@@ -148,6 +148,8 @@ struct Unit {
     kind: UnitKind,
     inst: InstId,
     reads: Vec<SigId>,
+    /// True when it reads a memory, whose contents are state.
+    reads_mem: bool,
     /// Written signals; `None` is "somewhere in this signal, we cannot say
     /// where" (a computed index).
     writes: Vec<(SigId, Option<(u32, u32)>)>,
@@ -243,7 +245,10 @@ pub(crate) struct Lowerer<'d> {
     fold: State,
     fold_prog: Program,
     messages: Vec<Message>,
-    cse: HashMap<Key, (ValId, bool)>,
+    /// Each value computed so far, with where it was computed: `None` in
+    /// the combinational region, `Some(d)` at an edge of domain `d`. A
+    /// value of one domain is not there when another domain's edge runs.
+    cse: HashMap<Key, (ValId, Option<u32>)>,
     consts: HashMap<(u32, bool, Vec<u64>), ValId>,
     cursor: usize,
     /// True while the asynchronous resets are being emitted, whose values
@@ -252,6 +257,21 @@ pub(crate) struct Lowerer<'d> {
     comb: Vec<Op>,
     seq: Vec<Op>,
     side: Vec<Op>,
+    /// The clock domains: the sorted set of clock edges each runs on.
+    domain_keys: Vec<Vec<(SigId, Polarity)>>,
+    /// The domain of each clocked process and each clocked cell.
+    proc_domain: Vec<Option<u32>>,
+    cell_domain: Vec<Option<u32>>,
+    /// The domain whose edge is being lowered.
+    domain: u32,
+    /// Where each domain's registers are in the state blocks, in words.
+    domain_state: Vec<std::ops::Range<usize>>,
+    /// Which state elements (by state index) each domain has.
+    domain_regs: Vec<std::ops::Range<usize>>,
+    /// Each domain's operations, a range of `seq`.
+    domain_ops: Vec<std::ops::Range<usize>>,
+    /// How many operations at the head of `seq` run at every edge.
+    seq_common: usize,
     /// The asynchronous resets; see [`Op::ResetEdge`].
     late: Vec<Op>,
     /// The number of resets in `late`.
@@ -270,6 +290,15 @@ pub(crate) struct Lowerer<'d> {
     /// Who reads each signal.
     read_by: Vec<ReadBy>,
     widest: usize,
+}
+
+/// An order on edges, for sorting the clock edges of a domain.
+fn polarity_rank(polarity: Polarity) -> u8 {
+    match polarity {
+        Polarity::Pos => 0,
+        Polarity::Neg => 1,
+        Polarity::Any => 2,
+    }
 }
 
 /// Every bit of a value of `width` bits.
@@ -317,6 +346,9 @@ pub(crate) fn build(
         fold: State::new(&Program {
             comb: Vec::new(),
             seq: Vec::new(),
+            seq_common: 0,
+            domains: Vec::new(),
+            clocks: Vec::new(),
             late: Vec::new(),
             resets: 0,
             late_conds: 0,
@@ -332,6 +364,9 @@ pub(crate) fn build(
         fold_prog: Program {
             comb: Vec::new(),
             seq: Vec::new(),
+            seq_common: 0,
+            domains: Vec::new(),
+            clocks: Vec::new(),
             late: Vec::new(),
             resets: 0,
             late_conds: 0,
@@ -352,6 +387,14 @@ pub(crate) fn build(
         comb: Vec::new(),
         seq: Vec::new(),
         side: Vec::new(),
+        domain_keys: Vec::new(),
+        proc_domain: Vec::new(),
+        cell_domain: Vec::new(),
+        domain: 0,
+        domain_state: Vec::new(),
+        domain_regs: Vec::new(),
+        domain_ops: Vec::new(),
+        seq_common: 0,
         late: Vec::new(),
         resets: 0,
         late_conds: 0,
@@ -369,7 +412,7 @@ pub(crate) fn build(
 
 impl<'d> Lowerer<'d> {
     fn run(mut self) -> Result<super::Plan<'d>, Vec<Ineligible>> {
-        let clock = self.scan();
+        self.scan();
         let units = self.collect_units();
         self.find_readers(&units);
         let order = self.sort_units(&units);
@@ -379,6 +422,7 @@ impl<'d> Lowerer<'d> {
         self.sim.run_until(0);
         let output = self.sim.take_output();
         self.allocate_state();
+        self.check_clocks(&units);
         self.allocate_memories();
         self.allocate_inputs(&units);
         if !self.errors.is_empty() {
@@ -394,7 +438,7 @@ impl<'d> Lowerer<'d> {
         if !self.errors.is_empty() {
             return Err(self.errors);
         }
-        Ok(self.finish(clock, output))
+        Ok(self.finish(output))
     }
 
     // -- accessors -------------------------------------------------------
@@ -529,9 +573,10 @@ impl<'d> Lowerer<'d> {
         // would hand out a pre-reset value; and they run after the settle,
         // so nothing they compute exists yet when the settle runs. A folded
         // constant is exempt: it depends on nothing that changes.
+        let here = seq.then_some(self.domain);
         if !self.in_late
-            && let Some((v, in_seq)) = self.cse.get(&key)
-            && (!*in_seq || seq)
+            && let Some((v, at)) = self.cse.get(&key)
+            && (at.is_none() || *at == here)
         {
             return *v;
         }
@@ -545,7 +590,7 @@ impl<'d> Lowerer<'d> {
             } = self;
             fold.exec(fold_prog, &op);
             self.is_const[dst as usize] = true;
-            self.cse.insert(key, (dst, false));
+            self.cse.insert(key, (dst, None));
         } else {
             if self.in_late {
                 self.late.push(op);
@@ -555,7 +600,7 @@ impl<'d> Lowerer<'d> {
                 self.comb.push(op);
             }
             if !self.in_late {
-                self.cse.insert(key, (dst, seq));
+                self.cse.insert(key, (dst, here));
             }
         }
         dst
@@ -580,10 +625,12 @@ impl<'d> Lowerer<'d> {
 
     // -- structural scan -------------------------------------------------
 
-    /// Rejects everything that has no cycle-based meaning and finds the
-    /// one clock.
-    fn scan(&mut self) -> Option<(SigId, Polarity)> {
-        let mut clock: Option<(SigId, Polarity)> = None;
+    /// Rejects everything that has no cycle-based meaning, and puts every
+    /// clocked process and cell in the domain of the clock edges it runs
+    /// on.
+    fn scan(&mut self) {
+        self.proc_domain = vec![None; self.sim.procs.len()];
+        self.cell_domain = vec![None; self.sim.cells.len()];
         for p in 0..self.sim.procs.len() {
             let inst = self.sim.procs[p].inst;
             let process: &'d Process = self.sim.procs[p].process;
@@ -594,17 +641,28 @@ impl<'d> Lowerer<'d> {
                 }
                 ProcessKind::Sequential { clocks, .. } => {
                     self.check_timing(&label, &process.body);
-                    match clocks.as_slice() {
-                        [Edge { net, polarity }] if *polarity != Polarity::Any => {
-                            let sig = self.sig_of(inst, *net);
-                            self.note_clock(&mut clock, sig, *polarity, &label, process.span);
-                        }
-                        _ => self.err(
+                    if clocks.is_empty() {
+                        self.err(
                             label,
-                            Reason::SeveralClocks("one clock edge".into()),
+                            Reason::SeveralClocks("no clock edge".into()),
                             Some(process.span),
-                        ),
+                        );
+                        continue;
                     }
+                    let mut key = Vec::new();
+                    for Edge { net, polarity } in clocks {
+                        let sig = self.sig_of(inst, *net);
+                        if *polarity == Polarity::Any && self.sig_width(sig) != 1 {
+                            let what = format!("any change of {}", self.sig_name(sig));
+                            self.err(
+                                label.clone(),
+                                Reason::SeveralClocks(what),
+                                Some(process.span),
+                            );
+                        }
+                        key.push((sig, *polarity));
+                    }
+                    self.proc_domain[p] = Some(self.domain_of(key));
                 }
                 ProcessKind::Initial => self.check_timing(&label, &process.body),
                 ProcessKind::Comb => {}
@@ -630,11 +688,11 @@ impl<'d> Lowerer<'d> {
                     } else {
                         Polarity::Neg
                     };
-                    self.cell_clock(inst, cell, polarity, &label, &mut clock);
+                    self.cell_clock(c, cell, polarity, &label);
                 }
                 CellKind::MemRdPort { clocked: true, .. }
                 | CellKind::MemWrPort { clocked: true, .. } => {
-                    self.cell_clock(inst, cell, Polarity::Pos, &label, &mut clock);
+                    self.cell_clock(c, cell, Polarity::Pos, &label);
                 }
                 CellKind::MemWrPort { clocked: false, .. } => {
                     self.err(label, Reason::MemoryOutsideEdge, Some(cell.span));
@@ -649,17 +707,25 @@ impl<'d> Lowerer<'d> {
                 _ => {}
             }
         }
-        clock
     }
 
-    fn cell_clock(
-        &mut self,
-        inst: InstId,
-        cell: &'d Cell,
-        polarity: Polarity,
-        label: &str,
-        clock: &mut Option<(SigId, Polarity)>,
-    ) {
+    /// The domain that runs on exactly the clock edges `key` lists,
+    /// numbered in the order domains are first met.
+    fn domain_of(&mut self, mut key: Vec<(SigId, Polarity)>) -> u32 {
+        key.sort_by_key(|(sig, polarity)| (*sig, polarity_rank(*polarity)));
+        key.dedup();
+        let at = match self.domain_keys.iter().position(|k| *k == key) {
+            Some(at) => at,
+            None => {
+                self.domain_keys.push(key);
+                self.domain_keys.len() - 1
+            }
+        };
+        u32::try_from(at).expect("domain count fits")
+    }
+
+    fn cell_clock(&mut self, c: usize, cell: &'d Cell, polarity: Polarity, label: &str) {
+        let inst = self.sim.cells[c].inst;
         let Some(e) = cell.input("clk") else {
             self.err(
                 label.to_owned(),
@@ -672,34 +738,65 @@ impl<'d> Lowerer<'d> {
         match m.exprs.get(e).map(|n| &n.kind) {
             Some(ExprKind::Net(n)) => {
                 let sig = self.sig_of(inst, *n);
-                self.note_clock(clock, sig, polarity, label, cell.span);
+                self.cell_domain[c] = Some(self.domain_of(vec![(sig, polarity)]));
             }
-            _ => self.err(label.to_owned(), Reason::GeneratedClock, Some(cell.span)),
+            _ => self.err(
+                label.to_owned(),
+                Reason::UnsupportedCell("a clock that is an expression, not a net".into()),
+                Some(cell.span),
+            ),
         }
     }
 
-    fn note_clock(
-        &mut self,
-        clock: &mut Option<(SigId, Polarity)>,
-        sig: SigId,
-        polarity: Polarity,
-        label: &str,
-        span: Span,
-    ) {
-        match clock {
-            None => *clock = Some((sig, polarity)),
-            Some((s, p)) if *s == sig && *p == polarity => {}
-            Some((s, p)) => {
-                let other = format!(
-                    "{} ({})",
-                    self.sig_name(*s),
-                    if *p == Polarity::Pos {
-                        "rising"
-                    } else {
-                        "falling"
+    /// Refuses a clock that the design's own state produces.
+    ///
+    /// Every edge is taken from settled values, and every domain it fires
+    /// reads the state from before any of them commits. A clock that
+    /// comes from an input, directly or through combinational logic,
+    /// changes only when the testbench drives it, so that is right. A
+    /// clock out of a register (a divider) or a memory changes *at the
+    /// commit* of another domain's edge, and the event simulator then runs
+    /// its processes in a later delta of the same time slot, after that
+    /// commit: a cascade of edges within one slot, which this engine does
+    /// not model. Such a clock is refused, by name.
+    fn check_clocks(&mut self, units: &[Unit]) {
+        let mut writers: HashMap<SigId, Vec<usize>> = HashMap::new();
+        for (i, u) in units.iter().enumerate() {
+            for (sig, _) in &u.writes {
+                writers.entry(*sig).or_default().push(i);
+            }
+        }
+        let clocks: BTreeSet<SigId> = self
+            .domain_keys
+            .iter()
+            .flatten()
+            .map(|(sig, _)| *sig)
+            .collect();
+        for clock in clocks {
+            let mut seen = BTreeSet::from([clock]);
+            let mut work = vec![clock];
+            let mut from_state = false;
+            while let Some(sig) = work.pop() {
+                if self.state_of[sig.idx()].is_some() {
+                    from_state = true;
+                    break;
+                }
+                for u in writers.get(&sig).into_iter().flatten() {
+                    from_state |= units[*u].reads_mem;
+                    for r in &units[*u].reads {
+                        if seen.insert(*r) {
+                            work.push(*r);
+                        }
                     }
-                );
-                self.err(label.to_owned(), Reason::SeveralClocks(other), Some(span));
+                }
+                if from_state {
+                    break;
+                }
+            }
+            if from_state {
+                let name = self.sig_name(clock);
+                let span = self.sim.signals[clock.idx()].span;
+                self.err(name, Reason::GeneratedClock, Some(span));
             }
         }
     }
@@ -782,6 +879,7 @@ impl<'d> Lowerer<'d> {
                 kind: UnitKind::Driver(did),
                 inst,
                 reads,
+                reads_mem: !mems.is_empty() || matches!(source, DriverSource::Cell(c) if matches!(self.sim.cells[c.idx()].cell.kind, CellKind::MemRdPort { .. })),
                 writes,
                 label,
                 span: span.unwrap_or(self.sim.instances[inst.idx()].m.span),
@@ -803,6 +901,7 @@ impl<'d> Lowerer<'d> {
                 kind: UnitKind::Proc(ProcId::at(p)),
                 inst,
                 reads,
+                reads_mem: !mems.is_empty(),
                 writes,
                 label,
                 span: process.span,
@@ -993,15 +1092,20 @@ impl<'d> Lowerer<'d> {
     /// Finds the state elements and gives them adjacent current and next
     /// blocks, so the commit is one `copy_within`.
     fn allocate_state(&mut self) {
-        let mut sigs: BTreeSet<SigId> = BTreeSet::new();
+        // Each state element with the domain of its (first) writer; a
+        // second writer is refused when the edges are lowered. Sorting by
+        // domain makes each domain's registers one run of words, which is
+        // what lets an edge commit only the domains it fired.
+        let mut sigs: BTreeMap<SigId, u32> = BTreeMap::new();
         for p in 0..self.sim.procs.len() {
             let process: &'d Process = self.sim.procs[p].process;
             if !matches!(process.kind, ProcessKind::Sequential { .. }) {
                 continue;
             }
             let inst = self.sim.procs[p].inst;
+            let domain = self.proc_domain[p].unwrap_or(u32::MAX);
             for (sig, _) in self.block_writes(inst, &process.body) {
-                sigs.insert(sig);
+                sigs.entry(sig).or_insert(domain);
             }
         }
         for c in 0..self.sim.cells.len() {
@@ -1013,14 +1117,32 @@ impl<'d> Lowerer<'d> {
                 _ => continue,
             };
             if let Some(net) = cell.output(port) {
-                sigs.insert(self.sig_of(inst, net));
+                let domain = self.cell_domain[c].unwrap_or(u32::MAX);
+                sigs.entry(self.sig_of(inst, net)).or_insert(domain);
             }
         }
-        let sigs: Vec<SigId> = sigs.into_iter().collect();
+        let mut sigs: Vec<(u32, SigId)> = sigs.into_iter().map(|(s, d)| (d, s)).collect();
+        sigs.sort_unstable();
         let mut len = 0usize;
-        for sig in &sigs {
+        self.domain_state = vec![0..0; self.domain_keys.len()];
+        self.domain_regs = vec![0..0; self.domain_keys.len()];
+        let mut last = None;
+        for (i, (domain, sig)) in sigs.iter().enumerate() {
+            let d = *domain as usize;
+            if d < self.domain_state.len() {
+                if last != Some(d) {
+                    self.domain_state[d] = len..len;
+                    self.domain_regs[d] = i..i;
+                    last = Some(d);
+                }
+                self.domain_regs[d].end = i + 1;
+            }
             len += words::words_for(self.sig_width(*sig));
+            if d < self.domain_state.len() {
+                self.domain_state[d].end = len;
+            }
         }
+        let sigs: Vec<SigId> = sigs.into_iter().map(|(_, s)| s).collect();
         // Current block at 0, next block right after it.
         for (i, sig) in sigs.iter().enumerate() {
             let width = self.sig_width(*sig);
@@ -1767,53 +1889,72 @@ impl<'d> Lowerer<'d> {
 
     // -- the clock edge --------------------------------------------------
 
+    /// Lowers the clock edges, one domain after another: each domain's
+    /// processes and cells, then the next value of each of its registers,
+    /// then its side effects. The side effects of combinational processes
+    /// go first, since they run at every edge.
     fn lower_sequential(&mut self) {
+        debug_assert!(self.seq.is_empty());
+        self.seq.append(&mut self.side);
+        self.seq_common = self.seq.len();
         let mut next: Vec<Option<ValId>> = vec![None; self.state_sigs.len()];
-        for p in 0..self.sim.procs.len() {
-            let process: &'d Process = self.sim.procs[p].process;
-            if !matches!(process.kind, ProcessKind::Sequential { .. }) {
+        for d in 0..self.domain_keys.len() {
+            let domain = u32::try_from(d).expect("domain count fits");
+            self.domain = domain;
+            let start = self.seq.len();
+            for p in 0..self.sim.procs.len() {
+                if self.proc_domain[p] == Some(domain) {
+                    self.lower_seq_process(p, &mut next);
+                }
+            }
+            for c in 0..self.sim.cells.len() {
+                if self.cell_domain[c] == Some(domain) {
+                    self.lower_seq_cell(c, &mut next);
+                }
+            }
+            for i in self.domain_regs[d].clone() {
+                let cur = self.state_cur[i];
+                let dst = self.state_next[i];
+                let src = next[i].map_or(cur, |v| self.slot(v));
+                self.seq.push(Op::Resize { dst, a: src });
+            }
+            self.seq.append(&mut self.side);
+            self.domain_ops.push(start..self.seq.len());
+        }
+    }
+
+    fn lower_seq_process(&mut self, p: usize, next: &mut [Option<ValId>]) {
+        let process: &'d Process = self.sim.procs[p].process;
+        let inst = self.sim.procs[p].inst;
+        let label = format!("process {}", self.sim.procs[p].name);
+        let writes = self.block_writes(inst, &process.body);
+        let mut ctx = self.new_ctx(inst, true, label.clone(), process.span);
+        self.seed(&mut ctx, &writes);
+        self.block(&mut ctx, &process.body);
+        let sigs: Vec<SigId> = ctx.writes.iter().copied().collect();
+        for sig in sigs {
+            // A non-blocking write wins over a blocking one, since it
+            // lands last; both to the same net in one process is a
+            // race with itself, and the base a partial non-blocking
+            // write would build on is not one this form can name.
+            if ctx.wrote_nba.contains(&sig) && ctx.wrote.contains(&sig) {
+                let name = self.sig_name(sig);
+                self.err(name, Reason::MixedAssignment, Some(process.span));
                 continue;
             }
-            let inst = self.sim.procs[p].inst;
-            let label = format!("process {}", self.sim.procs[p].name);
-            let writes = self.block_writes(inst, &process.body);
-            let mut ctx = self.new_ctx(inst, true, label.clone(), process.span);
-            self.seed(&mut ctx, &writes);
-            self.block(&mut ctx, &process.body);
-            let sigs: Vec<SigId> = ctx.writes.iter().copied().collect();
-            for sig in sigs {
-                // A non-blocking write wins over a blocking one, since it
-                // lands last; both to the same net in one process is a
-                // race with itself, and the base a partial non-blocking
-                // write would build on is not one this form can name.
-                if ctx.wrote_nba.contains(&sig) && ctx.wrote.contains(&sig) {
-                    let name = self.sig_name(sig);
-                    self.err(name, Reason::MixedAssignment, Some(process.span));
-                    continue;
-                }
-                let value = if ctx.wrote_nba.contains(&sig) {
-                    ctx.nba[&sig]
-                } else {
-                    ctx.cur[&sig]
-                };
-                let Some(idx) = self.state_of[sig.idx()] else {
-                    continue;
-                };
-                if next[idx].is_some() {
-                    let name = self.sig_name(sig);
-                    self.err(name, Reason::SharedRegister, Some(process.span));
-                }
-                next[idx] = Some(value);
+            let value = if ctx.wrote_nba.contains(&sig) {
+                ctx.nba[&sig]
+            } else {
+                ctx.cur[&sig]
+            };
+            let Some(idx) = self.state_of[sig.idx()] else {
+                continue;
+            };
+            if next[idx].is_some() {
+                let name = self.sig_name(sig);
+                self.err(name, Reason::SharedRegister, Some(process.span));
             }
-        }
-        for c in 0..self.sim.cells.len() {
-            self.lower_seq_cell(c, &mut next);
-        }
-        for (i, value) in next.into_iter().enumerate() {
-            let cur = self.state_cur[i];
-            let dst = self.state_next[i];
-            let src = value.map_or(cur, |v| self.slot(v));
-            self.seq.push(Op::Resize { dst, a: src });
+            next[idx] = Some(value);
         }
     }
 
@@ -3286,8 +3427,43 @@ impl<'d> Lowerer<'d> {
 
     // -- assembly --------------------------------------------------------
 
-    fn finish(mut self, clock: Option<(SigId, Polarity)>, output: String) -> super::Plan<'d> {
-        self.seq.append(&mut self.side);
+    fn finish(self, output: String) -> super::Plan<'d> {
+        debug_assert!(self.side.is_empty());
+        let clock_sigs: Vec<(SigId, Polarity)> = {
+            let mut all: Vec<(SigId, Polarity)> =
+                self.domain_keys.iter().flatten().copied().collect();
+            all.sort_by_key(|(sig, polarity)| (*sig, polarity_rank(*polarity)));
+            all.dedup();
+            all
+        };
+        let mut clock_nets: Vec<SigId> = clock_sigs.iter().map(|(s, _)| *s).collect();
+        clock_nets.dedup();
+        let clocks: Vec<Slot> = clock_nets
+            .iter()
+            .map(|s| {
+                let v = self.env[s.idx()].expect("a clock net has a value");
+                self.vals[v as usize]
+            })
+            .collect();
+        let domains: Vec<Domain> = self
+            .domain_keys
+            .iter()
+            .enumerate()
+            .map(|(d, key)| Domain {
+                ops: self.domain_ops[d].clone(),
+                state: self.domain_state[d].clone(),
+                triggers: key
+                    .iter()
+                    .map(|(sig, polarity)| {
+                        let c = clock_nets
+                            .iter()
+                            .position(|s| s == sig)
+                            .expect("every trigger is a clock");
+                        (c, *polarity)
+                    })
+                    .collect(),
+            })
+            .collect();
         let state_len: usize = self
             .state_cur
             .iter()
@@ -3317,6 +3493,9 @@ impl<'d> Lowerer<'d> {
         let prog = Program {
             comb: self.comb,
             seq: self.seq,
+            seq_common: self.seq_common,
+            domains,
+            clocks,
             late: self.late,
             resets: self.resets,
             late_conds: self.late_conds,
@@ -3335,7 +3514,7 @@ impl<'d> Lowerer<'d> {
             sig_slot,
             settable,
             state_sigs: self.state_sigs,
-            clock,
+            clocks: clock_sigs,
             stats,
             output,
         }

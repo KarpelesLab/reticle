@@ -13,7 +13,7 @@
 //! | Requirement | What breaks it |
 //! |-------------|----------------|
 //! | every process is combinational, clocked, or a time-zero initialiser | a `free` process, a `wait`, a delayed assignment |
-//! | one clock | two clock nets, both edges of one net, a clock generated inside the design |
+//! | clocks driven from outside | a clock out of a register or a memory (a divider), directly or through logic; a process on every change of a vector |
 //! | no level-sensitive storage | a `dlatch` cell, a combinational process that does not assign on every path a net something else reads |
 //! | one driver per bit | two drivers of the same bit, a `tristate` cell, an unresolved black box |
 //! | no combinational loop | a cycle in the dependency graph of the combinational units |
@@ -107,9 +107,16 @@ pub enum Reason {
     Latch,
     /// A combinational unit reads a net it has not assigned yet.
     CombinationalLoop,
-    /// Clocked storage on a second clock, or on both edges of one clock.
+    /// A clock trigger the compiled form has no edge for: a process on
+    /// every change of a net wider than one bit, or a clocked process
+    /// with no clock at all. (Before clock domains, this was any second
+    /// clock, or both edges of one.)
     SeveralClocks(String),
-    /// The clock is produced inside the design rather than driven in.
+    /// A clock that comes out of the design's own state — a register or a
+    /// memory, directly or through logic — rather than from an input: it
+    /// changes at another clock's commit, and the edge it makes there is a
+    /// second edge in the same time slot, which a run of clock domains
+    /// does not have.
     GeneratedClock,
     /// An asynchronous control on both edges of its signal, which has no
     /// level that makes it active, or a reset cell with no reset input.
@@ -184,13 +191,13 @@ impl fmt::Display for Reason {
             Reason::CombinationalLoop => {
                 f.write_str("a combinational loop: the value depends on itself")
             }
-            Reason::SeveralClocks(other) => write!(
-                f,
-                "clocked on a second clock; the design is already clocked on {other}"
-            ),
-            Reason::GeneratedClock => {
-                f.write_str("the clock is produced inside the design, so a cycle has no fixed meaning")
+            Reason::SeveralClocks(what) => {
+                write!(f, "clocked on {what}, which has no edge to take")
             }
+            Reason::GeneratedClock => f.write_str(
+                "a clock out of the design's own state changes at another clock's edge, \
+                 a second edge in one time slot that clock domains do not model",
+            ),
             Reason::AsyncResetLogic => f.write_str(
                 "an asynchronous control on both edges of its signal has no level that makes it active",
             ),
