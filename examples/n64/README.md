@@ -1663,8 +1663,17 @@ interrupt line cut; the 4 MiB limit removed.
   directly; `the_console_top_carries_the_joybus_devices_out` pins the
   forwarding, and the save vector grows with the SI's devices the same
   way `n64_core`'s does.
-* **Save memory and the 64DD**: nothing answers there, which is the open
-  bus.
+* **Save memory and the 64DD**: the 32 KiB cartridge SRAM of domain 2
+  (`0800_0000`) is modelled on both sides — the executor's save region in
+  `tests/n64/machine.rs`, fitted on request and absent by default, and the
+  RTL device `n64_cartsave.v`, whose store infers as block RAM — and
+  `tests/n64_cartsave.rs` holds the two byte for byte across a PI-DMA save
+  and load, with values pinned by hand. It is **not yet in the running
+  console**: `n64_core` instantiates `n64_cart` with no parameter to switch
+  a save chip on, so wiring it in waits on a one-line forward there (and in
+  `n64_console.v`). With no chip fitted, domain 2 is still the PI's open
+  bus, the default. FlashRAM (a command interface) and the 64DD (a disk)
+  answer domain 2 differently and are follow-ups; nothing answers there yet.
 * **MI's EBus and upper modes**, which are held and do nothing. (Its
   repeat mode was in this line too. It is built: armed in `n64_mi`,
   carried out in `n64_rdram_cpu`, held to the executor by the lockstep
