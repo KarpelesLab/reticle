@@ -714,7 +714,7 @@ module rv64imac #(
     reg         pw_v;
     reg  [4:0]  pw_a;
     reg  [63:0] pw_d;
-    // The matcher the walker and the fetch's per-doubleword check share
+    // The matcher the walker, M and the fetch's per-doubleword check share
     // (below, at `s_ok`), and whether it serves the fetch this clock.
     wire        s_ok;
     wire        s_fetch;
@@ -2070,15 +2070,22 @@ module rv64imac #(
     // built and an access is as before.
     reg         m_pmp_v;
     reg         m_pmp_r;
-    // M's own matcher, on its physical address with nothing in front of it.
-    wire        m_pmp    = pmp_ok(m_pa[55:0], m_acc, eff_prv);
-    // One matcher serves the walker and the fetch's per-doubleword check:
-    // the walker whenever it is busy, the fetch in any other clock. The
-    // fetch wants it only in a page a region boundary crosses.
-    assign      s_fetch  = ~wk_busy;
-    wire [55:0] s_addr   = wk_busy ? {wk_a[52:0], 3'b000} : {f_pword[52:0], 3'b000};
-    wire [1:0]  s_acc    = wk_busy ? (wk_wb ? ACC_W : ACC_R) : ACC_X;
-    wire [1:0]  s_prv    = wk_busy ? wk_prv : priv;
+    // One matcher serves the walker, M and the fetch's per-doubleword
+    // check, in that order: the walker whenever it is busy, then M while
+    // it holds a memory access, and the fetch in any other clock. The
+    // walker and M never both need it (M asks for the port only when no
+    // walk is under way, and waits for its check while one is), and the
+    // fetch wants it only in a page a region boundary crosses. *A matcher
+    // of M's own, measured 2026-12-12, made the build three matchers and
+    // the route congested past converging in hours; M's selection is a
+    // registered AND, which the measurement before it had shown to cost
+    // about a nanosecond.*
+    wire        m_psel   = m_valid & m_mem;
+    assign      s_fetch  = ~wk_busy & ~m_psel;
+    wire [55:0] s_addr   = wk_busy ? {wk_a[52:0], 3'b000}
+                         : m_psel  ? m_pa[55:0] : {f_pword[52:0], 3'b000};
+    wire [1:0]  s_acc    = wk_busy ? (wk_wb ? ACC_W : ACC_R) : m_psel ? m_acc : ACC_X;
+    wire [1:0]  s_prv    = wk_busy ? wk_prv : m_psel ? eff_prv : priv;
     assign      s_ok     = pmp_ok(s_addr, s_acc, s_prv);
     wire        m_pmp_wait = (PMP_REGIONS != 0) & m_mem & ~m_pmp_v;
     wire        m_pmp_bad  = (PMP_REGIONS != 0) & m_valid & ~m_exc & m_mem & m_xok
@@ -2749,8 +2756,8 @@ module rv64imac #(
                 // The check, once made, holds while the access stays in M
                 // (its address, kind and privilege do not change).
                 if (~m_pmp_v) begin
-                    m_pmp_v <= m_xok;
-                    m_pmp_r <= m_pmp;
+                    m_pmp_v <= m_xok & ~wk_busy;
+                    m_pmp_r <= s_ok;
                 end
                 sc_hit <= sc_ok;
                 if (wk_dfault)             m_pf <= 1'b1;

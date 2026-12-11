@@ -871,10 +871,22 @@ const PMP_FAULTS: &[Fault] = &[
         replace: "fp_v    <= fp_nc;",
     },
     Fault {
-        name: "the doubleword check is taken from a clock the matcher served the walker",
+        name: "the doubleword check is taken from a clock the matcher served M or the walker",
         file: "rv64imac.v",
         find: "& ~pw_v & s_fetch",
         replace: "& ~pw_v",
+    },
+    // Not planted, because nothing here catches it: the fetch taking the
+    // matcher while the walker has it (`s_fetch = ~m_psel`). A data walk
+    // holds M, which keeps the fetch off the matcher anyway, and during a
+    // fetch walk the fetch has no translation to ask with; only a walk a
+    // redirect left stale, running while the fetch goes on in a page a
+    // region boundary crosses, would show it, and no program arranges that.
+    Fault {
+        name: "the fetch takes the matcher while M has it",
+        file: "rv64imac.v",
+        find: "assign      s_fetch  = ~wk_busy & ~m_psel;",
+        replace: "assign      s_fetch  = ~wk_busy;",
     },
     Fault {
         name: "a PMP CSR write does not refetch",
