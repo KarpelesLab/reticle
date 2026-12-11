@@ -1567,9 +1567,17 @@ interrupt line cut; the 4 MiB limit removed.
   executor frame to compare against, and the raw frame is shown not to
   match. The default console still leaves the filter off, so its frame
   is the raw framebuffer the executor hashes. The anti-alias and divot
-  coverage path and the ninth-bit read stay the block's own
-  `tests/ip_n64_vi.rs`, the console having no CPU path to RDRAM's ninth
-  bits.)*
+  coverage path and the VI's read of the ninth bits are now exercised in
+  the console too: `the_filter_antialiases_an_rdp_edge_in_the_console`
+  (`tests/n64_console.rs`) has the RDP — the one writer of the ninth
+  bits, the console having no CPU path to them — draw an anti-aliased
+  triangle whose edge leaves partial coverage there, then on the filter
+  console with anti-alias and divot on holds every scanned-out pixel to a
+  hand model of those two stages over the picture the executor's RDP drew
+  (its colour and ninth bits re-proved equal to the RTL's), with coverage
+  forced full as a baseline to show the partial coverage drove the
+  output. The filter arithmetic itself stays the block's own
+  `tests/ip_n64_vi.rs`.)*
 * *(The RDP's own read of RDRAM's ninth bits was listed here as not
   built. That reading went stale: it arrived in commit `4322bfca`, where
   the 18-bit RDRAM read keeps the ninth bits and `m_cvg`
