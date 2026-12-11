@@ -374,7 +374,9 @@ on the same elaboration — so `net`, `memory`, `nets`, `memories`,
 `run_cycles(n)` replaces `run_for(ticks)`, `step()` is one clock edge
 rather than one time slot, `time()` counts cycles, and `get` takes
 `&mut self` because it settles the combinational region first if an input
-changed.
+changed. A design with several clocks is driven the event simulator's way
+instead — `set` each clock, then `advance()` — as
+[Several clocks](#several-clocks) says.
 
 ### One cycle
 
@@ -407,6 +409,94 @@ the next settle overwrites it as it always did. `set_skipping(false)`
 runs every operation every cycle — the reference — and `digest` hashes
 everything the engine holds, which is how the two are compared;
 `activity()` says how many groups ran and how many did not.
+
+### Several clocks
+
+Every clocked process and cell belongs to a **clock domain**: the set of
+clock edges it runs on. That is usually one edge of one net, but may be
+both edges of one net (a register on `posedge clk` and another on
+`negedge clk` are two domains; a process on `posedge clk or negedge clk`,
+or on every change of a one-bit net, is one domain with two edges) or
+edges of several nets (`posedge a or posedge b`). Lowering emits each
+domain's operations as one stretch of the edge list and allocates its
+registers as one run of the state block, so an edge runs and commits
+exactly the domains it fires, and the commit is one `copy_within` a
+domain.
+
+With one domain, `step()` takes its edge whatever the clock net holds,
+as it always has. With several, the testbench drives every clock with
+`set` and calls `advance()`, which is one time slot:
+
+1. **Settle.** A clock out of logic on inputs (`assign g = clk & en`) has
+   its value here; so an input change alone can make an edge on it.
+2. **Edges.** Bit 0 of every clock against its value at the last call
+   (the event simulator's edge test is on bit 0 too): `0 -> 1` fires the
+   rising-edge domains, `1 -> 0` the falling ones, any change the
+   any-change ones. Clocks changed in the same call are **simultaneous**.
+3. **Edge and commit** of the fired domains only. All of them compute
+   from the state before any commits, and then all commit — which is the
+   event simulator's time slot, where every process the edges woke runs
+   in the active region before the non-blocking region lands any of their
+   assignments. A process on two edges that come together runs once.
+4. **Resets**, as below.
+
+Only the value at the call counts: a clock set high and low again between
+two calls has no edge. `time()` counts calls to `step` and `advance`.
+
+**A clock the design's own state produces is refused.** A divider
+(`div <= ~div` on `clk`, and processes on `posedge div`) changes at the
+commit of `clk`'s domain, and the event simulator then runs the `div`
+processes in a later delta of the *same* time slot, after that commit:
+a second round of edges in one slot. This model has one round, so the
+clock is refused by name (`GeneratedClock`), and so is a clock out of
+logic that reads a register or a memory (a gate on a registered enable).
+It would fall out of the model as a loop — settle, look at the clocks
+again, run what changed — but which values the second round's processes
+see then depends on how the event simulator orders a commit's fan-out
+against the processes it wakes, and that is not something this engine
+has been checked against.
+
+**Checked**, in `tests/sim_compiled.rs` against the event simulator:
+`several_clocks_agree_under_random_stimulus` runs every module of
+`testdata/sim/compiled/multi_clock.rtl` (two clocks crossing with a
+synchroniser and a memory, both edges of one net, a gated clock, three
+clocks with a process on two of them, the cell form, and one expression
+at two clocks' edges) for 20 000 time slots each, a quarter changing the
+inputs and the rest flipping each clock with even odds (at least one),
+so that with two clocks both change together in three slots out of
+sixteen, and more often with three; every net and memory element is
+compared after every slot. `a_dual_clock_fifo_agrees_while_it_carries_data`
+does the same for `ip/memory/fifo_async` with its resets released, and
+asserts that it went full and empty and carried over a thousand words
+each way; `cdc_pulse`, `ram_sdp` and `fifo_async` are among the IP blocks
+the library sweep compares too. `advancing_one_clock_by_hand_agrees_with_the_event_simulator`
+runs every one-clock corpus design through `advance` instead of `step`.
+Four faults were planted to see them caught, and each was, by the first
+of those tests and by others: every domain committed at every edge; one
+domain at a time, seeing another's commit from the same slot; only one
+of several simultaneous edges taken; and a value computed at one domain's
+edge reused at another's (caught only after `shared` was added to the
+file for it — the other modules had no expression in common between
+domains).
+
+What they would not catch: an input changed in the same slot as an
+edge, which the testbench never does on purpose, because the event
+simulator's answer then depends on the order it runs processes in; two
+domains writing one memory element in the same slot, which no module
+does; and the order of `$display` output when several domains fire
+together, which comes domain by domain here and in process order there.
+
+**Measured**, by the `#[ignore]`d `cycles_per_second`, which times a
+design with several clocks in time slots (each flips the first clock,
+and clock `i` also one slot in `i + 1`; the inputs change every fourth
+slot): `ip:fifo_async`, 24 comb and 35 edge ops, 14 registers, ran
+**1.43 M slots/s on the event simulator and 5.39 M on the compiled
+engine, 3.8 times** (one run, `--release`, an x86-64 box shared with
+other builds at a load near 17; read the ratio). What a one-clock
+design pays for domains — one test per group of operations, one per
+commit — has not been measured on its own: the same run's one-clock rows
+are not a before-and-after, since the table below is from another
+machine and some of its designs have changed since.
 
 ### Asynchronous resets
 
@@ -495,7 +585,7 @@ be:
 | Requirement | What breaks it |
 |-------------|----------------|
 | every process combinational, clocked or a time-zero initialiser | a `free` process, a `wait`, a delayed assignment |
-| one clock, driven from outside | two clock nets, both edges of one net, a clock the design generates |
+| every clock driven from outside, directly or through logic on inputs | a clock out of a register or a memory (a divider, a gate on a registered enable); a process on every change of a vector; a cell whose clock is an expression rather than a net |
 | no level-sensitive storage | a `dlatch`, or a combinational unit that leaves a bit unassigned on some path, of a net another unit or a port reads |
 | one driver per bit | two drivers of the same bit, `tristate`, an unresolved black box |
 | no combinational loop | a cycle among the combinational units |
@@ -505,6 +595,20 @@ be:
 `CompileOptions::zero_init` answers the last one for registers and
 memories that nothing initialises: without it `check` refuses rather than
 guessing.
+
+**What the clock row said before, and why it changed.** It was "one
+clock, driven from outside", refusing "two clock nets, both edges of one
+net, a clock the design generates": the engine had one edge list and
+committed every register at every `step`. Clock domains took the first
+two out ([Several clocks](#several-clocks)). None of the corpus modules
+in `compiled_eligibility.txt` was refused for its clocks, so the census
+only gained `multi_clock.rtl`'s six; the designs that moved are in `ip/`:
+`cdc_pulse`, `ram_sdp` and `fifo_async`, each two clocks, now in the
+library sweep of `the_two_engines_agree_on_the_eligible_ip_blocks`,
+which asserts that they qualify. (That they did not before is read from
+the old `scan`, which refused any second clock net; it was not run.) A
+process on `posedge a or posedge b` was refused as well before, and is a
+domain now.
 
 ### What it does not do
 
@@ -520,7 +624,8 @@ assertions, `$display`, `$write`, `$info`, `$warning`, `$error`, `$fatal`,
 `$finish` and `$stop` do survive, a report printing the line the event
 simulator prints, and `$display` is formatted by the same code the event
 simulator uses — but
-they all run once per `step()`, where the event simulator runs the ones
+they all run once per `step()` or `advance()` (a clocked process's, at
+its domain's edges only), where the event simulator runs the ones
 in a combinational process once per delta cycle the process is triggered
 in, which may be more than once or not at all.
 
@@ -1217,7 +1322,9 @@ them print what xsim prints, from 18 before this work):
   runs the *same* design through both engines for thousands of seeded
   random input vectors, comparing every net and every memory element
   before and after every clock edge, over every eligible module of
-  `testdata/sim/`, `testdata/synth/` and the `ip/` library. An `x` on the
+  `testdata/sim/`, `testdata/synth/` and the `ip/` library; a design with
+  several clocks is driven by flipping them at random, simultaneous edges
+  included ([Several clocks](#several-clocks)). An `x` on the
   event side counts as a divergence, not an excuse. It also keeps
   `testdata/sim/compiled_eligibility.txt`, a golden census of which
   corpus module qualifies and, for the rest, exactly why not.
