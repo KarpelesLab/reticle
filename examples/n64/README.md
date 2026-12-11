@@ -1702,7 +1702,14 @@ interrupt line cut; the 4 MiB limit removed.
   `a_console_program_saves_and_loads_in_lockstep` in `tests/n64_cartsave.rs`
   builds the console with `SAVE_KIB = 32`, PI-DMAs a pattern to `0800_0000`
   and back, and holds it to the executor step for step and byte for byte.
-  Switching the FlashRAM in through the same parameter path is a follow-up.
+  The FlashRAM goes in the same way: `n64_core` (and `n64_console.v`) take
+  a `FLASH_KIB` parameter (default 0 = no chip) alongside `SAVE_KIB`, and
+  because a domain-2 cartridge carries at most one save chip the two share
+  a single selector — fitting both is an elaboration error.
+  `a_console_program_flashes_and_reads_in_lockstep` in
+  `tests/n64_cartflash.rs` builds the console with `FLASH_KIB = 128`,
+  programs two pages through the real command+DMA sequence and DMAs them
+  back, and holds it to the executor step for step and byte for byte.
   The 64DD (a disk drive behind its own domain-2 registers) is a follow-up;
   nothing answers there yet.
 * **MI's EBus and upper modes**, which are held and do nothing. (Its
