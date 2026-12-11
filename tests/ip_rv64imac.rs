@@ -592,7 +592,7 @@ const FAULTS: &[Fault] = &[
     Fault {
         name: "WFI wakes only for an interrupt it could take",
         file: CORE,
-        find: "wire wfi_wake  = (irq_pend != 12'd0);",
+        find: "wire wfi_wake  = ((mip_i & mie_w[11:0]) != 12'd0);",
         replace: "wire wfi_wake  = irq_any;",
     },
     Fault {
