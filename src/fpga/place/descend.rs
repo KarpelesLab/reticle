@@ -49,6 +49,7 @@ pub(super) fn descend(
     options: &PlaceOptions,
     weights: &Weights,
     reach: u32,
+    thresholds: &[f64],
     placement: &mut Placement,
     report: &mut PlacementReport,
 ) -> u32 {
@@ -68,9 +69,20 @@ pub(super) fn descend(
     let mut scratch = MoveScratch::default();
     let mut cost = churn.total(placement);
     let mut passes = 0;
-    while passes < PASSES {
+    // The thresholds' passes first, each taking the first move it finds under
+    // the threshold, then the descent's.
+    let schedule = thresholds
+        .iter()
+        .flat_map(|t| [Pick::Under(*t), Pick::Under(*t)])
+        .chain(std::iter::repeat_n(Pick::Best, PASSES as usize));
+    let warm = u32::try_from(thresholds.len() * 2).unwrap_or(u32::MAX);
+    for pick in schedule {
         passes += 1;
         for instance in 0..netlist.instances.len() {
+            let pick = match pick {
+                Pick::Under(t) => Pick::From(t, mix(u64::from(passes), instance as u64)),
+                other => other,
+            };
             let place = &info[instance];
             if place.fixed.is_some() {
                 continue;
@@ -86,13 +98,14 @@ pub(super) fn descend(
                     &mut churn,
                     placement,
                     reach,
+                    pick,
                     &mut scratch,
                     report,
                 ),
                 Some(_) => None,
                 None => best_cell_move(
                     netlist, graph, info, shared, &windows, &mut churn, placement, instance, reach,
-                    report,
+                    pick, report,
                 ),
             };
             if let Some(best) = best {
@@ -106,11 +119,41 @@ pub(super) fn descend(
         let now = churn.total(placement);
         let gained = cost.saturating_sub(now);
         cost = now;
-        if (gained as f64) <= FLAT * now as f64 {
+        if passes > warm && (gained as f64) <= FLAT * now as f64 {
             break;
         }
     }
     passes
+}
+
+/// How a cell's move is chosen from those it is offered.
+#[derive(Clone, Copy, Debug)]
+enum Pick {
+    /// The most downhill.
+    Best,
+    /// A pass of `From`s, at this threshold.
+    Under(f64),
+    /// The first found under the threshold, the sites taken in turn from the
+    /// one this number picks.
+    From(f64, u64),
+}
+
+/// A fixed mix of two numbers (`splitmix64`'s finaliser over them), which
+/// picks where a `Pick::From` starts: the same for every run, and owing
+/// nothing to the seed.
+fn mix(a: u64, b: u64) -> u64 {
+    let mut z = a.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ b;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Whether a move of `delta` is taken over `best` under `pick`.
+fn takes(pick: Pick, delta: f64, best: Option<f64>) -> bool {
+    match pick {
+        Pick::Best | Pick::Under(_) => delta < 0.0 && best.is_none_or(|b| delta < b),
+        Pick::From(threshold, _) => delta < threshold && best.is_none(),
+    }
 }
 
 /// The tiles a cell or macro at `(x, y)` is offered: the window around it
@@ -152,6 +195,7 @@ fn best_cell_move(
     placement: &mut Placement,
     instance: usize,
     reach: u32,
+    pick: Pick,
     report: &mut PlacementReport,
 ) -> Option<Vec<(usize, usize)>> {
     let here = placement.site_of(instance)?;
@@ -176,8 +220,17 @@ fn best_cell_move(
             }
         });
     }
+    if let Pick::From(_, start) = pick
+        && !targets.is_empty()
+    {
+        let at = usize::try_from(start % targets.len() as u64).unwrap_or(0);
+        targets.rotate_left(at);
+    }
     let mut best: Option<(f64, Vec<(usize, usize)>)> = None;
     for target in targets {
+        if matches!(pick, Pick::From(..)) && best.is_some() {
+            break;
+        }
         if target == here || !info[instance].may_take(target) {
             continue;
         }
@@ -205,7 +258,7 @@ fn best_cell_move(
             return None;
         }
         let better = |d: f64, best: &Option<(f64, Vec<(usize, usize)>)>| {
-            d < 0.0 && best.as_ref().is_none_or(|(b, _)| d < *b)
+            takes(pick, d, best.as_ref().map(|(b, _)| *b))
         };
         if !better(delta, &best) {
             undo(churn, placement);
@@ -244,6 +297,7 @@ fn best_macro_move(
     churn: &mut Churn,
     placement: &mut Placement,
     reach: u32,
+    pick: Pick,
     scratch: &mut MoveScratch,
     report: &mut PlacementReport,
 ) -> Option<Vec<(usize, usize)>> {
@@ -269,8 +323,17 @@ fn best_macro_move(
             }
         }
     }
+    if let Pick::From(_, start) = pick
+        && !tiles.is_empty()
+    {
+        let at = usize::try_from(start % tiles.len() as u64).unwrap_or(0);
+        tiles.rotate_left(at);
+    }
     let mut best: Option<(f64, Vec<(usize, usize)>)> = None;
     for (ax, ay) in tiles {
+        if matches!(pick, Pick::From(..)) && best.is_some() {
+            break;
+        }
         let lifted: Vec<(usize, usize)> = m
             .members
             .iter()
@@ -300,7 +363,7 @@ fn best_macro_move(
         report.moves.0 += 1;
         let delta = apply(churn, placement, &candidate);
         undo(churn, placement);
-        if delta < 0.0 && best.as_ref().is_none_or(|(b, _)| delta < *b) {
+        if takes(pick, delta, best.as_ref().map(|(b, _)| *b)) {
             best = Some((delta, candidate));
         }
     }

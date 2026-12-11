@@ -1572,6 +1572,10 @@ pub enum Refine {
     Descend,
     /// The anneal, then the descent from where it ended.
     Both,
+    /// The descent, after passes that take a cell's first move under a
+    /// falling threshold ([`WANDER_THRESHOLDS`]) in the wirelength stage:
+    /// threshold accepting, in a fixed order, and no seed either.
+    Wander,
 }
 
 /// A way through a bel into a pin beside it, which Vivado calls a
@@ -9425,6 +9429,9 @@ fn anneal(
 /// The window, in tiles each way, [`descend::descend`] offers a cell.
 const DESCEND_REACH: u32 = 3;
 
+/// The thresholds, in tiles of wirelength, of [`Refine::Wander`]'s passes.
+const WANDER_THRESHOLDS: [f64; 6] = [4.0, 3.0, 2.0, 1.5, 1.0, 0.5];
+
 /// [`anneal`], [`descend::descend`] or both, as [`PlaceOptions::refine`] asks.
 #[allow(clippy::too_many_arguments, reason = "the annealer's whole state")]
 fn improve(
@@ -9457,6 +9464,13 @@ fn improve(
         }
     }
     if options.refine != Refine::Anneal {
+        // Only the wirelength stage wanders: a timing round starts from a
+        // placement worth keeping.
+        let thresholds: &[f64] = if options.refine == Refine::Wander && weights.pins.is_empty() {
+            &WANDER_THRESHOLDS
+        } else {
+            &[]
+        };
         descend::descend(
             netlist,
             graph,
@@ -9467,6 +9481,7 @@ fn improve(
             options,
             weights,
             DESCEND_REACH,
+            thresholds,
             placement,
             report,
         );

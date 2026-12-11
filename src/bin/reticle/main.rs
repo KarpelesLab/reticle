@@ -3675,6 +3675,7 @@ fn place_options(args: &Args) -> Result<reticle::fpga::place::PlaceOptions, Stri
             "anneal" => reticle::fpga::place::Refine::Anneal,
             "descend" => reticle::fpga::place::Refine::Descend,
             "both" => reticle::fpga::place::Refine::Both,
+            "wander" => reticle::fpga::place::Refine::Wander,
             other => {
                 return Err(format!(
                     "`--place-refine` takes `anneal`, `descend` or `both`, not `{other}`"
