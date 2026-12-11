@@ -372,6 +372,21 @@ module rv64imac #(
     reg  [7:0]  pmpcfg_r  [0:PMPN1-1];
     reg  [53:0] pmpaddr_r [0:PMPN1-1];
 
+    // What a matching region with config byte `cfg` decides for an access
+    // of kind `acc` at privilege `prv`: M bypasses an unlocked region.
+    function pmp_perm;
+        input [7:0] cfg;
+        input [1:0] acc;
+        input [1:0] prv;
+        reg         rwx;
+        begin
+            rwx  = (acc == ACC_X) ? cfg[2]
+                 : (acc == ACC_R) ? cfg[0]
+                 :                  cfg[1];
+            pmp_perm = ((prv == PRV_M) & ~cfg[7]) ? 1'b1 : rwx;
+        end
+    endfunction
+
     // Whether PMP allows an access of kind `acc` (ACC_X/R/W) to physical
     // byte address `addr` at privilege `prv`. The lowest-numbered matching
     // region decides; M bypasses an unlocked match; no match is allowed in
@@ -385,7 +400,7 @@ module rv64imac #(
         integer k;
         reg [53:0] a4, ai, lower, mask;
         reg [7:0]  cfg;
-        reg        found, match_k, perm, allow;
+        reg        found, match_k, allow;
         begin
             if (PMP_REGIONS == 0) begin
                 pmp_ok = 1'b1;
@@ -410,15 +425,96 @@ module rv64imac #(
                         end
                         if (match_k) begin
                             found = 1'b1;
-                            perm  = (acc == ACC_X) ? cfg[2]
-                                  : (acc == ACC_R) ? cfg[0]
-                                  :                  cfg[1];
-                            allow = ((prv == PRV_M) & ~cfg[7]) ? 1'b1 : perm;
+                            allow = pmp_perm(cfg, acc, prv);
                         end
                     end
                 end
                 if (!found) allow = (prv == PRV_M);
                 pmp_ok = allow;
+            end
+        end
+    endfunction
+
+    // PMP for a whole 4 KiB physical page `pg` (address bits 55:12), for
+    // an execute at privilege `prv`: {uniform, allowed}. `uniform` says
+    // that one decision holds for every byte of the page — the
+    // lowest-numbered region that touches the page covers all of it, or no
+    // region touches it — and `allowed` is then that decision, exactly
+    // what `pmp_ok` gives for any address in the page. When `uniform` is
+    // 0 nothing is claimed and the fetch checks each doubleword with
+    // `pmp_ok` instead. "Touches" may say yes for a region that does not
+    // (a TOR whose top is the page's first byte, or an empty TOR): that
+    // only sends the page to the per-doubleword check, never a wrong
+    // answer, since it can only make the decision non-uniform; a region
+    // that does touch the page is never missed. Each `pmpaddr` is compared
+    // with the page once, serving as region k's top and region k+1's
+    // bottom.
+    function [1:0] pmp_page;
+        input [43:0] pg;
+        input [1:0]  prv;
+        integer k;
+        reg [43:0] hi;
+        reg [53:0] ai, mask;
+        reg [7:0]  cfg;
+        reg [PMPN1:0] lt, eq;           // pmpaddr[j][53:10] < pg, == pg
+        reg [PMPN1-1:0] lz;             // pmpaddr[j][9:0] == 0
+        reg [PMPN1-1:0] touch, whole, perm;
+        reg        seen, uni, ok;
+        begin
+            if (PMP_REGIONS == 0) begin
+                pmp_page = 2'b11;
+            end else begin
+                lt    = 0;
+                eq    = 0;
+                lz    = 0;
+                touch = 0;
+                whole = 0;
+                perm  = 0;
+                for (k = 0; k < PMP_REGIONS; k = k + 1) begin
+                    hi = pmpaddr_r[k][53:10];
+                    lt[k] = (hi < pg);
+                    eq[k] = (hi == pg);
+                    lz[k] = (pmpaddr_r[k][9:0] == 10'd0);
+                end
+                for (k = 0; k < PMP_REGIONS; k = k + 1) begin
+                    cfg = pmpcfg_r[k];
+                    ai  = pmpaddr_r[k];
+                    if (cfg[4:3] == 2'd0) begin                 // OFF
+                        touch[k] = 1'b0;
+                        whole[k] = 1'b0;
+                    end else if (cfg[4:3] == 2'd1) begin        // TOR
+                        // [lower, top): lower is 0 for region 0.
+                        if (k == 0) begin
+                            touch[k] = ~lt[k];
+                            whole[k] = ~lt[k] & ~eq[k];
+                        end else begin
+                            touch[k] = (lt[(k == 0) ? 0 : k-1] | eq[(k == 0) ? 0 : k-1])
+                                     & ~lt[k];
+                            whole[k] = (lt[(k == 0) ? 0 : k-1]
+                                        | (eq[(k == 0) ? 0 : k-1] & lz[(k == 0) ? 0 : k-1]))
+                                     & ~lt[k] & ~eq[k];
+                        end
+                    end else if (cfg[4:3] == 2'd2) begin        // NA4
+                        touch[k] = eq[k];
+                        whole[k] = 1'b0;
+                    end else begin                              // NAPOT
+                        mask = ai ^ (ai + 54'd1);
+                        touch[k] = (((ai[53:10] ^ pg) & ~mask[53:10]) == 44'd0);
+                        whole[k] = touch[k] & (&ai[8:0]);
+                    end
+                    perm[k] = pmp_perm(cfg, ACC_X, prv);
+                end
+                seen = 1'b0;
+                uni  = 1'b1;
+                ok   = (prv == PRV_M);
+                for (k = 0; k < PMP_REGIONS; k = k + 1) begin
+                    if (!seen && touch[k]) begin
+                        seen = 1'b1;
+                        uni  = whole[k];
+                        ok   = perm[k];
+                    end
+                end
+                pmp_page = {uni, ok};
             end
         end
     endfunction
@@ -559,6 +655,7 @@ module rv64imac #(
     // after every redirect and every page crossing, while the fetch is
     // translated; untranslated, `f_iok` is one as before.
     reg         ft_same;
+    wire        ft_same_nx;   // what `ft_same` will be (below)
     reg         ft_ok;
     reg  [43:0] ft_ppn;
     wire        f_lk_ok = f_canon & it_hit & pte_ok(it_perm, ACC_X, priv, 1'b0, 1'b0);
@@ -580,13 +677,31 @@ module rv64imac #(
     wire        f_want = ~bus_busy & (q_cnt <= 4'd4) & ~f_stop & ~dbg_park;
     // PMP on the fetch's physical doubleword: deny execute is an instruction
     // access fault, raised in place of the bus request (nothing is fetched).
-    wire        f_pmp_x = pmp_ok({f_pword[52:0], 3'b000}, ACC_X, priv);
-    wire        f_pmp_fault = f_want & f_iok & ~f_pmp_x & ~dbg_exec;
+    // The check is made a clock ahead and registered, as the translation is
+    // (a matcher in front of the request was the PMP build's longest path):
+    // for the whole page the fetch is in (`fp_uni`, `fp_ok`, `pmp_page`),
+    // kept while `fp_v` says the fetch is still in that page — the
+    // conditions `ft_same` keeps the translation under, which also drop on
+    // every change of privilege (a trap, an xRET or a debug event, none of
+    // which keeps `ft_same`) and on a PMP CSR write, which refetches
+    // (`x_csr_irq`) so that no fetch is made on a check from before it.
+    // Where the page's decision is not uniform (a region boundary inside
+    // it), each doubleword is checked with `pmp_ok` and registered
+    // (`fd_ok`), valid while `fd_v` says the fetch has neither moved nor
+    // left the page: a clock per doubleword in such a page. Until the
+    // registered answer is valid the fetch waits; it neither asks nor
+    // faults. With PMP_REGIONS = 0 all of this folds to one.
+    reg         fp_v, fp_uni, fp_ok;
+    reg         fd_v, fd_ok;
+    wire [1:0]  f_pg_chk = pmp_page(f_pword[52:9], priv);
+    wire        f_pmp_k  = (PMP_REGIONS == 0) | (fp_v & (fp_uni | fd_v));
+    wire        f_pmp_x  = (PMP_REGIONS == 0) | (fp_uni ? fp_ok : fd_ok);
+    wire        f_pmp_fault = f_want & f_iok & f_pmp_k & ~f_pmp_x & ~dbg_exec;
     // The core's own instruction port. When ICACHE = 0 it is the module's
     // `imem_*` directly; when 1 the I-cache sits between the two (below). No
     // memory request is made for a program-buffer fetch (`dbg_exec`).
     assign ci_addr = {f_word, 3'b000};
-    assign ci_req  = ~dbg_exec & (bus_busy | (f_want & f_iok & f_pmp_x));
+    assign ci_req  = ~dbg_exec & (bus_busy | (f_want & f_iok & f_pmp_k & f_pmp_x));
 
     // The fetch completes from memory, or — during program-buffer execution
     // — from the program buffer, which answers instantly and never errors.
@@ -644,6 +759,9 @@ module rv64imac #(
     wire [7:0]   qa_nx1  = f_push ? (qa_sh1 | ({4'd0, f_afl} << q_left1[2:0])) : qa_sh1;
     wire [7:0]   qa_nx2  = f_push ? (qa_sh2 | ({4'd0, f_afl} << q_left2[2:0])) : qa_sh2;
 
+    assign ft_same_nx = (redirect ? f_redir_same : ~(f_push & (f_pc[10:2] == 9'h1FF)))
+                      & ~itlb_moved & ~satp_we & ~satp_moved;
+
     // The head's address one and two half-words on, added before it is
     // known whether D takes one, two or none: that decision comes late,
     // out of whether everything behind D moves, and an adder after it was
@@ -668,11 +786,25 @@ module rv64imac #(
             ft_same   <= 1'b0;
             ft_ok     <= 1'b0;
             ft_ppn    <= 44'd0;
+            fp_v      <= 1'b0;
+            fp_uni    <= 1'b0;
+            fp_ok     <= 1'b0;
+            fd_v      <= 1'b0;
+            fd_ok     <= 1'b0;
         end else begin
             ft_ok   <= f_lk_ok;
             ft_ppn  <= it_ppn;
-            ft_same <= (redirect ? f_redir_same : ~(f_push & (f_pc[10:2] == 9'h1FF)))
-                     & ~itlb_moved & ~satp_we & ~satp_moved;
+            ft_same <= ft_same_nx;
+            // The page checked now is the next clock's when the fetch stays
+            // in it and, translated, `ft_ppn` was already this page's
+            // (`ft_same`): the next `ft_ppn` is then the same.
+            fp_v    <= ft_same_nx & (~f_tr | ft_same);
+            fp_uni  <= f_pg_chk[1];
+            fp_ok   <= f_pg_chk[0];
+            // ... and the doubleword checked now is the next clock's when,
+            // besides, the fetch neither pushes nor is redirected.
+            fd_v    <= ft_same_nx & (~f_tr | ft_same) & ~redirect & ~f_push;
+            fd_ok   <= pmp_ok({f_pword[52:0], 3'b000}, ACC_X, priv);
             if (f_done) begin
                 bus_busy  <= 1'b0;
                 bus_stale <= 1'b0;
@@ -1389,12 +1521,16 @@ module rv64imac #(
     // `seed_rd` changes the source at the end of its clock, `seed_r` holds
     // the source's new state a clock after that, and the refetch keeps the
     // next instruction out of M until then, so no access ever returns a
-    // value an earlier one has consumed.
+    // value an earlier one has consumed. And, with PMP built, `pmpcfg*` and
+    // `pmpaddr*` (0x3A0..0x3BF): the fetch's PMP check is registered a
+    // clock ahead, and the refetch makes the instruction after the write
+    // the first fetched under it, as a synchronous check would.
     wire        x_csr_irq  = (x_csra == 12'h300) | (x_csra == 12'h100) | (x_csra == 12'h304)
                            | (x_csra == 12'h104) | (x_csra == 12'h303) | (x_csra == 12'h344)
                            | (x_csra == 12'h144) | (x_csra == 12'h30A) | (x_csra == 12'h14D)
                            | (x_csra == 12'h7A0) | (x_csra == 12'h7A1) | (x_csra == 12'h7A2)
-                           | x_csr_seed;
+                           | x_csr_seed
+                           | ((PMP_REGIONS != 0) & (x_csra[11:5] == 7'b0011101));
 
     // -----------------------------------------------------------------
     // M: the commit point.
@@ -2003,16 +2139,19 @@ module rv64imac #(
     // A PTE read (or the A/D write) that responded without a bus error is a
     // step; one that bus-errored ends the walk in an access fault of the
     // walk's kind (cause 1 for a fetch, 5/7 for data), not a page fault.
-    wire        wk_rstep    = wk_busy & ~wk_wb & cd_ready & ~cd_err;  // a PTE read succeeded
-    wire        wk_rerr     = wk_busy & ~wk_wb & cd_ready & cd_err;   // ... or bus-errored
+    // `wk_rdy`: the walker's transfer completes — `cd_ready` while it asks,
+    // which with PMP built is only once its registered check allows (below).
+    wire        wk_rdy;
+    wire        wk_rstep    = wk_busy & ~wk_wb & wk_rdy & ~cd_err;  // a PTE read succeeded
+    wire        wk_rerr     = wk_busy & ~wk_wb & wk_rdy & cd_err;   // ... or bus-errored
     wire        wk_goodleaf = ~pte_bad & pte_leaf & leaf_ok;      // a leaf usable as is
     wire        wk_towb     = wk_rstep & ~pte_bad & pte_leaf & wk_update;  // a leaf to update
     // The read stops at a bad PTE, a leaf, or level 0 reached.
     wire        wk_rend     = wk_rstep & (pte_bad | pte_leaf | (wk_lvl == 2'd0));
     // It faults when the stop is neither a usable leaf nor one to update.
     wire        wk_rfault   = wk_rend & ~wk_goodleaf & ~wk_towb;
-    wire        wk_wstep    = wk_wb & cd_ready & ~cd_err;         // the A/D write succeeded
-    wire        wk_werr     = wk_wb & cd_ready & cd_err;          // ... or bus-errored
+    wire        wk_wstep    = wk_wb & wk_rdy & ~cd_err;         // the A/D write succeeded
+    wire        wk_werr     = wk_wb & wk_rdy & cd_err;          // ... or bus-errored
     // A TLB fill happens on a usable leaf read, or an A/D write completing;
     // never on a bus-errored response (the PTE on the bus is then garbage).
     wire        wk_fill     = (wk_rstep & wk_goodleaf) | wk_wstep;
@@ -2023,9 +2162,22 @@ module rv64imac #(
     // without Svadu) forbid the access.
     wire        wk_fault  = (wk_start & ~st_canon) | wk_rfault;
     // PMP on the implicit PTE read (R) or A/D writeback (W): a denial ends
-    // the walk in an access fault, before that transfer is issued.
-    wire        wk_pmp     = pmp_ok({wk_a[52:0], 3'b000}, wk_wb ? ACC_W : ACC_R, wk_prv);
-    wire        wk_pmp_bad = wk_busy & ~wk_pmp;
+    // the walk in an access fault, before that transfer is issued. The
+    // check is made on `wk_a` in the walker's own state and registered
+    // (`wk_pr`), and is valid (`wk_pv`) from the clock after `wk_a` or the
+    // phase last changed, while the privilege it was made at is still the
+    // walk's and no PMP CSR has been written since: with PMP built each PTE
+    // read and each A/D write waits one clock before it is asked for. A
+    // matcher in front of the data port's request was on the PMP build's
+    // longest path. Once asked for, a transfer is held until it completes
+    // (`wk_asked`), whatever happens to the check meanwhile: a request is
+    // never withdrawn. With PMP_REGIONS = 0 all of this folds to one.
+    reg         wk_pv, wk_pr, wk_asked;
+    reg  [1:0]  wk_pprv;
+    wire        wk_pok     = (PMP_REGIONS == 0) | wk_asked | (wk_pv & (wk_pprv == wk_prv));
+    wire        wk_pmp_bad = wk_busy & wk_pok & ~((PMP_REGIONS == 0) | wk_asked | wk_pr);
+    wire        wk_ask     = wk_busy & wk_pok & ~wk_pmp_bad;
+    assign      wk_rdy     = wk_ask & cd_ready;
     // ... or in an access fault, when an implicit PTE read or A/D write
     // bus-errored, or PMP denies it.
     wire        wk_afault = wk_rerr | wk_werr | wk_pmp_bad;
@@ -2075,11 +2227,11 @@ module rv64imac #(
                 wk_wb   <= 1'b0;
             end else if (wk_wb) begin
                 // The A/D write is in flight; the walk ends when it lands.
-                if (cd_ready) begin
+                if (wk_rdy) begin
                     wk_busy <= 1'b0;
                     wk_wb   <= 1'b0;
                 end
-            end else if (cd_ready) begin
+            end else if (wk_rdy) begin
                 if (cd_err) begin
                     // A bus error on the PTE read ends the walk; the access
                     // fault travels as `wk_dafault` / `wk_iafault`.
@@ -2108,6 +2260,23 @@ module rv64imac #(
             wk_vpn   <= st_vpn;
             wk_acc   <= wk_start_d ? m_acc : ACC_X;
             wk_a     <= {satp_ppn, st_vpn[26:18]};
+        end
+    end
+
+    // The walker's registered PMP check (above). Every completed transfer
+    // ends the walk, steps it to the next level or starts the A/D write, so
+    // after one the check is made again on the new `wk_a` and phase.
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            wk_pv    <= 1'b0;
+            wk_pr    <= 1'b0;
+            wk_pprv  <= 2'd0;
+            wk_asked <= 1'b0;
+        end else begin
+            wk_asked <= wk_ask & ~wk_rdy;
+            wk_pv   <= wk_busy & ~wk_rdy & ~pmp_we;
+            wk_pr   <= pmp_ok({wk_a[52:0], 3'b000}, wk_wb ? ACC_W : ACC_R, wk_prv);
+            wk_pprv <= wk_prv;
         end
     end
 
@@ -2177,7 +2346,7 @@ module rv64imac #(
     // The core's own data port. When DCACHE = 0 it is the module's `dmem_*`
     // directly; when 1 the D-cache sits between the two (below).
     assign cd_addr  = wk_busy ? {8'd0, wk_a, 3'b000} : {m_pa[63:3], 3'b000};
-    assign cd_req   = (wk_busy & ~wk_pmp_bad) | m_req;
+    assign cd_req   = wk_ask | m_req;
     // The walker writes the updated PTE back during its Svadu A/D phase.
     assign cd_we    = wk_wb | (m_req & m_write);
     // The access's own byte lanes on reads as well as writes: a device
@@ -2308,6 +2477,10 @@ module rv64imac #(
 
     wire csr_we = m_done & m_csr & csr_wr & ~dbg_defer;
     assign satp_we = csr_we & m_csr_satp;
+    // Any write to a PMP CSR (0x3A0..0x3BF; the illegal ones never get
+    // here): the walker's registered check is not trusted after it (the
+    // fetch's is dropped by the refetch the write makes).
+    wire   pmp_we  = csr_we & ((m_csra[11:4] == 8'h3A) | (m_csra[11:4] == 8'h3B));
     // Zkr: the access to `seed` that retires — and only that one — consumes
     // the value it read. `csr_we` is M's commit of a CSR write: `m_done`
     // has no trap in it (an illegal access, an interrupt taken on the

@@ -2,7 +2,13 @@
 // matching modes (OFF, TOR, NA4, NAPOT), the R/W/X and L (lock) bits, the
 // lowest-numbered match winning, M bypassing an unlocked match, an access
 // matching nothing allowed in M and denied below M, a fetch denied execute,
-// the walker's PTE read denied, and pmpaddr/pmpcfg locking (WARL).
+// the walker's PTE read denied, and pmpaddr/pmpcfg locking (WARL). Then
+// what the core's registered fetch check rests on: a page whose decision
+// is not uniform (a region boundary inside it) is fetched into up to the
+// boundary and faults on the first denied doubleword, run into or jumped
+// to within the page; a translated fetch that jumps to another page is
+// checked against that page, not the one it left; and the instruction
+// after a PMP CSR write is fetched under it.
 //
 // A PMP denial is the access fault of the kind: 1 instruction, 5 load, 7
 // store/AMO; `mtval` is the faulting virtual address. Every check is
@@ -25,6 +31,11 @@
 // NAPOT pmpaddr for a 4 KiB page in `reg` = (page >> 2) | 0x1FF.
 #define PMPNAPOT(csr, page)                                             \
     la t0, page; srli t0, t0, 2; ori t0, t0, 0x1FF; csrw csr, t0
+
+#define RW_NAPOT 0x1B         // unlocked, read and write, no execute, NAPOT
+// pmpcfg2, r15..r8, with r10's byte `r10`: OFF until check 20 locks it.
+#define PMPCFG2(r10) ((RWX_L<<56)|(R_NAPOT<<48)|(0<<40)|(RW_NAPOT<<32)     \
+                      |(NONE_L<<24)|((r10)<<16)|(NONE_L<<8)|RWX_L)
 
     .section .text.start
     .globl _start
@@ -53,12 +64,15 @@ _start:
     PMPNAPOT(0x3B7, page_low)                    // r7  NAPOT page_low (deny)
     PMPNAPOT(0x3B8, page_low)                    // r8  NAPOT page_low (allow) - r7 wins
     PMPNAPOT(0x3B9, l0)                          // r9  NAPOT l0 (PTE read deny)
+    PMPNAPOT(0x3BA, page_lock)                   // r10 NAPOT page_lock (OFF until 20)
+    la t0, split_deny; srli t0, t0, 2; ori t0, t0, 0xFF; csrw 0x3BB, t0  // r11 NAPOT 2 KiB
+    PMPNAPOT(0x3BC, page_sx)                     // r12 NAPOT page_sx, unlocked, RW
     PMPNAPOT(0x3BE, page_byp)                    // r14 NAPOT page_byp, unlocked
     li t0, 0x1FFFF; csrw 0x3BF, t0               // r15 NAPOT [0, 1 MiB)
     // pmpcfg0: r7..r0, pmpcfg2: r15..r8.
     li t0, (NONE_L<<56)|(NA4_R_L<<48)|(TOR_R_L<<40)|(0<<32)|(RW_L<<24)|(NONE_L<<16)|(R_L<<8)|RWX_L
     csrw 0x3A0, t0
-    li t0, (RWX_L<<56)|(R_NAPOT<<48)|(0<<40)|(0<<32)|(0<<24)|(0<<16)|(NONE_L<<8)|RWX_L
+    li t0, PMPCFG2(0)
     csrw 0x3A2, t0
 
     // ---- Part A: locked regions, checked in M --------------------------
@@ -179,10 +193,92 @@ s_c:
     li a2, PAGE(1)
     TRAP(1, 5, 16, ld a4, 0(a2))
     TO_M
+
+    // ---- Part D: the fetch's registered check --------------------------
+    // 17: under Sv39 (the identity gigapage), S jumps from code that may
+    //     execute to page_sx, r12 (unlocked, RW, no X): the fetch there is
+    //     an instruction access fault (1) at page_sx. The check is made on
+    //     the page the fetch translates to; one made on the page it left
+    //     would let it run.
+    li t0, MPP_S
+    csrw mstatus, t0
+    la t0, s_d
+    csrw mepc, t0
+    mret
+s_d:
+    TRAP(1, 1, 17, la t3, page_sx; jr t3)
+    la a2, page_sx
+    CHECK(s10, a2, 17)
+    TO_M
     csrw satp, zero
+    // 18: page_split's second half is r11 (no permission, locked), its
+    //     first half r15 (RWX): a page whose decision is not uniform. Run
+    //     from split_run into the boundary, the fetch faults (1) on the
+    //     first doubleword past it, not before.
+    TRAP(1, 1, 18, la t3, split_run; jr t3)
+    la a2, split_deny
+    CHECK(s10, a2, 18)
+    CHECK(s11, a2, 18)
+    // 19: and a jump within the page from its first half into its second
+    //     faults at the target.
+    TRAP(1, 1, 19, la t3, split_jump; jr t3)
+    la a2, split_target
+    CHECK(s10, a2, 19)
+    CHECK(s11, a2, 19)
+    // 20: the fetch after a PMP CSR write sees it: page_lock locks r10 (no
+    //     permission) over itself, and the very next instruction is an
+    //     instruction access fault (1), as a synchronous check makes it.
+    //     (The core refetches after a PMP write for this; the Privileged
+    //     spec would also allow a hart with paging to need an SFENCE.VMA
+    //     first.) Last, because r10 stays locked.
+    li t0, PMPCFG2(NONE_L)
+    TRAP(1, 1, 20, la t3, page_lock; jr t3)
+    la a2, page_lock
+    addi a2, a2, 4
+    CHECK(s10, a2, 20)
+    CHECK(s11, a2, 20)
     j pass
 
     HANDLERS
+
+    // The code pages Part D fetches from, with no compressed instructions
+    // so that each lands where its comment says.
+    .option push
+    .option norvc
+    .balign 4096
+page_split:
+    .skip 0x7C0
+split_jump:                     // page_split + 0x7C0
+    j split_target
+    .skip 0x7E8 - 0x7C4
+split_run:                      // page_split + 0x7E8
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+split_deny:                     // page_split + 0x800
+    li t6, 18
+    j fail
+    .skip 0x900 - 0x808
+split_target:                   // page_split + 0x900
+    li t6, 19
+    j fail
+    .balign 4096
+page_sx:
+    li t6, 17
+    j fail
+    .balign 4096
+page_lock:
+    csrw 0x3A2, t0
+    .rept 16
+    nop
+    .endr
+    li t6, 20
+    j fail
+    .balign 4096
+    .option pop
 
     .data
     .balign 4096

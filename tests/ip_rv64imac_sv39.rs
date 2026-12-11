@@ -785,8 +785,8 @@ const PMP_FAULTS: &[Fault] = &[
     Fault {
         name: "M does not bypass an unlocked match",
         file: "rv64imac.v",
-        find: "allow = ((prv == PRV_M) & ~cfg[7]) ? 1'b1 : perm;",
-        replace: "allow = perm;",
+        find: "pmp_perm = ((prv == PRV_M) & ~cfg[7]) ? 1'b1 : rwx;",
+        replace: "pmp_perm = ((prv == PRV_M) & ~cfg[7] & 1'b0) ? 1'b1 : rwx;",
     },
     Fault {
         name: "a locked region is bypassed in M (L ignored)",
@@ -806,17 +806,69 @@ const PMP_FAULTS: &[Fault] = &[
         find: "if (!found) allow = (prv == PRV_M);",
         replace: "if (!found) allow = 1'b0;",
     },
+    // The PTE read's check, registered in the walker's states (until
+    // 2026-12-11 a combinational `wk_pmp_bad = wk_busy & ~wk_pmp`).
     Fault {
         name: "a PTE read is not PMP-checked",
         file: "rv64imac.v",
-        find: "wire        wk_pmp_bad = wk_busy & ~wk_pmp;",
+        find: "wire        wk_pmp_bad = wk_busy & wk_pok & ~((PMP_REGIONS == 0) | wk_asked | wk_pr);",
         replace: "wire        wk_pmp_bad = 1'b0;",
     },
     Fault {
+        name: "the walker's registered check outlives a step to the next level",
+        file: "rv64imac.v",
+        find: "wk_pv   <= wk_busy & ~wk_rdy & ~pmp_we;",
+        replace: "wk_pv   <= wk_busy & ~pmp_we;",
+    },
+    // The fetch's check, registered a clock ahead (until 2026-12-11 a
+    // combinational `pmp_ok` in front of the request).
+    Fault {
         name: "a fetch is not PMP-checked for execute",
         file: "rv64imac.v",
-        find: "wire        f_pmp_fault = f_want & f_iok & ~f_pmp_x & ~dbg_exec;",
+        find: "wire        f_pmp_fault = f_want & f_iok & f_pmp_k & ~f_pmp_x & ~dbg_exec;",
         replace: "wire        f_pmp_fault = 1'b0;",
+    },
+    Fault {
+        name: "the fetch's page check never denies",
+        file: "rv64imac.v",
+        find: "pmp_page = {uni, ok};",
+        replace: "pmp_page = {uni, 1'b1};",
+    },
+    Fault {
+        name: "a NAPOT region smaller than a page is taken as covering it",
+        file: "rv64imac.v",
+        find: "whole[k] = touch[k] & (&ai[8:0]);",
+        replace: "whole[k] = touch[k];",
+    },
+    Fault {
+        name: "a page is always taken as uniform",
+        file: "rv64imac.v",
+        find: "uni  = whole[k];",
+        replace: "uni  = 1'b1;",
+    },
+    Fault {
+        name: "the doubleword check outlives a push",
+        file: "rv64imac.v",
+        find: "& ~redirect & ~f_push;",
+        replace: "& ~redirect;",
+    },
+    Fault {
+        name: "the doubleword check outlives a redirect within the page",
+        file: "rv64imac.v",
+        find: "& ~redirect & ~f_push;",
+        replace: "& ~f_push;",
+    },
+    Fault {
+        name: "the page check is kept when the translation it used was stale",
+        file: "rv64imac.v",
+        find: "fp_v    <= ft_same_nx & (~f_tr | ft_same);",
+        replace: "fp_v    <= ft_same_nx;",
+    },
+    Fault {
+        name: "a PMP CSR write does not refetch",
+        file: "rv64imac.v",
+        find: "| ((PMP_REGIONS != 0) & (x_csra[11:5] == 7'b0011101));",
+        replace: ";",
     },
 ];
 
