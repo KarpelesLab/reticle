@@ -216,6 +216,28 @@ fn fp_arith(mnemonic: &str, args: &[String]) -> Result<Option<u32>, String> {
         need(2)?;
         return Ok(Some(cop1(fmt, reg(1)?, reg(0)?, 0, 0x30 | cond)));
     }
+    // A round or truncate to a word or long: `op.to.from fd, fs`, where
+    // `to` is `w` or `l` and `from` is the source format. The func codes
+    // are the VR4300's: ROUND.L 8, TRUNC.L 9, CEIL.L 10, FLOOR.L 11, and
+    // four more at +4 for the word forms.
+    if matches!(parts[0], "round" | "trunc" | "ceil" | "floor") && parts.len() == 3 {
+        let base = match parts[0] {
+            "round" => 8,
+            "trunc" => 9,
+            "ceil" => 10,
+            _ => 11,
+        };
+        let to = match parts[1] {
+            "l" => 0,
+            "w" => 4,
+            _ => return Ok(None),
+        };
+        let Some(from) = fp_format(parts[2]) else {
+            return Ok(None);
+        };
+        need(2)?;
+        return Ok(Some(cop1(from, 0, reg(1)?, reg(0)?, base + to)));
+    }
     // A conversion: `cvt.to.from fd, fs`. The format field is the source.
     if parts[0] == "cvt" && parts.len() == 3 {
         let (Some(to), Some(from)) = (fp_format(parts[1]), fp_format(parts[2])) else {
@@ -791,9 +813,9 @@ fn encode(line: &Line, symbols: &BTreeMap<String, u64>) -> Result<Vec<u32>, Stri
         // `e` is `0x10 | e`. The func codes are the RSP vector unit's
         // (`ip/cpu/n64_rsp`).
         "vmulf" | "vmulu" | "vmudl" | "vmudm" | "vmudn" | "vmudh" | "vmacf" | "vmacu" | "vmadl"
-        | "vmadm" | "vmadn" | "vmadh" | "vadd" | "vsub" | "vabs" | "vaddc" | "vsubc" | "vand"
-        | "vnand" | "vor" | "vnor" | "vxor" | "vnxor" | "vlt" | "veq" | "vne" | "vge" | "vcl"
-        | "vch" | "vcr" | "vmrg" => {
+        | "vmadm" | "vmadn" | "vmadh" | "vadd" | "vsub" | "vabs" | "vaddc" | "vsubc" | "vsar"
+        | "vand" | "vnand" | "vor" | "vnor" | "vxor" | "vnxor" | "vlt" | "veq" | "vne" | "vge"
+        | "vcl" | "vch" | "vcr" | "vmrg" => {
             need(3)?;
             let func = match m {
                 "vmulf" => 0,
@@ -813,6 +835,7 @@ fn encode(line: &Line, symbols: &BTreeMap<String, u64>) -> Result<Vec<u32>, Stri
                 "vabs" => 19,
                 "vaddc" => 20,
                 "vsubc" => 21,
+                "vsar" => 29,
                 "vlt" => 32,
                 "veq" => 33,
                 "vne" => 34,
@@ -835,6 +858,29 @@ fn encode(line: &Line, symbols: &BTreeMap<String, u64>) -> Result<Vec<u32>, Stri
                 | (vreg(1)? << 11)
                 | (vreg(0)? << 6)
                 | func
+        }
+        // The single-lane vector ops: the reciprocals and `VMOV`,
+        // `op vd[de], vt[e]`. COP2's opcode is 0x12 and bit 25 marks the
+        // vector half; the source element `e` is bits 24:21, the source
+        // vector `vt` bits 20:16, the destination element `de` the low
+        // three bits of the `vs` field (bits 15:11), and `vd` bits 10:6.
+        // The func codes are the RSP vector unit's (`ip/cpu/n64_rsp`,
+        // "Single-lane"): VRCP 0x30, VRCPL 0x31, VRCPH 0x32, VMOV 0x33,
+        // VRSQ 0x34, VRSQL 0x35, VRSQH 0x36.
+        "vrcp" | "vrcpl" | "vrcph" | "vmov" | "vrsq" | "vrsql" | "vrsqh" => {
+            need(2)?;
+            let func = match m {
+                "vrcp" => 48,
+                "vrcpl" => 49,
+                "vrcph" => 50,
+                "vmov" => 51,
+                "vrsq" => 52,
+                "vrsql" => 53,
+                _ => 54,
+            };
+            let (vd, de) = v_register_element(&a[0], symbols)?;
+            let (vt, e) = v_register_element(&a[1], symbols)?;
+            (0x12 << 26) | ((0x10 | e) << 21) | (vt << 16) | ((de & 7) << 11) | (vd << 6) | func
         }
         // The vector loads and stores, `op vt[e], offset(base)`. The
         // mnemonic's last two letters give the access kind (bits 15:11):
