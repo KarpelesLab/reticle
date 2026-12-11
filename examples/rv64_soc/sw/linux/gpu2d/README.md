@@ -539,6 +539,34 @@ after the ring moved: its program is unchanged, and this run drives the
 same ring, fences and engine-error path. *(Run since: The runs,
 fourth.)*
 
+**Third run, 12 December 2026: passed**, on `master` at `ba5f0d2c` (with
+documentation commits only on top),
+the album kernel rebuilt (`tools/rv64_soc_build.sh linux-album`) for the
+two changes since the second: the device tree's `random.trust_cpu=off`
+(kernel command line `earlycon=sbi console=ttyS0,115200
+random.trust_cpu=off`, read off the run's console) and the driver's
+`hang_ms` parameter, which this kernel leaves at its 2 s default (no
+`gpu2d_drv.hang_ms` on the line, as the build script intends). Release
+build, alone on a machine at a load average of 9 to 11. The same checks,
+the same result: both pictures within 3 of ffmpeg's averaged, both
+buffers equal to the reference's blits, all 21 configurations in order
+and equal to the reference in every pixel (for 9, 11, 9, 9, 8, 8, 8, 8,
+9, 11, 10, 9, 9, 7, 8, 8, 12, 11, 12 and 9 frames, the last for 28), none
+merged; the pool's runs as in the second (photo 0's picture at
+`0x818b2000`, stream at `0x818b4000`, photo 1's picture at `0x818b4000`,
+stream at `0x818b8000`); the engine error at ring offset `0x10` with
+status `0x08`; no kernel warning. A commit to its event 47 279 to 73 313
+clocks (mean 57 328), the ioctl alone 38 855 to 71 174 (mean 54 890).
+**34 272 671 clocks**, 23 677 899 instructions, in 4 229 s (8 104
+clocks a second), `VmHWM` 76 MB: **1 464 491 clocks more than the
+second run** (32 808 180). Where they went is *not broken down*; one
+part is visible in the program's own lines: photo 0's decode after the
+reset, submission to fence, printed 12 493 900 ns, about **124 900
+clocks against the second run's 53 149**, while photo 1's is unchanged
+(12 829 800 ns, about 128 300 clocks). Why the first decode after the
+reset doubled was not looked into; that the result is unaffected is
+what the test checks.
+
 **What a frame costs.** Linux's clock counts the simulation's clocks at
 10 MHz (`mtime` every clock), so a nanosecond here is a hundredth of a
 clock: a commit to its event took **46 200 to 75 431 clocks, 55 211 on
