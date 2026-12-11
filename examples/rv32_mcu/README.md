@@ -102,7 +102,12 @@ register store's read port, the operand selection, the ALU's `CARRY4`
 and the result selection, into the store's write port. The placement
 seed moves the figure by about half a nanosecond (7.97 to 8.43 ns over
 four seeds), and `tests/rv32i_serial_timing.rs` holds the default
-seed's estimate under 9 ns.
+seed's estimate under 9 ns. Those builds were placed and routed
+`--timing-driven`, as that test asks (read from the test, not re-run);
+since 11 December 2026 a 7-series build with a period is timing-driven
+by default as well, and `--no-timing-driven` is the other build, which
+was not measured here (`docs/fpga.md`, "Timing-driven by default on the
+7 series").
 
 Do not build the Basys 3 with the top's default `SYS_DIV = 2`. The
 divided clock is a flip-flop's output, which no `create_clock` names, so

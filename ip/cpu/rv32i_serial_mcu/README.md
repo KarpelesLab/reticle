@@ -111,7 +111,7 @@ clock) by every analysis Reticle has:
 
 | Target | Analysis | `CHUNK = 4`, `CSR = 1` | `CSR = 0` |
 |--------|----------|------------------------|-----------|
-| Artix-7 XC7A35T, grade 1 (Basys 3) | routed, delays fitted to Vivado's timer | 8.43 ns, 119 MHz | 7.59 ns, 132 MHz |
+| Artix-7 XC7A35T, grade 1 (Basys 3) | routed `--timing-driven`, delays fitted to Vivado's timer | 8.43 ns, 119 MHz | 7.59 ns, 132 MHz |
 | iCE40 HX8K | the bitstream, IceStorm's slow corner | 19.24 ns, 52.0 MHz | 18.84 ns, 53.1 MHz |
 | iCE40 UP5K | the same | 55.81 ns, 17.9 MHz | 48.03 ns, 20.8 MHz |
 | ECP5 LFE5U-12F | **none**: lookup-table levels only | 9 levels | 9 levels |
@@ -123,6 +123,13 @@ selection, the ALU's adder and the result selection into its write data
 at a 6 ns constraint so that the analysis lists it, it starts at one
 `RAMB18E1` copy's `DOBDO`, whose clock-to-out is about a quarter of it).
 `examples/rv32_mcu/README.md`, "The clock", has the rest.
+
+The Artix-7 row was built with `--timing-driven`, as
+`tests/rv32i_serial_timing.rs` builds it (read from the test, which
+records the 8.43 ns, not re-run). Since 11 December 2026 that is also what
+a 7-series build with a clock's period gets without the flag
+(`docs/fpga.md`, "Timing-driven by default on the 7 series"); the flag
+keeps the command saying how it was measured.
 
 **What shortened it.** With `CSR = 1` the latest path used to be from
 `state` (or a decode flip-flop) through the operand selection — the

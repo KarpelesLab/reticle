@@ -14,6 +14,19 @@ Fixtures are under `testdata/fpga/vivado/`, the scripts that made them under
 `tools/vivado-parity/`, and only answers are committed: the designs are written
 here, and nothing of the vendor's models or IP is copied.
 
+**The Husky's hashes and `--no-timing-driven`.** Every hash below for
+`examples/husky/build.sh` was of a build placed and routed without regard
+to time; `build_plus.sh`'s were timing-driven, as it asks. Since
+11 December 2026 a 7-series design with a clock's period is timing-driven
+by default (`docs/fpga.md`, "Timing-driven by default on the 7 series"),
+so `build.sh` now passes `--no-timing-driven` to stay the build these
+sections measured. That the flag reproduces the old build was CHECKED on
+the card bench's design only; no Husky hash was rebuilt for it. The same
+holds for any 7-series command line here with a period and no
+`--timing-driven`: a Vivado fixture's probes are built by the tests with
+`--no-timing-driven` (`docs/fpga.md`), and a command copied from this
+document should add it to get the build that was measured.
+
 ## Cells by name
 
 `src/fpga/devices/xc7_cells.v` holds the cells a design may name beyond what
