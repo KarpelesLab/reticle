@@ -77,6 +77,24 @@ fn with_param(name: &'static str, value: &'static str) -> &'static Design {
     })
 }
 
+/// Like [`with_param`] but for a feature that needs more than one parameter
+/// set at once (the watchdog wants its enable and a shortened timeout).
+/// Keyed by a label so each distinct configuration is elaborated once.
+fn with_params(label: &'static str, params: &[(&'static str, &'static str)]) -> &'static Design {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    static CACHE: OnceLock<Mutex<HashMap<&str, &'static Design>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = cache.lock().expect("lock");
+    map.entry(label).or_insert_with(|| {
+        let owned: Vec<(&str, String)> =
+            params.iter().map(|(n, v)| (*n, (*v).to_owned())).collect();
+        let design =
+            n64_bench::elaborate_top(&n64_bench::package("ip/bus/n64_si"), "n64_si", &owned);
+        Box::leak(Box::new(design))
+    })
+}
+
 const DRAM_ADDR: u32 = 0x00;
 const RD64B: u32 = 0x04;
 const WR64B: u32 = 0x10;
@@ -1071,4 +1089,142 @@ fn a_saved_state_restores_and_the_block_retraces_itself() {
          retraced them exactly",
         snapshot.scalar.width()
     );
+}
+
+// ---------------------------------------------------------------------------
+// The reset button and the boot watchdog.
+//
+// Both are behind default-off parameters (RESET, WATCHDOG), so every test
+// above elaborates them away and the block is byte-for-byte the one without
+// them. The two outputs the reset button drives — pre_nmi (the VR4300's INT2,
+// the save-your-data window) and nmi (the line that resets the CPU) — are not
+// yet carried out of n64_core; these tests drive the block directly, which is
+// where a unit bench is strongest. Written from the n64brew PIF-NUS page.
+// ---------------------------------------------------------------------------
+
+/// Writes `value` into PIF-RAM's command byte (its last byte, word 15's low
+/// byte) and lets the PIF act on it.
+fn command_byte(si: &mut Unit<'_>, value: u8) {
+    pif(si, true, 15, u32::from(value));
+}
+
+#[test]
+fn the_reset_button_drives_pre_nmi_then_nmi_and_unlocks_the_rom() {
+    // The reset button alone; the watchdog stays off.
+    let mut si = Unit::new(with_param("RESET", "1"), 40);
+
+    // "Setting this bit enables the use of the reset button" [W: PIF-NUS]:
+    // until that 0x08 is written the button does nothing. A full press and
+    // release leaves both NMI lines quiet.
+    assert_eq!(si.get("pre_nmi"), 0, "pre-NMI is quiet at reset");
+    assert_eq!(si.get("nmi"), 0, "NMI is quiet at reset");
+    assert_eq!(si.get("reset_en"), 0, "the button starts disarmed");
+    si.set("reset_btn", 1);
+    for _ in 0..4 {
+        si.clock();
+    }
+    assert_eq!(si.get("pre_nmi"), 0, "a disarmed button opens no window");
+    si.set("reset_btn", 0);
+    for _ in 0..4 {
+        si.clock();
+    }
+    assert_eq!(si.get("nmi"), 0, "a disarmed button fires no NMI");
+
+    // Lock the PIF ROM (0x10) so the release's unlock is visible, then arm
+    // the reset button (0x08, which also terminates boot). The command byte
+    // reads back clear — the PIF clears the bits it acts on — but the button
+    // is now armed.
+    command_byte(&mut si, 0x10);
+    assert_eq!(si.get("rom_lock"), 1, "the ROM is locked");
+    command_byte(&mut si, 0x08);
+    assert_eq!(si.get("reset_en"), 1, "0x08 armed the reset button");
+
+    // The press opens the pre-NMI window and holds it while the button is
+    // down; no NMI yet — "the time and opportunity for the game to finish
+    // saving game data".
+    si.set("reset_btn", 1);
+    si.clock();
+    assert_eq!(si.get("pre_nmi"), 1, "the press opened the pre-NMI window");
+    assert_eq!(si.get("nmi"), 0, "no NMI while the button is held");
+    for _ in 0..6 {
+        si.clock();
+    }
+    assert_eq!(si.get("pre_nmi"), 1, "the window is held down");
+    assert_eq!(si.get("nmi"), 0, "still no NMI while held");
+
+    // The release toggles the NMI (a one-cycle pulse), drops the window, and
+    // "also unlocks PIF-ROM so IPL1 can run".
+    si.set("reset_btn", 0);
+    si.clock();
+    assert_eq!(si.get("nmi"), 1, "the release fired the NMI");
+    assert_eq!(si.get("pre_nmi"), 0, "the window closed on release");
+    assert_eq!(si.get("rom_lock"), 0, "the NMI unlocked the PIF ROM");
+    si.clock();
+    assert_eq!(si.get("nmi"), 0, "the NMI is a one-cycle pulse");
+
+    // "This bit must also be set again after soft resets": the release
+    // disarmed the button, so a second press without re-writing 0x08 is
+    // ignored.
+    assert_eq!(si.get("reset_en"), 0, "the reset disarmed the button");
+    si.set("reset_btn", 1);
+    for _ in 0..4 {
+        si.clock();
+    }
+    assert_eq!(
+        si.get("pre_nmi"),
+        0,
+        "a disarmed button opens no window again"
+    );
+    assert_eq!(si.get("nmi"), 0, "and fires no NMI again");
+    si.check();
+}
+
+#[test]
+fn the_boot_watchdog_halts_unless_boot_terminates_in_time() {
+    // A short timeout so the five-second count is reached in a handful of
+    // cycles; the behaviour is identical to the real count, only shorter.
+    // No wall-clock is asserted — the two runs below are compared cycle for
+    // cycle against the same WD_CYCLES.
+    const WD: &str = "200";
+    let wd: u64 = WD.parse().expect("a number");
+    let design = with_params("WD200", &[("WATCHDOG", "1"), ("WD_CYCLES", WD)]);
+
+    // Run A: the boot code never writes 0x08. The PIF counts WD_CYCLES clocks
+    // while still booting and then "halts the VR4300 via the NMI line".
+    let mut a = Unit::new(design, 50);
+    assert_eq!(a.get("nmi"), 0, "the watchdog has not fired at reset");
+    let mut fired_at = None;
+    for c in 0..(wd + 4) {
+        if a.get("nmi") == 1 {
+            fired_at = Some(c);
+            break;
+        }
+        a.clock();
+    }
+    let fired_at = fired_at.expect("the watchdog never fired though boot never ended");
+    assert!(
+        fired_at >= wd - 1,
+        "the watchdog fired at {fired_at}, earlier than its WD_CYCLES={wd} timeout"
+    );
+    // Once it has fired it stays asserted (a held halt, not a pulse).
+    for _ in 0..4 {
+        a.clock();
+        assert_eq!(a.get("nmi"), 1, "the halt is held");
+    }
+
+    // Run B: the boot code writes 0x08 (terminate boot) promptly. That clears
+    // `booting` and stops the counter, so the same number of cycles — well
+    // past the timeout — pass with the NMI never raised.
+    let mut b = Unit::new(design, 50);
+    command_byte(&mut b, 0x08); // terminate boot, within a dozen cycles
+    for _ in 0..(wd + 16) {
+        b.clock();
+        assert_eq!(
+            b.get("nmi"),
+            0,
+            "terminating boot in time stops the watchdog"
+        );
+    }
+    b.check();
+    a.check();
 }

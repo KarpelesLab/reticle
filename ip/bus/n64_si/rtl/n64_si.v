@@ -71,10 +71,14 @@
 //
 //   Channels 1 to 4: nothing is there, EEPROM included. Controller
 //   accessories (commands 02 and 03) answer only when CPAK is set. The CIC's
-//   challenge (command bit 02): left set, never answered. The reset
-//   button. SI_PIF_AD_WR4B and SI_PIF_AD_RD4B: writes are dropped. The
-//   address written to the two copy registers: the copy is always the
-//   whole of PIF RAM.
+//   challenge (command bit 02): left set, never answered — the CIC-NUS
+//   challenge/response algorithm is not on the documented source (the
+//   n64brew PIF-NUS page says it does not describe it), only in reverse-
+//   engineered emulator source, and there is no oracle here to check an RTL
+//   copy against, so it is not built. The reset button and the boot watchdog
+//   are built, behind RESET and WATCHDOG below. SI_PIF_AD_WR4B and
+//   SI_PIF_AD_RD4B: writes are dropped. The address written to the two copy
+//   registers: the copy is always the whole of PIF RAM.
 //   The optional devices, each behind a parameter that defaults OFF so
 //   that with all of them off this block is byte-for-byte the one above
 //   and every existing test is unchanged:
@@ -104,6 +108,26 @@
 //            (write 32 bytes, answering the data CRC). The 32 KiB live in
 //            an inferred RAM and are not battery-backed; README.md says
 //            what that and the address CRC leave to the console.
+//     RESET  the console reset button. The button is a new input; writing
+//            0x08 to the command byte arms it (the same 0x08 that terminates
+//            boot), and the bit stays in the RAM to read back. A press opens
+//            the pre-NMI window (the INT2 output, the game's chance to save),
+//            held until the button is released; the release pulses the NMI
+//            output, unlocks the PIF ROM (`rom_lock` falls), and disarms the
+//            button, so it "must also be set again after soft resets"
+//            [W: PIF-NUS]. The pre-NMI / NMI outputs are the VR4300's two
+//            lines; wiring them into the console is a follow-up — `n64_core`
+//            does not carry them out yet. The real 500 ms the PIF gives the
+//            CIC is not modelled: there is no CIC and no time source.
+//     WATCHDOG the five-second boot watchdog. A counter runs from reset
+//            while the console is still booting; if it reaches WD_CYCLES
+//            before the boot code writes 0x08, the PIF times out and holds
+//            the NMI output, halting the VR4300 [W: PIF-NUS]. Writing 0x08 in
+//            time clears `booting` and stops the counter. WD_CYCLES is the
+//            timeout in clocks — five seconds at 62.5 MHz by default, which a
+//            test shortens. The reset-button and watchdog flops are NOT in
+//            the save-state vector (the console builds neither with
+//            SS_ENABLE).
 module n64_si #(
     parameter SS_ENABLE = 0,            // 1: wire up the save-state ports
     parameter PAD2      = 0,            // 1: a second controller on channel 1
@@ -111,6 +135,15 @@ module n64_si #(
     parameter RTC       = 0,            // 1: a joybus RTC on channel 4
     parameter CPAK      = 0,            // 1: a Controller Pak (32 KiB) in
                                         //    controller 0's slot
+    parameter RESET     = 0,            // 1: the console reset button and the
+                                        //    pre-NMI / NMI the PIF drives from it
+    parameter WATCHDOG  = 0,            // 1: the five-second boot watchdog
+    // The watchdog's timeout in `clk` cycles: the PIF halts the VR4300 if the
+    // boot code has not written 0x08 (terminate boot) by then. The default is
+    // five seconds at the RCP's 62.5 MHz (docs/n64.md §4) — a reading, not a
+    // measurement; a board tunes it, and a test shortens it so the timeout is
+    // reached in a few cycles. Only meaningful when WATCHDOG is set.
+    parameter WD_CYCLES = 312_500_000,
     // The save-state vector's width, derived: the reply counter (`rk`) is
     // the only width-variable field in the vector, so the scalar
     // concatenation is 196 plus its width. The controller alone needs 3
@@ -140,6 +173,16 @@ module n64_si #(
     output wire [31:0] pif_rdata,
     // The PIF ROM is locked out: it reads zero from now on.
     output wire        rom_lock,
+
+    // The console reset button and what the PIF makes of it. All three
+    // fold to constants when `RESET` is zero (the button wire is unused,
+    // the outputs tie to zero), so a console that does not build the
+    // feature is byte-for-byte the one without it. The outputs are the
+    // VR4300's pre-NMI (INT2) and NMI lines; a console that wires them up
+    // is a follow-up — `n64_core` does not carry them out yet.
+    input  wire        reset_btn,       // high while the reset button is held
+    output wire        pre_nmi,         // INT2: the save-your-data window
+    output wire        nmi,             // the NMI that resets the CPU
 
     // One port of n64_rdram: one word at a time.
     output wire        cmd_valid,
@@ -213,6 +256,12 @@ module n64_si #(
     localparam HAS_EXT  = HAS_JDEV || HAS_CPAK;
     localparam RW       = HAS_CPAK ? 6 : HAS_JDEV ? 4 : 3;
 
+    // The watchdog counter holds 0..WD_CYCLES-1, so it is exactly
+    // $clog2(WD_CYCLES) bits wide when built and one bit (a pruned
+    // constant) when it is not — no register wider than the values it
+    // holds.
+    localparam WDW      = (WATCHDOG != 0) ? $clog2(WD_CYCLES) : 1;
+
     // The EEPROM: 64 eight-byte blocks at 4 Kbit, 256 at 16 Kbit. The
     // block number indexes the high bits of the byte address.
     localparam EE_BYTES = (EEPROM == 2) ? 2048 : 512;
@@ -275,6 +324,19 @@ module n64_si #(
                                    //   11 bits address, the low 5 are a CRC
     reg [4:0]  pw;                 // the byte of a 32-byte Pak write
     reg [7:0]  crc8;               // the running Pak data CRC
+
+    // The reset button and the boot watchdog. Every one of these is driven
+    // only inside a `RESET`/`WATCHDOG` parameter guard, so with the feature
+    // off each is a constant that folds away: the block is then byte-for-byte
+    // the one without it, and these flops are not part of the save-state
+    // vector (a mid-reset or mid-timeout instant is not a restore point, and
+    // the console builds neither parameter with SS_ENABLE).
+    reg        reset_en;           // the reset button has been enabled (0x08)
+    reg        btn_q;              // the button last cycle, for its edges
+    reg        pre_nmi_q;          // INT2 held from the press to the release
+    reg        nmi_q;              // the NMI, a one-cycle pulse on release
+    reg [WDW-1:0] wd_count;        // cycles since boot, while still booting
+    reg        wd_fired;           // the watchdog timed out and holds the NMI
 
     reg [7:0]  ram [0:63];
     reg [5:0]  ptr;
@@ -621,6 +683,14 @@ module n64_si #(
     assign pif_rdata = word;
     assign rom_lock  = rom_lock_q;
 
+    // The pre-NMI and NMI the PIF drives. `pre_nmi` is the reset button's
+    // save-your-data window; `nmi` resets the CPU, raised either by the
+    // reset button's release or by the boot watchdog's timeout. Both fold
+    // to zero when their parameter is off.
+    assign pre_nmi   = (RESET != 0) ? pre_nmi_q : 1'b0;
+    assign nmi       = ((RESET != 0) ? nmi_q : 1'b0)
+                     | ((WATCHDOG != 0) ? wd_fired : 1'b0);
+
     assign cmd_valid = (state == S_WC) || (state == S_RC);
     assign cmd_we    = (state == S_RC);
     assign cmd_addr  = dram[22:1] + {16'd0, wi};
@@ -650,6 +720,8 @@ module n64_si #(
             rxpos <= 6'd0; cmdb <= 8'd0; rk <= {RW{1'b0}}; pad_q <= 32'd0;
             jblk <= 8'd0; jwk <= 3'd0;
             paddr <= 16'd0; pw <= 5'd0; crc8 <= 8'd0;
+            reset_en <= 1'b0; btn_q <= 1'b0; pre_nmi_q <= 1'b0; nmi_q <= 1'b0;
+            wd_count <= {WDW{1'b0}}; wd_fired <= 1'b0;
             ack <= 1'b0; rdata <= 32'd0;
         end else if (ss_load) begin
             // A restore loads every scalar flop from `ss_i`, in the
@@ -728,6 +800,12 @@ module n64_si #(
                         if (rq[4]) rom_lock_q <= 1'b1;
                         if (rq[3]) booting <= 1'b0;
                     end
+                    // "Setting this bit enables the use of the reset button"
+                    // [W: PIF-NUS]: the 0x08 that terminates boot also arms
+                    // the reset button, and the bit stays in the RAM for the
+                    // program to read back. Gated, so with RESET off nothing
+                    // here changes.
+                    if ((RESET != 0) && rq[3]) reset_en <= 1'b1;
                     state <= S_IDLE;
                 end
 
@@ -886,6 +964,47 @@ module n64_si #(
                 end
                 default: state <= S_IDLE;
             endcase
+
+            // --------------------------------------------------------------
+            // The reset button. A press, while the button is enabled, opens
+            // the pre-NMI window (INT2) and holds it; the PIF "waits
+            // indefinitely until the button is released", then toggles the
+            // NMI, which resets the CPU and unlocks the PIF ROM [W: PIF-NUS].
+            // There is no CIC and no time source here, so the real 500 ms the
+            // PIF gives the CIC is not modelled — the window is held by the
+            // button, which is what software sees. The enable clears on the
+            // reset so it "must also be set again after soft resets". All of
+            // it is a dead, pruned branch when RESET is zero.
+            // --------------------------------------------------------------
+            if (RESET != 0) begin
+                btn_q <= reset_btn;
+                nmi_q <= 1'b0;                         // a one-cycle pulse
+                if (reset_en && reset_btn && !btn_q)   // the press
+                    pre_nmi_q <= 1'b1;
+                if (pre_nmi_q && btn_q && !reset_btn) begin  // the release
+                    nmi_q      <= 1'b1;
+                    pre_nmi_q  <= 1'b0;
+                    reset_en   <= 1'b0;
+                    rom_lock_q <= 1'b0;                // IPL1 can run again
+                end
+            end
+
+            // --------------------------------------------------------------
+            // The five-second boot watchdog. The counter runs while the
+            // console is still booting; if it reaches WD_CYCLES before the
+            // boot code writes 0x08 (which clears `booting`), the PIF times
+            // out and holds the NMI, halting the VR4300 [W: PIF-NUS]. Writing
+            // 0x08 in time stops the counter, so the timeout never fires.
+            // Dead and pruned when WATCHDOG is zero.
+            // --------------------------------------------------------------
+            if (WATCHDOG != 0) begin
+                if (booting && !wd_fired) begin
+                    if (wd_count == WD_CYCLES - 1)
+                        wd_fired <= 1'b1;
+                    else
+                        wd_count <= wd_count + 1'b1;
+                end
+            end
         end
     end
 endmodule
