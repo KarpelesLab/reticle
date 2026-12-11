@@ -230,17 +230,19 @@ overlap is close to twice the work a second at the console's fixed clock
 *when the build closes* — but it spends the cached core's timing headroom
 (which [the console clock](#the-consoles-clock-16-ns) notes was never
 confirmed to begin with) and tightens an already-uncertain margin to the
-point a placement can miss it. It is on by default (`PREFETCH = 1`, which
-the console sets), because that is where the win must land and where the
-lockstep validates it; **`PREFETCH = 0` is the escape hatch** — the
-earlier multi-cycle cached core, bit for bit, at 12–13 ns — for a build
-that will not close 16 ns with the overlap. `PREFETCH = 2` is the third
+point a placement can miss it. It is the module's default (`PREFETCH = 1`),
+because the win must land somewhere the lockstep validates it; but the
+console no longer builds it — it builds `PREFETCH = 2`, which closes 16 ns on
+every seed (below). **`PREFETCH = 0` is the escape hatch** — the earlier
+multi-cycle cached core, bit for bit, at 12–13 ns — for a build that will not
+close 16 ns with the overlap. `PREFETCH = 2` is the third
 point: a fetch/decode register that takes the block RAM off this path
 *and* a branch predictor that feeds it two instructions ahead, so it
 closes 16 ns on every seed at CPI 1.000 — the real pipeline front end of
 item 2. Its design and numbers are under
-[The console's clock](#the-consoles-clock-16-ns); it is opt-in, not the
-default, for the save-state reason given there.
+[The console's clock](#the-consoles-clock-16-ns); it is **what the console
+builds**, its front-end state carried in the save-state so the restore stays
+clock-exact (the module default stays `PREFETCH = 1`).
 
 `Count` is not tied to any of this. It advances on `count_tick`, which
 the console pulses at 46.875 MHz — half the part's clock, as the manual
@@ -860,8 +862,8 @@ reticle fpga testdata/ip/vr4300_timing.v ip/cpu/vr4300/rtl/*.v \
 | yes | yes | the segment judged early, the TLB's match registered | 13.12 ns | 13.45 ns | | `u_md.hi_r`: the multiplier |
 | yes | yes | and Status.RE | 14.39 ns | 14.08 ns | | the floating-point registers' write data, by way of the adder; `u_md.hi_r` |
 | yes | yes | **and the two below: `PREFETCH = 0`** | **12.17 ns** | **12.95 ns** | **12.31 ns** | the TLB entries' write enables: EXEC's commit |
-| yes | yes | **and the cached fetch overlap: `PREFETCH = 1`, the default** | **15.80 ns** | **16.71 ns** | **15.36 ns** | the I-cache block RAM → the adder → `st_lo` |
-| yes | yes | **and the pipelined front end: `PREFETCH = 2`** | **14.28 ns** | **13.96 ns** | **13.81 ns** | `st_lo` / `state`: EXEC's commit — the block RAM gone from it |
+| yes | yes | **and the cached fetch overlap: `PREFETCH = 1`** | **15.80 ns** | **16.71 ns** | **15.36 ns** | the I-cache block RAM → the adder → `st_lo` |
+| yes | yes | **and the pipelined front end: `PREFETCH = 2`, what the console builds** | **14.28 ns** | **13.96 ns** | **13.81 ns** | `st_lo` / `state`: EXEC's commit — the block RAM gone from it |
 | yes | no | as it is | 12.08 ns | | | the same |
 | no | yes | as it is | 13.60 ns | 13.03 ns | | the register file's write enable: EXEC's commit |
 | no | no | as it is | 11.97 ns | | | the TLB's registered match; `st_lo` |
@@ -938,29 +940,41 @@ event redirects `pc`; the next instruction the stream holds then fails the
 guard and the stream refills from the new `pc`. Loads and stores never
 speculate — only the fetch does.
 
-The front-end state (the fetch pointer, `id_word`/`id_pc`, the predictor)
-is a performance hint and is **not** in the save-state `ss_o`, which stays
-`SS_W = 1512` — so the console's wiring, which spells that width out, is
-unchanged. A reset or a restore leaves the front end cold; it refills from
-the restored `pc` before any instruction commits, so the architectural
-result is identical, which
-`the_pipelined_core_restores_to_identical_architectural_results` holds from
-a warm folded-fetch chain. It adds about 625 lookup tables, ~150
+For correctness the front-end state (the fetch pointer, `id_word`/`id_pc`,
+the refill/stream flags, the predictor) is a pure hint — the guard commits
+only the architecturally-wanted instruction whatever it holds. But it **is**
+carried in the save-state so that a restore is *clock-exact* and not merely
+to identical results: a cold front end after a restore would refill and
+mispredict until it relearnt the loop, resuming on a different clock trace.
+So in this mode `ss_o` grows by 1069 bits — the 30-bit fetch pointer and its
+two companions (`ff_pc_q`, `rp_tgt`), the IF/ID register (`id_word`,
+`id_pc`, `id_ok`, `id_v`), the refill/stream flags, and the 16-entry branch
+target buffer (its valid bits, 16 tags of 26 bits and 16 targets of 30) — so
+`SS_W` is **2581** with the pipeline (1512 + 1069), and 1512 in every other
+mode. The region exists only when the pipeline is built (`DO_PIPE`): modes 0
+and 1, and the bus core at any mode, keep `SS_W = 1512` byte for byte, and
+the capture reads the buffer combinationally only when the save-state is
+armed, so at `SS_ENABLE = 0` the buffer stays distributed RAM and the output
+folds away. `the_pipelined_core_restores_clock_exact` holds the clock-exact
+restore from a warm folded-fetch chain, comparing the whole `ss_o` vector
+every clock. The front end itself adds about 625 lookup tables, ~150
 flip-flops and 14 `CARRY4`, and **no** block RAM (the buffer is distributed
 RAM) or DSP.
 
-**Why it is not the default.** `PREFETCH = 1` stays the default the console
-builds. Making mode 2 the default would need the front end either in `ss_o`
-— which the console (`examples/n64/rtl/n64_core.v`) forbids by spelling the
-vr4300 width out as 1512 — or excluded, which it is, but then the console's
-save-state no longer resumes bit-identically clock for clock (the cold
-front end refills), and `tests/n64_savestate.rs` checks exactly that, each
-clock. Both would mean editing files outside this package. So mode 2 is an
-opt-in the console can choose when its save-state is willing to resume to
-*identical results* rather than an identical trace; it was validated the
-same way the default is — 2 000 000 steps of n64-systemtest on the RTL in
-lockstep with the executor, with the module default set to 2 for the run —
-agreeing on every retired instruction.
+**It is the console's default.** `examples/n64` builds the processor at
+`PREFETCH = 2`, because that is the mode that closes 16 ns on every seed
+(the table above) and, with the front end in the save-state, still resumes a
+clock-identical trace — which `tests/n64_savestate.rs` checks each clock.
+(That test builds the base integer core, `CACHE = 0`, where `PREFETCH = 2`
+reduces to the bus overlap and carries no extra flip-flop, so its vector
+stays 1512; the clock-exact restore of the *pipelined* front end is held by
+`the_pipelined_core_restores_clock_exact` and by the lockstep run.) The
+console's `SS_W` tracks the vr4300's — 1512 without the caches, 2581 with
+them — in terms of the `CACHE` parameter, so the width cannot silently
+drift. The module default stays `PREFETCH = 1` for a consumer that wants the
+plain overlap; `PREFETCH = 0` is still the escape hatch. Mode 2 was
+validated as the default is — n64-systemtest on the RTL in lockstep with the
+executor, agreeing on every retired instruction.
 
 **With its FPU and its caches the core is 12.2, 12.3 and 13.0 ns on three placement
 seeds, against the console's 16 and the 14 that was asked for.** The
