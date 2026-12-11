@@ -1297,8 +1297,8 @@ impl Logic {
     ) -> Self {
         self.same_width(other, op);
         let words = self.value.len();
-        let mut value = Vec::with_capacity(words);
-        let mut unknown = Vec::with_capacity(words);
+        let mut value = Words::zeroed(words);
+        let mut unknown = Words::zeroed(words);
         for i in 0..words {
             let (v, u) = f(
                 self.value[i],
@@ -1307,10 +1307,10 @@ impl Logic {
                 other.unknown[i],
             );
             let m = word_mask(i, self.width);
-            value.push(v & m);
-            unknown.push(u & m);
+            value[i] = v & m;
+            unknown[i] = u & m;
         }
-        Logic::raw(self.width, self.signed && other.signed, value, unknown)
+        Logic::raw_words(self.width, self.signed && other.signed, value, unknown)
     }
 
     /// Bitwise AND (`&`), per [`Bit::and`] on every bit.
@@ -1683,7 +1683,7 @@ impl Logic {
         &self,
         other: &Logic,
         op: &str,
-        f: impl FnOnce(&[u64], &[u64], bool) -> Option<Vec<u64>>,
+        f: impl FnOnce(&[u64], &[u64], bool) -> Option<Words>,
     ) -> Self {
         self.same_width(other, op);
         let signed = self.signed && other.signed;
@@ -1693,7 +1693,7 @@ impl Logic {
         match f(&self.value, &other.value, signed) {
             Some(mut value) => {
                 mask_top(&mut value, self.width);
-                Logic::raw(self.width, signed, value, vec![0u64; self.value.len()])
+                Logic::raw_words(self.width, signed, value, Words::zeroed(self.value.len()))
             }
             None => Logic::x(self.width).with_signed(signed),
         }
@@ -1702,7 +1702,7 @@ impl Logic {
     /// `+`, modulo `2^width`.
     pub fn add(&self, other: &Logic) -> Self {
         self.arith(other, "+", |a, b, _| {
-            let mut out = a.to_vec();
+            let mut out = Words::from(a);
             add_into(&mut out, b);
             Some(out)
         })
@@ -1711,7 +1711,7 @@ impl Logic {
     /// `-`, modulo `2^width`.
     pub fn sub(&self, other: &Logic) -> Self {
         self.arith(other, "-", |a, b, _| {
-            let mut out = a.to_vec();
+            let mut out = Words::from(a);
             sub_into(&mut out, b);
             Some(out)
         })
@@ -1733,7 +1733,7 @@ impl Logic {
     /// `*`, keeping the low `width` bits (which are the same for signed and
     /// unsigned operands).
     pub fn mul(&self, other: &Logic) -> Self {
-        self.arith(other, "*", |a, b, _| Some(mul_low(a, b)))
+        self.arith(other, "*", |a, b, _| Some(mul_low(a, b).into()))
     }
 
     /// Signed-aware division kernel: `(quotient, remainder)` truncating
@@ -1762,7 +1762,7 @@ impl Logic {
     pub fn div(&self, other: &Logic) -> Self {
         let width = self.width;
         self.arith(other, "/", |a, b, signed| {
-            Self::divide(a, b, width, signed).map(|(q, _)| q)
+            Self::divide(a, b, width, signed).map(|(q, _)| q.into())
         })
     }
 
@@ -1771,7 +1771,7 @@ impl Logic {
     pub fn rem(&self, other: &Logic) -> Self {
         let width = self.width;
         self.arith(other, "%", |a, b, signed| {
-            Self::divide(a, b, width, signed).map(|(_, r)| r)
+            Self::divide(a, b, width, signed).map(|(_, r)| r.into())
         })
     }
 
