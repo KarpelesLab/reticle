@@ -944,10 +944,12 @@ timed nothing, so nothing said so. Since 11 December 2026 every
 `reticle fpga --bitstream` build whose design has a clock's period — a
 `create_clock`, or a clock manager's output the flow can compute from one
 (`clock_mhz` on a 7-series PLL or MMCM, an iCE40 `SB_PLL40_*`, an
-oscillator) — is timed after routing, **timing-driven or not**. Without
-`--timing-driven` the timing is kept away from the placer and the router:
-they do exactly what they did before, and the analysis only reads the
-result.
+oscillator) — is timed after routing, **timing-driven or not**. A build
+that is not timing-driven keeps the timing away from the placer and the
+router: they do exactly what they did before, and the analysis only reads
+the result. (On the 7 series such a build is timing-driven by default
+now, and `--no-timing-driven` is how to get the untimed one: see
+"Timing-driven by default on the 7 series" below.)
 
 A clock whose routed estimate is longer than its period is `F0410`:
 
@@ -964,7 +966,8 @@ warning[F0410]: clock `clk_pll` misses its period: the routed estimate is 19.13 
 ```
 
 (That is the bench design built without `--timing-driven`, CHECKED
-11 December 2026.) It is printed after the build's own notes, and
+11 December 2026; with today's flow the same build is the one asked for
+with `--no-timing-driven`.) It is printed after the build's own notes, and
 `--quiet` keeps it.
 
 **A warning, not an error**, and the bitstream is written. The figure is
@@ -1010,13 +1013,88 @@ was CHECKED: the bench design's bitstream built by this flow and by the
 flow before it (`5d890683`) is the same, byte for byte.
 
 **Whether `--timing-driven` should be the default** for a design with a
-clock's period is left open: it is not. What it costs and gains, the same
-two designs, same day, same binary:
+clock's period was left open on 11 December 2026, on these figures: the
+same two designs, same day, same binary.
 
 | design | without | with `--timing-driven` | run time |
 |---|---|---|---|
 | the card bench, 8.93 ns asked | 19.13 ns, 1 646 endpoints late | 9.08 ns, 2 late | 96.5 s to 267.9 s, 2.8 times |
 | `gpu2d`'s harness, 10 ns asked of `clk` | 23.37 ns | **9.82 ns, met** | 233.3 s to 923.7 s, 4.0 times |
+
+### Timing-driven by default on the 7 series
+
+**Since 11 December 2026 it is, on the 7 series.** A 7-series
+`reticle fpga` build whose design has a clock's period — exactly the
+builds the analysis above times, `PlaceTiming::periods` holding a period
+above zero — is placed and routed for time without being asked, and says
+so:
+
+```text
+note: placed and routed for time, the default for a design with a clock's period; `--no-timing-driven` builds without regard to it, quicker (docs/fpga.md, 'Timing after routing')
+```
+
+The reasoning is the table above: the build that is not timing-driven is
+the one that failed on the part, and a person who wants it for speed can
+say so more easily than a person with a silent, broken bitstream can find
+out why.
+
+- **`--no-timing-driven`** is the opt-out, for iterating: the placer and
+  the router do exactly what a build without `--timing-driven` did before,
+  and the timing is still analysed after routing, so `F0410` still says
+  when a clock is missed. The name follows the CLI's other opt-outs
+  (`--no-lock`, `--no-schematic`, `--no-doc`); `--fast` was not taken
+  because a build can be quick in several ways (`--place-effort 1` is
+  another) and the flag should say which thing it turns off.
+- **`--timing-driven`** is still accepted, and still drives a 7-series
+  design with no period, as it always has: what that does without a period
+  to aim at is unchanged. With a period it is now what the default does.
+- **Both** is an error: they ask for opposite things.
+- **A design with no period** is not timing-driven by default, as before:
+  there is nothing to drive toward, and no `note:` is printed.
+
+**Only the 7 series.** The default is the command line's, decided where
+the CLI hands the 7-series timing to the placer
+(`src/bin/reticle/main.rs`, `TimingDriven`):
+
+| Backend | timing-driven mode | default |
+|---|---|---|
+| Xilinx 7 series (Project X-Ray) | placement and routing, by `xray::timing` | **on with a clock's period**, off without; `--no-timing-driven` turns it off |
+| iCE40 (Project IceStorm) | placement and routing, by `icestorm::timing`, with the timing file | **off**, unchanged: `--timing-driven` only. Not changed because neither its cost nor its gain was measured for this decision, no IceStorm database was on the machine that made it to check that a build with the flag still builds, and an iCE40 design with an oscillator or PLL has a period without any constraint, so the default would reach nearly every build |
+| UltraScale+ | routing, by the router's own model | **off**, unchanged: that model has no period, so "a design with a period" does not decide anything |
+| ECP5 (Project Trellis), Gowin (Apicula) | none | none |
+
+`--no-timing-driven` is accepted by every backend, and is a no-op where
+the build is not timing-driven anyway.
+
+**The library is unchanged.** Nothing under `src/fpga/` decides this: the
+7-series placement is timing-driven when its `PlaceOptions::timing` is
+`Some`, the iCE40's when `IceFabric::timing_driven` is set and the
+UltraScale+'s when `ImplementOptions::timing` is, all exactly as before.
+A program or test that calls the library gets no slower build it did not
+ask for; only `reticle fpga` chooses.
+
+**The tests that run `reticle fpga` opt out by name.** Counted by reading
+the tests, not by running them: about 760 non-ignored 7-series builds
+under `tests/` have a clock's period and did not pass `--timing-driven`
+(211 in `fpga_xray_memarr_vivado`, 180 in `fpga_xray_probes`, then the
+other Vivado-fixture suites), nearly all small probes held to what Vivado
+wrote cell by cell, not to time. What the default would cost them,
+measured once each with a release build on a shared machine: the 32-bit
+counter of `tests/fpga_xray_period.rs`, 4 s either way; the memarr
+fixture `bits_sdp_16384x18`, 7 s against 6 s; `async_1024x8`, a
+distributed RAM, **25 s against 6 s**. So their helpers pass
+`--no-timing-driven`, each with a comment pointing here, and build what
+they built before: 39 command lines in 26 files. The tests that were
+already timing-driven, or are about timing, are unchanged, and
+`tests/fpga_xray_period.rs` holds the default itself.
+
+What was CHECKED for this, 11 December 2026: the card bench built with
+`--no-timing-driven` gives the same bitstream, byte for byte, as the
+flow before the change built it without `--timing-driven`; and
+`tests/fpga_xray_period.rs`'s `a_period_makes_a_build_timing_driven_by_default`
+builds a small counter with a period three ways and tells which path ran
+from what each prints (the placement's per-round estimate), never from how
+long it took.
 
 ## Bitstreams
 

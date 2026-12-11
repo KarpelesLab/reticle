@@ -61,7 +61,7 @@ placement. That is fixed -- a data bit nothing stores or reads no longer
 fails a build.
 
 **`--timing-driven` is not optional.** The design runs at 112 MHz, and the
-flow times nothing without it: from 9 December 2026 the default placement
+flow times nothing without it: from 9 December 2026 the untimed placement
 of this design misses that period on the part and the console's `k` comes
 back as `0111111...` without end. Look for `routed timing estimate` in the
 build's output; see "Silent, then a stuck counter" below.
@@ -72,6 +72,16 @@ that misses is warning `F0410` (`docs/fpga.md`, "Timing after routing").
 CHECKED on this design: built as above without `--timing-driven` it warns
 `F0410` for `clk_pll`, "the routed estimate is 19.13 ns against 8.93 ns",
 1646 endpoints late.
+
+**And later on 11 December 2026 it became the default.** A 7-series build
+whose design has a clock's period is placed and routed for time without
+the flag (`docs/fpga.md`, "Timing-driven by default on the 7 series"), so
+this design is built timing-driven whether or not the command above says
+`--timing-driven`. The flag is kept in the command anyway, on purpose: it
+is harmless, it says what this design needs to anyone reading the command,
+and it gives the same build with a binary from before the default changed.
+The untimed build that fails on the part is now the one asked for with
+`--no-timing-driven`.
 
 ## Two rates, and why they are what they are
 
