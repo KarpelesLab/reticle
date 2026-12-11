@@ -105,6 +105,22 @@ module n64_core #(
     // and `n64_console` and a board pay nothing. `tests/n64_savestate.rs`
     // sets it to 1.
     parameter SS_ENABLE        = 0,
+    // 1: build the VI's coverage filter — the de-dither, anti-alias and
+    // divot that read RDRAM's ninth bits, then the bilinear resample and
+    // gamma (`n64_vi`'s `FILTER`). At the default 0 the VI scans the
+    // framebuffer out unfiltered, byte-for-byte the nearest pixel, so the
+    // console frame is exactly the bytes in RDRAM: that is what the
+    // `tests/n64` executor models (it hashes the raw framebuffer, no
+    // filter), so every framebuffer test that compares against it holds
+    // only with the filter off. The raw path is left the default for that
+    // reason — a filtered frame is not the executor's frame — and a board
+    // wanting the console's picture sets this to 1. The filter's pipeline
+    // and its extra line-buffer read fold away at 0, so the default core
+    // is byte-for-byte the one without it and `n64_vi.ss_o` keeps its
+    // width either way (SS_VI_W below is unchanged). The standalone
+    // `tests/ip_n64_vi.rs` proves the filter block; `tests/n64_console.rs`
+    // proves it wired here. See `n64_vi`'s header for the filter itself.
+    parameter VI_FILTER        = 0,
     // The cartridge ROM's source: 0 the ROM image in the SDRAM
     // (`n64_cart`, the default and what every test here builds), 1 an SD
     // card (`n64_cart_sd`), which holds a ROM bigger than the SDRAM can
@@ -922,7 +938,7 @@ module n64_core #(
     // ------------------------------------------------------------------
     wire vi_late;
 
-    n64_vi #(.SS_ENABLE(SS_ENABLE)) vi (
+    n64_vi #(.SS_ENABLE(SS_ENABLE), .FILTER(VI_FILTER)) vi (
         .clk(clk), .rst_n(core_rst_n), .vclk_en(vclk_en),
         .ss_o(vi_ss_o), .ss_i(vi_ss_i), .ss_we(core_we),
         .ss_lbuf_addr(ss_mem_addr[10:0]), .ss_lbuf_we(ss_we_lbuf),
