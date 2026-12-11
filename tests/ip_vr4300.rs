@@ -2376,7 +2376,11 @@ fn the_pipelined_core_restores_to_identical_architectural_results() {
     core.mem = saved_mem.clone();
     core.restore(&saved_ss, &saved_gprs, &saved_tlb);
     assert_eq!(core.ss(), saved_ss, "the scalar vector did not come back");
-    assert_eq!(core.save_gprs(), saved_gprs, "the registers did not come back");
+    assert_eq!(
+        core.save_gprs(),
+        saved_gprs,
+        "the registers did not come back"
+    );
     assert_eq!(core.save_tlb(), saved_tlb, "the TLB did not come back");
 
     // Replay: the committed events and the end state must be identical,
