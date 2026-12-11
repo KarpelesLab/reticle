@@ -934,6 +934,90 @@ iteration cap is reached — rather than looped on.
 was given until it reaches the source, which is the property that
 matters; `tests/fpga_pnr.rs` does the same walk independently.
 
+## Timing after routing
+
+**Every bit decoding is not the design working.** A Basys 3 design at
+112 MHz built and routed cleanly, every bit decoding, every arc the
+router's own, and failed on the part (`docs/card-bench.md`, "Silent, then
+a stuck counter"). It was timing, and without `--timing-driven` the flow
+timed nothing, so nothing said so. Since 11 December 2026 every
+`reticle fpga --bitstream` build whose design has a clock's period — a
+`create_clock`, or a clock manager's output the flow can compute from one
+(`clock_mhz` on a 7-series PLL or MMCM, an iCE40 `SB_PLL40_*`, an
+oscillator) — is timed after routing, **timing-driven or not**. Without
+`--timing-driven` the timing is kept away from the placer and the router:
+they do exactly what they did before, and the analysis only reads the
+result.
+
+A clock whose routed estimate is longer than its period is `F0410`:
+
+```text
+warning[F0410]: clock `clk_pll` misses its period: the routed estimate is 19.13 ns against 8.93 ns, 10.20 ns late
+   --> examples/basys3/iso_display_pad.v:107:32
+    |
+107 |     (* clock_mhz = 112 *) wire clk_pll;
+    |                                ^^^^^^^ the period is set here
+    |
+    = note: 1646 endpoint(s) late; the latest is `core.card.status_sh$ff$ff120`.en, at 19.13 ns
+    = note: this build was placed and routed without regard to time; `--timing-driven` places and routes for the period
+    = note: the estimate is by the delay model fitted to Vivado's timer, not a measurement; a design late by it may fail on the part while every other check of the flow passes, and the bitstream is written anyway
+```
+
+(That is the bench design built without `--timing-driven`, CHECKED
+11 December 2026.) It is printed after the build's own notes, and
+`--quiet` keeps it.
+
+**A warning, not an error**, and the bitstream is written. The figure is
+a model's: the same design built timing-driven estimates 9.08 ns against
+the same 8.93 ns and works on the part, so an error would have refused
+the one build that worked. A build known to be late is also a legitimate
+thing to make — a design brought up at a lower clock, a test of the flow,
+a placement experiment. What the warning fixes is that a late design is
+no longer silent. No test in the repository asserts that an FPGA build
+prints no warning (the two assertions of that kind in `tests/cli.rs` are
+simulations), so the new warning breaks none.
+
+What each backend times:
+
+| Backend | Timing model | After routing |
+|---|---|---|
+| Xilinx 7 series (Project X-Ray) | `xray::timing`, fitted to Vivado's timer by default (`--delay-model`) | the routed estimate per clock, `note: routed timing estimate: …`, and `F0410`; before 11 December only with `--timing-driven` |
+| iCE40 (Project IceStorm) | `icestorm::timing`, the figures of nextpnr's timing file beside the chip database | each clock's longest path, read back from the image (`icestorm::timing::analyse`), and `F0410` against its period; without the timing file, nothing |
+| ECP5 (Project Trellis) | **none** — `reticle timing` charges one unit a cell, a count of levels (`docs/fpga-trellis.md`, "What is still a reading") | nothing; no warning is possible |
+| Gowin (Apicula) | **none** — the database's timing classes are not read | nothing |
+| UltraScale+ | the router's own, in units of its own with no period (`docs/fpga-uray.md`, "Timing-driven routing") | the longest path in those units, timing-driven builds only; no warning |
+
+The iCE40 analysis finds each clock's longest path and not every late
+endpoint, so its warning names that path's last net and not a count. A
+clock whose network root the routing does not hold — one carried on
+general routing rather than a global network — is reported and not
+checked.
+
+**What it costs**, measured with `--timing` on the 7 series, each figure
+a lap of one process (11 December 2026, a release build on a shared
+machine): building the timing (`time the netlist`) and reading every
+node's delay (`read the node delays`) before placement, and the routed
+estimate with its report (`time the route`) after routing.
+
+| design | time the netlist | read the node delays | time the route | whole flow | share |
+|---|---|---|---|---|---|
+| the card bench (`examples/basys3/iso_display*`, XC7A35T) | 0.30 s | 1.41 s | 0.07 s | 96.5 s | 1.8 % |
+| `gpu2d`'s harness, JPEG + MPEG-2 + layers (XC7A100T) | 0.47 s | 1.65 s | 2.48 s | 233.3 s | 2.0 % |
+
+So no cheaper bound was looked for: the warning uses the same analysis
+as the timing-driven build's own estimate. What it does **not** change
+was CHECKED: the bench design's bitstream built by this flow and by the
+flow before it (`5d890683`) is the same, byte for byte.
+
+**Whether `--timing-driven` should be the default** for a design with a
+clock's period is left open: it is not. What it costs and gains, the same
+two designs, same day, same binary:
+
+| design | without | with `--timing-driven` | run time |
+|---|---|---|---|
+| the card bench, 8.93 ns asked | 19.13 ns, 1 646 endpoints late | 9.08 ns, 2 late | 96.5 s to 267.9 s, 2.8 times |
+| `gpu2d`'s harness, 10 ns asked of `clk` | 23.37 ns | **9.82 ns, met** | 233.3 s to 923.7 s, 4.0 times |
+
 ## Bitstreams
 
 `fpga::bitstream::generate` sets, for each routed pip, the configuration

@@ -66,6 +66,13 @@ of this design misses that period on the part and the console's `k` comes
 back as `0111111...` without end. Look for `routed timing estimate` in the
 build's output; see "Silent, then a stuck counter" below.
 
+**From 11 December 2026 a build without it says so.** Every build with a
+clock's period is timed after routing, timing-driven or not, and a clock
+that misses is warning `F0410` (`docs/fpga.md`, "Timing after routing").
+CHECKED on this design: built as above without `--timing-driven` it warns
+`F0410` for `clk_pll`, "the routed estimate is 19.13 ns against 8.93 ns",
+1646 endpoints late.
+
 ## Two rates, and why they are what they are
 
 **The card runs at 1 Mbaud, not 2.** Its ATR offers `TA1 = 87`, which is
@@ -403,6 +410,18 @@ right for a while:
 Not established: how much margin the timing-driven build has on this part,
 or at what temperature it would fail. The model says it is 0.15 ns late
 and the part disagrees; that is a reading of one board on one evening.
+
+The flow now times the build without `--timing-driven` too (`F0410`), and
+its estimate is **19.13 ns** (11 December 2026, today's flow; latest path
+`core.host.u_tx.u_tx.busy_q` through three tables to the clock enable of
+`core.card.status_sh`, 8.41 ns of it one 28-tile connection of a 135-sink
+enable). That is above the 17.86 ns of the 56 MHz build above, which had
+the same placement and routing and worked. So by the model the half-clock
+build was late too, by 1.27 ns, and the part disagreed by more than it did
+for the timing-driven build. A reading, not explained: the model may be
+pessimistic on wide enables, or that path may not be exercised by `k`.
+Either way the warning was right that 112 MHz was out of reach for that
+placement; what it does not say is how far the part's own margin goes.
 
 ## What is CHECKED on hardware
 
