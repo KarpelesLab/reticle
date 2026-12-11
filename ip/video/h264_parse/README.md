@@ -922,7 +922,20 @@ each measured alone as above, and one kept:
   kept, the flow mapped the elements onto a synchronous reset* (`FDRE`
   and `FDSE` with `rst_n` on R or S) where the RTL says an asynchronous
   one: observed in the mapped netlist, not looked into further, and
-  avoided rather than relied on;
+  avoided rather than relied on. *Looked into since* (11 December 2026):
+  "not looked into further" left it open whether the RTL or the flow was
+  at fault, and it was the flow. Process lowering made every write to an
+  array element a clocked memory write port, the reset branch's included,
+  so an array reset asynchronously came out of synthesis with a
+  synchronous reset on every backend, silently; `sdram_burst` and
+  `rv64imac_debug` were already built that way. Fixed in the commit
+  "fix(synth): an array reset asynchronously keeps its asynchronous
+  reset": such a reset is now the elements' asynchronous reset, and what
+  cannot be built so is refused (`S0046`). `docs/equivalence.md`, *What
+  neither check sees*, has how it was found and why no check caught it.
+  The elements here still do not reset, which `clear_mb` makes
+  unnecessary; whether keeping the reset now costs anything was not
+  measured;
 - *tried and reverted:* sixteen fields that one state writes whole
   (the SPS's profile, level, id, size, max_num_ref_frames and
   log2_max_frame_num; the PPS's id, SPS id, initial QP and chroma
