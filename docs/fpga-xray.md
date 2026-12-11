@@ -3669,6 +3669,62 @@ lookup tables to 8; inside the Husky's `case` of registers it was 35
 *more*, and in the IP library a dozen fewer on one block and two more on
 another. Not kept.
 
+**A register written in part, through multiplexers** (11 December 2026,
+from the H.264 decoder's fifth round). `split_by_slice` takes a `d`
+that is a concatenation of `cond ? value : q[slice]` at its top. A
+register written in part under several conditions, `if (a) r[7:0] <= x;
+if (b) r[15:8] <= y;`, or inside a `case` whose arms write different
+fields, does not reach `FfOpt` that way: process lowering makes it a
+tree of multiplexers (and a `case`'s `pmux`) over concatenations, some
+bits of which are the register's own, and enable extraction took one
+enable for the whole register and left a choice per bit between the bit
+and its new value. The decoder's round split such registers by hand in
+the RTL and got 806 lookup tables back from `h264_intra` alone
+(`ip/video/h264_dec/README.md`, *The fifth round*). `ff_opt::split_by_hold`
+does it in synthesis: the register is cut where the shape of `d`
+changes, at the boundaries of the concatenations and slices down its
+trees, each run is given the enable and value `hold_split` would give a
+whole register, and runs with one enable are one register again. A
+`pmux` with an arm that holds loads under the OR of the other arms'
+selects, and its value is a `pmux` of what those load — or that value
+alone where every loading arm loads the same, which was most of them:
+before that case was taken, `h264_intra` came out at 2 915, after it at
+2 731.
+
+Measured by builds of this tree before and after it, `--speed-grade 2
+--report`, LUT6 (flip-flops as they were, within a few):
+
+| | before | after |
+|---|---|---|
+| `h264_intra`, the sources before the hand split (`61939294^`) | 3 478 | **2 731** (by hand: 2 672) |
+| `h264_parse`, today's sources | 12 208 | **10 345** |
+| `h264_recon`, the round's starting sources (`d8ff0f92`) | 11 157 | **10 237** |
+| `h264_recon`, today's | 8 904 | **8 725** |
+| the Constrained Baseline decoder's harness, `d8ff0f92` | 22 489 | **21 465** |
+| the same, today's sources | 20 142 | **20 090** |
+| `rv32i`, `sdram_burst`, `i2c_master` | 1 405, 1 705, 76 | **1 373, 1 693, 66** |
+| `riscv_clint`, `riscv_plic`, `uart16550`, `usb_device_fs`, `spi_master`, `h264_deblock`, `h264_itrans4` | | unchanged |
+
+The "before" figures of the two harness rows are the decoder README's
+own, to the table, which is how the measurement was checked. What the
+hand split still does better (`h264_intra`, 59 tables) it does from
+knowing what the flow cannot: that `cg`'s edge bytes and its inner ones
+are two disjoint sets, written by two conditions no proof here relates.
+The cost is enables: the Baseline harness has 645 distinct clock-enable
+nets where it had 527. Routed (grade 2, timing-driven, seed 1,
+10 ns asked), `testdata/fpga/rv32imac/rv32i_harness.v` went from 1 413 to
+1 381 lookup tables with its 11 enable nets unchanged, and from 9.43 ns
+(14 endpoints over 9.0) to 9.49 ns (39): one placement each, so two
+placements and not a measurement. Both builds: every set bit decoded
+(101 902 and 101 138), 0 unexplained, no tile without a segbits file, no
+frame with a wrong ECC, and the arcs the bits select exactly the
+router's.
+
+`tests/synth_partial_writes.rs` holds four shapes of it, each simulated
+against its source and each checked to have no flip-flop choosing
+between its own output and something else through multiplexers; all
+four fail that with `split_by_hold` disabled.
+
 **A place computed from several indices** (2026-11-27, from the H.264
 decoder's work). `select_by_stride` takes one index times one stride; a
 power-of-two stride it leaves to the shifter, whose amount then has

@@ -26,6 +26,12 @@
 //!   concatenation of `mux(c, v, q[slice])` parts, which a part-select
 //!   write leaves, is split into one register per run of bits sharing a
 //!   condition, each with its own enable; `split_by_slice` has why.
+//! - **Enable extraction by slice, through multiplexers**: a register
+//!   whose `d` still holds some of its own bits down a tree of
+//!   multiplexers, concatenations and `case` `pmux`es — written in part
+//!   under several conditions, or inside a `case` — is cut where the shape
+//!   of `d` changes and each run given the enable and value
+//!   [`hold_split`] would give a whole register; `split_by_hold` has why.
 //! - A register whose `d` is its own `q` never changes: it is replaced by
 //!   its initial value, its reset value when both agree, or `x`
 //!   (don't-care) when it has neither.
@@ -54,7 +60,8 @@ use crate::source::Span;
 use crate::synth::keep::cell_is_kept;
 use crate::synth::opt::{expr_net_refs, root_net_refs};
 use crate::synth::util::{
-    coerce, is_port, mk, mk_and, mk_concat, mk_const, mk_net, mk_not, mk_or, mk_slice,
+    coerce, is_port, mk, mk_and, mk_concat, mk_const, mk_net, mk_not, mk_or, mk_or_tree, mk_slice,
+    mk_unary, same_expr,
 };
 use crate::synth::{Pass, PassStats};
 
@@ -99,7 +106,12 @@ impl Pass for FfOpt {
                             let names = names.get_or_insert_with(|| Names::of(m));
                             let split = split_by_reset(m, id, names, &mut stats);
                             if split.is_empty() {
-                                work.extend(split_by_slice(m, id, &pmuxes, names, &mut stats));
+                                let sliced = split_by_slice(m, id, &pmuxes, names, &mut stats);
+                                if sliced.is_empty() {
+                                    work.extend(split_by_hold(m, id, &pmuxes, names, &mut stats));
+                                } else {
+                                    work.extend(sliced);
+                                }
                             } else {
                                 work.extend(split);
                             }
@@ -1457,6 +1469,459 @@ fn hold_split(m: &mut Module, e: ExprId, q: NetId, depth: u32) -> Feedback {
             Feedback::Cond(en, value)
         }
     }
+}
+
+/// What bits `s .. s + w` of a register's `d` do with the register's own
+/// bits, as [`hold_split`] sees a whole one.
+#[derive(Clone, Copy, Debug)]
+enum View {
+    /// They are the register's own bits, where they sit.
+    Hold,
+    /// They are `x`: whatever the register does there is allowed.
+    DontCare,
+    /// They never hold; the value, `w` bits.
+    Load(ExprId),
+    /// They load the value (`w` bits) when the enable is high and hold
+    /// otherwise.
+    Cond(ExprId, ExprId),
+}
+
+/// The register [`split_by_hold`] looks at, and what bounds the work.
+struct HoldCtx<'a> {
+    q: NetId,
+    pmuxes: &'a HashMap<NetId, CellId>,
+    /// Nodes visited, counted down; at zero the register is left alone.
+    budget: usize,
+    memo: HashMap<(ExprId, i64, u32, u32), View>,
+    names: &'a mut Names,
+    /// What [`hold_cuts`] has walked, and the boundaries it found.
+    seen: HashSet<(ExprId, i64, i64, i64)>,
+    cuts: Vec<i64>,
+}
+
+/// How many expression nodes [`split_by_hold`] visits for one register
+/// before it gives up and leaves it as it is.
+const HOLD_BUDGET: usize = 200_000;
+
+/// How many bits of an expression, in register positions, a node covers.
+fn width_of(m: &Module, e: ExprId) -> Option<u32> {
+    m.expr(e).ty.width()
+}
+
+/// Where the parts of `e` (its bit 0 at register bit `off`) begin and end
+/// inside `lo .. hi`: the boundaries of every concatenation and slice down
+/// the multiplexer trees of `d`, which are where its bits stop sharing one
+/// shape. `None` past the budget.
+fn hold_cuts(
+    m: &Module,
+    ctx: &mut HoldCtx<'_>,
+    e: ExprId,
+    off: i64,
+    lo: i64,
+    hi: i64,
+) -> Option<()> {
+    let ew = width_of(m, e)?;
+    let w = i64::from(ew);
+    let (lo, hi) = (lo.max(off), hi.min(off + w));
+    if lo >= hi || !ctx.seen.insert((e, off, lo, hi)) {
+        return Some(());
+    }
+    ctx.budget = ctx.budget.checked_sub(1)?;
+    match &m.expr(e).kind {
+        ExprKind::Concat(parts) => {
+            let mut at = off + w;
+            for p in parts.clone() {
+                let pw = i64::from(width_of(m, p)?);
+                at -= pw;
+                for c in [at, at + pw] {
+                    if c > lo && c < hi {
+                        ctx.cuts.push(c);
+                    }
+                }
+                hold_cuts(m, ctx, p, at, lo, hi)?;
+            }
+        }
+        ExprKind::Slice { base, lo: l, .. } => {
+            hold_cuts(m, ctx, *base, off - i64::from(*l), lo, hi)?;
+        }
+        ExprKind::Ternary { then_, else_, .. } => {
+            let (t, f) = (*then_, *else_);
+            hold_cuts(m, ctx, t, off, lo, hi)?;
+            hold_cuts(m, ctx, f, off, lo, hi)?;
+        }
+        ExprKind::Resize { expr, .. } if width_of(m, *expr) == Some(ew) => {
+            hold_cuts(m, ctx, *expr, off, lo, hi)?;
+        }
+        ExprKind::Net(n) if *n != ctx.q => {
+            let Some(&pm) = ctx.pmuxes.get(n) else {
+                return Some(());
+            };
+            let cell = &m.cells[pm];
+            let (Some(a), Some(b), Some(s)) = (cell.input("a"), cell.input("b"), cell.input("s"))
+            else {
+                return Some(());
+            };
+            let arms = i64::from(width_of(m, s)?);
+            hold_cuts(m, ctx, a, off, lo, hi)?;
+            for i in 0..arms {
+                hold_cuts(m, ctx, b, off - i * w, lo, hi)?;
+            }
+        }
+        _ => {}
+    }
+    Some(())
+}
+
+/// Bits `s .. s + w` of `e`, whose bit 0 is at register bit `off`, seen as
+/// a [`View`]. `None` past the budget.
+fn hold_view(
+    m: &mut Module,
+    ctx: &mut HoldCtx<'_>,
+    e: ExprId,
+    off: i64,
+    s: u32,
+    w: u32,
+) -> Option<View> {
+    if let Some(v) = ctx.memo.get(&(e, off, s, w)) {
+        return Some(*v);
+    }
+    ctx.budget = ctx.budget.checked_sub(1)?;
+    let ew = width_of(m, e)?;
+    let at = i64::from(s) - off;
+    let Ok(at) = u32::try_from(at) else {
+        return None;
+    };
+    if at + w > ew {
+        return None;
+    }
+    let span = m.expr(e).span;
+    let whole = |m: &mut Module| -> ExprId {
+        if at == 0 && w == ew {
+            e
+        } else {
+            mk_slice(m, e, at + w - 1, at, span)
+        }
+    };
+    let view = match m.expr(e).kind.clone() {
+        ExprKind::Net(n) if n == ctx.q && off == 0 => View::Hold,
+        ExprKind::Const(c) => {
+            if (at..at + w).all(|b| c.bit(b) == Bit::X) {
+                View::DontCare
+            } else {
+                View::Load(whole(m))
+            }
+        }
+        ExprKind::Slice { base, lo, .. } => hold_view(m, ctx, base, off - i64::from(lo), s, w)?,
+        ExprKind::Resize { expr, .. } if width_of(m, expr) == Some(ew) => {
+            hold_view(m, ctx, expr, off, s, w)?
+        }
+        ExprKind::Concat(parts) => {
+            let mut top = ew;
+            let mut found = None;
+            for p in parts {
+                let pw = width_of(m, p)?;
+                top -= pw;
+                if at >= top && at + w <= top + pw {
+                    found = Some((p, top));
+                    break;
+                }
+            }
+            match found {
+                Some((p, plo)) => hold_view(m, ctx, p, off + i64::from(plo), s, w)?,
+                None => View::Load(whole(m)),
+            }
+        }
+        ExprKind::Ternary { cond, then_, else_ } => {
+            let t = hold_view(m, ctx, then_, off, s, w)?;
+            let f = hold_view(m, ctx, else_, off, s, w)?;
+            combine(m, cond, t, f, span)
+        }
+        ExprKind::Net(n) if n != ctx.q && ctx.pmuxes.contains_key(&n) => {
+            hold_pmux(m, ctx, e, ctx.pmuxes[&n], off, s, w)?
+        }
+        _ => View::Load(whole(m)),
+    };
+    ctx.memo.insert((e, off, s, w), view);
+    Some(view)
+}
+
+/// `cond ? t : f` of two views.
+fn combine(m: &mut Module, cond: ExprId, t: View, f: View, span: Span) -> View {
+    // A choice between one value twice is that value: the arms of a write
+    // in part are often the same bits of the same source.
+    let mux = |m: &mut Module, a: ExprId, b: ExprId| {
+        if a == b || same_expr(m, a, b, 8) {
+            return a;
+        }
+        mk(
+            m,
+            ExprKind::Ternary {
+                cond,
+                then_: a,
+                else_: b,
+            },
+            span,
+        )
+    };
+    match (t, f) {
+        (View::DontCare, x) | (x, View::DontCare) => x,
+        (View::Hold, View::Hold) => View::Hold,
+        (View::Load(a), View::Load(b)) => View::Load(mux(m, a, b)),
+        (View::Load(v), View::Hold) => View::Cond(cond, v),
+        (View::Hold, View::Load(v)) => View::Cond(mk_not(m, cond, span), v),
+        (View::Cond(en, v), View::Hold) => View::Cond(mk_and(m, cond, en, span), v),
+        (View::Hold, View::Cond(en, v)) => {
+            let off = mk_not(m, cond, span);
+            View::Cond(mk_and(m, off, en, span), v)
+        }
+        (View::Load(a), View::Cond(en, v)) => {
+            let value = mux(m, a, v);
+            View::Cond(mk_or(m, cond, en, span), value)
+        }
+        (View::Cond(en, v), View::Load(b)) => {
+            let value = mux(m, v, b);
+            let off = mk_not(m, cond, span);
+            View::Cond(mk_or(m, off, en, span), value)
+        }
+        (View::Cond(e1, v1), View::Cond(e2, v2)) => {
+            let en = mux(m, e1, e2);
+            let value = mux(m, v1, v2);
+            View::Cond(en, value)
+        }
+    }
+}
+
+/// Bits `s .. s + w` of a `pmux`'s output `e` (bit 0 at register bit
+/// `off`), the `pmux` of a parallel `case`. When an arm holds, the bits
+/// load under the OR of the other arms' selects (each with its own
+/// enable, where it has one) and the value is a `pmux` of those bits of
+/// the arms that load, a holding arm's bits a don't-care: what was a
+/// choice per bit between the register and its new value becomes an
+/// enable for the bits and their value. A `case` whose arms never hold is
+/// left as the one `pmux` it was.
+fn hold_pmux(
+    m: &mut Module,
+    ctx: &mut HoldCtx<'_>,
+    e: ExprId,
+    pm: CellId,
+    off: i64,
+    s: u32,
+    w: u32,
+) -> Option<View> {
+    let cell = &m.cells[pm];
+    let (a, b, sel) = (cell.input("a")?, cell.input("b")?, cell.input("s")?);
+    let span = cell.span;
+    let yw = i64::from(width_of(m, e)?);
+    let arms = width_of(m, sel)?;
+    let default = hold_view(m, ctx, a, off, s, w)?;
+    let mut views = Vec::with_capacity(arms as usize);
+    for i in 0..arms {
+        views.push(hold_view(m, ctx, b, off - i64::from(i) * yw, s, w)?);
+    }
+    let holds = |v: &View| matches!(v, View::Hold | View::Cond(..));
+    if !holds(&default) && !views.iter().any(holds) {
+        let at = u32::try_from(i64::from(s) - off).ok()?;
+        return Some(View::Load(mk_slice(m, e, at + w - 1, at, span)));
+    }
+    // The enable: an arm's select and its own enable, the default's when
+    // no select is set.
+    let mut terms = Vec::new();
+    for (i, v) in (0u32..).zip(views.iter()) {
+        let pick = mk_slice(m, sel, i, i, span);
+        match v {
+            View::Load(_) => terms.push(pick),
+            View::Cond(en, _) => terms.push(mk_and(m, pick, *en, span)),
+            View::Hold | View::DontCare => {}
+        }
+    }
+    match default {
+        View::Load(_) | View::Cond(..) => {
+            let any = mk_unary(m, UnaryOp::ReduceOr, sel, span);
+            let none = mk_not(m, any, span);
+            terms.push(match default {
+                View::Cond(en, _) => mk_and(m, none, en, span),
+                _ => none,
+            });
+        }
+        View::Hold | View::DontCare => {}
+    }
+    let en = mk_or_tree(m, &terms, span);
+    // Every arm that loads loading one value — `rec_w[31:24]` in ten
+    // states, or one state's word beside don't-cares — is that value, and
+    // no `pmux` at all.
+    let loads: Vec<ExprId> = views
+        .iter()
+        .chain(std::iter::once(&default))
+        .filter_map(|v| match v {
+            View::Load(x) | View::Cond(_, x) => Some(*x),
+            View::Hold | View::DontCare => None,
+        })
+        .collect();
+    if let Some(&first) = loads.first()
+        && loads[1..]
+            .iter()
+            .all(|x| *x == first || same_expr(m, *x, first, 8))
+    {
+        return Some(View::Cond(en, first));
+    }
+    let value = |m: &mut Module, v: &View| match v {
+        View::Load(x) | View::Cond(_, x) => *x,
+        View::Hold | View::DontCare => mk_const(m, Const::x(w), span),
+    };
+    let a_value = value(m, &default);
+    let arm_values: Vec<ExprId> = views.iter().rev().map(|v| value(m, v)).collect();
+    let b_value = mk_concat(m, arm_values, span);
+    let base = format!("{}$hold", m.nets[ctx.q].name);
+    let y = add_wire_named(
+        m,
+        Names::fresh(&mut ctx.names.nets, &base),
+        Type::bits(w),
+        span,
+    );
+    let name = Names::fresh(&mut ctx.names.cells, &base);
+    m.cells.push(Cell {
+        name,
+        kind: CellKind::Pmux,
+        inputs: vec![
+            (Name::new("a"), a_value),
+            (Name::new("b"), b_value),
+            (Name::new("s"), sel),
+        ],
+        outputs: vec![(Name::new("y"), y)],
+        params: Attrs::new(),
+        attrs: Attrs::new(),
+        span,
+    });
+    Some(View::Cond(en, mk_net(m, y, span)))
+}
+
+/// **Enable extraction by slice, through multiplexers.** A register written
+/// in part under one condition and in another part under another — `if
+/// (a) r[7:0] <= x; if (b) r[15:8] <= y;`, or a `case` whose arms write
+/// different fields — reaches here as one `d` that is a tree of
+/// multiplexers over concatenations, some of whose bits are the
+/// register's own: [`step`] took one enable for the whole register (the
+/// OR of every write's condition) and left a choice per bit between the
+/// bit and its new value. That is a lookup table a bit that holds
+/// nothing; the H.264 decoder's intra stage spent some 800 of its 3 400
+/// on them, and splitting its registers by hand in the RTL took them back
+/// (`ip/video/h264_dec/README.md`, *The fifth round*).
+///
+/// Here the register is cut where the shape of `d` changes — at every
+/// boundary of a concatenation or a slice down its multiplexer trees — and
+/// each run of bits is seen as [`hold_split`] sees a whole register: an
+/// enable and the value loaded under it, the holds don't-cares. Runs whose
+/// enables are the same expression are one register again. A run whose
+/// bits never hold keeps its value under the register's enable; one that
+/// only holds keeps its bits. Nothing happens unless some run's hold was
+/// taken out of its `d`.
+///
+/// Returns the registers to look at again, as [`split_by_slice`] does.
+fn split_by_hold(
+    m: &mut Module,
+    id: CellId,
+    pmuxes: &HashMap<NetId, CellId>,
+    names: &mut Names,
+    stats: &mut PassStats,
+) -> Vec<CellId> {
+    let cell = m.cells[id].clone();
+    let CellKind::Dff {
+        clk_pos,
+        has_enable,
+        reset,
+    } = cell.kind.clone()
+    else {
+        return Vec::new();
+    };
+    let (Some(q), Some(d)) = (cell.output("q"), cell.input("d")) else {
+        return Vec::new();
+    };
+    let Some(total) = m.nets[q].ty.width().filter(|w| *w > 0) else {
+        return Vec::new();
+    };
+    let mut ctx = HoldCtx {
+        q,
+        pmuxes,
+        budget: HOLD_BUDGET,
+        memo: HashMap::new(),
+        names,
+        seen: HashSet::new(),
+        cuts: vec![0, i64::from(total)],
+    };
+    if hold_cuts(m, &mut ctx, d, 0, 0, i64::from(total)).is_none() {
+        return Vec::new();
+    }
+    let mut cuts = std::mem::take(&mut ctx.cuts);
+    cuts.sort_unstable();
+    cuts.dedup();
+    // The views, most significant run first.
+    let mut runs: Vec<(u32, u32, View)> = Vec::new();
+    for pair in cuts.windows(2).rev() {
+        let (Ok(lo), Ok(hi)) = (u32::try_from(pair[0]), u32::try_from(pair[1])) else {
+            return Vec::new();
+        };
+        let Some(view) = hold_view(m, &mut ctx, d, 0, lo, hi - lo) else {
+            return Vec::new();
+        };
+        runs.push((lo, hi - lo, view));
+    }
+    if !runs.iter().any(|(_, _, v)| matches!(v, View::Cond(..))) {
+        return Vec::new();
+    }
+    let span = cell.span;
+    let en = cell.input("en").filter(|_| has_enable);
+    let rst = cell.input("rst");
+    // Runs side by side with one enable are one register.
+    let mut pieces: Vec<(u32, u32, Option<ExprId>, Vec<ExprId>)> = Vec::new();
+    for (lo, width, view) in runs {
+        let (load, value) = match view {
+            View::Hold | View::DontCare => (None, None),
+            View::Load(v) => (Some(None), Some(v)),
+            View::Cond(c, v) => (Some(Some(c)), Some(v)),
+        };
+        if let Some((plo, pwidth, pen, values)) = pieces.last_mut() {
+            let same = match (load, *pen, values.is_empty()) {
+                (None, _, true) => true,
+                (Some(None), None, false) => true,
+                (Some(Some(c)), Some(p), false) => same_expr(m, c, p, 16),
+                _ => false,
+            };
+            if same {
+                *plo = lo;
+                *pwidth += width;
+                values.extend(value);
+                continue;
+            }
+        }
+        pieces.push((lo, width, load.flatten(), value.into_iter().collect()));
+    }
+    let pieces: Vec<Piece> = pieces
+        .into_iter()
+        .map(|(lo, width, c, values)| {
+            let (d, en) = if values.is_empty() {
+                (None, en)
+            } else {
+                let en = match (en, c) {
+                    (Some(e), Some(c)) => Some(mk_and(m, e, c, span)),
+                    (e, None) => e,
+                    (None, c) => c,
+                };
+                (Some(mk_concat(m, values, span)), en)
+            };
+            let hi = lo + width - 1;
+            Piece {
+                lo,
+                width,
+                d,
+                en,
+                reset: reset.as_ref().map(|r| (slice_reset(r, hi, lo, total), rst)),
+            }
+        })
+        .collect();
+    let again = rebuild(m, id, &cell, clk_pos, pieces, names);
+    stats.bump("registers split by hold", 1);
+    stats.bump("enables extracted", again.len() as u64);
+    again
 }
 
 /// Removes registers whose output nothing reads.
