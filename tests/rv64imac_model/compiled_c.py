@@ -59,6 +59,10 @@ def main():
             exe = os.path.join(scratch, program + ".host")
             subprocess.run([host, "-O2", "-include", header, "-o", exe, source], check=True)
             want = subprocess.run([exe], capture_output=True, check=True).stdout
+            # A Windows host's C library writes stdout in text mode, so each
+            # "\n" the program prints arrives as "\r\n"; the model's console
+            # has no such translation. Compare the lines, not the line ends.
+            want = want.replace(b"\r\n", b"\n")
             for march, letters in BUILDS:
                 base = [a.replace("%s", march) for a in cc] + ["-O2"]
                 obj = os.path.join(scratch, "%s.%s.o" % (program, march))
