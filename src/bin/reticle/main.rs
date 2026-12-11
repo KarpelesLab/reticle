@@ -230,11 +230,14 @@ Options:
   --place-seed <n>   The seed of the placer's random choices. Placements of
                      one design under different seeds differ, and on a large
                      design so does what they make of its timing: a way to
-                     try several and keep the best.
+                     try several and keep the best. The 7 series' placement
+                     reads no seed unless `--place-refine anneal` or `both`
+                     asks for one.
   --route-attempts <n>
                      7 series: how many placements to try when a route does
-                     not converge, each with the next seed (default 2). A
-                     placement the router cannot finish costs a build its
+                     not converge, each with the next seed (default 2), and
+                     each annealed, since the first placement read no seed.
+                     A placement the router cannot finish costs a build its
                      time rather than its bitstream.
   --route-passes <n> 7 series: the most rip-up and reroute passes before a
                      route is given up (default 100)
@@ -375,13 +378,18 @@ Options:
                      same rate the move window aims to hold.
   --place-global <auto|always>
                      Which designs the global placement (SimPL's rounds of
-                     solving and spreading) places: `auto` (the default) a
-                     design dense enough to need it, `always` every one.
-  --place-refine <anneal|descend|both>
+                     solving and spreading) places: `auto` a design dense
+                     enough to need it (the default but on the 7 series),
+                     `always` every one (the 7 series' default).
+  --place-refine <anneal|descend|both|wander>
                      What improves the legalised placement: the seeded
-                     anneal (`anneal`, the default), a greedy descent over
-                     every site near each cell that uses no random number
-                     (`descend`), or the anneal and then the descent.
+                     anneal (`anneal`, the default but on the 7 series), a
+                     greedy descent over every site near each cell that
+                     uses no random number (`descend`), the anneal and then
+                     the descent (`both`), or passes that take each cell's
+                     first move under a falling threshold and then the
+                     descent (`wander`, the 7 series' default), which use
+                     no random number either.
   --timing           Print how long each stage of the flow took, to
                      stderr. Wall-clock numbers, so they belong in a
                      report and never in a test.
@@ -3602,6 +3610,16 @@ fn pair_options(
     }
 }
 
+/// Makes the next placement one the seed chooses: a refinement that reads no
+/// seed would place the same cells on the same sites again, so a retry with
+/// the next seed anneals first (`Refine::Both`) where it did not.
+fn seeded(options: &mut reticle::fpga::place::PlaceOptions) {
+    use reticle::fpga::place::Refine;
+    if matches!(options.refine, Refine::Descend | Refine::Wander) {
+        options.refine = Refine::Both;
+    }
+}
+
 /// `--route-attempts`: how many placements a 7-series build tries.
 fn route_attempts(args: &Args) -> Result<u32, String> {
     match args.option("route-attempts") {
@@ -5043,6 +5061,16 @@ fn write_xc7_bitstream(
     // `xray::PLACE_FLAT_STEPS`.
     options.flat_steps = reticle::fpga::xray::PLACE_FLAT_STEPS;
     options.flat_fraction = reticle::fpga::xray::PLACE_FLAT_FRACTION;
+    // This fabric's placement owes nothing to the seed unless the command line
+    // asks for the anneal: every design placed globally, then refined by
+    // threshold-accepting passes and a descent, none of which draws a random
+    // number. See `xray::PLACE_REFINE`.
+    if args.option("place-global").is_none() {
+        options.global_always = true;
+    }
+    if args.option("place-refine").is_none() {
+        options.refine = reticle::fpga::xray::PLACE_REFINE;
+    }
     // A pad's global buffer goes where the pad's own road reaches: see
     // `PlaceOptions::clock_roads`.
     options.clock_roads = fabric.clock_roads(&graph);
@@ -5692,6 +5720,7 @@ fn write_xc7_bitstream(
         {
             attempts_left -= 1;
             options.seed = options.seed.wrapping_add(1);
+            seeded(&mut options);
             eprintln!(
                 "note: {error}\nnote: placing again with seed {} and routing again \
                  (`--route-attempts`)",
@@ -5713,6 +5742,7 @@ fn write_xc7_bitstream(
         if off_network > 0 && attempts_left > 0 {
             attempts_left -= 1;
             options.seed = options.seed.wrapping_add(1);
+            seeded(&mut options);
             eprintln!(
                 "note: {off_network} clock pin(s) a global buffer drives were reached through \
                  general interconnect\nnote: placing again with seed {} and routing again \

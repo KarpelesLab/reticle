@@ -17,8 +17,18 @@
 //!
 //! It is a local search, so it ends in the nearest minimum of the placement
 //! it starts from. That is why it starts from [`super::global_place`]'s,
-//! which a seed does not touch either: see `docs/fpga-placement.md`,
-//! "A placement the seed does not choose".
+//! which a seed does not touch either, and why, given thresholds
+//! ([`super::Refine::Wander`]), it first makes two passes at each that take
+//! a cell's *first* move under the threshold, uphill or not, its sites taken
+//! in turn from a start that a fixed mix of the pass and the cell picks
+//! ([`mix`]). That is Dueck and Scheuer's threshold accepting (*Threshold
+//! accepting: a general purpose optimization algorithm appearing superior to
+//! simulated annealing*, J. Comp. Phys. 1990; quoted, not checked here), the
+//! anneal's escape from a local minimum without its random acceptance test.
+//! Alone, the descent left the Apple II for the Basys 3 at a wirelength of
+//! 29,836 where the anneal reaches 22,642 on average; the thresholds' passes
+//! took it to 27,517 and its routed critical path from 19.91 to 18.95 ns.
+//! See `docs/fpga-placement.md`, "A placement the seed does not choose".
 
 use std::collections::BTreeMap;
 

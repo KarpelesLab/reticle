@@ -719,6 +719,8 @@ fn the_rdp_routes_at_seed_1_without_placing_again() {
         .args(["--top", "n64_rdp_timing", "--speed-grade", "2"])
         .args(["--timing-driven", "--place-effort", "1"])
         .args(["--place-seed", "1", "--route-attempts", "1"])
+        // The placement of 2026-12-09, which the seed chose then.
+        .args(["--place-global", "auto", "--place-refine", "anneal"])
         .arg("--constraints")
         .arg(here.join("testdata/ip/n64_rdp_timing.rcf"))
         .arg("--output-dir")

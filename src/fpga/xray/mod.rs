@@ -4634,6 +4634,18 @@ pub const PLACE_FLAT_STEPS: u32 = 10;
 /// default of the other fabrics, 10, is unchanged.
 pub const PLACE_EFFORT: usize = 3;
 
+/// What refines this fabric's placements when `--place-refine` does not say
+/// ([`PlaceOptions::refine`](crate::fpga::place::PlaceOptions)), every design
+/// placed globally first: threshold-accepting passes and a descent, which
+/// read no seed, so one build of a design is every build of it.
+///
+/// Measured on 2026-12-12 over the 13 designs of `testdata/fpga/vivado/qor`,
+/// `examples/rv32_mcu` and the Apple II for the Basys 3: the seeded anneal's
+/// routed critical paths spread by 0.25 ns a design across five seeds on
+/// average (1.81 ns on the Apple II), and this places each design once. See
+/// `docs/fpga-placement.md`, "A placement the seed does not choose".
+pub const PLACE_REFINE: crate::fpga::place::Refine = crate::fpga::place::Refine::Wander;
+
 /// How many clocks a 7-series clock region's horizontal lines carry
 /// (`HCLK_CK_BUFHCLK0` to `11`), for
 /// [`PlaceOptions::clock_region_lines`](super::place::PlaceOptions).

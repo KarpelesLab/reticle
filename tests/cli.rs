@@ -1666,6 +1666,11 @@ fn verify_refutes_a_bad_design_and_writes_a_trace() {
 /// It catches a writer that ignores `--place-effort`: with the defaults
 /// forced, both builds are byte-identical. It would not catch one that
 /// honours that flag and drops another, since it changes only one.
+///
+/// The effort is the anneal's, and since 2026-12-12 the 7 series does not
+/// anneal unless asked (`xray::PLACE_REFINE`), so both builds ask; and it
+/// now also pins that `--place-refine` itself reaches the placer, the
+/// default's build differing from the anneal's.
 #[test]
 fn place_effort_changes_a_seven_series_placement() {
     let dir = scratch("place_effort_xc7");
@@ -1701,14 +1706,24 @@ fn place_effort_changes_a_seven_series_placement() {
         return;
     }
     assert_eq!(code, Some(0), "{stderr}");
-    let (code, stderr, quick_bit) = build("effort1.bit", &["--place-effort", "1"]);
+    let (code, stderr, anneal_bit) = build("anneal.bit", &["--place-refine", "anneal"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    let (code, stderr, quick_bit) = build(
+        "effort1.bit",
+        &["--place-refine", "anneal", "--place-effort", "1"],
+    );
     assert_eq!(code, Some(0), "{stderr}");
 
     let default_bytes = std::fs::read(default_bit).unwrap();
+    let anneal_bytes = std::fs::read(anneal_bit).unwrap();
     let quick_bytes = std::fs::read(quick_bit).unwrap();
     assert_ne!(
-        default_bytes, quick_bytes,
+        anneal_bytes, quick_bytes,
         "`--place-effort 1` built the same bitstream as the default effort"
+    );
+    assert_ne!(
+        default_bytes, anneal_bytes,
+        "`--place-refine anneal` built the same bitstream as the default refinement"
     );
 }
 
@@ -1757,6 +1772,11 @@ fn ssd1306_console_is_clocked_entirely_on_the_global_network() {
             "examples/basys3/ssd1306_console.rcf",
             "--place-effort",
             "3",
+            // The anneal's placement this was found at.
+            "--place-global",
+            "auto",
+            "--place-refine",
+            "anneal",
             "--output-dir",
             dir.to_str().unwrap(),
             "--bitstream",

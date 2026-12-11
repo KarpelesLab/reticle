@@ -80,7 +80,19 @@ fn routed_agrees_with_rtl(name: &str, seed: Option<&str>) -> Option<String> {
             "--top",
             "dut",
         ])
-        .args(seed.iter().flat_map(|s| ["--place-seed", *s]))
+        // A seed asks for the seeded placement it named before the 7 series'
+        // stopped reading one, so that each seed is still a placement of its
+        // own: see `a_placement_seed_chooses_the_placement`.
+        .args(seed.iter().flat_map(|s| {
+            [
+                "--place-seed",
+                *s,
+                "--place-global",
+                "auto",
+                "--place-refine",
+                "anneal",
+            ]
+        }))
         .arg("--constraints")
         .arg(dir.join("dut.rcf"))
         .arg("--output-dir")
@@ -156,12 +168,19 @@ fn a_negation_on_the_carry_chain_survives_routing() {
     }
 }
 
-/// **`--place-seed` chooses the placement, and the same seed the same
-/// one.** `dut.v` built twice under one seed gives one bitstream, and under
-/// another a different one. Would catch the option ignored (every seed the
-/// same bitstream) or the placement depending on anything but the seed
-/// (two runs of one seed differing); would not catch a seed whose
-/// placement is worse, which is what the option is for finding out.
+/// **`--place-seed` chooses the placement when the anneal is asked for, and
+/// the 7 series' own placement reads no seed.** Under `--place-refine
+/// anneal`, `dut.v` built twice under one seed gives one bitstream, and under
+/// another a different one; under the flow's default (`xray::PLACE_REFINE`),
+/// seeds 1 and 7 give one bitstream. Would catch the option ignored by the
+/// anneal (every seed the same bitstream), the placement depending on anything
+/// but the seed (two runs of one seed differing), or a seed leaking into the
+/// default's descent; would not catch a seed whose placement is worse, which
+/// is what the option is for finding out.
+///
+/// Until 2026-12-12 the default was the anneal, and this test asserted the
+/// first half alone, of the default; `docs/fpga-placement.md`, "A placement
+/// the seed does not choose", is why it is not the default now.
 #[test]
 fn a_placement_seed_chooses_the_placement() {
     let Some(root) = chipdb() else { return };
@@ -171,8 +190,9 @@ fn a_placement_seed_chooses_the_placement() {
         eprintln!("skipped: `testdata/` is not in the published crate");
         return;
     }
-    let build = |seed: &str, run: &str| -> Vec<u8> {
-        let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("place-seed-{seed}-{run}"));
+    let build = |seed: &str, run: &str, refine: &[&str]| -> Vec<u8> {
+        let out = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("place-seed-{seed}-{run}-{}", refine.join("-")));
         let _ = std::fs::remove_dir_all(&out);
         std::fs::create_dir_all(&out).unwrap();
         let bit = out.join("dut.bit");
@@ -189,6 +209,7 @@ fn a_placement_seed_chooses_the_placement() {
                 "dut",
             ])
             .args(["--place-seed", seed])
+            .args(refine)
             .arg("--constraints")
             .arg(dir.join("dut.rcf"))
             .arg("--output-dir")
@@ -205,9 +226,16 @@ fn a_placement_seed_chooses_the_placement() {
         );
         std::fs::read(&bit).unwrap()
     };
-    let (one, again, other) = (build("1", "a"), build("1", "b"), build("7", "a"));
+    let anneal = ["--place-refine", "anneal"];
+    let (one, again, other) = (
+        build("1", "a", &anneal),
+        build("1", "b", &anneal),
+        build("7", "a", &anneal),
+    );
     assert!(one == again, "one seed, two bitstreams");
     assert!(one != other, "two seeds, one bitstream");
+    let (one, other) = (build("1", "a", &[]), build("7", "a", &[]));
+    assert!(one == other, "the default placement read the seed");
 }
 
 /// **A route that does not converge is placed again with the next seed.**

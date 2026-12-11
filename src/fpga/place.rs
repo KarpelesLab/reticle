@@ -77,6 +77,18 @@
 //! `powf`: both are monotone in exactly the same way, and neither can
 //! differ in its last bit between one libm and another.
 //!
+//! The same seed giving the same placement is not the same as the
+//! placement not depending on the seed, and the anneal's does: on the 7
+//! series the routed critical path of one design moved between seeds by up
+//! to a tenth. So there is a second way to refine, which reads no seed at
+//! all ([`Refine::Wander`] and [`Refine::Descend`], `descend`): every design
+//! placed by `global_place`, then passes that take each cell's first move
+//! under a falling threshold, then a greedy descent, every cell and every
+//! site visited in a fixed order. The 7-series flow uses it by default;
+//! `docs/fpga-placement.md`, "A placement the seed does not choose", has
+//! what it was measured against. It asks nothing of libm either: its
+//! thresholds and its box are `+ - * /`, `floor` and `ceil`.
+//!
 //! # Failure
 //!
 //! A design that does not fit is reported, not approximated:
@@ -1555,8 +1567,11 @@ pub struct PlaceOptions {
     /// by; `None` for no such pass, and then [`place_keeping_rules`] keeps no
     /// [`BelRules`]. The 7-series flow gives it with its fitted delay model.
     pub bel_delays: Option<BelDelays>,
-    /// Place every design by [`global_place`], not only one dense enough
-    /// that [`dense_kinds`] names a kind. Off by default.
+    /// Place every design by `global_place` (SimPL's rounds of solving and
+    /// spreading), not only one dense enough that `dense_kinds` names a
+    /// kind; a sparse kind is then spread over the box around the first
+    /// solve that holds it at 0.6, not over every site of the fabric
+    /// (`near_the_solve`). Off by default, and on in the 7-series flow.
     pub global_always: bool,
     /// What improves the legalised placement, and each timing round's.
     pub refine: Refine,
@@ -1573,8 +1588,9 @@ pub enum Refine {
     /// The anneal, then the descent from where it ended.
     Both,
     /// The descent, after passes that take a cell's first move under a
-    /// falling threshold ([`WANDER_THRESHOLDS`]) in the wirelength stage:
-    /// threshold accepting, in a fixed order, and no seed either.
+    /// falling threshold (`WANDER_THRESHOLDS`) in the wirelength stage:
+    /// threshold accepting, in a fixed order, and no seed either. The
+    /// 7-series flow's default.
     Wander,
 }
 
