@@ -39,12 +39,34 @@
 //! sequence does not. Only a **representative set of pages** (the first
 //! three, the middle and the last two of the 1024) is exercised, not every
 //! one, to keep the halfword-level simulation bounded; the pages exercised
-//! are held byte for byte. Like `n64_cartsave`, the RTL device is held at
-//! the cartridge bus, not inside the running console: `n64_core`
-//! instantiates `n64_cart` with no parameter to switch a save chip on, so
-//! wiring it in is a follow-up. The RTL device and the executor's model
-//! were written together, so a shared misreading of the protocol would pass
-//! here; the pinned silicon identifier is the one check independent of both.
+//! are held byte for byte. The RTL device and the executor's model were
+//! written together, so a shared misreading of the protocol would pass here;
+//! the pinned silicon identifier is the one check independent of both.
+//!
+//! **The in-console test closes the wiring gap.** `n64_core` now takes a
+//! `FLASH_KIB` parameter alongside `SAVE_KIB` (both default 0 = no chip =
+//! today's open bus); set to 128 it muxes `n64_cartflash` onto the cartridge
+//! bus for the domain-2 window from `0x0800_0000`, the same single save-chip
+//! selector the SRAM uses — a cartridge carries at most one save chip, so
+//! fitting both is an elaboration error. `a_console_program_flashes_and_reads_\
+//! in_lockstep` runs a CPU program inside the whole console built that way: it
+//! drives the real command+DMA sequence — page mode, a PI DMA that fills the
+//! 128-byte page buffer, set-write-page, execute, for two pages — then read
+//! mode and a PI DMA of both pages back into RDRAM, and holds it to the
+//! executor (with its FlashRAM fitted) step for step. Every retired
+//! instruction agrees but for reads of PI_STATUS, whose I/O-busy and DMA-busy
+//! bits the RTL takes real clocks to clear and the executor does not, forgiven
+//! only at that one address. Then the pattern, recomputed here as an
+//! independent oracle, is shown byte for byte in the RTL's read-back RDRAM, in
+//! the executor's, and in the executor's flash array. It would catch the
+//! command register not driving the chip through the PI's halfword split, the
+//! fill DMA not reaching the page buffer, an execute committing to the wrong
+//! page in-console, or the read-back DMA returning the wrong bytes. It would
+//! **not** catch anything the program does not do (it programs two pages, not
+//! the whole 128 KiB — the device-level test above sweeps more), nor a
+//! processor fault both models share. At `FLASH_KIB = 0` the console is
+//! byte-for-byte the one without the chip, so every other console test is
+//! unchanged.
 //!
 //! The 64DD, which also answers domain 2 but as a disk drive through its
 //! own registers, is a follow-up and is not modelled on either side.
@@ -56,11 +78,14 @@ mod n64_asm;
 mod n64_bench;
 mod sdram_model;
 
+use reticle::ir::Design;
 use reticle::logic::Logic;
 use reticle::sim::{NetHandle, SimOptions, Simulator};
 
 use n64::cpu::Bus;
 use n64::machine::Machine;
+use n64_asm::{Image, assemble};
+use n64_bench::{Console, ENTRY, PRELUDE, Setup, Step, boot_stub, rom_image, sdram_design};
 
 /// Half a clock of the event simulator, in its ticks, as the bench uses.
 const HALF: u64 = 500;
@@ -490,5 +515,359 @@ fn absent_by_default_is_open_bus() {
     assert!(
         none,
         "with no save chip the command window must read open bus"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The save FlashRAM inside the running console
+// ---------------------------------------------------------------------------
+
+/// Whether `examples/n64` is in this copy of the crate. `examples/` is not in
+/// the published one, so the in-console test skips there, saying so.
+fn example() -> bool {
+    let here = n64_bench::root()
+        .join("examples/n64/reticle.proj")
+        .is_file();
+    if !here {
+        println!("skipping: examples/n64 is not in this copy of the crate");
+    }
+    here
+}
+
+/// PI_STATUS, the one register the program polls whose value is how far along a
+/// DMA or a direct write is: the executor finishes both instantly and the RTL
+/// does not, so a poll reads different values. The lockstep forgives exactly
+/// that, at this address, and nothing else.
+const PI_STATUS: u32 = 0x0460_0010;
+
+/// The save pattern a word by its index, recomputed as an independent oracle of
+/// what the program's staging loop stores: `0xABCD0000 + i * 0x01234567`.
+fn pat(index: u32) -> u32 {
+    0xABCD_0000u32.wrapping_add(index.wrapping_mul(0x0123_4567))
+}
+
+/// A 32-bit address as the processor's sign-extended 64-bit one.
+fn sext(addr: u32) -> u64 {
+    u64::from(addr)
+        | if addr >> 31 == 1 {
+            0xFFFF_FFFF_0000_0000
+        } else {
+            0
+        }
+}
+
+/// The pages the program programs and reads back: two, 256 bytes, kept small as
+/// the save-SRAM in-console test does; the device-level tests above sweep more.
+const FLASH_PATWORDS: u32 = 2 * 32; // 128 bytes a page, four bytes a word
+
+/// The console built with the 128 KiB FlashRAM switched on (`FLASH_KIB = 128`),
+/// every other parameter the console tests' default. `n64_cartflash.v` is only
+/// named in the branch `FLASH_KIB` selects, so it is added to the sources here.
+fn flash_console_design() -> Design {
+    let mut sources = n64_bench::core_sources();
+    sources.push(n64_bench::file("examples/n64/rtl/n64_cartflash.v"));
+    n64_bench::elaborate_top(
+        &sources,
+        "n64_core",
+        &[
+            ("EXPANSION", "1".to_owned()),
+            ("CACHE", "1".to_owned()),
+            ("VCLK_NUM", "2".to_owned()),
+            ("VCLK_DEN", "2".to_owned()),
+            ("FLASH_KIB", "128".to_owned()),
+        ],
+    )
+}
+
+/// A program that stages two pages of a pattern in RDRAM, programs them into the
+/// domain-2 FlashRAM through the real command interface — page mode, a PI DMA
+/// that fills the 128-byte page buffer, set-write-page, execute, once a page —
+/// then puts the chip in read mode, DMAs both pages back into a second RDRAM
+/// region, and prints `ok`. Every FlashRAM command is a 32-bit store to the
+/// register at 0x0801_0000, issued through `flashcmd` after PI I/O busy clears,
+/// the way the ROM's own `print` waits before each IS-Viewer write.
+fn flash_program() -> Image {
+    let body = "
+main:   li    t0, 0xA0100000               # stage the pattern in RDRAM
+        li    t1, 64                        # two pages, 32 words a page
+        li    t2, 0xABCD0000
+        li    t3, 0x01234567
+stage:  sw    t2, 0(t0)
+        addu  t2, t2, t3
+        addiu t0, t0, 4
+        addiu t1, t1, -1
+        bnez  t1, stage
+        nop
+
+        li    a2, 0xB4000000                # page 0: page mode
+        jal   flashcmd
+        nop
+        li    t0, PI_BASE                   # fill the 128-byte page buffer
+        li    t1, 0x00100000
+        sw    t1, 0x00(t0)                  # PI_DRAM_ADDR
+        li    t1, 0x08000000
+        sw    t1, 0x04(t0)                  # PI_CART_ADDR: the page buffer
+        li    t1, 127
+        sw    t1, 0x08(t0)                  # the fill DMA (RDRAM -> cart)
+f0:     lw    t1, 0x10(t0)                  # PI_STATUS: DMA busy
+        andi  t1, t1, 1
+        bnez  t1, f0
+        nop
+        li    a2, 0xA5000000                # set write page 0
+        jal   flashcmd
+        nop
+        li    a2, 0xD2000000                # execute: commit the buffer
+        jal   flashcmd
+        nop
+
+        li    a2, 0xB4000000                # page 1: page mode
+        jal   flashcmd
+        nop
+        li    t0, PI_BASE
+        li    t1, 0x00100080                # the second staged page
+        sw    t1, 0x00(t0)
+        li    t1, 0x08000000
+        sw    t1, 0x04(t0)
+        li    t1, 127
+        sw    t1, 0x08(t0)
+f1:     lw    t1, 0x10(t0)
+        andi  t1, t1, 1
+        bnez  t1, f1
+        nop
+        li    a2, 0xA5000001                # set write page 1
+        jal   flashcmd
+        nop
+        li    a2, 0xD2000000                # execute
+        jal   flashcmd
+        nop
+
+        li    a2, 0xF0000000                # read mode
+        jal   flashcmd
+        nop
+        li    t0, PI_BASE                   # both pages -> RDRAM read-back
+        li    t1, 0x00200000
+        sw    t1, 0x00(t0)                  # PI_DRAM_ADDR
+        li    t1, 0x08000000
+        sw    t1, 0x04(t0)                  # PI_CART_ADDR: the array
+        li    t1, 255
+        sw    t1, 0x0C(t0)                  # the read-back DMA (cart -> RDRAM)
+f2:     lw    t1, 0x10(t0)
+        andi  t1, t1, 1
+        bnez  t1, f2
+        nop
+
+        la    a0, msg
+        li    a1, 2
+        jal   print
+        nop
+done:   b     done
+        nop
+
+        # flashcmd: wait for PI I/O busy to clear, then store the 32-bit
+        # command in a2 to the FlashRAM command register (physical
+        # 0x0801_0000, uncached 0xA8010000). A direct write stands for the
+        # slower cartridge bus with I/O busy set; a second write while it is
+        # set is dropped, so each command waits first, as `print` does before
+        # each buffer write. The PI splits the 32-bit store into the opcode
+        # halfword to 0x0801_0000 and the offset halfword to 0x0801_0002, which
+        # is how `n64_cartflash` reconstructs a command on the 16-bit bus.
+flashcmd:
+        li    t9, PI_BASE
+fcw:    lw    t8, 0x10(t9)                  # PI_STATUS: I/O busy (bit 1)
+        andi  t8, t8, 2
+        bnez  t8, fcw
+        nop
+        li    t8, 0xA8010000
+        sw    a2, 0(t8)
+        jr    ra
+        nop
+msg:    .ascii \"ok\"
+";
+    assemble(&format!("{PRELUDE}\n{body}"), ENTRY, &[])
+        .unwrap_or_else(|e| panic!("the flash program: {e}"))
+}
+
+/// The RTL's events from the first one at `start`.
+fn after_stub(trace: &[Step], start: u64) -> &[Step] {
+    let at = trace
+        .iter()
+        .position(|s| s.pc == start && !s.trap)
+        .unwrap_or_else(|| panic!("the RTL never reached {start:#x}"));
+    &trace[at..]
+}
+
+/// Steps the executor once for each RTL event and compares. A read of PI_STATUS
+/// through an unmapped segment at the same instruction, same register, is how
+/// far a DMA or a direct write has got: the executor is given the RTL's value
+/// and the run goes on. Anything else — a different place, a trap on one side, a
+/// value that is not such a poll — is a divergence. `rom` is the cartridge both
+/// were given, for reading the instruction of a patch when the program runs
+/// from it. Returns the number of events that agreed.
+fn lockstep(m: &mut Machine, rom: &[u8], rtl: &[Step]) -> Result<usize, String> {
+    let mut agreed = 0usize;
+    for (i, want) in rtl.iter().enumerate() {
+        let pc = m.cpu.pc;
+        let pa = (pc & 0x1FFF_FFFF) as u32;
+        let direct = pc >> 30 & 3 == 2;
+        let cart = pa.checked_sub(0x1000_0000).map(|o| o as usize);
+        let insn = if !direct {
+            0
+        } else if pa < 0x0080_0000 || (0x0400_0000..0x0400_2000).contains(&pa) {
+            m.bus.read(pa)
+        } else if let Some(word) = cart.and_then(|o| rom.get(o..o + 4)) {
+            u32::from_be_bytes(word.try_into().expect("4 bytes"))
+        } else {
+            0
+        };
+        let base = m.cpu.gpr[(insn >> 21 & 31) as usize];
+        let got = m.step();
+        let same_place = got.trap == want.trap && got.pc == want.pc && got.reg == want.reg;
+        if same_place && got.value == want.value {
+            agreed += 1;
+            continue;
+        }
+        if same_place && !got.trap && got.reg != 0 {
+            let op = insn >> 26;
+            let load = matches!(op, 0x20..=0x27 | 0x37);
+            let offset = i64::from(i16::from_be_bytes([
+                (insn >> 8 & 0xFF) as u8,
+                (insn & 0xFF) as u8,
+            ]));
+            let addr = u32::try_from(base.wrapping_add(offset.cast_unsigned()) & 0xFFFF_FFFF)
+                .expect("32 bits");
+            let unmapped = (0x8000_0000..0xC000_0000).contains(&addr);
+            if load && unmapped && addr & 0x1FFF_FFFF == PI_STATUS {
+                m.cpu.gpr[usize::try_from(got.reg).expect("a register")] = want.value;
+                agreed += 1;
+                continue;
+            }
+            return Err(format!(
+                "event {i}: instruction {insn:#010x} at {pc:#018x} writing r{} differs \
+                 (executor {:#018x}, RTL {:#018x}) and is not a PI_STATUS poll",
+                got.reg, got.value, want.value
+            ));
+        }
+        return Err(format!(
+            "event {i}: the RTL {} at {:#018x} writing r{} = {:#018x}; the executor {} at \
+             {:#018x} writing r{} = {:#018x} (instruction {insn:#010x})",
+            if want.trap { "trapped" } else { "retired" },
+            want.pc,
+            want.reg,
+            want.value,
+            if got.trap { "trapped" } else { "retired" },
+            got.pc,
+            got.reg,
+            got.value
+        ));
+    }
+    Ok(agreed)
+}
+
+/// The FlashRAM switched on inside the whole console: a program programs two
+/// pages and reads them back through the real command+DMA interface, and is held
+/// to the executor — whose flash array is fitted — step for step and byte for
+/// byte. See the file header for what this does and does not catch.
+#[test]
+fn a_console_program_flashes_and_reads_in_lockstep() {
+    if !example() {
+        return;
+    }
+    // The pattern pinned at a few indices, worked out independently of the
+    // formula, and the silicon identifier, a documented constant neither model
+    // derives.
+    assert_eq!(pat(0), 0xABCD_0000);
+    assert_eq!(pat(1), 0xACF0_4567);
+    assert_eq!(pat(FLASH_PATWORDS - 1), 0xF37B_1459);
+    assert_eq!(SILICON_ID, 0x1111_8001_00C2_001D);
+
+    let program = flash_program();
+    let rom = rom_image(ENTRY, &program);
+    let stub = boot_stub(u32::try_from(program.words.len() * 4).expect("a small program"));
+    let design = flash_console_design();
+    let sdram = sdram_design();
+    let mut console = Console::new(&design, &sdram, &stub, &rom, Setup::default());
+    console.trace = Some(Vec::new());
+    console.run_until(400_000, "the program's text", |c| c.text.len() >= 2);
+    for _ in 0..200 {
+        console.clock();
+    }
+    console.check_sdram();
+    assert_eq!(console.text(), "ok");
+    assert_eq!(console.traps, 0, "an exception was taken");
+
+    // The RTL events from the first instruction after the stub, up to the final
+    // loop.
+    let trace = console.trace.take().expect("a trace");
+    let rtl = after_stub(&trace, sext(ENTRY));
+    let done = sext(program.symbol("done"));
+    let end = rtl.iter().position(|s| s.pc == done).expect("it finished");
+    let rtl = &rtl[..end];
+
+    // The executor with the FlashRAM fitted, booted to what the stub leaves,
+    // held to the RTL step for step.
+    let mut m = Machine::new(&rom);
+    m.bus.fit_save_flash();
+    m.boot_direct();
+    let agreed = lockstep(&mut m, &rom, rtl).unwrap_or_else(|e| panic!("after agreeing: {e}"));
+    assert_eq!(agreed, rtl.len(), "every event agreed");
+
+    // Byte for byte: the pattern, recomputed here, is what the RTL's flash read
+    // back into RDRAM, what the executor's model read back, and what the
+    // executor's flash array holds — so the in-console command+DMA round trip
+    // matches the executor's.
+    for i in 0..FLASH_PATWORDS {
+        let want = pat(i);
+        let at = 0x0020_0000 + 4 * i; // the read-back region
+        assert_eq!(console.rdram_word(at), want, "RTL read-back word {i}");
+        assert_eq!(m.bus.rdram_word(at), want, "executor read-back word {i}");
+        let fb = |b: u32| {
+            m.bus
+                .flash_byte(FLASH_BASE + 4 * i + b)
+                .expect("the flash array is fitted")
+        };
+        assert_eq!(
+            [fb(0), fb(1), fb(2), fb(3)],
+            want.to_be_bytes(),
+            "executor flash word {i}"
+        );
+    }
+    // The status identifier a game would read in status mode: the documented
+    // constant, independent of the round trip above.
+    assert_eq!(m.bus.flash_status(), Some(SILICON_ID));
+    // Nothing was programmed past the 128 KiB chip.
+    assert_eq!(m.bus.flash_byte(FLASH_BASE + FLASH_KIB_BYTES), None);
+}
+
+/// A domain-2 cartridge carries at most one save chip, so `n64_core` refuses a
+/// build that fits both the save SRAM and the FlashRAM: the `g_two_save_chips`
+/// branch is a zero-size array, which fails elaboration ("dimension size must
+/// be positive"). This proves the two can never both be muxed onto domain 2 —
+/// exactly the invariant the executor's model enforces by fitting `sram` XOR
+/// `flash`. It would **not** catch a wrong message or code, only that fitting
+/// both is rejected rather than silently letting one win.
+#[test]
+fn fitting_both_save_chips_is_an_elaboration_error() {
+    if !example() {
+        return;
+    }
+    // `elaborate_top` asserts on a diagnostic error, so the refusal is a
+    // panic; catch it rather than let it fail the test. The panic message is
+    // the rendered diagnostic, shown only if this assertion fails.
+    let both = std::panic::catch_unwind(|| {
+        let mut sources = n64_bench::core_sources();
+        sources.push(n64_bench::file("examples/n64/rtl/n64_cartsave.v"));
+        sources.push(n64_bench::file("examples/n64/rtl/n64_cartflash.v"));
+        n64_bench::elaborate_top(
+            &sources,
+            "n64_core",
+            &[
+                ("SAVE_KIB", "32".to_owned()),
+                ("FLASH_KIB", "128".to_owned()),
+            ],
+        );
+    });
+    assert!(
+        both.is_err(),
+        "fitting both a save SRAM and a FlashRAM on domain 2 must fail elaboration"
     );
 }
