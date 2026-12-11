@@ -568,6 +568,15 @@ pub struct Timing {
     /// that a critical connection takes a lookup table's fast input from a
     /// slack one and the negotiation moves the other; above one, never, and
     /// a search ends only on a free input or its own.
+    ///
+    /// A held input is claimed only from connections less critical than the
+    /// search, and a search's own pin is no exception when a connection at
+    /// least as critical holds it: it is ended on only when no other input
+    /// can be. Otherwise two connections at the criticality cap traded one
+    /// input pass after pass, the one on its own pin and the one that
+    /// claimed it, until the history charge outgrew the delay between the
+    /// pins: `qor/bram_fifo.v`'s first route took 50 passes and abandoned its
+    /// clean-up for it (`docs/fpga-xray.md`, "Routing that settles").
     pub claim_inputs: f64,
     /// The distance charge a search with any criticality weighs its estimate
     /// by, in place of [`RouteOptions::astar_weight`]; zero takes that.
@@ -1107,6 +1116,18 @@ struct State {
     /// And whose sink each is, by signal, or [`CONTESTED`] when two
     /// signals' sinks have the same only way in.
     owner: FastMap<NodeId, usize>,
+    /// Each interchangeable input ([`RouteOptions::equivalent`]) a sink
+    /// ends on, with every signal that ends there and the criticality its
+    /// connection was routed at: what a claim ([`Timing::claim_inputs`]) has
+    /// to beat. A node with no entry is held by no sink.
+    ///
+    /// Every holder and not the last: on an overused input, one holder
+    /// ripped up took the other's entry with its own, the input looked held
+    /// by nothing, and the two took it from each other every pass.
+    claimed: FastMap<NodeId, Vec<(usize, f64)>>,
+    /// The nodes each signal has filed in `claimed`, by signal, to take
+    /// out when it is ripped up.
+    claims_of: Vec<Vec<NodeId>>,
 }
 
 /// What [`State`] keeps of one physical node, together because the
@@ -1155,7 +1176,59 @@ impl State {
             group,
             reserved: vec![0; nodes.div_ceil(64)],
             owner: FastMap::default(),
+            claimed: FastMap::default(),
+            claims_of: Vec::new(),
         }
+    }
+
+    /// Files the interchangeable inputs `signal`'s sinks end on, each with
+    /// the criticality its connection was routed at, in place of what the
+    /// signal had filed before: see [`State::claimed`].
+    fn file_claims(
+        &mut self,
+        signal: usize,
+        ends: impl Iterator<Item = (NodeId, f64)>,
+        equivalent: &[u32],
+    ) {
+        self.drop_claims(signal);
+        if self.claims_of.len() <= signal {
+            self.claims_of.resize_with(signal + 1, Vec::new);
+        }
+        for (end, critical) in ends {
+            if equivalent.get(end as usize).is_some_and(|c| *c != u32::MAX) {
+                self.claimed
+                    .entry(end)
+                    .or_default()
+                    .push((signal, critical));
+                self.claims_of[signal].push(end);
+            }
+        }
+    }
+
+    /// Takes out what [`State::file_claims`] filed for `signal`.
+    fn drop_claims(&mut self, signal: usize) {
+        if let Some(ends) = self.claims_of.get_mut(signal) {
+            for end in ends.drain(..) {
+                if let Some(holders) = self.claimed.get_mut(&end) {
+                    holders.retain(|(holder, _)| *holder != signal);
+                    if holders.is_empty() {
+                        self.claimed.remove(&end);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The highest criticality at which a signal other than `signal` ends
+    /// a sink on `node`, or `None` when none does: see [`State::claimed`].
+    fn held_at(&self, node: NodeId, signal: usize) -> Option<f64> {
+        self.claimed.get(&node).and_then(|holders| {
+            holders
+                .iter()
+                .filter(|(holder, _)| *holder != signal)
+                .map(|(_, critical)| *critical)
+                .reduce(f64::max)
+        })
     }
 
     /// Whether the physical node `root` (see [`State::group`]) is the only
@@ -1423,6 +1496,7 @@ pub fn route(
                 kept_start
             };
             rip_up(&mut state, &mut routing, terminals.signal);
+            state.drop_claims(terminals.signal);
             rerouted += 1;
             // The box from the second pass on: the first is free, and so
             // quick, and a box costs a failed search wherever a pin's
@@ -1452,6 +1526,17 @@ pub fn route(
             }
             for root in state.roots(&route.nodes) {
                 state.usage[root as usize].occupancy += 1;
+            }
+            if options.timing.is_some() && !options.equivalent.is_empty() {
+                let ends = terminals.sinks.iter().enumerate().map(|(k, sink)| {
+                    let end = route
+                        .moved
+                        .iter()
+                        .find(|(pin, _)| *pin == sink.pin)
+                        .map_or(sink.node, |(_, node)| *node);
+                    (end, criticality[which].get(k).copied().unwrap_or(0.0))
+                });
+                state.file_claims(terminals.signal, ends, &options.equivalent);
             }
             routing.routes[terminals.signal] = Some(route);
         }
@@ -2985,20 +3070,32 @@ fn route_one(
                           seeds: &BTreeMap<NodeId, f64>,
                           bounds: Option<Bounds>|
              -> Option<Vec<PipId>> {
+                let attempt = |scratch: &mut Scratch, critical: f64| {
+                    let found = maze(
+                        graph, geometry, edges, state, scratch, seeds, sink.node, critical,
+                        present, options, barred, strict, bounds,
+                    );
+                    if found.is_some() || scratch.gave_up || options.equivalent.is_empty() {
+                        return found;
+                    }
+                    // Every input it could end on is held by something at
+                    // least as critical: the sink's own pin, whoever holds it.
+                    scratch.own_sink = true;
+                    let found = maze(
+                        graph, geometry, edges, state, scratch, seeds, sink.node, critical,
+                        present, options, barred, strict, bounds,
+                    );
+                    scratch.own_sink = false;
+                    found
+                };
                 scratch.gave_up = false;
-                let found = maze(
-                    graph, geometry, edges, state, scratch, seeds, sink.node, critical, present,
-                    options, barred, strict, bounds,
-                );
+                let found = attempt(scratch, critical);
                 if found.is_some() || !scratch.gave_up {
                     return found;
                 }
                 scratch.gave_up = false;
                 scratch.gave_ups += 1;
-                maze(
-                    graph, geometry, edges, state, scratch, seeds, sink.node, 0.0, present,
-                    options, barred, strict, bounds,
-                )
+                attempt(scratch, 0.0)
             };
             if let Some(near) = &near {
                 let seeds = near.seeds(geometry, &tree, sink.node, source, critical);
@@ -3117,6 +3214,10 @@ struct Scratch {
     present_cap_run: u32,
     /// [`Timing::claim_inputs`], or never.
     claim_inputs: f64,
+    /// Whether a search may end on its sink's own pin whoever holds it: set
+    /// for the search made again when one held to [`State::claimed`] found
+    /// no input it could end on.
+    own_sink: bool,
     /// [`Timing::critical_astar`], or zero.
     critical_astar: f64,
     /// [`RouteOptions::uncritical_present_cap`], grown or lifted as it says.
@@ -3388,6 +3489,7 @@ impl Scratch {
             present_cap: f64::INFINITY,
             present_cap_run: u32::MAX,
             claim_inputs: f64::INFINITY,
+            own_sink: false,
             critical_astar: 0.0,
             uncritical_cap: f64::INFINITY,
             budget: u64::MAX,
@@ -3880,11 +3982,24 @@ fn maze(
         .get(sink as usize)
         .copied()
         .unwrap_or(u32::MAX);
+    // A held input of the class is taken only by a search more critical than
+    // the connection that holds it, the sink's own included: two as critical
+    // as each other would otherwise take it from each other every pass, the
+    // one on its own pin and the one that claimed it, for as long as the
+    // delay between the pins outweighs the congestion (`State::claimed`).
+    // The sink's own pin is still the end of a search that has found no
+    // other (`Scratch::own_sink`).
     let claims = critical >= scratch.claim_inputs;
+    let own_sink = class == u32::MAX || scratch.own_sink;
+    let signal = scratch.signal;
     let interchangeable = |node: NodeId| {
         class != u32::MAX
             && options.equivalent.get(node as usize) == Some(&class)
-            && (claims || state.usage[state.group[node as usize] as usize].occupancy == 0)
+            && (state.usage[state.group[node as usize] as usize].occupancy == 0
+                || match state.held_at(node, signal) {
+                    Some(held) => claims && critical > held,
+                    None => claims || node == sink,
+                })
             && !tree.contains_key(&node)
     };
     let mut end = sink;
@@ -3899,7 +4014,7 @@ fn maze(
         if estimate > score(scratch.estimate_of(node)) {
             continue;
         }
-        if node == sink || interchangeable(node) {
+        if (node == sink && own_sink) || interchangeable(node) {
             reached = true;
             end = node;
             break;
@@ -4257,6 +4372,136 @@ mod tests {
         };
         assert_eq!(ends(f64::INFINITY), (Some(a), Some(b)));
         assert_eq!(ends(0.5), (Some(b), Some(a)));
+    }
+
+    /// **An input two sinks end on stays held by the one that is left when
+    /// the other is ripped up** ([`State::held_at`]). Signals 1 and 2 end on
+    /// node 5, at 0.9 and 0.5; each sees the other, a third sees the higher,
+    /// and once signal 1 drops its claims the input is held at 0.5, by signal
+    /// 2. Would catch the holders kept as one entry, the last filed, which an
+    /// overused input on Apple II showed: the second holder's rip-up took the
+    /// first's entry, the input looked free, and the two traded it every pass.
+    #[test]
+    fn a_claimed_input_keeps_every_holder() {
+        let mut state = State::new((0..8).collect());
+        let mut equivalent = vec![u32::MAX; 8];
+        equivalent[5] = 3;
+        equivalent[6] = 3;
+        state.file_claims(1, [(5, 0.9), (2, 0.9)].into_iter(), &equivalent);
+        state.file_claims(2, [(5, 0.5)].into_iter(), &equivalent);
+        assert_eq!(state.held_at(5, 1), Some(0.5));
+        assert_eq!(state.held_at(5, 2), Some(0.9));
+        assert_eq!(state.held_at(5, 3), Some(0.9));
+        assert_eq!(state.held_at(2, 3), None, "not an interchangeable input");
+        state.drop_claims(1);
+        assert_eq!(state.held_at(5, 3), Some(0.5));
+        state.file_claims(2, [(6, 0.7)].into_iter(), &equivalent);
+        assert_eq!(state.held_at(5, 3), None);
+        assert_eq!(state.held_at(6, 3), Some(0.7));
+    }
+
+    /// **Two connections as critical as each other do not take one input
+    /// from each other for ever** ([`State::claimed`]). Two sources reach one
+    /// cell's interchangeable inputs `a`, which delays nothing, and `b`, which
+    /// delays ten, each directly and alike. Whichever ends on `b` is the
+    /// longest path and is critical; allowed to claim `a` whenever it is
+    /// critical enough, it took `a` from the other, which ended on `b`, was the
+    /// critical one at the next pass and took `a` back, and the two traded
+    /// until the congestion charge outgrew the delay. A claim is now only of an
+    /// input held at a lower criticality, so the second claim is refused and
+    /// the route is legal in a few passes. Would catch a claim made against a
+    /// holder as critical; would not catch a claim refused against a less
+    /// critical holder, which `a_critical_connection_claims_a_held_fast_input`
+    /// catches.
+    #[test]
+    fn equally_critical_connections_do_not_trade_an_input() {
+        let mut arch = Arch::new("trade", "test", 1, 1);
+        let mut tile = TileType::new("t", "t_tile", 8, 8);
+        for name in ["out0", "out1", "a", "b"] {
+            tile.wires.push(WireDecl {
+                name: name.to_owned(),
+                dx: 0,
+                dy: 0,
+            });
+        }
+        for n in 0..2 {
+            let mut src = BelDecl::new(format!("src{n}"), "ff");
+            src.pins
+                .push(("o".to_owned(), WireRef::local(format!("out{n}"))));
+            tile.bels.push(src);
+        }
+        let mut dst = BelDecl::new("dst", "ff");
+        dst.pins.push(("i0".to_owned(), WireRef::local("a")));
+        dst.pins.push(("i1".to_owned(), WireRef::local("b")));
+        tile.bels.push(dst);
+        let ways = [("out0", "a"), ("out0", "b"), ("out1", "a"), ("out1", "b")];
+        for (k, (from, to)) in ways.iter().enumerate() {
+            tile.pips.push(PipDecl {
+                from: WireRef::local(*from),
+                to: WireRef::local(*to),
+                bits: vec![ConfigBit::new(0, u32::try_from(k).unwrap_or(0))],
+            });
+        }
+        arch.tile_types.push(tile);
+        arch.set_tile(0, 0, 0);
+        let graph = arch.build_graph();
+
+        let mut netlist = pairs(2);
+        netlist.pins[3].instance = 1;
+        netlist.pins[1].role = "i0".to_owned();
+        netlist.pins[3].role = "i1".to_owned();
+        netlist.instances[1].pins = vec![1, 3];
+        netlist.instances[3].pins.clear();
+        for instance in &mut netlist.instances {
+            instance.kind = "ff".to_owned();
+        }
+        let mut placement = Placement::new(netlist.instances.len(), graph.sites.len());
+        for (index, site) in ["X0Y0/src0", "X0Y0/dst", "X0Y0/src1"].iter().enumerate() {
+            placement.place(index, graph.site_index(site).expect("site"));
+        }
+        let node = |name: &str| -> NodeId {
+            let index = (0..graph.nodes.len())
+                .find(|i| graph.wire(NodeId::try_from(*i).unwrap_or(0)).full_name() == name)
+                .unwrap_or_else(|| panic!("no node {name}"));
+            NodeId::try_from(index).unwrap_or(0)
+        };
+        let (a, b) = (node("X0Y0/a"), node("X0Y0/b"));
+        let mut equivalent = vec![u32::MAX; graph.nodes.len()];
+        equivalent[a as usize] = 7;
+        equivalent[b as usize] = 7;
+        let mut delays = vec![0u32; graph.nodes.len()];
+        delays[b as usize] = 10;
+        let mut timing = Timing::for_netlist(&netlist, delays, 0);
+        timing.claim_inputs = 0.5;
+        // As the 7-series flow routes: a critical connection's charge capped,
+        // a criticality once given kept, and only congested signals rerouted.
+        timing.present_cap = 30.0;
+        timing.keep_criticality = true;
+        let options = RouteOptions {
+            equivalent,
+            timing: Some(timing),
+            reroute_congested_only: true,
+            present_growth: 1.3,
+            ..RouteOptions::default()
+        };
+        let (routing, report) = route(&netlist, &graph, &placement, &options).expect("it routes");
+        let mut ends: Vec<NodeId> = [0, 1]
+            .iter()
+            .filter_map(|signal| {
+                let pip = routing.route(*signal)?.pips.last()?;
+                Some(graph.pip(*pip).to)
+            })
+            .collect();
+        ends.sort_unstable();
+        let mut want = vec![a, b];
+        want.sort_unstable();
+        assert_eq!(ends, want, "one input each");
+        let overused: Vec<usize> = report.iterations.iter().map(|i| i.overused_nodes).collect();
+        assert!(
+            report.iterations.len() <= 6,
+            "{} passes, overuse {overused:?}",
+            report.iterations.len()
+        );
     }
 
     /// **The refinement gives a table's fast input to its latest input**

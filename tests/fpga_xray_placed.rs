@@ -248,6 +248,63 @@ const AWAITING_VIVADO: [(&str, &str); 5] = [
     ("plle2_base_probe", "xc7a100t-ftg256"),
 ];
 
+/// The probes whose `placed.txt` entry is Vivado's bitstream of routes the
+/// router no longer makes, until `run_placed.sh`, `decode_placed.sh` and
+/// `placed_features.py` are run on them again.
+///
+/// On 2026-12-12 a critical search stopped claiming a lookup table's input
+/// from a connection as critical as itself (`route::State::claimed`,
+/// `docs/fpga-xray.md`, "Routing that settles"), and these five were routed
+/// otherwise: with that change `fifo18e1_probe` differs from the build before it in
+/// 476 decoded features and `ramb18e1_probe` in 322, every one an
+/// interconnect pip or a `LUT.INIT` bit of a table whose inputs were given
+/// other pins. Nothing in that is wrong of Reticle; what is missing is
+/// Vivado's bitstream of the new routes, and the machine that found this had
+/// no Vivado to ask. [`only_the_routes_moved`] holds the rest of each probe to
+/// its entry meanwhile, and a probe matching its entry again fails the test,
+/// so that it leaves this list when the entry is made again.
+const ROUTED_SINCE: [(&str, &str); 5] = [
+    ("fifo18e1_probe", "xc7a100t-ftg256"),
+    ("fifo36e1_probe", "xc7a100t-ftg256"),
+    ("ibuf_intermdisable_probe", "xc7a100t-ftg256"),
+    ("iserdese2_probe", "xc7a100t-ftg256"),
+    ("ramb18e1_probe", "xc7a100t-ftg256"),
+];
+
+/// Every feature of a [`ROUTED_SINCE`] probe that is neither an interconnect
+/// tile's pip nor a lookup table's truth table is its `placed.txt` entry's,
+/// and the bitstream is not the entry. Would catch a router change that moved
+/// anything but wires and a table's pins — a site's mode, a block RAM's
+/// configuration, a pad, a clock buffer — on these probes; would not catch a
+/// pip or a truth-table bit Vivado would set otherwise for the new routes,
+/// which only its bitstream would.
+fn only_the_routes_moved(
+    name: &str,
+    device: &str,
+    ours: &BTreeSet<String>,
+    want: &BTreeSet<String>,
+) {
+    let routing = |feature: &String| {
+        feature.starts_with("INT_L_X")
+            || feature.starts_with("INT_R_X")
+            || feature.contains("LUT.INIT[")
+    };
+    let rest = |set: &BTreeSet<String>| -> BTreeSet<String> {
+        set.iter().filter(|f| !routing(f)).cloned().collect()
+    };
+    let (ours_rest, want_rest) = (rest(ours), rest(want));
+    let only_ours: Vec<_> = ours_rest.difference(&want_rest).collect();
+    let only_theirs: Vec<_> = want_rest.difference(&ours_rest).collect();
+    assert!(
+        only_ours.is_empty() && only_theirs.is_empty(),
+        "{name} on {device}, past its routes: Reticle only {only_ours:?}; Vivado only {only_theirs:?}"
+    );
+    assert!(
+        ours != want,
+        "{name} on {device}: matches placed.txt again; take it out of `ROUTED_SINCE`"
+    );
+}
+
 /// The manager's `CLKIN1`, in the netlist written for Vivado, is the output of
 /// a `BUFG`, as cd7ae789 made it; and in the bitstream it arrives on the clock
 /// row, a `BUFHCLK` track through the row's `HCLK_CMT_MUX_*_CLKIN1`, and not on
@@ -329,6 +386,22 @@ fn each_probe_is_vivados_bitstream_of_its_routes() {
             continue;
         }
         let want = &theirs[key];
+        if ROUTED_SINCE.contains(&(key.0.as_str(), key.1.as_str())) {
+            eprintln!(
+                "{} on {}: held to placed.txt but for its routes until Vivado is asked again",
+                key.0, key.1
+            );
+            only_the_routes_moved(&key.0, &key.1, &one.decoded, want);
+            assert!(
+                one.log
+                    .contains("the interconnect arcs those bits select are exactly the ones"),
+                "{} on {}: {}",
+                key.0,
+                key.1,
+                one.log
+            );
+            continue;
+        }
         let only_ours: Vec<_> = one.decoded.difference(want).collect();
         let only_theirs: Vec<_> = want.difference(&one.decoded).collect();
         if !only_ours.is_empty() || !only_theirs.is_empty() {
