@@ -37,6 +37,14 @@ const STEPS_PER_LINE: u64 = 2982;
 /// the ROM measures "a short while" `[T: cart_memory/write.rs]`.
 const LATCH_STEPS: u64 = 100;
 
+/// Cartridge save SRAM: the common 32 KiB chip in cartridge domain 2, at
+/// physical `0x0800_0000`, read and written byte-addressably by PI DMA
+/// like the ROM `[W: Cartridge Bus, "SRAM"]`. It is fitted only when
+/// [`Console::fit_save_sram`] asks; absent — the default — domain 2 is the
+/// PI's open bus, exactly as before.
+const SAVE_BASE: u32 = 0x0800_0000;
+const SAVE_SIZE: u32 = 0x8000;
+
 const FNV_START: u64 = 0xCBF2_9CE4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01B3;
 
@@ -83,6 +91,9 @@ pub struct Console {
     /// The first address something touched that nothing here decodes. The
     /// console would have frozen; this returns zero and remembers.
     pub unmapped: Option<u32>,
+    /// The cartridge save SRAM of domain 2, 32 KiB, when one is fitted;
+    /// `None` leaves domain 2 as the open bus. See [`SAVE_BASE`].
+    sram: Option<Vec<u8>>,
 }
 
 impl Console {
@@ -120,7 +131,24 @@ impl Console {
             steps: 0,
             next_line: STEPS_PER_LINE,
             unmapped: None,
+            sram: None,
         }
+    }
+
+    /// Fits the 32 KiB cartridge save SRAM at domain 2 (`0x0800_0000`),
+    /// cleared to zero. Absent by default, which keeps domain 2 as the
+    /// PI's open bus and every other test byte-for-byte unchanged.
+    pub fn fit_save_sram(&mut self) {
+        self.sram = Some(vec![0; SAVE_SIZE as usize]);
+    }
+
+    /// A byte of the save SRAM by physical address, for a test to check;
+    /// `None` when no SRAM is fitted or the address is outside it.
+    pub fn save_byte(&self, addr: u32) -> Option<u8> {
+        self.sram
+            .as_ref()?
+            .get(addr.wrapping_sub(SAVE_BASE) as usize)
+            .copied()
     }
 
     fn rom_word(&self, offset: u32) -> Option<u32> {
@@ -131,6 +159,12 @@ impl Console {
 
     /// A byte of the cartridge bus, for DMA.
     fn cart_byte(&self, addr: u32) -> u8 {
+        // Domain 2's save SRAM, when fitted: real memory a byte at a time.
+        if let Some(sram) = &self.sram
+            && let Some(&b) = sram.get(addr.wrapping_sub(SAVE_BASE) as usize)
+        {
+            return b;
+        }
         if (0x1000_0000..0x1FC0_0000).contains(&addr)
             && let Some(&b) = self.rom.get((addr - 0x1000_0000) as usize)
         {
@@ -332,6 +366,12 @@ impl Console {
                 let w = &mut self.isviewer[(to >> 2 & 0x3FFF) as usize];
                 let sh = 24 - 8 * (to & 3);
                 *w = (*w & !(0xFF << sh)) | b << sh;
+            } else if (SAVE_BASE..SAVE_BASE + SAVE_SIZE).contains(&to) {
+                // A save to domain 2's SRAM, when one is fitted.
+                let b = self.rdram_byte(ram.wrapping_add(i));
+                if let Some(sram) = &mut self.sram {
+                    sram[(to - SAVE_BASE) as usize] = b;
+                }
             }
         }
         self.pi[0] = ram.wrapping_add((size + 7) & !7) & 0x00FF_FFFE;
@@ -369,6 +409,17 @@ impl Console {
     }
 
     fn cart_read(&mut self, pa: u32, odd: bool) -> u32 {
+        // Domain 2's save SRAM, when fitted, is real memory and answers
+        // before the open-bus latch: the word at the address as given,
+        // down to bit 1, the same quirk the ROM has.
+        if let Some(sram) = &self.sram {
+            let off = pa
+                .wrapping_add(if odd { 2 } else { 0 })
+                .wrapping_sub(SAVE_BASE) as usize;
+            if let Some(b) = sram.get(off..off + 4) {
+                return u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+            }
+        }
         // The value last written to cartridge space is what the next read
         // returns, wherever it reads `[T: cart_memory/write.rs]`.
         if let Some((v, _)) = self.pi_latch.take() {
@@ -393,6 +444,15 @@ impl Console {
     }
 
     fn cart_write(&mut self, pa: u32, v: u32) {
+        // Domain 2's save SRAM, when fitted: a word store lands in it as
+        // real memory, big-endian, and sets no open-bus latch.
+        if let Some(sram) = &mut self.sram {
+            let off = pa.wrapping_sub(SAVE_BASE) as usize;
+            if off + 4 <= sram.len() {
+                sram[off..off + 4].copy_from_slice(&v.to_be_bytes());
+                return;
+            }
+        }
         if (0x13FF_0000..0x1400_0000).contains(&pa) {
             // The IS-Viewer `[T: isviewer.rs]`: a buffer at +0x20, and a
             // length written at +0x14 prints that much of it.
