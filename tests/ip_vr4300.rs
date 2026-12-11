@@ -1472,6 +1472,85 @@ fn the_predictor_folds_the_taken_branch_on_the_console_config() {
     );
 }
 
+/// A poorly predictable branch, to exercise the mispredict-and-refill path
+/// and show it is both correct and honestly costed. The loop toggles a
+/// register and branches on it, so a forward conditional branch alternates
+/// taken and not-taken every turn: the branch target buffer is wrong about
+/// half the time and the stream refills. The pipelined core's events are
+/// cross-checked against the overlap's, step for step — the overlap is the
+/// mode the lockstep and the cache corpus validate against the model, so
+/// matching it is matching them — and the clocks are printed for both so
+/// the mispredict cost is visible, not hidden.
+///
+/// What it would catch: a mispredict that commits the wrong instruction, a
+/// refill that loses or repeats one, a flush that corrupts the toggling
+/// register — any of these moves an event, and the cross-check names the
+/// step. What it would not: a cost (the overlap, one ahead, has no
+/// mispredict here, so this is not an equal-speed claim — only an
+/// equal-result one).
+#[test]
+fn a_poorly_predictable_branch_stays_correct_through_the_refill() {
+    let boot: [u32; 4] = [
+        0x3C08_8000, // LUI  r8, 0x8000
+        0x3508_1000, // ORI  r8, r8, 0x1000
+        0x0100_0008, // JR   r8
+        0x0000_0000, // NOP
+    ];
+    // top: r9++ ; r16 = r9 & 1 ; BEQ r16,r0,+1 (skip the odd-only add when
+    // even) ; NOP ; ADDIU r11,r11,1 (odd only) ; ADDIU r12,r12,1 ; BEQ loop.
+    let body: [u32; 7] = [
+        0x2529_0001, // ADDIU r9, r9, 1
+        0x3130_0001, // ANDI  r16, r9, 1
+        0x1200_0001, // BEQ   r16, r0, +1   (alternates taken/not-taken)
+        0x0000_0000, // NOP (delay slot)
+        0x256B_0001, // ADDIU r11, r11, 1   (only when r9 is odd)
+        0x258C_0001, // ADDIU r12, r12, 1
+        0x1000_FFF9, // BEQ   r0, r0, the loop top
+    ];
+    // The back branch sits at index 6, its delay slot is the NOP that the
+    // boot's own padding supplies at index 7's address; add one.
+    let mut image = BTreeMap::new();
+    for (i, word) in boot.iter().enumerate() {
+        image.insert(0x1FC0_0000 + 4 * u32::try_from(i).expect("fits"), *word);
+    }
+    for (i, word) in body.iter().enumerate() {
+        image.insert(0x1000 + 4 * u32::try_from(i).expect("fits"), *word);
+    }
+    image.insert(0x1000 + 4 * 7, 0x0000_0000); // NOP, the back branch's slot
+
+    let run = |design: &Design, steps: usize| -> (Vec<Event>, u64) {
+        let mut core = Core::new(design, &image, Bus::Prompt);
+        let mut events = Vec::with_capacity(steps);
+        let before = core.clocks;
+        for _ in 0..steps {
+            let e = core.step();
+            assert!(!e.trap, "the branchy loop trapped");
+            events.push(e);
+        }
+        (events, core.clocks - before)
+    };
+    const STEPS: usize = 600;
+    let (ov_events, ov_clocks) = run(cache_design(), STEPS);
+    let (pf_events, pf_clocks) = run(cache_pipe_design(), STEPS);
+    assert_eq!(
+        pf_events, ov_events,
+        "the pipelined core and the overlap diverge on a mispredicting branch"
+    );
+    println!(
+        "a poorly predictable branch, {STEPS} steps: overlap {ov_clocks} clocks ({:.3} \
+         an instruction), pipelined {pf_clocks} ({:.3}) — the refill's cost, correct throughout",
+        ov_clocks as f64 / STEPS as f64,
+        pf_clocks as f64 / STEPS as f64,
+    );
+    // The pipelined core pays for its mispredicts (more clocks than the
+    // one-ahead overlap) but never more than the plain machine would.
+    assert!(pf_clocks >= ov_clocks, "a free mispredict is suspicious");
+    assert!(
+        pf_clocks <= 2 * STEPS as u64,
+        "the refill costs more than the multi-cycle machine: {pf_clocks} for {STEPS}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // CP1
 // ---------------------------------------------------------------------------
