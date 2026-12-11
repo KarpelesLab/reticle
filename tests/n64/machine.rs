@@ -45,8 +45,88 @@ const LATCH_STEPS: u64 = 100;
 const SAVE_BASE: u32 = 0x0800_0000;
 const SAVE_SIZE: u32 = 0x8000;
 
+/// Cartridge save FlashRAM: the 128 KiB (1 Mbit) flash chip of cartridge
+/// domain 2, reached through a command register at `0x0801_0000` and a
+/// status word at `0x0800_0000`, its array read and its page buffer filled
+/// by PI DMA `[W: Cartridge Bus, "FlashRAM"]`. Fitted only when
+/// [`Console::fit_save_flash`] asks; absent — the default — domain 2 is the
+/// PI's open bus, exactly as before. It and the SRAM are never both fitted.
+const FLASH_BASE: u32 = 0x0800_0000;
+const FLASH_SIZE: u32 = 0x2_0000;
+/// Where a 32-bit command is written. Inside the data window, so a command
+/// is a CPU store here while a read of the window returns status or array.
+const FLASH_CMD: u32 = 0x0801_0000;
+/// The 64-bit silicon identifier a status read returns, the documented
+/// Macronix value. This is a **reading**, not measured here, which is why
+/// the RTL takes it as a parameter and the test pins it as a literal.
+const FLASH_SILICON_ID: u64 = 0x1111_8001_00C2_001D;
+
 const FNV_START: u64 = 0xCBF2_9CE4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01B3;
+
+/// What a FlashRAM command put the chip in: a status read, a flat array
+/// read, filling the page buffer, or an armed erase `[W: Cartridge Bus,
+/// "FlashRAM"]`. At power-up it is status mode.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FlashMode {
+    Status,
+    Read,
+    Page,
+    Erase,
+}
+
+/// The cartridge save FlashRAM, when one is fitted. See [`FLASH_BASE`].
+struct Flash {
+    /// The 128 KiB array, zero-initialised to match the RTL device's
+    /// block RAM (a blank part is all ones; the model's `0xFF` comes from
+    /// an erase, which the test exercises).
+    mem: Vec<u8>,
+    /// The 128-byte page buffer a DMA fills before an execute commits it.
+    buf: [u8; 128],
+    mode: FlashMode,
+    /// The 128-byte page the next execute writes, and the one it erases.
+    write_page: u16,
+    erase_page: u16,
+}
+
+impl Flash {
+    /// Acts on a 32-bit command written to [`FLASH_CMD`]. The opcode is the
+    /// top byte; an offset, when one is used, is the low bits.
+    fn command(&mut self, v: u32) {
+        match v >> 24 {
+            0xE1 => self.mode = FlashMode::Status,
+            0xF0 => self.mode = FlashMode::Read,
+            0xB4 => self.mode = FlashMode::Page,
+            0x78 => self.mode = FlashMode::Erase,
+            0xA5 => self.write_page = (v & 0x3FF) as u16,
+            0x4B => self.erase_page = (v & 0x3FF) as u16,
+            0xD2 => self.execute(),
+            _ => {}
+        }
+    }
+
+    /// An execute: in page mode the buffer replaces the chosen page; in
+    /// erase mode the chosen page becomes all ones. (The real part can only
+    /// clear bits on a program and must erase first; this replaces, as the
+    /// RTL device does, so the two lockstep.)
+    fn execute(&mut self) {
+        match self.mode {
+            FlashMode::Page => {
+                let base = self.write_page as usize * 128;
+                if let Some(page) = self.mem.get_mut(base..base + 128) {
+                    page.copy_from_slice(&self.buf);
+                }
+            }
+            FlashMode::Erase => {
+                let base = self.erase_page as usize * 128;
+                if let Some(page) = self.mem.get_mut(base..base + 128) {
+                    page.fill(0xFF);
+                }
+            }
+            FlashMode::Status | FlashMode::Read => {}
+        }
+    }
+}
 
 /// Everything on the processor's bus.
 pub struct Console {
@@ -94,6 +174,10 @@ pub struct Console {
     /// The cartridge save SRAM of domain 2, 32 KiB, when one is fitted;
     /// `None` leaves domain 2 as the open bus. See [`SAVE_BASE`].
     sram: Option<Vec<u8>>,
+    /// The cartridge save FlashRAM of domain 2, 128 KiB, when one is
+    /// fitted; `None` leaves domain 2 as the open bus. Never fitted
+    /// alongside [`Console::sram`]. See [`FLASH_BASE`].
+    flash: Option<Flash>,
 }
 
 impl Console {
@@ -132,6 +216,7 @@ impl Console {
             next_line: STEPS_PER_LINE,
             unmapped: None,
             sram: None,
+            flash: None,
         }
     }
 
@@ -151,6 +236,36 @@ impl Console {
             .copied()
     }
 
+    /// Fits the 128 KiB cartridge save FlashRAM at domain 2
+    /// (`0x0800_0000`), its array zeroed and status mode selected, as the
+    /// RTL device comes up. Absent by default, which keeps domain 2 as the
+    /// PI's open bus. Not fitted alongside the SRAM.
+    pub fn fit_save_flash(&mut self) {
+        self.flash = Some(Flash {
+            mem: vec![0; FLASH_SIZE as usize],
+            buf: [0; 128],
+            mode: FlashMode::Status,
+            write_page: 0,
+            erase_page: 0,
+        });
+    }
+
+    /// A byte of the flash array by physical address, for a test to check;
+    /// `None` when no FlashRAM is fitted or the address is outside it.
+    pub fn flash_byte(&self, addr: u32) -> Option<u8> {
+        self.flash
+            .as_ref()?
+            .mem
+            .get(addr.wrapping_sub(FLASH_BASE) as usize)
+            .copied()
+    }
+
+    /// The 64-bit status/identifier word a status-mode read returns, for a
+    /// test to pin; `None` when no FlashRAM is fitted.
+    pub fn flash_status(&self) -> Option<u64> {
+        self.flash.as_ref().map(|_| FLASH_SILICON_ID)
+    }
+
     fn rom_word(&self, offset: u32) -> Option<u32> {
         let at = offset as usize;
         let b = self.rom.get(at..at + 4)?;
@@ -159,6 +274,16 @@ impl Console {
 
     /// A byte of the cartridge bus, for DMA.
     fn cart_byte(&self, addr: u32) -> u8 {
+        // Domain 2's save FlashRAM, when fitted: the array in read mode,
+        // the status word in status mode, a byte at a time.
+        if let Some(flash) = &self.flash
+            && (FLASH_BASE..FLASH_BASE + FLASH_SIZE).contains(&addr)
+        {
+            return match flash.mode {
+                FlashMode::Status => (FLASH_SILICON_ID >> (8 * (7 - (addr & 7)))) as u8,
+                _ => flash.mem[(addr - FLASH_BASE) as usize],
+            };
+        }
         // Domain 2's save SRAM, when fitted: real memory a byte at a time.
         if let Some(sram) = &self.sram
             && let Some(&b) = sram.get(addr.wrapping_sub(SAVE_BASE) as usize)
@@ -366,6 +491,19 @@ impl Console {
                 let w = &mut self.isviewer[(to >> 2 & 0x3FFF) as usize];
                 let sh = 24 - 8 * (to & 3);
                 *w = (*w & !(0xFF << sh)) | b << sh;
+            } else if (FLASH_BASE..FLASH_BASE + 128).contains(&to)
+                && self
+                    .flash
+                    .as_ref()
+                    .is_some_and(|f| f.mode == FlashMode::Page)
+            {
+                // A DMA into domain 2's FlashRAM page buffer, in page mode.
+                // Checked before the SRAM window, which overlaps this one;
+                // the two chips are never both fitted.
+                let b = self.rdram_byte(ram.wrapping_add(i));
+                if let Some(flash) = &mut self.flash {
+                    flash.buf[(to - FLASH_BASE) as usize] = b;
+                }
             } else if (SAVE_BASE..SAVE_BASE + SAVE_SIZE).contains(&to) {
                 // A save to domain 2's SRAM, when one is fitted.
                 let b = self.rdram_byte(ram.wrapping_add(i));
@@ -409,6 +547,30 @@ impl Console {
     }
 
     fn cart_read(&mut self, pa: u32, odd: bool) -> u32 {
+        // Domain 2's save FlashRAM, when fitted, answers before the
+        // open-bus latch: the status/identifier word in status mode (the
+        // high half at the base, the low half four bytes on), else the
+        // array word as flat memory, big-endian.
+        if let Some(flash) = &self.flash
+            && (FLASH_BASE..FLASH_BASE + FLASH_SIZE).contains(&pa)
+        {
+            return match flash.mode {
+                FlashMode::Status => {
+                    if pa & 4 == 0 {
+                        (FLASH_SILICON_ID >> 32) as u32
+                    } else {
+                        FLASH_SILICON_ID as u32
+                    }
+                }
+                _ => {
+                    let off = (pa - FLASH_BASE) as usize;
+                    flash
+                        .mem
+                        .get(off..off + 4)
+                        .map_or(0, |b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+                }
+            };
+        }
         // Domain 2's save SRAM, when fitted, is real memory and answers
         // before the open-bus latch: the word at the address as given,
         // down to bit 1, the same quirk the ROM has.
@@ -444,6 +606,18 @@ impl Console {
     }
 
     fn cart_write(&mut self, pa: u32, v: u32) {
+        // Domain 2's save FlashRAM, when fitted: a store to the command
+        // register drives the chip; any other store in its window is
+        // consumed (the array is written only by DMA into the page buffer,
+        // then an execute), and sets no open-bus latch.
+        if let Some(flash) = &mut self.flash
+            && (FLASH_BASE..FLASH_BASE + FLASH_SIZE).contains(&pa)
+        {
+            if pa == FLASH_CMD {
+                flash.command(v);
+            }
+            return;
+        }
         // Domain 2's save SRAM, when fitted: a word store lands in it as
         // real memory, big-endian, and sets no open-bus latch.
         if let Some(sram) = &mut self.sram {
