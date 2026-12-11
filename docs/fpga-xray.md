@@ -3720,6 +3720,19 @@ placements and not a measurement. Both builds: every set bit decoded
 frame with a wrong ECC, and the arcs the bits select exactly the
 router's.
 
+The Constrained Baseline decoder, routed the same way at 9.0 ns asked
+(the command of `ip/video/h264_dec/README.md`, *The fourth round*),
+before and after on one base (`5d890683`): 20 142 → 20 090 lookup
+tables, 527 → 645 enable nets, 39 610 → 39 560 signals routed, all of
+them; **9.60 ns (7 endpoints over 9.0, the parser's bit window latest)
+→ 9.73 ns (9 over, the CAVLC block's `d_signs` latest)**. The before
+column is the README's fifth-round figure to the endpoint. One seed
+each, so 0.13 ns is two placements and not a measurement of the
+enables; it was not separated further. Both: 1 398 581 and 1 392 063
+set bits decoded, 0 unexplained, no tile without a segbits file, no
+frame with a wrong ECC, the arcs exactly the router's and the block RAM
+ties.
+
 `tests/synth_partial_writes.rs` holds four shapes of it, each simulated
 against its source and each checked to have no flip-flop choosing
 between its own output and something else through multiplexers; all
