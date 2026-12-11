@@ -797,8 +797,8 @@ const PMP_FAULTS: &[Fault] = &[
     Fault {
         name: "the highest-numbered match wins, not the lowest",
         file: "rv64imac.v",
-        find: "                    if (!found) begin",
-        replace: "                    if (1'b1) begin",
+        find: "lowest[k] = hit[k] & ~(|(hit & below));",
+        replace: "lowest[k] = hit[k] & ~(|(hit >> (k + 1)));",
     },
     Fault {
         name: "an unmatched access is denied in M",
@@ -843,7 +843,7 @@ const PMP_FAULTS: &[Fault] = &[
     Fault {
         name: "a page is always taken as uniform",
         file: "rv64imac.v",
-        find: "uni  = whole[k];",
+        find: "uni  = ~(|touch) | (|(first & whole));",
         replace: "uni  = 1'b1;",
     },
     Fault {

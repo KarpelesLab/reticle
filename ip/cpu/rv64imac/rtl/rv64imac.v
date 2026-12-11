@@ -393,42 +393,53 @@ module rv64imac #(
     // M and denied below M. Checked on the access's base address — a
     // documented granularity (README): a PMP region must be at least as
     // large as, and aligned to, the access, which page-granular PMP is.
+    // Written flat rather than as a loop that stops at the first match:
+    // every region is matched at once, each `pmpaddr` compared with the
+    // address once (region k's top, region k+1's bottom), and the lowest
+    // match is picked by a mask per region, not by a chain through them.
     function pmp_ok;
         input [55:0] addr;
         input [1:0]  acc;
         input [1:0]  prv;
         integer k;
-        reg [53:0] a4, ai, lower, mask;
+        reg [53:0] a4, ai, mask;
         reg [7:0]  cfg;
-        reg        found, match_k, allow;
+        reg [PMPN1-1:0] lt, hit, ok, lowest, below;
+        reg        found, allow;
         begin
             if (PMP_REGIONS == 0) begin
                 pmp_ok = 1'b1;
             end else begin
-                a4    = addr[55:2];
-                found = 1'b0;
-                allow = 1'b0;
+                a4     = addr[55:2];
+                lt     = 0;
+                hit    = 0;
+                ok     = 0;
+                lowest = 0;
+                below  = 0;
+                for (k = 0; k < PMP_REGIONS; k = k + 1)
+                    lt[k] = (a4 < pmpaddr_r[k]);
                 for (k = 0; k < PMP_REGIONS; k = k + 1) begin
-                    if (!found) begin
-                        cfg = pmpcfg_r[k];
-                        ai  = pmpaddr_r[k];
-                        if (cfg[4:3] == 2'd0) begin
-                            match_k = 1'b0;                     // OFF
-                        end else if (cfg[4:3] == 2'd1) begin    // TOR
-                            lower = (k == 0) ? 54'd0 : pmpaddr_r[(k == 0) ? 0 : k-1];
-                            match_k = (a4 >= lower) & (a4 < ai);
-                        end else if (cfg[4:3] == 2'd2) begin    // NA4
-                            match_k = (a4 == ai);
-                        end else begin                          // NAPOT
-                            mask = ai ^ (ai + 54'd1);
-                            match_k = ((a4 & ~mask) == (ai & ~mask));
-                        end
-                        if (match_k) begin
-                            found = 1'b1;
-                            allow = pmp_perm(cfg, acc, prv);
-                        end
+                    cfg = pmpcfg_r[k];
+                    ai  = pmpaddr_r[k];
+                    if (cfg[4:3] == 2'd0) begin
+                        hit[k] = 1'b0;                          // OFF
+                    end else if (cfg[4:3] == 2'd1) begin        // TOR: [pmpaddr[k-1], pmpaddr[k])
+                        hit[k] = ((k == 0) ? 1'b1 : ~lt[(k == 0) ? 0 : k-1]) & lt[k];
+                    end else if (cfg[4:3] == 2'd2) begin        // NA4
+                        hit[k] = (a4 == ai);
+                    end else begin                              // NAPOT
+                        mask = ai ^ (ai + 54'd1);
+                        hit[k] = ((a4 & ~mask) == (ai & ~mask));
                     end
+                    ok[k] = pmp_perm(cfg, acc, prv);
                 end
+                // Region k decides when it matches and none below it does.
+                for (k = 0; k < PMP_REGIONS; k = k + 1) begin
+                    lowest[k] = hit[k] & ~(|(hit & below));
+                    below[k]  = 1'b1;
+                end
+                found = |hit;
+                allow = |(lowest & ok);
                 if (!found) allow = (prv == PRV_M);
                 pmp_ok = allow;
             end
@@ -458,8 +469,8 @@ module rv64imac #(
         reg [7:0]  cfg;
         reg [PMPN1:0] lt, eq;           // pmpaddr[j][53:10] < pg, == pg
         reg [PMPN1-1:0] lz;             // pmpaddr[j][9:0] == 0
-        reg [PMPN1-1:0] touch, whole, perm;
-        reg        seen, uni, ok;
+        reg [PMPN1-1:0] touch, whole, perm, first, below;
+        reg        uni, ok;
         begin
             if (PMP_REGIONS == 0) begin
                 pmp_page = 2'b11;
@@ -470,6 +481,8 @@ module rv64imac #(
                 touch = 0;
                 whole = 0;
                 perm  = 0;
+                first = 0;
+                below = 0;
                 for (k = 0; k < PMP_REGIONS; k = k + 1) begin
                     hi = pmpaddr_r[k][53:10];
                     lt[k] = (hi < pg);
@@ -504,16 +517,14 @@ module rv64imac #(
                     end
                     perm[k] = pmp_perm(cfg, ACC_X, prv);
                 end
-                seen = 1'b0;
-                uni  = 1'b1;
-                ok   = (prv == PRV_M);
+                // The lowest region touching the page decides, as in
+                // `pmp_ok`; none touching it is the no-match decision.
                 for (k = 0; k < PMP_REGIONS; k = k + 1) begin
-                    if (!seen && touch[k]) begin
-                        seen = 1'b1;
-                        uni  = whole[k];
-                        ok   = perm[k];
-                    end
+                    first[k] = touch[k] & ~(|(touch & below));
+                    below[k] = 1'b1;
                 end
+                uni  = ~(|touch) | (|(first & whole));
+                ok   = (|touch) ? (|(first & perm)) : (prv == PRV_M);
                 pmp_page = {uni, ok};
             end
         end
