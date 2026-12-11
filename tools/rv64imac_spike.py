@@ -49,6 +49,14 @@ writes, no ARM register and no settable `time`, so:
               that the `zkr` programs ran with Zkr off on both sides,
               every `seed` access an illegal instruction on both, and a
               poll for ES16 never ended (`the model did not halt`)
+  triggers    the `trig` kind runs with two triggers on both sides
+              (`--triggers=2`, `Config(triggers=2)`), as the RTL core's
+              TRIGGERS=2; every other kind with none. Its triggers are
+              armed in M with MIE clear, where Spike's never fire
+              (`SpikeChoices.trig_quiet`), so `trig_fires`, a directed
+              program built here, makes each kind of match fire with MIE
+              set. Until 2026-12-11 the `trig` programs ran with none on
+              either side and disagreed at their first `tselect` write
 
 The model runs each variant on `SpikePlatform` below, which gives it the
 same CLINT registers and `tohost`, and as `SpikeChoices`, the model with
@@ -745,11 +753,84 @@ def differences(theirs, mine, hart, res):
     return ", ".join(out)
 
 
+def trig_fires():
+    """A directed program for Sdtrig (N24), Spike's platform only: the
+    `trig` kind arms its triggers in M with mstatus.MIE clear, where
+    Spike's triggers stay quiet (`SpikeChoices.trig_quiet`), so in the
+    corpus no trigger fires on either side. Here each kind of match is
+    armed in M with MIE set (and `mie` 0, so no interrupt is taken) and
+    made to fire: an execute address, a load address, a store address,
+    a 64-bit store-data value; then the same load with MIE clear, which
+    must not fire in Spike's reading, and a load of another address,
+    which fires in nobody's. The handler (MIE clear, so quiet) steps over
+    the instruction and returns with MRET, which sets MIE again. `tdata1`
+    is read back after each arm. Added 2026-12-11."""
+    a = gen.Asm()
+    handler, start, data = a.new_label(), a.new_label(), 0x8000
+    a.jal(0, start)
+    a.label(handler)
+    a.csr("csrrs", 28, 0x341, 0)                    # mepc
+    a.opi("addi", 28, 28, 4)
+    a.csrw(0x341, 28)
+    a.csr("csrrs", 29, 0x342, 0)                    # mcause
+    a.csr("csrrs", 30, 0x343, 0)                    # mtval
+    a.emit32(gen.MRET)
+    a.label(start)
+    a.la(5, handler)
+    a.csrw(0x305, 5)                                # mtvec
+    a.li(7, data)
+    a.li(8, 0x1234_5678_9ABC_DEF0)
+    a.csr("csrrsi", 0, 0x300, 8)                    # MIE
+    m2 = gen.TRIG_TYPE2 | gen.TRIG_M
+
+    def arm(index, tdata2_reg, tdata1):
+        a.opi("addi", 4, 0, index)
+        a.csrw(0x7A0, 4)
+        a.csrw(0x7A2, tdata2_reg)
+        a.li(9, tdata1)
+        a.csrw(0x7A1, 9)
+        a.csr("csrrs", 10, 0x7A1, 0)                # read back
+
+    target = a.new_label()
+    a.la(6, target)
+    arm(0, 6, m2 | gen.TRIG_EXEC)
+    a.label(target)
+    a.opi("addi", 11, 0, 1)                         # fires; skipped
+    a.csrw(0x7A1, 0)
+    arm(1, 7, m2 | gen.TRIG_LOAD)
+    a.load("ld", 12, 7, 0)                          # fires
+    a.csr("csrrci", 0, 0x300, 8)
+    a.load("ld", 13, 7, 0)                          # MIE clear: quiet in Spike
+    a.csr("csrrsi", 0, 0x300, 8)
+    a.load("ld", 14, 7, 8)                          # another address: no match
+    a.csrw(0x7A1, 0)
+    arm(0, 7, m2 | gen.TRIG_STORE)
+    a.store("sd", 8, 7, 0)                          # fires; the store not made
+    a.csrw(0x7A1, 0)
+    arm(1, 8, m2 | gen.TRIG_STORE | gen.TRIG_SELECT)
+    a.store("sd", 0, 7, 16)                         # data 0: no match
+    a.store("sd", 8, 7, 24)                         # data matches: fires
+    a.csrw(0x7A1, 0)
+    a.load("ld", 15, 7, 0)
+    a.load("ld", 16, 7, 24)
+    a.li(17, gen.SPIKE_TOHOST)
+    a.opi("addi", 18, 0, 1)
+    a.store("sd", 18, 17, 0)
+    spin = a.new_label()
+    a.label(spin)
+    a.jal(0, spin)
+    words = {}
+    for pc, half in a.image().items():
+        words[pc // 4] = words.get(pc // 4, 0) | half << (16 * (pc // 2 & 1))
+    return words
+
+
 def corpus_variants():
     for name, kind, seed, letters, ad, size in gen.CORPUS:
         words = gen.build(kind, seed, letters, size, ad, "spike")
         yield name, words, {"config": letters, "ad": ad, "zkr": kind == "zkr",
-                      "triggers": 2 if kind == "trig" else 0}
+                            "triggers": 2 if kind == "trig" else 0}
+    yield "trig_fires", trig_fires(), {"config": "mac", "ad": "svade", "triggers": 2}
 
 
 def fresh_variants(first, count):
@@ -770,7 +851,7 @@ def fresh_variants(first, count):
             yield name, None, str(why)
             continue
         yield name, words, {"config": letters, "ad": ad, "zkr": kind == "zkr",
-                      "triggers": 2 if kind == "trig" else 0}
+                            "triggers": 2 if kind == "trig" else 0}
 
 
 def report(res):

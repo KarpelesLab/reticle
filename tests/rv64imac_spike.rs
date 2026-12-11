@@ -4,7 +4,7 @@
 //!
 //! | Test | What it requires |
 //! |---|---|
-//! | `the_model_retires_what_spike_retires` | every program of the committed corpus, built again for Spike's platform, runs on both to its halt with the same pc, instruction, privilege, register write, load address, store (address, size, data), trap (cause, `xtval`), interrupt (cause, `xepc`) and every CSR Spike logs as written, in the same order |
+//! | `the_model_retires_what_spike_retires` | every program of the committed corpus, built again for Spike's platform, and the directed `trig_fires`, run on both to their halt with the same pc, instruction, privilege, register write, load address, store (address, size, data), trap (cause, `xtval`), interrupt (cause, `xepc`) and every CSR Spike logs as written, in the same order; `full_vm_svadu`, `mc_mix`, `full_trig_1`, `full_trig_2` and `trig_fires` by name |
 //! | `fresh_programs_agree_with_spike` | the same for 24 fresh programs, every kind, configuration and A/D policy in turn |
 //!
 //! What these would catch: the model and Spike reading the privileged
@@ -12,9 +12,16 @@
 //! `sie` / `sip`, delegation, which interrupt is taken and to which mode,
 //! xRET, Sv39 walks and page faults, the trap-virtualisation bits, MPRV,
 //! SUM, MXR, Svade and Svadu, the counters' enables — and every
-//! unprivileged result besides. Seven of Spike's choices that the manual
+//! unprivileged result besides. Nine of Spike's choices that the manual
 //! leaves open are given to the model for the comparison and listed in
 //! `tools/rv64imac_model.md` ("Compared with Spike").
+//!
+//! Since 2026-12-11 also a Svadu fetch that faults where it should set A
+//! (the model and the core both did, `full_vm_svadu`), `menvcfg.PBMTE`
+//! (Spike now runs with Svpbmt, as the model and core have it), and
+//! triggers firing: an execute, load-address, store-address and
+//! store-data match and their `xtval`, through `trig_fires` (each of the
+//! four, planted in the model, is caught by it alone).
 //!
 //! What they would not: an interrupt the model takes that Spike never
 //! takes before the program lowers the line again in U mode (the tool
@@ -22,9 +29,15 @@
 //! (the PLIC is not mapped there), a WFI woken by anything but the timer
 //! (Spike's is the only line that can come up while the hart sleeps),
 //! `time`, `cycle`, accesses outside RAM, and anything the generator
-//! never makes. Since 2026-12-10 the MEI and SEI lines are raised through
-//! Spike's PLIC elsewhere, so the priority between SEI and SSI or STI is
-//! compared (a planted swap is caught), and so is WFI that sleeps.
+//! never makes; a trigger in S or U, a chained or non-exact match, a
+//! store-data match on a narrower store, `tinfo` and a trigger's reset
+//! value (Spike's differ, and both are allowed); and a trigger firing in M
+//! with MIE clear, which Spike never does and the model and core do — the
+//! debug spec's reentrancy rule is a "should", and the comparison gives
+//! the model Spike's answer. Since 2026-12-10 the MEI and SEI lines are
+//! raised through Spike's PLIC elsewhere, so the priority between SEI and
+//! SSI or STI is compared (a planted swap is caught), and so is WFI that
+//! sleeps.
 //!
 //! Both skip cleanly, saying why, without python3 or without a Spike
 //! build (`tools/spike_fetch.sh`, or `RETICLE_SPIKE`); CI has neither.
@@ -76,7 +89,25 @@ fn the_model_retires_what_spike_retires() {
     };
     assert!(report.contains("0 programs differ"), "{report}");
     let agreed = report.lines().filter(|l| l.contains(" agree: ")).count();
-    assert!(agreed >= 21, "only {agreed} programs compared:\n{report}");
+    assert!(agreed >= 33, "only {agreed} programs compared:\n{report}");
+    // The four that disagreed until 2026-12-11 (tools/rv64imac_model.md,
+    // "Compared with Spike"), and the directed program that makes a
+    // trigger fire, by name: a run that left one out would still count 33
+    // if the corpus grew.
+    for name in [
+        "full_vm_svadu",
+        "mc_mix",
+        "full_trig_1",
+        "full_trig_2",
+        "trig_fires",
+    ] {
+        assert!(
+            report
+                .lines()
+                .any(|l| l.starts_with(name) && l.contains(" agree: ")),
+            "{name} was not compared, or did not agree:\n{report}"
+        );
+    }
 }
 
 #[test]
