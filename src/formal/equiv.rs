@@ -34,7 +34,7 @@
 //! part: `FfOpt` names each part after the whole and the bit it starts
 //! at (`r` becomes `r$8` and `r$0`, and `r$8` split again `r$8$4`), so a
 //! state element `r$8` of eight bits on one side is bits 15..8 of an `r`
-//! on the other that has no counterpart of its own ([`part_offset`]). A
+//! on the other that has no counterpart of its own (`part_offset`). A
 //! name that only looks like a part's adds a property that does not hold,
 //! which shows as a difference on that state property, never as a false
 //! proof. A trace that violates only such a state property is still
