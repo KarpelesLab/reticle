@@ -55,6 +55,19 @@ module n64_console #(
     // At the default 0 it is compiled out and the console is byte-for-byte
     // the one without it; `tests/n64_savestate.rs` sets it to 1.
     parameter SS_ENABLE        = 0,
+    // The optional joybus/PIF devices `n64_si` holds, passed straight to
+    // `n64_core` so a board can build them. Each defaults OFF, and with all
+    // off the console is byte-for-byte the one without them; `n64_core`'s
+    // header documents each and proves every bit folds away at the default.
+    //   PAD2   a second standard controller, from the `pad2_*` ports below.
+    //   EEPROM the cartridge channel's save EEPROM: 0 none, 1 for 4 Kbit,
+    //          2 for 16 Kbit.
+    //   RTC    a joybus real-time clock on the cartridge channel.
+    //   CPAK   a Controller Pak in controller 0's slot.
+    parameter PAD2             = 0,
+    parameter EEPROM           = 0,
+    parameter RTC              = 0,
+    parameter CPAK             = 0,
     // The cartridge ROM's source, passed to `n64_core`: 0 the SDRAM image
     // (the default), 1 an SD card, 2 an SD card cached in the SDRAM the
     // console does not use. The SD parameters below do nothing at 0, and
@@ -154,6 +167,16 @@ module n64_console #(
     input  wire [7:0]  pad_x,
     input  wire [7:0]  pad_y,
 
+    // A second controller, in port 2, carried through to `n64_core`'s own
+    // `pad2_*` ports and read only when `PAD2` is set; the wires are the
+    // same shape as the first controller's and are ignored (and optimise
+    // away) at the default `PAD2 = 0`, so the console is then byte-for-byte
+    // the one without them. A board that leaves `PAD2` off ties them off.
+    input  wire        pad2_present,
+    input  wire [15:0] pad2_buttons,
+    input  wire [7:0]  pad2_x,
+    input  wire [7:0]  pad2_y,
+
     // The SD card, when ROM_SOURCE = 1 (passed straight to `n64_core`);
     // tied off otherwise. `rom_base_lba` is the ROM file's first block on
     // the card, driven by the board. A board wraps `sd_cmd_o`/`sd_cmd_oe`
@@ -187,11 +210,17 @@ module n64_console #(
     // `n64_core`'s own save ports passed straight through; its header
     // documents the vector layout and the addressed memory stream. Width
     // is `n64_core`'s `SS_W` — 9770 without the caches, 10839 with them (the
-    // processor's pipelined front end adds 1069 to its region) — the same
-    // expression over `CACHE` `n64_core`'s port uses.
+    // processor's pipelined front end adds 1069 to its region) — plus, as
+    // `n64_core`'s port does, the SI's optional joybus devices: one bit for a
+    // block device (EEPROM or RTC), three for a Controller Pak, and none for
+    // the all-off default. At the defaults every term is zero and the width
+    // is the one it always was. This is the same expression `n64_core`'s port
+    // uses, over the same parameters.
     input  wire          ss_we,
-    input  wire [9769 + ((CACHE != 0) ? 1069 : 0):0] ss_i,
-    output wire [9769 + ((CACHE != 0) ? 1069 : 0):0] ss_o,
+    input  wire [9769 + ((CACHE != 0) ? 1069 : 0)
+                      + ((CPAK != 0) ? 3 : ((EEPROM != 0) || (RTC != 0)) ? 1 : 0):0] ss_i,
+    output wire [9769 + ((CACHE != 0) ? 1069 : 0)
+                      + ((CPAK != 0) ? 3 : ((EEPROM != 0) || (RTC != 0)) ? 1 : 0):0] ss_o,
     input  wire [3:0]    ss_mem_sel,
     input  wire [10:0]   ss_mem_addr,
     input  wire          ss_mem_we,
@@ -212,6 +241,7 @@ module n64_console #(
         .COUNT_NUM(COUNT_NUM), .COUNT_DEN(COUNT_DEN),
         .VCLK_NUM(VCLK_NUM), .VCLK_DEN(VCLK_DEN), .RSP_STUB(RSP_STUB),
         .FPU(FPU), .RSP(RSP), .CACHE(CACHE), .RDP(RDP), .SS_ENABLE(SS_ENABLE),
+        .PAD2(PAD2), .EEPROM(EEPROM), .RTC(RTC), .CPAK(CPAK),
         .ROM_SOURCE(ROM_SOURCE), .SD_ROM_BYTES(SD_ROM_BYTES),
         .SD_CACHE_BITS(SD_CACHE_BITS), .SD_CNT_W(SD_CNT_W),
         .SD_CLK_HZ(SD_CLK_HZ), .SD_HIGH_SPEED(SD_HIGH_SPEED),
@@ -244,7 +274,12 @@ module n64_console #(
         .vid_field(vid_field),
         .aud_valid(aud_valid), .aud_l(aud_l), .aud_r(aud_r),
         .pad_present(pad_present), .pad_buttons(pad_buttons),
-        .pad_x(pad_x), .pad_y(pad_y)
+        .pad_x(pad_x), .pad_y(pad_y),
+        // The second controller's wires, carried out to the console's own
+        // `pad2_*` ports. `n64_core` reads them only when `PAD2` is set and
+        // prunes them otherwise.
+        .pad2_present(pad2_present), .pad2_buttons(pad2_buttons),
+        .pad2_x(pad2_x), .pad2_y(pad2_y)
     );
 
     sdram_burst #(

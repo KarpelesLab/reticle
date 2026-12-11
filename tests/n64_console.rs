@@ -1165,6 +1165,103 @@ fn the_console_top_is_the_two_halves_wired() {
     assert_eq!(top.name.as_str(), "n64_console");
 }
 
+/// The sources `n64_console` elaborates from: every `n64_core` source, the
+/// SDRAM controller, and the top itself.
+fn console_sources() -> Vec<(String, String)> {
+    let mut sources = n64_bench::core_sources();
+    sources.push(n64_bench::file("ip/memory/sdram_burst/rtl/sdram_burst.v"));
+    sources.push(n64_bench::file("examples/n64/rtl/n64_console.v"));
+    sources
+}
+
+/// The width of an elaborated top's `ss_o` port.
+fn ss_o_width(design: &Design) -> u32 {
+    let top = design.top_module().expect("a top");
+    let port = top.port("ss_o").expect("an ss_o port");
+    top.nets[port.net].ty.width().expect("a width")
+}
+
+#[test]
+fn the_console_top_carries_the_joybus_devices_out() {
+    if !example() {
+        return;
+    }
+    // The SI's optional joybus devices, and the second controller's wires,
+    // reach a board only if `n64_console` forwards its new parameters and
+    // `pad2_*` ports into its `n64_core`. First, the core instance forwards
+    // each by name — a dropped forward would leave a board unable to build
+    // the device, and the `pad2_*` inputs an unconnected-input warning.
+    let text = n64_bench::file("examples/n64/rtl/n64_console.v").1;
+    // The whole instantiation — its parameter map and its port map, which
+    // `) core (` divides — so both the `.PAD2(PAD2)`-style parameter
+    // forwards and the `.pad2_present(pad2_present)`-style port forwards
+    // fall inside the slice.
+    let core = instance(&text, "n64_core #(");
+    for forward in [
+        ".PAD2(PAD2)",
+        ".EEPROM(EEPROM)",
+        ".RTC(RTC)",
+        ".CPAK(CPAK)",
+        ".pad2_present(pad2_present)",
+        ".pad2_buttons(pad2_buttons)",
+        ".pad2_x(pad2_x)",
+        ".pad2_y(pad2_y)",
+    ] {
+        assert!(
+            core.contains(forward),
+            "the core instance lacks `{forward}`"
+        );
+    }
+
+    // And the top elaborates with each device on, every port bound
+    // (`elaborate_top` asserts no diagnostics).
+    let sources = console_sources();
+    for extra in [
+        ("PAD2", "1"),
+        ("EEPROM", "1"),
+        ("EEPROM", "2"),
+        ("RTC", "1"),
+        ("CPAK", "1"),
+    ] {
+        let design =
+            n64_bench::elaborate_top(&sources, "n64_console", &[(extra.0, extra.1.to_owned())]);
+        assert_eq!(
+            design.top_module().expect("a top").name.as_str(),
+            "n64_console",
+            "n64_console with {}={} does not elaborate",
+            extra.0,
+            extra.1
+        );
+    }
+
+    // The whole-console save vector grows with the SI's devices exactly as
+    // `n64_core`'s does: a Controller Pak adds three bits, a block device
+    // (EEPROM or RTC) one, and the all-off default none. Built with the
+    // save-state port (SS_ENABLE = 1) so `ss_o` carries its full width.
+    let width = |extra: &[(&str, &str)]| {
+        let mut params = vec![("SS_ENABLE", "1".to_owned())];
+        params.extend(extra.iter().map(|(n, v)| (*n, (*v).to_owned())));
+        ss_o_width(&n64_bench::elaborate_top(&sources, "n64_console", &params))
+    };
+    let base = width(&[]);
+    assert_eq!(
+        width(&[("CPAK", "1")]),
+        base + 3,
+        "a Controller Pak adds three bits"
+    );
+    assert_eq!(
+        width(&[("EEPROM", "1")]),
+        base + 1,
+        "a 4 Kbit EEPROM adds one bit"
+    );
+    assert_eq!(
+        width(&[("EEPROM", "2")]),
+        base + 1,
+        "a 16 Kbit EEPROM adds one bit"
+    );
+    assert_eq!(width(&[("RTC", "1")]), base + 1, "an RTC adds one bit");
+}
+
 // ---------------------------------------------------------------------------
 // Long runs
 // ---------------------------------------------------------------------------
