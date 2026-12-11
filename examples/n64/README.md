@@ -1643,8 +1643,12 @@ interrupt line cut; the 4 MiB limit removed.
   the documented identities and a software model — the executor models
   no joybus device. The EEPROM, RTC and pak are not battery-backed: a
   board or a save-state persists them. The board-neutral `n64_console.v`
-  top does not yet carry these parameters out, so a board reaches them
-  through `n64_core` directly for now.
+  top now carries these parameters out too (`PAD2`, `EEPROM`, `RTC`,
+  `CPAK`, all default off) and drives a second controller from its own
+  `pad2_*` ports, so a board instantiating the console reaches them
+  directly; `the_console_top_carries_the_joybus_devices_out` pins the
+  forwarding, and the save vector grows with the SI's devices the same
+  way `n64_core`'s does.
 * **Save memory and the 64DD**: nothing answers there, which is the open
   bus.
 * **MI's EBus and upper modes**, which are held and do nothing. (Its
