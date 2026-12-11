@@ -8150,3 +8150,140 @@ will have.
 `src/fpga/arch/synthetic.rs` is untouched and still says what it always
 said: that fabric is synthetic, it is not an iCE40, and it programs
 nothing. Nothing here changes that.
+
+## Routing that settles (2026-12-12)
+
+The router is deterministic: a placement routes to the same bitstream
+every time. What varies from seed to seed is the placement, and a route
+that does not converge costs a whole placement and route again
+(`--route-attempts`). This section measured where the router itself loses
+passes, on a corpus small enough to build many times.
+
+**The corpus.** The sixteen designs of `testdata/fpga/vivado/qor/` that
+build alone (`analyser_fifo` needs a FIFO core the corpus does not hold)
+on the XC7A100T, `carry_counter`, and two mid-size designs on the Basys 3's
+XC7A35T: the Apple II (`examples/apple2`, top `apple2_basys3`, about 2,300
+cells) and the NES (`examples/nes`, top `nes_basys3`). Each was built at
+`--place-seed` 1, 2 and 3 with the default flow, which on this fabric is
+timing-driven under the fitted delay model and routes twice (the second
+time after late cells are given other bels). The placer was not changed,
+so each seed's placement is the same before and after and the difference
+is the router's. Figures are summed over the three seeds; *passes* counts
+both routes of a build, *visits* are the nodes the passes' searches took
+off their queues (the refinement's are not in it), and the critical path
+is the routed estimate, the geometric mean over the seeds. Route seconds
+are wall time on a shared machine running other work, and move by a tenth
+from one run to the next; passes and visits are the figures to trust.
+
+### Two connections that traded one input
+
+Before any change, 102 routes took 2,092 passes, and 9 of them ended a
+clean-up (`Timing::cleanups`) with two to four nodes still overused after
+its twelve passes, so the route fell back on the legal routing it had
+before the clean-up: `bram_fifo` at seed 1 made 50 passes of its first
+route that way. Printing the holders of each overused node in the late
+passes answered at once. Every one was a lookup table's input, its pin
+(`CLBLL_L_B5`) and the `IMUX` in front of it, held by two signals at the
+criticality cap of 0.99:
+
+```text
+X38Y33/CLBLL_L_B5 occ 2 hist 7 for 7:
+  $lut101 sink $lut1434.I4  own CLBLL_L_B5  ends CLBLL_L_B5  0.989
+  $lut102 sink $lut1434.I2  own CLBLL_L_B3  ends CLBLL_L_B5  0.990
+```
+
+The fitted model lets a critical search end on an input of its table that
+another signal holds (`Timing::claim_inputs`), so that a critical
+connection takes the fast pin from a slack one. Between two connections
+that are both critical it did not settle anything: `$lut102` claimed
+`B5`, `$lut101` came back to `B5` because it is its own pin, which a
+search may always end on, and `$lut102` claimed it again. The present
+charge a critical connection pays is capped (`Timing::present_cap`), so
+only the history ended it, a dozen passes later, and on a table whose six
+inputs were all critical the overuse moved from pin to pin and no pin's
+history ever grew (`bram_fifo`, `CLBLL_IMUX29` then `22` then `31`).
+
+**Kept: a held input is taken only from a connection less critical than
+the search** (`State::claimed`). For each interchangeable input a sink
+ends on, the router files every signal ending there with the criticality
+it was routed at. A search ends on a held input of its class only if it
+is more critical than every other holder, and that includes its own pin;
+when nothing else can be ended on, the search is made again with its own
+pin allowed, as before, so a sink is never left unroutable by it. The
+first version filed one criticality per input, and the second holder's
+rip-up erased the first's entry with its own: the input looked free and
+the two traded on, `apple2` showing it on `X38Y33/CLBLL_L_B5` above. It
+keeps every holder now (`a_claimed_input_keeps_every_holder`). The unit
+test `equally_critical_connections_do_not_trade_an_input` routes two
+connections that each reach both of one cell's inputs, one of them slow,
+as the 7-series flow routes; with the claim as it was it takes 13 passes,
+ten of them ending with the input overused, and now 4, the least its timing
+asks for.
+
+| design | passes before | after | visits before | after | route s before | after | critical ns before | after |
+|---|---|---|---|---|---|---|---|---|
+| adders | 63 | 59 | 4.0 M | 6.1 M | 6.6 | 7.0 | 2.206 | 2.219 |
+| barrel | 120 | 100 | 59.7 M | 51.6 M | 14.1 | 13.4 | 2.336 | 2.323 |
+| bram_fifo | 215 | 111 | 36.6 M | 31.5 M | 11.5 | 10.1 | 3.863 | 3.860 |
+| carry_counter | 45 | 33 | 1.9 M | 1.8 M | 1.7 | 1.6 | 1.946 | 1.946 |
+| counter64 | 167 | 106 | 36.3 M | 26.5 M | 10.3 | 9.2 | 3.336 | 3.287 |
+| crc32 | 147 | 112 | 78.2 M | 54.8 M | 22.6 | 17.5 | 1.980 | 1.980 |
+| fir8 | 20 | 19 | 2.6 M | 2.6 M | 2.8 | 2.8 | 9.170 | 9.170 |
+| fsm | 171 | 94 | 30.4 M | 19.6 M | 10.4 | 7.8 | 2.056 | 2.066 |
+| gray_cdc | 143 | 48 | 3.4 M | 2.0 M | 5.1 | 4.1 | 1.498 | 1.485 |
+| lutram32 | 164 | 97 | 19.0 M | 16.2 M | 8.6 | 7.8 | 1.903 | 1.936 |
+| mul18 | 140 | 90 | 16.6 M | 12.5 M | 6.4 | 6.5 | 2.025 | 2.033 |
+| regfile_alu | 183 | 110 | 177.0 M | 189.9 M | 50.4 | 46.6 | 5.695 | 5.703 |
+| srl_delay | 177 | 103 | 17.2 M | 28.8 M | 7.9 | 9.4 | 1.690 | 1.676 |
+| widemux | 123 | 103 | 136.0 M | 113.0 M | 54.2 | 48.2 | 2.540 | 2.487 |
+| apple2 | 96 | 64 | 190.2 M | 190.0 M | 71.4 | 76.4 | 20.707 | 20.850 |
+| nes | 118 | 71 | 596.8 M | 604.8 M | 210.6 | 185.4 | 23.172 | 23.178 |
+| **all** | **2,092** | **1,320** | **1,406 M** | **1,352 M** | **494.5** | **453.6** | geomean 3.2446 | 3.2393 |
+
+Every build routed at its first placement before and after. Passes fell by
+37 %, and no clean-up was abandoned after (9 before). The visits fell
+much less than the passes, because the passes saved were the late ones,
+with a few signals each; most of the visits are the first eight passes of
+the two mid-size designs, with thousands of nodes overused. The critical
+paths moved by a percent either way, `apple2` 0.7 % later and `widemux`
+2 % earlier; over the corpus they are the same within what one seed moves
+them by, and nothing here was measured under Vivado's timer.
+
+Under `--delay-model legacy`, which claims no input, the rule only keeps a
+search off its own pin where another signal's sink ended first, and it
+changed little: six designs (`crc32`, `regfile_alu`, `widemux`,
+`bram_fifo`, `lutram32`, `apple2`) at seeds 1 and 2 took 248 passes
+against 252 and 159.5 M visits against 165.4 M, every one routing at its
+first placement, with critical paths at a geometric mean of 6.848 ns
+against 6.886 (`widemux` at seed 2 0.53 ns earlier, `apple2` at seed 2
+0.35 ns later).
+
+**What this would not catch.** The Husky Plus builds with the legacy delay
+model, under which no input is claimed, and its routes that did not
+converge ended with two signals trading a node too (the account above,
+"A cap on what an uncritical search pays"). Whether those were the same
+fault is not known: the Husky's sources are not in this repository and
+no Husky build was made for this.
+
+**What it moved that only Vivado can check.** Five primitive probes of
+`tests/fpga_xray_placed.rs` (`fifo18e1`, `fifo36e1`, `ibuf_intermdisable`,
+`iserdese2`, `ramb18e1`, on the XC7A100T) are routed otherwise, and their
+fixture is Vivado's bitstream of the old routes. `fifo18e1_probe` differs
+from the build before in 476 decoded features and `ramb18e1_probe` in 322,
+every one an interconnect pip or a bit of a truth table whose inputs were
+given other pins. The machine this was measured on had no Vivado, so the
+test holds the five to their fixture in everything else (`ROUTED_SINCE`)
+until `run_placed.sh` is run on them again, as it already does for the
+clock managers (`AWAITING_VIVADO`).
+
+### The refinement's searches, read ahead
+
+On the Apple II the refinement (`route::refine`) was a third of the
+route. Its searches read each node's physical node, its delay and its
+usage from three tables, one cache miss each, behind the branches of the
+pip before. They now read the first two from `Geometry`, which carries
+the delay in picoseconds beside the one in cost units, and read a run of
+pips ahead before relaxing any, as the router's own expansion does.
+`qor/regfile_alu.v` and the Apple II wrote the same bitstreams, byte for
+byte, and the Apple II's refinement took 3.4 and 2.6 s against 4.0 and 3.7
+run beside it.

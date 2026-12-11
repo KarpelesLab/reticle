@@ -4414,9 +4414,12 @@ mod tests {
     /// critical one at the next pass and took `a` back, and the two traded
     /// until the congestion charge outgrew the delay. A claim is now only of an
     /// input held at a lower criticality, so the second claim is refused and
-    /// the route is legal in a few passes. Would catch a claim made against a
-    /// holder as critical; would not catch a claim refused against a less
-    /// critical holder, which `a_critical_connection_claims_a_held_fast_input`
+    /// the route is legal in a few passes: routed as the 7-series flow routes
+    /// (the charge capped, the criticality kept, congested signals alone
+    /// rerouted), 4 passes, where the claim as it was took 13. Would catch a
+    /// claim made against a holder as critical, or a search's own pin ended
+    /// on past one; would not catch a claim refused against a less critical
+    /// holder, which `a_critical_connection_claims_a_held_fast_input`
     /// catches.
     #[test]
     fn equally_critical_connections_do_not_trade_an_input() {
