@@ -789,6 +789,9 @@ build in the tables, by the build's own report.
 
 ### What a seed now does
 
+*Superseded the same day: the default no longer reads a seed. See "A
+placement no seed chooses" below.*
+
 With the default, `--place-seed` chooses the placement as before. Under
 `--place-refine descend` or `wander` it changes nothing, and
 `--route-attempts`' retry, which places again with the next seed, anneals
@@ -811,6 +814,158 @@ three ways.
   the NES's ~3,000 cells was measured; the Husky's placement is already
   global and its default changes only by the passes after the anneal.
 - **The cost of the passes.** On the NES the default placed in 126 s against 94.
+
+## A placement no seed chooses
+
+*Measured 2026-12-12, after the section above and on the router of
+`37bec54f`, which changed routes: every number here was measured again on
+it, the baseline included, and is not comparable with the tables above.
+Same harness, flags and corpus: `--timing --report --route-attempts 1`, the
+13 designs of `qor/`, `rv32_mcu`, the Apple II and the NES for the Basys 3.
+The seconds are wall-clock on a shared machine, two builds at a time.*
+
+The section above left the default reading the seed, because the one
+refinement that did not — the descent — was 4.5 % late on the NES. The
+question here was whether a placement that reads no seed could be made as
+good as that default, on average and on the large designs.
+
+### What was built
+
+- **`--place-refine sweep`** (`Refine::Sweep`, `place::Ordered`): the
+  anneal itself — its schedule, its window, its move set, its median moves
+  — with every choice it drew from the seed made in a fixed order instead.
+  The cells are taken in turn, sweep after sweep; sweep `j` offers cell `i`
+  the point `frac(j·a + i·b)` of its window, `a` from Roberts' R2 sequence
+  (the plastic number's `1/g` and `1/g²`) and `b` an offset per cell;
+  one move in eight of each cell is a median move, staggered; and the
+  acceptance test is Metropolis's with its number for the `n`th move
+  `frac(n·(√3 − 1))`. Integer arithmetic, no libm, no seed. Then the
+  threshold passes and the descent, as `both` runs them after the anneal.
+- **`--place-walks <n>`** (`PlaceOptions::walks`): `n` refinements of the
+  same legalised placement, wirelength stage and timing rounds each, the
+  one whose last estimate is the earliest kept (the product over the
+  domains of one's longest path over the other's below one, which is
+  `--place-rounds best`'s test without its logarithm). A sweep's walk `k`
+  offsets its sequences by `k` times a constant; an anneal's takes seed
+  `seed + k`. Untimed, the least wirelength is kept.
+
+### What one walk is worth
+
+Ratios are the geometric mean over the sixteen designs of a build's routed
+critical path over the default's mean at seeds 1 to 3 (`both`, 5.599 ns mean
+of means, spread 0.154 ns):
+
+| build | walks | ratio | the NES | the Apple II | `rv32_mcu` |
+|---|---|---|---|---|---|
+| the default (`both`), seeds 1 to 3 | — | 1 | 22.82 | 18.64 | 8.07 |
+| sweep, the test a threshold | 1 | 1.0075 | 23.39 | 18.17 | 7.67 |
+| sweep, Metropolis's test, walk 0 | 1 | 1.0026 | 22.55 | 19.44 | 7.92 |
+| the same, walks 0, 1 and 2, each alone | 1 | **1.0000** (mean) | 22.55 22.43 22.68 | 19.44 18.45 18.24 | 7.92 7.82 7.84 |
+
+The threshold test (Dueck and Scheuer's threshold accepting: a move kept
+when it climbs by no more than the temperature) is the half a percent worse
+and was dropped. Measured on the router before `37bec54f`, the two were
+1.013 and 1.005 against that router's default, the same order.
+
+**One walk is a draw, as one seed is.** Three walks whose sequences differ
+only by their offsets average the default's three seeds to the fourth
+decimal, and spread a design's routed path by 0.144 ns against the seeds'
+0.154: the Apple II from 18.24 to 19.44. Making the walk's choices in a fixed
+order makes the build reproducible without a seed; it does not make it
+better, and which fixed order is chosen matters as much as which seed was.
+
+### Keeping the better of two
+
+What does help is choosing among walks, if the choice can be made before
+routing. Read off the three walks above (*checked* offline, from the
+builds' own estimates, not by a build that chose):
+
+| keep, of the walks | by | ratio | the NES | the Apple II | `rv32_mcu` |
+|---|---|---|---|---|---|
+| 0, 1, 2 | the last estimate | 0.9975 | 22.43 | 18.24 | 7.84 |
+| 0, 1 | the last estimate | 0.9986 | 22.43 | 18.45 | 7.82 |
+| 0, 2 | the last estimate | 0.9967 | 22.55 | 18.24 | 7.84 |
+| 1, 2 | the last estimate | 0.9973 | 22.43 | 18.24 | 7.84 |
+| 0, 1, 2 | the wirelength stage's estimate | 1.0072 | | | |
+
+Every pair, and the three, came out earlier than the default's mean on
+average and on each of the three large designs, where the placement's
+estimate follows the routed path well; on the small ones it does not, and
+the choice there is close to a coin. The estimate after the wirelength stage,
+before the timing rounds, chose worse than any single walk, so a choice must
+be made after the timing rounds, and each walk is a whole placement.
+
+A cheaper multi-start, three wirelength-stage walks with the least
+wirelength kept and the timing rounds run once from it, was built and
+measured (`--place-walks` was not that): **1.0100**, the NES 23.30, the Apple
+II 18.88, `rv32_mcu` 8.12. Dropped.
+
+### What is the default
+
+`xray::PLACE_REFINE` is now `Refine::Sweep` and `xray::PLACE_WALKS` 2, walks
+0 and 1 — the pair that is the first two, not the best of the pairs above.
+Measured as built, seed 1:
+
+| design | the default before, seeds 1 to 3 | its mean | now | placement s, before → now |
+|---|---|---|---|---|
+| `adders` | 2.14 2.15 2.10 | 2.130 | 2.17 | 16.8 → 31.7 |
+| `barrel` | 2.30 2.29 2.30 | 2.297 | 2.33 | 1.6 → 2.1 |
+| `bram_fifo` | 3.86 3.87 3.88 | 3.870 | 3.73 | 1.8 → 2.5 |
+| `counter64` | 3.27 3.29 3.36 | 3.307 | 3.31 | 7.2 → 15.7 |
+| `crc32` | 1.95 1.97 1.97 | 1.963 | 1.99 | 2.3 → 3.6 |
+| `fir8` | 9.17 9.17 9.17 | 9.170 | 9.17 | 1.3 → 1.4 |
+| `fsm` | 2.03 2.06 1.98 | 2.023 | 2.13 | 1.2 → 1.6 |
+| `gray_cdc` | 1.51 1.52 1.49 | 1.507 | 1.49 | 1.6 → 1.9 |
+| the Apple II | 19.02 18.62 18.27 | 18.637 | **18.45** | 26.1 → 39.4 |
+| the NES | 23.13 22.38 22.94 | 22.817 | **22.43** | 144.9 → 238.3 |
+| `rv32_mcu` | 8.20 7.95 8.06 | 8.070 | **7.82** | 10.7 → 18.3 |
+| `lutram32` | 1.98 2.04 1.89 | 1.970 | 1.90 | 1.4 → 1.7 |
+| `mul18` | 1.95 1.99 2.06 | 2.000 | 2.07 | 1.2 → 1.4 |
+| `regfile_alu` | 5.60 5.57 5.59 | 5.587 | 5.66 | 6.8 → 10.6 |
+| `srl_delay` | 1.69 1.70 1.65 | 1.680 | 1.66 | 1.4 → 1.5 |
+| `widemux` | 2.52 2.60 2.57 | 2.563 | 2.55 | 19.8 → 31.0 |
+
+**0.9991** of the default's mean over the sixteen (mean of means 5.554 ns
+against 5.599), each large design earlier than the default's mean and than
+at least two of its three seeds, and no spread: seed 2 built `adders`, `fsm`,
+`regfile_alu` and `rv32_mcu` to the same nanoseconds and wirelengths as seed
+1, and `fpga_xray_routed` pins the bitstream. It does not win everywhere:
+`fsm` (2.02 to 2.13, later than any of its seeds), `adders`, `mul18` and
+`regfile_alu` are later than the default's mean. Walk 1 was kept on 7
+designs, walk 0 on 9. Every build routed every signal; every bitstream
+decoded with 0 bits unexplained and its arcs exactly the router's (*checked*,
+each build's own report).
+
+**The cost is the placement's time, about 1.6 to 2 times what it was**: two
+whole placements, each about as long as the seeded anneal's. On the NES
+placing took 238 s against 145. `--place-walks 1` places once, as long as the
+default did and with no seed, at the ratio of one walk above.
+
+### What a seed now does
+
+Under the 7-series default, nothing. `--place-seed` chooses the placement
+under `--place-refine anneal` or `both`, as before; `--route-attempts`'
+retry, which places again with the next seed, still anneals (`both`, now
+with two walks of seeds `s` and `s + 1`), since the same sweep would place
+the same cells on the same sites. Tests: `a_placement_seed_chooses_the_placement`
+pins the anneal reading the seed and the default not, through the whole
+flow; `place`'s `the_descent_gives_one_placement_whatever_the_seed` the
+sweep reading none, and `walks_keep_the_best_and_the_sweeps_read_no_seed`
+two walks keeping the better and reading none.
+
+### What is left
+
+- **Better than a draw.** A walk is as good as a seed; the gain is only in
+  choosing, and the choice reads an estimate that on the small designs
+  says little about the route. A walk that was itself better — the chain
+  swaps and the independent-set matching above, or a timing-weighted cost in
+  the walk's last steps — was not tried here.
+- **The time.** Two walks double the placement. Measuring where in each walk
+  the time goes, and whether the second walk could stop early when its
+  estimate cannot win, would buy some of it back.
+- **More of the corpus at more walks.** Sixteen designs and three walks are
+  what the numbers above rest on; the SoCs were not measured.
+
 
 ## What was not done, and would be next
 

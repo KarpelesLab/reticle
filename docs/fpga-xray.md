@@ -7575,7 +7575,15 @@ placement the seed does not choose", has every number.
   1.2 % earlier than the anneal's mean on average, the spread a third
   narrower (0.17 ns against 0.25), the Apple II at 18.44 to 18.95 against
   19.82 to 21.63, the NES at 22.69 to 23.30 against 22.89 to 23.38. The seed
-  still chooses the placement.
+  still chose the placement.
+- **Then the default stopped reading a seed** (the same day; "A placement no
+  seed chooses"): `--place-refine sweep`, the anneal with every choice made
+  in a fixed order, two walks of it (`--place-walks 2`) and the one whose
+  estimate is the earlier kept. Against the default above, re-measured on the
+  router of `37bec54f`, 0.09 % earlier on average, earlier on the Apple II
+  (18.45 ns against a mean of 18.64), the NES (22.43 against 22.82) and
+  `rv32_mcu` (7.82 against 8.07), with no spread; placement takes up to
+  twice as long. One walk alone is a draw as one seed is.
 - **`--route-attempts`** still places again with the next seed; under a
   seedless refinement the retry anneals, or it would route the same
   placement again.
