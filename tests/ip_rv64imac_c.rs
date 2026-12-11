@@ -177,7 +177,8 @@ enum Start {
 }
 
 /// What `Start::Sv39Pmp` adds to `CRT0_SV39`, before its `sfence.vma`.
-const PMP_ALL: &str = "    li   t0, -1\n    csrw pmpaddr0, t0\n    li   t0, 0x1F\n    csrw pmpcfg0, t0\n";
+const PMP_ALL: &str =
+    "    li   t0, -1\n    csrw pmpaddr0, t0\n    li   t0, 0x1F\n    csrw pmpcfg0, t0\n";
 
 /// The program compiled and linked for `march`, as bytes from address 0.
 /// The console header is force-included in the C source only, so the
