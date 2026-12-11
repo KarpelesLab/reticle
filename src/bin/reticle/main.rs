@@ -230,13 +230,12 @@ Options:
   --place-seed <n>   The seed of the placer's random choices. Placements of
                      one design under different seeds differ, and on a large
                      design so does what they make of its timing: a way to
-                     try several and keep the best. The 7 series' placement
-                     reads no seed unless `--place-refine anneal` or `both`
-                     asks for one.
+                     try several and keep the best. `--place-refine descend`
+                     or `wander` reads none.
   --route-attempts <n>
                      7 series: how many placements to try when a route does
                      not converge, each with the next seed (default 2), and
-                     each annealed, since the first placement read no seed.
+                     annealed where the first placement read no seed.
                      A placement the router cannot finish costs a build its
                      time rather than its bitstream.
   --route-passes <n> 7 series: the most rip-up and reroute passes before a
@@ -381,15 +380,18 @@ Options:
                      solving and spreading) places: `auto` a design dense
                      enough to need it (the default but on the 7 series),
                      `always` every one (the 7 series' default).
-  --place-refine <anneal|descend|both|wander>
+  --place-refine <anneal|descend|wander|both>
                      What improves the legalised placement: the seeded
                      anneal (`anneal`, the default but on the 7 series), a
                      greedy descent over every site near each cell that
-                     uses no random number (`descend`), the anneal and then
-                     the descent (`both`), or passes that take each cell's
-                     first move under a falling threshold and then the
-                     descent (`wander`, the 7 series' default), which use
-                     no random number either.
+                     uses no random number (`descend`), passes that take
+                     each cell's first move under a falling threshold and
+                     then the descent, no random number either (`wander`),
+                     or the anneal and then those (`both`, the 7 series'
+                     default). `descend` and `wander` place a design the
+                     same way whatever `--place-seed` says.
+  --place-reach <n>  The window, in tiles each way, the descent offers a
+                     cell (default 6).
   --timing           Print how long each stage of the flow took, to
                      stderr. Wall-clock numbers, so they belong in a
                      report and never in a test.
@@ -978,6 +980,7 @@ fn spec_for(usage: &str) -> Spec {
                 "place-start-window",
                 "place-global",
                 "place-refine",
+                "place-reach",
                 "timing-endpoints",
                 "routed-netlist",
                 "vivado-placement",
@@ -3688,6 +3691,11 @@ fn place_options(args: &Args) -> Result<reticle::fpga::place::PlaceOptions, Stri
             ));
         }
     };
+    if let Some(text) = args.option("place-reach") {
+        place_options.reach = text.parse::<u32>().ok().filter(|n| *n > 0).ok_or_else(|| {
+            format!("`--place-reach` wants a whole number of one or more, not `{text}`")
+        })?;
+    }
     if let Some(text) = args.option("place-refine") {
         place_options.refine = match text {
             "anneal" => reticle::fpga::place::Refine::Anneal,
@@ -5061,10 +5069,8 @@ fn write_xc7_bitstream(
     // `xray::PLACE_FLAT_STEPS`.
     options.flat_steps = reticle::fpga::xray::PLACE_FLAT_STEPS;
     options.flat_fraction = reticle::fpga::xray::PLACE_FLAT_FRACTION;
-    // This fabric's placement owes nothing to the seed unless the command line
-    // asks for the anneal: every design placed globally, then refined by
-    // threshold-accepting passes and a descent, none of which draws a random
-    // number. See `xray::PLACE_REFINE`.
+    // Every design placed globally, then annealed and refined by passes that
+    // read no seed: see `xray::PLACE_REFINE`.
     if args.option("place-global").is_none() {
         options.global_always = true;
     }

@@ -25,9 +25,13 @@
 //! accepting: a general purpose optimization algorithm appearing superior to
 //! simulated annealing*, J. Comp. Phys. 1990; quoted, not checked here), the
 //! anneal's escape from a local minimum without its random acceptance test.
-//! Alone, the descent left the Apple II for the Basys 3 at a wirelength of
-//! 29,836 where the anneal reaches 22,642 on average; the thresholds' passes
-//! took it to 27,517 and its routed critical path from 19.91 to 18.95 ns.
+//!
+//! **Neither is as good as the anneal on a design of any size.** The NES for
+//! the Basys 3 descends to a wirelength of 49,003 where the anneal reaches
+//! 38,840 on average, and routes 4.5 % later; the thresholds' passes did not
+//! close that (they were worth nothing measurable at a window of 3 tiles). So
+//! the 7-series flow anneals first and descends after (`Refine::Both`), and
+//! the descent alone is there for a build that must not depend on a seed.
 //! See `docs/fpga-placement.md`, "A placement the seed does not choose".
 
 use std::collections::BTreeMap;

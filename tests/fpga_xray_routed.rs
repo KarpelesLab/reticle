@@ -168,19 +168,17 @@ fn a_negation_on_the_carry_chain_survives_routing() {
     }
 }
 
-/// **`--place-seed` chooses the placement when the anneal is asked for, and
-/// the 7 series' own placement reads no seed.** Under `--place-refine
-/// anneal`, `dut.v` built twice under one seed gives one bitstream, and under
-/// another a different one; under the flow's default (`xray::PLACE_REFINE`),
-/// seeds 1 and 7 give one bitstream. Would catch the option ignored by the
-/// anneal (every seed the same bitstream), the placement depending on anything
-/// but the seed (two runs of one seed differing), or a seed leaking into the
-/// default's descent; would not catch a seed whose placement is worse, which
-/// is what the option is for finding out.
-///
-/// Until 2026-12-12 the default was the anneal, and this test asserted the
-/// first half alone, of the default; `docs/fpga-placement.md`, "A placement
-/// the seed does not choose", is why it is not the default now.
+/// **`--place-seed` chooses the placement, the same seed the same one, and
+/// `--place-refine descend` reads no seed.** `dut.v` built twice under one
+/// seed gives one bitstream, and under another a different one; under the
+/// descent, seeds 1 and 7 give one bitstream. Would catch the option ignored
+/// (every seed the same bitstream), the placement depending on anything but
+/// the seed (two runs of one seed differing), or a seed leaking into the
+/// descent; would not catch a seed whose placement is worse, which is what
+/// the option is for finding out. The descent's half is
+/// `place`'s `the_descent_gives_one_placement_whatever_the_seed` through the
+/// whole flow, whose global placement, legalisation and timing rounds that
+/// test does not reach.
 #[test]
 fn a_placement_seed_chooses_the_placement() {
     let Some(root) = chipdb() else { return };
@@ -226,16 +224,16 @@ fn a_placement_seed_chooses_the_placement() {
         );
         std::fs::read(&bit).unwrap()
     };
-    let anneal = ["--place-refine", "anneal"];
     let (one, again, other) = (
-        build("1", "a", &anneal),
-        build("1", "b", &anneal),
-        build("7", "a", &anneal),
+        build("1", "a", &[]),
+        build("1", "b", &[]),
+        build("7", "a", &[]),
     );
     assert!(one == again, "one seed, two bitstreams");
     assert!(one != other, "two seeds, one bitstream");
-    let (one, other) = (build("1", "a", &[]), build("7", "a", &[]));
-    assert!(one == other, "the default placement read the seed");
+    let descend = ["--place-refine", "descend"];
+    let (one, other) = (build("1", "a", &descend), build("7", "a", &descend));
+    assert!(one == other, "the descent read the seed");
 }
 
 /// **A route that does not converge is placed again with the next seed.**

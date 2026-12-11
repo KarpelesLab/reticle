@@ -1667,10 +1667,9 @@ fn verify_refutes_a_bad_design_and_writes_a_trace() {
 /// forced, both builds are byte-identical. It would not catch one that
 /// honours that flag and drops another, since it changes only one.
 ///
-/// The effort is the anneal's, and since 2026-12-12 the 7 series does not
-/// anneal unless asked (`xray::PLACE_REFINE`), so both builds ask; and it
-/// now also pins that `--place-refine` itself reaches the placer, the
-/// default's build differing from the anneal's.
+/// Since 2026-12-12 it also pins that `--place-refine` reaches the placer:
+/// the 7 series' default (`xray::PLACE_REFINE`) builds a different
+/// bitstream from the anneal alone.
 #[test]
 fn place_effort_changes_a_seven_series_placement() {
     let dir = scratch("place_effort_xc7");
@@ -1708,17 +1707,14 @@ fn place_effort_changes_a_seven_series_placement() {
     assert_eq!(code, Some(0), "{stderr}");
     let (code, stderr, anneal_bit) = build("anneal.bit", &["--place-refine", "anneal"]);
     assert_eq!(code, Some(0), "{stderr}");
-    let (code, stderr, quick_bit) = build(
-        "effort1.bit",
-        &["--place-refine", "anneal", "--place-effort", "1"],
-    );
+    let (code, stderr, quick_bit) = build("effort1.bit", &["--place-effort", "1"]);
     assert_eq!(code, Some(0), "{stderr}");
 
     let default_bytes = std::fs::read(default_bit).unwrap();
     let anneal_bytes = std::fs::read(anneal_bit).unwrap();
     let quick_bytes = std::fs::read(quick_bit).unwrap();
     assert_ne!(
-        anneal_bytes, quick_bytes,
+        default_bytes, quick_bytes,
         "`--place-effort 1` built the same bitstream as the default effort"
     );
     assert_ne!(

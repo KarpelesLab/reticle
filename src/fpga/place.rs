@@ -84,9 +84,11 @@
 //! all ([`Refine::Wander`] and [`Refine::Descend`], `descend`): every design
 //! placed by `global_place`, then passes that take each cell's first move
 //! under a falling threshold, then a greedy descent, every cell and every
-//! site visited in a fixed order. The 7-series flow uses it by default;
+//! site visited in a fixed order. It is not as good as the anneal on a
+//! large design, so the 7-series flow anneals and then runs those passes
+//! ([`Refine::Both`]), which narrows the seeds' spread without removing it;
 //! `docs/fpga-placement.md`, "A placement the seed does not choose", has
-//! what it was measured against. It asks nothing of libm either: its
+//! what each was measured against. It asks nothing of libm either: its
 //! thresholds and its box are `+ - * /`, `floor` and `ceil`.
 //!
 //! # Failure
@@ -1575,6 +1577,9 @@ pub struct PlaceOptions {
     pub global_always: bool,
     /// What improves the legalised placement, and each timing round's.
     pub refine: Refine,
+    /// The window, in tiles each way, the descent offers a cell: around
+    /// where it is and around where its signals' boxes put it. 6 by default.
+    pub reach: u32,
 }
 
 /// What improves a legalised placement: [`PlaceOptions::refine`].
@@ -1585,12 +1590,13 @@ pub enum Refine {
     Anneal,
     /// The deterministic descent (`descend`), which no seed touches.
     Descend,
-    /// The anneal, then the descent from where it ended.
+    /// The anneal, then [`Refine::Wander`]'s passes from where it ended:
+    /// the seed still chooses the placement, but over a narrower spread.
+    /// The 7-series flow's default.
     Both,
     /// The descent, after passes that take a cell's first move under a
     /// falling threshold (`WANDER_THRESHOLDS`) in the wirelength stage:
-    /// threshold accepting, in a fixed order, and no seed either. The
-    /// 7-series flow's default.
+    /// threshold accepting, in a fixed order, and no seed either.
     Wander,
 }
 
@@ -1667,6 +1673,7 @@ impl Default for PlaceOptions {
             bel_delays: None,
             global_always: false,
             refine: Refine::Anneal,
+            reach: 6,
         }
     }
 }
@@ -9442,9 +9449,6 @@ fn anneal(
     *placement = best;
 }
 
-/// The window, in tiles each way, [`descend::descend`] offers a cell.
-const DESCEND_REACH: u32 = 3;
-
 /// The thresholds, in tiles of wirelength, of [`Refine::Wander`]'s passes.
 const WANDER_THRESHOLDS: [f64; 6] = [4.0, 3.0, 2.0, 1.5, 1.0, 0.5];
 
@@ -9482,7 +9486,7 @@ fn improve(
     if options.refine != Refine::Anneal {
         // Only the wirelength stage wanders: a timing round starts from a
         // placement worth keeping.
-        let thresholds: &[f64] = if options.refine == Refine::Wander && weights.pins.is_empty() {
+        let thresholds: &[f64] = if options.refine != Refine::Descend && weights.pins.is_empty() {
             &WANDER_THRESHOLDS
         } else {
             &[]
@@ -9496,7 +9500,7 @@ fn improve(
             shared,
             options,
             weights,
-            DESCEND_REACH,
+            options.reach,
             thresholds,
             placement,
             report,

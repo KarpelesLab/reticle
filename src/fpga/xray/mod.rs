@@ -4636,15 +4636,18 @@ pub const PLACE_EFFORT: usize = 3;
 
 /// What refines this fabric's placements when `--place-refine` does not say
 /// ([`PlaceOptions::refine`](crate::fpga::place::PlaceOptions)), every design
-/// placed globally first: threshold-accepting passes and a descent, which
-/// read no seed, so one build of a design is every build of it.
+/// placed globally first: the anneal, then threshold-accepting passes and a
+/// descent, which read no seed. The seed still chooses the placement.
 ///
 /// Measured on 2026-12-12 over the 13 designs of `testdata/fpga/vivado/qor`,
-/// `examples/rv32_mcu` and the Apple II for the Basys 3: the seeded anneal's
-/// routed critical paths spread by 0.25 ns a design across five seeds on
-/// average (1.81 ns on the Apple II), and this places each design once. See
-/// `docs/fpga-placement.md`, "A placement the seed does not choose".
-pub const PLACE_REFINE: crate::fpga::place::Refine = crate::fpga::place::Refine::Wander;
+/// `examples/rv32_mcu`, and the Apple II and the NES for the Basys 3, routed
+/// critical paths at three to five seeds: see `docs/fpga-placement.md`, "A
+/// placement the seed does not choose". The anneal alone spread a design's by
+/// 0.27 ns on average; this, by 0.12, with means 0.9 % earlier. The seedless
+/// `--place-refine descend` places each design once, 0.5 % earlier than the
+/// anneal's mean on the small designs and 4.5 % later on the NES, which is
+/// why it is not the default.
+pub const PLACE_REFINE: crate::fpga::place::Refine = crate::fpga::place::Refine::Both;
 
 /// How many clocks a 7-series clock region's horizontal lines carry
 /// (`HCLK_CK_BUFHCLK0` to `11`), for
