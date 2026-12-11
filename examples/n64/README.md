@@ -1533,6 +1533,20 @@ interrupt line cut; the 4 MiB limit removed.
   exercised here.)*
 * **The VI's filter**, so the picture is not a console's unless the
   program asked for none.
+* *(The **VI's filter** was listed above as not built into the console.
+  That went stale on 2026-12-12, when `n64_core` gained a `VI_FILTER`
+  parameter that passes through to `n64_vi`'s `FILTER`, and
+  `the_console_filter_reworks_a_framebuffer_as_it_is_scanned_out`
+  (`tests/n64_console.rs`) built the console with it on, drew a
+  framebuffer, and held every scanned-out pixel of the de-dither,
+  bilinear resample and gamma to a frame computed from the bytes it
+  wrote — the executor models only the raw scan-out, so there is no
+  executor frame to compare against, and the raw frame is shown not to
+  match. The default console still leaves the filter off, so its frame
+  is the raw framebuffer the executor hashes. The anti-alias and divot
+  coverage path and the ninth-bit read stay the block's own
+  `tests/ip_n64_vi.rs`, the console having no CPU path to RDRAM's ninth
+  bits.)*
 * *(The RDP's own read of RDRAM's ninth bits was listed here as not
   built. That reading went stale: it arrived in commit `4322bfca`, where
   the 18-bit RDRAM read keeps the ninth bits and `m_cvg`
