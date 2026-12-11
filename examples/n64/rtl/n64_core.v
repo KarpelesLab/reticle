@@ -295,11 +295,14 @@ module n64_core #(
     //
     // The immutable boot ROM and cartridge image are not here, and the
     // external RDRAM is streamed over the SDRAM bus by the board, not
-    // through this port. Width is `SS_W` (9770), spelled out as a literal
-    // because a port cannot see a body localparam.
+    // through this port. Width is the body localparam `SS_W` (9770 without
+    // the caches, 10839 with them — the processor's pipelined front end
+    // adds 1069 to its region, see `SS_CPU_W`); a port cannot see a body
+    // localparam, so it is spelled out here as the same expression over the
+    // `CACHE` parameter.
     input  wire          ss_we,
-    input  wire [9769:0] ss_i,
-    output wire [9769:0] ss_o,
+    input  wire [9769 + ((CACHE != 0) ? 1069 : 0):0] ss_i,
+    output wire [9769 + ((CACHE != 0) ? 1069 : 0):0] ss_o,
     input  wire [3:0]    ss_mem_sel,
     input  wire [10:0]   ss_mem_addr,
     input  wire          ss_mem_we,
@@ -324,7 +327,16 @@ module n64_core #(
     // -----------------------------------------------------------------
     // Save-state layout and gates
     // -----------------------------------------------------------------
-    localparam SS_CPU_W   = 1512;  // vr4300.ss_o
+    // vr4300.ss_o. The console builds the processor at PREFETCH = 2 (the
+    // pipelined front end), whose fetch pointer, IF/ID register and 16-entry
+    // branch-target buffer ride the save vector so a restore is clock-exact
+    // — but only when the caches are in, because the pipeline exists only
+    // then (PREFETCH = 2 on the bus core is the plain bus overlap, which
+    // carries no extra flip-flop). So the width tracks CACHE, matching
+    // vr4300's own `SS_W`: 2581 with the caches, 1512 without. The
+    // save-state test (`tests/n64_savestate.rs`) builds CACHE = 0, so it
+    // sees 1512 and the console's total `SS_W` stays 9770 there.
+    localparam SS_CPU_W   = (CACHE != 0) ? 2581 : 1512;
     localparam SS_RSP_W   = 1532;  // n64_rsp.ss_o
     localparam SS_RDP_W   = 5141;  // n64_rdp.ss_o
     localparam SS_RDRAM_W = 193;   // n64_rdram.ss_o (NPORTS = 7)
@@ -523,7 +535,14 @@ module n64_core #(
     wire [4:0]  dbg_reg;
     wire [63:0] dbg_data;
 
-    vr4300 #(.COUNT_ON_STEP(0), .FPU(FPU), .CACHE(CACHE), .SS_ENABLE(SS_ENABLE)) cpu (
+    // PREFETCH = 2 is the pipelined front end: at the console's 62.5 MHz
+    // (16 ns) it closes timing on every placement seed, where the plain
+    // overlap (1) has a seed over 16 ns — see vr4300's README, "The
+    // console's clock". With the caches its fetch pointer, IF/ID register
+    // and branch-target buffer ride the save vector (SS_CPU_W), so a
+    // restore stays clock-exact.
+    vr4300 #(.COUNT_ON_STEP(0), .FPU(FPU), .CACHE(CACHE), .PREFETCH(2),
+             .SS_ENABLE(SS_ENABLE)) cpu (
         .clk(clk), .rst_n(core_rst_n),
         .bus_addr(bus_addr), .bus_req(bus_req), .bus_we(bus_we),
         .bus_fetch(bus_fetch), .bus_be(bus_be), .bus_wdata(bus_wdata),
