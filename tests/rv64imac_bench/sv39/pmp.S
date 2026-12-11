@@ -34,7 +34,7 @@
 
 #define RW_NAPOT 0x1B         // unlocked, read and write, no execute, NAPOT
 // pmpcfg2, r15..r8, with r10's byte `r10`: OFF until check 20 locks it.
-#define PMPCFG2(r10) ((RWX_L<<56)|(R_NAPOT<<48)|(0<<40)|(RW_NAPOT<<32)     \
+#define PMPCFG2(r10) ((RWX_L<<56)|(R_NAPOT<<48)|(NONE_L<<40)|(RW_NAPOT<<32)  \
                       |(NONE_L<<24)|((r10)<<16)|(NONE_L<<8)|RWX_L)
 
     .section .text.start
@@ -67,6 +67,7 @@ _start:
     PMPNAPOT(0x3BA, page_lock)                   // r10 NAPOT page_lock (OFF until 20)
     la t0, split_deny; srli t0, t0, 2; ori t0, t0, 0xFF; csrw 0x3BB, t0  // r11 NAPOT 2 KiB
     PMPNAPOT(0x3BC, page_sx)                     // r12 NAPOT page_sx, unlocked, RW
+    la t0, split2_deny; srli t0, t0, 2; ori t0, t0, 0xFF; csrw 0x3BD, t0  // r13 NAPOT 2 KiB
     PMPNAPOT(0x3BE, page_byp)                    // r14 NAPOT page_byp, unlocked
     li t0, 0x1FFFF; csrw 0x3BF, t0               // r15 NAPOT [0, 1 MiB)
     // pmpcfg0: r7..r0, pmpcfg2: r15..r8.
@@ -213,12 +214,35 @@ s_d:
     csrw satp, zero
     // 18: page_split's second half is r11 (no permission, locked), its
     //     first half r15 (RWX): a page whose decision is not uniform. Run
-    //     from split_run into the boundary, the fetch faults (1) on the
-    //     first doubleword past it, not before.
-    TRAP(1, 1, 18, la t3, split_run; jr t3)
+    //     into the boundary through no-ops, from each of the six before
+    //     it, the fetch faults (1) on the first doubleword past it, not
+    //     before. (Entered one doubleword short, the fetch asks for the
+    //     denied one in the clock after the first: a check kept across
+    //     that push would let it through.)
+    la s4, split_deny
+    li s2, 6
+71: addi s4, s4, -4
+    TRAP(1, 1, 18, mv t3, s4; jr t3)
     la a2, split_deny
     CHECK(s10, a2, 18)
     CHECK(s11, a2, 18)
+    addi s2, s2, -1
+    bnez s2, 71b
+    // 21: the same at page_split2's boundary (r13), run into through
+    //     loads of page_rwx, entered at each of the thirty-two before it:
+    //     the fetch's per-doubleword check shares a matcher with M's, and
+    //     must not take the answer M's loads (allowed) got for its own.
+    la a2, page_rwx
+    la s4, split2_deny
+    li s2, 32
+72: addi s4, s4, -4
+    TRAP(1, 1, 21, mv t3, s4; jr t3)
+    la a2, split2_deny
+    CHECK(s10, a2, 21)
+    CHECK(s11, a2, 21)
+    la a2, page_rwx
+    addi s2, s2, -1
+    bnez s2, 72b
     // 19: and a jump within the page from its first half into its second
     //     faults at the target.
     TRAP(1, 1, 19, la t3, split_jump; jr t3)
@@ -247,23 +271,30 @@ s_d:
     .option norvc
     .balign 4096
 page_split:
-    .skip 0x7C0
-split_jump:                     // page_split + 0x7C0
+    .skip 0x700
+split_jump:                     // page_split + 0x700
     j split_target
-    .skip 0x7E8 - 0x7C4
-split_run:                      // page_split + 0x7E8
+    .skip 0x7E8 - 0x704
+split_run:                      // page_split + 0x7E8: six no-ops
+    .rept 6
     nop
-    nop
-    nop
-    nop
-    nop
-    nop
+    .endr
 split_deny:                     // page_split + 0x800
     li t6, 18
     j fail
     .skip 0x900 - 0x808
 split_target:                   // page_split + 0x900
     li t6, 19
+    j fail
+    .balign 4096
+page_split2:                    // the same boundary, r13, run into by loads
+    .skip 0x780
+split_loads:                    // page_split2 + 0x780: 32 loads from a2
+    .rept 32
+    ld t0, 0(a2)
+    .endr
+split2_deny:                    // page_split2 + 0x800
+    li t6, 21
     j fail
     .balign 4096
 page_sx:

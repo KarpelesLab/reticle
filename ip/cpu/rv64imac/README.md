@@ -214,8 +214,14 @@ a `pmpaddr` write below a locked TOR entry. *Reading, and a documented
 granularity:* PMP is checked on the access's base address only, so a PMP
 region must be at least as large as, and aligned to, the access — which
 page-granular PMP (the realistic use, OpenSBI and Linux) is; a sub-access
-region (an NA4 entry under an 8-byte access) is not fully enforced. The
-default `PMP_REGIONS = 0` builds no PMP and is bit-identical to before.
+region (an NA4 entry under an 8-byte access) is not fully enforced. A
+write to a `pmpcfg` or `pmpaddr` refetches, as a `satp` write does, so the
+instruction after it is the first fetched under the new setting (the
+Privileged spec would let a hart with paging ask for an SFENCE.VMA first;
+this one does not need it). The checks are made a clock ahead and
+registered ("To 10 ns with PMP" below), and decide exactly what the
+combinational check did. The default `PMP_REGIONS = 0` builds no PMP and
+is bit-identical to before.
 
 **Sstc.** When `EXT_SSTC = 1`, `stimecmp` (one 64-bit CSR on RV64) and
 `menvcfg.STCE` (bit 63) exist. With STCE set, STIP in `mip` is read-only and

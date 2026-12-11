@@ -817,8 +817,8 @@ const PMP_FAULTS: &[Fault] = &[
     Fault {
         name: "the walker's registered check outlives a step to the next level",
         file: "rv64imac.v",
-        find: "wk_pv   <= wk_busy & ~wk_rdy & ~pmp_we;",
-        replace: "wk_pv   <= wk_busy & ~pmp_we;",
+        find: "wk_pv   <= wk_busy & ~wk_rdy & ~pmp_we & ~pw_v;",
+        replace: "wk_pv   <= wk_busy & ~pmp_we & ~pw_v;",
     },
     // The fetch's check, registered a clock ahead (until 2026-12-11 a
     // combinational `pmp_ok` in front of the request).
@@ -861,8 +861,20 @@ const PMP_FAULTS: &[Fault] = &[
     Fault {
         name: "the page check is kept when the translation it used was stale",
         file: "rv64imac.v",
-        find: "fp_v    <= ft_same_nx & (~f_tr | ft_same);",
-        replace: "fp_v    <= ft_same_nx;",
+        find: "fp_v    <= ft_same_nx & (~f_tr | ft_same) & ~pw_v;",
+        replace: "fp_v    <= ft_same_nx & ~pw_v;",
+    },
+    Fault {
+        name: "the page check made before a PMP write lands is kept",
+        file: "rv64imac.v",
+        find: "fp_v    <= ft_same_nx & (~f_tr | ft_same) & ~pw_v;",
+        replace: "fp_v    <= ft_same_nx & (~f_tr | ft_same);",
+    },
+    Fault {
+        name: "the doubleword check is taken from a clock the matcher served M",
+        file: "rv64imac.v",
+        find: "& ~pw_v & s_fetch",
+        replace: "& ~pw_v",
     },
     Fault {
         name: "a PMP CSR write does not refetch",
@@ -872,25 +884,31 @@ const PMP_FAULTS: &[Fault] = &[
     },
 ];
 
+/// The first of pmp.S's runs that notices the fault, with no wait states
+/// and then with up to two: the registered fetch checks make some faults
+/// a matter of one clock, which a wait state can hide.
 fn pmp_caught_by(sources: &[(String, String)], image: &[u8]) -> Option<String> {
     let design = bench::design(sources, &[("PMP_REGIONS", "16".to_owned())]);
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&design, image, 2)));
-    match outcome {
-        Ok(Ok(0)) => None,
-        Ok(Ok(n)) => Some(format!("pmp.S check {n}")),
-        Ok(Err(why)) => Some(format!("pmp.S: {why}")),
-        Err(payload) => {
-            let why = payload
-                .downcast_ref::<String>()
-                .map(String::as_str)
-                .or_else(|| payload.downcast_ref::<&str>().copied())
-                .unwrap_or("a panic");
-            Some(format!(
-                "pmp.S: the bench stops it: {}",
-                why.lines().next().unwrap_or(why)
-            ))
+    [0, 2].into_iter().find_map(|stalls| {
+        let outcome =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&design, image, stalls)));
+        match outcome {
+            Ok(Ok(0)) => None,
+            Ok(Ok(n)) => Some(format!("pmp.S check {n}, up to {stalls} wait states")),
+            Ok(Err(why)) => Some(format!("pmp.S, up to {stalls} wait states: {why}")),
+            Err(payload) => {
+                let why = payload
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| payload.downcast_ref::<&str>().copied())
+                    .unwrap_or("a panic");
+                Some(format!(
+                    "pmp.S: the bench stops it: {}",
+                    why.lines().next().unwrap_or(why)
+                ))
+            }
         }
-    }
+    })
 }
 
 #[test]

@@ -371,6 +371,10 @@ module rv64imac #(
     localparam PMPN1 = (PMP_REGIONS > 0) ? PMP_REGIONS : 1;
     reg  [7:0]  pmpcfg_r  [0:PMPN1-1];
     reg  [53:0] pmpaddr_r [0:PMPN1-1];
+    // Each region's NAPOT mask, `pmpaddr ^ (pmpaddr + 1)` (the address bits
+    // a NAPOT region leaves free), registered beside the address it is of
+    // rather than added in front of every match.
+    reg  [53:0] pmpmask_r [0:PMPN1-1];
 
     // What a matching region with config byte `cfg` decides for an access
     // of kind `acc` at privilege `prv`: M bypasses an unlocked region.
@@ -428,7 +432,7 @@ module rv64imac #(
                     end else if (cfg[4:3] == 2'd2) begin        // NA4
                         hit[k] = (a4 == ai);
                     end else begin                              // NAPOT
-                        mask = ai ^ (ai + 54'd1);
+                        mask = pmpmask_r[k];
                         hit[k] = ((a4 & ~mask) == (ai & ~mask));
                     end
                     ok[k] = pmp_perm(cfg, acc, prv);
@@ -511,7 +515,7 @@ module rv64imac #(
                         touch[k] = eq[k];
                         whole[k] = 1'b0;
                     end else begin                              // NAPOT
-                        mask = ai ^ (ai + 54'd1);
+                        mask = pmpmask_r[k];
                         touch[k] = (((ai[53:10] ^ pg) & ~mask[53:10]) == 44'd0);
                         whole[k] = touch[k] & (&ai[8:0]);
                     end
@@ -704,6 +708,15 @@ module rv64imac #(
     // faults. With PMP_REGIONS = 0 all of this folds to one.
     reg         fp_v, fp_uni, fp_ok;
     reg         fd_v, fd_ok;
+    // A PMP CSR write, as it lands on the PMP registers a clock after it
+    // commits (below, at `g_pmpw`).
+    reg         pw_v;
+    reg  [4:0]  pw_a;
+    reg  [63:0] pw_d;
+    // The matcher the walker, M and the fetch's per-doubleword check share
+    // (below, at `s_ok`), and whom it serves this clock.
+    wire        s_ok;
+    wire        s_fetch;
     wire [1:0]  f_pg_chk = pmp_page(f_pword[52:9], priv);
     wire        f_pmp_k  = (PMP_REGIONS == 0) | (fp_v & (fp_uni | fd_v));
     wire        f_pmp_x  = (PMP_REGIONS == 0) | (fp_uni ? fp_ok : fd_ok);
@@ -809,15 +822,17 @@ module rv64imac #(
             // The page checked now is the next clock's when the fetch stays
             // in it and, translated, `ft_ppn` was already this page's
             // (`ft_same`): the next `ft_ppn` is then the same.
-            fp_v    <= ft_same_nx & (~f_tr | ft_same);
+            fp_v    <= ft_same_nx & (~f_tr | ft_same) & ~pw_v;
             fp_uni  <= f_pg_chk[1];
             fp_ok   <= f_pg_chk[0];
-            // ... and the doubleword checked now is the next clock's when,
-            // besides, the fetch neither pushes nor is redirected.
+            // ... and the doubleword checked now (by the shared matcher,
+            // when it served the fetch) is the next clock's when, besides,
+            // the fetch neither pushes nor is redirected.
             // (`ft_same_nx` with neither a redirect nor a push, written out:
             // the redirect is late, and this way it is only an AND.)
-            fd_v    <= ~itlb_moved & ~satp_we & ~satp_moved & (~f_tr | ft_same) & ~redirect & ~f_push;
-            fd_ok   <= pmp_ok({f_pword[52:0], 3'b000}, ACC_X, priv);
+            fd_v    <= ~itlb_moved & ~satp_we & ~satp_moved & (~f_tr | ft_same) & ~pw_v & s_fetch
+                     & ~redirect & ~f_push;
+            fd_ok   <= s_ok;
             if (f_done) begin
                 bus_busy  <= 1'b0;
                 bus_stale <= 1'b0;
@@ -1801,7 +1816,6 @@ module rv64imac #(
     end
 
     // ---- interrupts -------------------------------------------------------
-    wire [11:0] irq_pend = mip_w[11:0] & mie_w[11:0];
     wire        m_irq_en = (priv != PRV_M) | mstatus_mie;
     wire        s_irq_en = (priv == PRV_U) | ((priv == PRV_S) & mstatus_sie);
     // Which pending interrupts would be taken, and in which mode, is a
@@ -2026,9 +2040,21 @@ module rv64imac #(
     // access spends one clock more in M, and the check is never in front
     // of the decision that M is done. With PMP_REGIONS = 0 none of it is
     // built and an access is as before.
-    wire        m_pmp     = pmp_ok(m_pa[55:0], m_acc, eff_prv);
     reg         m_pmp_v;
     reg         m_pmp_r;
+    // One matcher serves the walker, M and the fetch's per-doubleword
+    // check, in that order: the walker whenever it is busy, then M in the
+    // clocks it waits for its check, and the fetch in any other. The
+    // walker and M never both want it (M asks for the port only when no
+    // walk is under way, and waits for its check while one is), and the
+    // fetch wants it only in a page a region boundary crosses.
+    wire        m_pneed  = m_valid & m_mem & ~m_pmp_v;
+    assign      s_fetch  = ~wk_busy & ~m_pneed;
+    wire [55:0] s_addr   = wk_busy ? {wk_a[52:0], 3'b000}
+                         : m_pneed ? m_pa[55:0] : {f_pword[52:0], 3'b000};
+    wire [1:0]  s_acc    = wk_busy ? (wk_wb ? ACC_W : ACC_R) : m_pneed ? m_acc : ACC_X;
+    wire [1:0]  s_prv    = wk_busy ? wk_prv : m_pneed ? eff_prv : priv;
+    assign      s_ok     = pmp_ok(s_addr, s_acc, s_prv);
     wire        m_pmp_wait = (PMP_REGIONS != 0) & m_mem & ~m_pmp_v;
     wire        m_pmp_bad  = (PMP_REGIONS != 0) & m_valid & ~m_exc & m_mem & m_xok
                            & m_pmp_v & ~m_pmp_r;
@@ -2289,8 +2315,8 @@ module rv64imac #(
             wk_asked <= 1'b0;
         end else begin
             wk_asked <= wk_ask & ~wk_rdy;
-            wk_pv   <= wk_busy & ~wk_rdy & ~pmp_we;
-            wk_pr   <= pmp_ok({wk_a[52:0], 3'b000}, wk_wb ? ACC_W : ACC_R, wk_prv);
+            wk_pv   <= wk_busy & ~wk_rdy & ~pmp_we & ~pw_v;
+            wk_pr   <= s_ok;
             wk_pprv <= wk_prv;
         end
     end
@@ -2391,7 +2417,10 @@ module rv64imac #(
     end
 
     // ---- completion -------------------------------------------------------
-    wire wfi_wake  = (irq_pend != 12'd0);
+    // From `mip_i`: under Sstc its STIP is `stip_r`, so WFI wakes for the
+    // timer in the clock the interrupt logic takes it, and the 64-bit
+    // comparison is not in front of M's decision.
+    wire wfi_wake  = ((mip_i & mie_w[11:0]) != 12'd0);
     wire m_satp_w  = m_csr & csr_wr & m_csr_satp;
     // A satp write whose MODE or PPN changes is a remap and flushes both
     // TLBs; one that changes only the ASID needs no flush, since every
@@ -2496,6 +2525,17 @@ module rv64imac #(
     // here): the walker's registered check is not trusted after it (the
     // fetch's is dropped by the refetch the write makes).
     wire   pmp_we  = csr_we & ((m_csra[11:4] == 8'h3A) | (m_csra[11:4] == 8'h3B));
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            pw_v <= 1'b0;
+            pw_a <= 5'd0;
+            pw_d <= 64'd0;
+        end else begin
+            pw_v <= pmp_we & (PMP_REGIONS != 0);
+            pw_a <= m_csra[4:0];
+            pw_d <= csr_wdata;
+        end
+    end
     // Zkr: the access to `seed` that retires — and only that one — consumes
     // the value it read. `csr_we` is M's commit of a CSR write: `m_done`
     // has no trap in it (an illegal access, an interrupt taken on the
@@ -2681,8 +2721,12 @@ module rv64imac #(
             end else begin
                 m_busy <= 1'b1;
                 sc_chk <= m_xok;
-                m_pmp_v <= m_xok;
-                m_pmp_r <= m_pmp;
+                // The check, once made, holds while the access stays in M
+                // (its address, kind and privilege do not change).
+                if (~m_pmp_v) begin
+                    m_pmp_v <= m_xok & ~wk_busy;
+                    m_pmp_r <= s_ok;
+                end
                 sc_hit <= sc_ok;
                 if (wk_dfault)             m_pf <= 1'b1;
                 // An access fault: this access's own bus error, or its
@@ -2904,7 +2948,12 @@ module rv64imac #(
 
     // -----------------------------------------------------------------
     // PMP registers. Each region is one flip-flop set, written from a
-    // pmpcfg / pmpaddr CSR write unless locked: a locked region (L=1)
+    // pmpcfg / pmpaddr CSR write unless locked, a clock after the write
+    // commits (`pw_v`, `pw_a`, `pw_d`): the commit is late in its clock and
+    // reached every one of the regions' enables. Nothing sees the lag,
+    // because a PMP write refetches (`x_csr_irq`): the next instruction
+    // reaches M clocks later, and the registered checks made in the two
+    // clocks are dropped (`pmp_we`, `pw_v`). A locked region (L=1)
     // ignores writes to its cfg and its addr, and the entry below a locked
     // TOR region ignores addr writes too (the TOR bound is shared). cfg's
     // reserved bits 6:5 are held zero. With PMP_REGIONS = 0 this generate is
@@ -2917,9 +2966,8 @@ module rv64imac #(
             // past the array (its `has_succ` is then 0 regardless).
             localparam NEXT = (gpr + 1 < PMP_REGIONS) ? gpr + 1 : gpr;
             wire has_succ = (gpr + 1 < PMP_REGIONS);
-            wire sel_cfg  = csr_we & ((gpr < 8) ? (m_csra == 12'h3A0)
-                                                : (m_csra == 12'h3A2));
-            wire sel_addr = csr_we & (m_csra == (12'h3B0 + gpr));
+            wire sel_cfg  = pw_v & ~pw_a[4] & (pw_a[3:0] == ((gpr < 8) ? 4'd0 : 4'd2));
+            wire sel_addr = pw_v & pw_a[4] & (pw_a[3:0] == gpr);
             wire locked   = pmpcfg_r[gpr][7];
             wire succ_tor = has_succ & pmpcfg_r[NEXT][7]
                           & (pmpcfg_r[NEXT][4:3] == 2'd1);
@@ -2927,11 +2975,14 @@ module rv64imac #(
                 if (!rst_n) begin
                     pmpcfg_r[gpr]  <= 8'd0;
                     pmpaddr_r[gpr] <= 54'd0;
+                    pmpmask_r[gpr] <= 54'd1;
                 end else begin
                     if (sel_cfg & ~locked)
-                        pmpcfg_r[gpr] <= csr_wdata[(gpr % 8) * 8 +: 8] & 8'h9F;
-                    if (sel_addr & ~locked & ~succ_tor)
-                        pmpaddr_r[gpr] <= csr_wdata[53:0];
+                        pmpcfg_r[gpr] <= pw_d[(gpr % 8) * 8 +: 8] & 8'h9F;
+                    if (sel_addr & ~locked & ~succ_tor) begin
+                        pmpaddr_r[gpr] <= pw_d[53:0];
+                        pmpmask_r[gpr] <= pw_d[53:0] ^ (pw_d[53:0] + 54'd1);
+                    end
                 end
             end
         end
