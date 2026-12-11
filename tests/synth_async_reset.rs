@@ -27,13 +27,33 @@
 //! since the two are compared with each other (the expected values are
 //! asserted too, which covers the shapes here, not every shape). It does
 //! not look at a memory that stays a memory, which is refused instead
-//! (`S0046`, the last test), nor at VHDL, whose arrays reach synthesis by
-//! another road. And `every_block_maps_to_the_logic_it_was_mapped_from`
+//! (`S0046`, the last test). And `every_block_maps_to_the_logic_it_was_mapped_from`
 //! still would not catch this class: it proves mapping against the
 //! *synthesised* netlist, which already had the synchronous reset, and it
 //! cuts the design at its flip-flops, whose kind it does not compare.
 
-#![cfg(all(feature = "verilog", feature = "synth", feature = "sim"))]
+//!
+//! # VHDL
+//!
+//! The fix was made for Verilog, and [`VHDL_SHAPES`] asks the same of an
+//! array signal reset in `if rst_n = '0' then ... elsif rising_edge(clk)`:
+//! a reset loop, each element on its own, the aggregate `m <= (others =>
+//! x"5")` that VHDL writes most often, two elements of four, and elements
+//! written in part. The VHDL front end makes an array of vectors an IR
+//! memory and a process of that shape a sequential process with an
+//! asynchronous reset, as the Verilog one does, so the same process
+//! lowering applies; these shapes are what checks that rather than assume
+//! it. They needed no change to the VHDL lowering to pass when they were
+//! written (11 December 2026). A VHDL reset branch that loads a value known
+//! only at run time, and a VHDL array written on two clocks, are refused
+//! with `S0046` as their Verilog counterparts are.
+
+#![cfg(all(
+    feature = "verilog",
+    feature = "vhdl",
+    feature = "synth",
+    feature = "sim"
+))]
 
 use reticle::diag::Diagnostics;
 use reticle::ir::Design;
@@ -151,7 +171,195 @@ const SHAPES: [(&str, &str, u64, u64); 5] = [
     ),
 ];
 
+/// [`SHAPES`] in VHDL: an array signal reset in the `if rst_n = '0'`
+/// branch of a process on `clk` and `rst_n`, with the same ports and the
+/// same expected values.
+const VHDL_SHAPES: [(&str, &str, u64, u64); 5] = [
+    (
+        "vhdl loop",
+        "library ieee;
+        use ieee.std_logic_1164.all;
+        use ieee.numeric_std.all;
+        entity t is
+          port (clk, rst_n, we : in std_logic; a : in unsigned(1 downto 0);
+                d : in std_logic_vector(3 downto 0);
+                q : out std_logic_vector(15 downto 0));
+        end entity;
+        architecture rtl of t is
+          type mem_t is array (0 to 3) of std_logic_vector(3 downto 0);
+          signal m : mem_t;
+        begin
+          process (clk, rst_n)
+          begin
+            if rst_n = '0' then
+              for i in 0 to 3 loop
+                m(i) <= x\"5\";
+              end loop;
+            elsif rising_edge(clk) then
+              for i in 0 to 3 loop
+                if we = '1' and to_integer(a) = i then
+                  m(i) <= d;
+                end if;
+              end loop;
+            end if;
+          end process;
+          q <= m(3) & m(2) & m(1) & m(0);
+        end architecture;",
+        0x5555,
+        0xCBDE,
+    ),
+    (
+        "vhdl elements",
+        // Active high through a signal, a `case`, and a read at a run-time
+        // index.
+        "library ieee;
+        use ieee.std_logic_1164.all;
+        use ieee.numeric_std.all;
+        entity t is
+          port (clk, rst_n, we : in std_logic; a : in unsigned(1 downto 0);
+                d : in std_logic_vector(3 downto 0);
+                q : out std_logic_vector(15 downto 0);
+                r : out std_logic_vector(3 downto 0));
+        end entity;
+        architecture rtl of t is
+          type mem_t is array (0 to 3) of std_logic_vector(3 downto 0);
+          signal m : mem_t;
+          signal rst : std_logic;
+        begin
+          rst <= not rst_n;
+          process (clk, rst)
+          begin
+            if rst = '1' then
+              m(0) <= x\"1\"; m(1) <= x\"2\"; m(2) <= x\"3\"; m(3) <= x\"4\";
+            elsif rising_edge(clk) then
+              if we = '1' then
+                case to_integer(a) is
+                  when 0 => m(0) <= d;
+                  when 1 => m(1) <= d;
+                  when 2 => m(2) <= d;
+                  when others => m(3) <= d;
+                end case;
+              end if;
+            end if;
+          end process;
+          q <= m(3) & m(2) & m(1) & m(0);
+          r <= m(to_integer(a));
+        end architecture;",
+        0x4321,
+        0xCBDE,
+    ),
+    (
+        "vhdl aggregate",
+        // The whole array at once, and a write at a run-time index.
+        "library ieee;
+        use ieee.std_logic_1164.all;
+        use ieee.numeric_std.all;
+        entity t is
+          port (clk, rst_n, we : in std_logic; a : in unsigned(1 downto 0);
+                d : in std_logic_vector(3 downto 0);
+                q : out std_logic_vector(15 downto 0));
+        end entity;
+        architecture rtl of t is
+          type mem_t is array (0 to 3) of std_logic_vector(3 downto 0);
+          signal m : mem_t;
+        begin
+          process (clk, rst_n)
+          begin
+            if rst_n = '0' then
+              m <= (others => x\"5\");
+            elsif rising_edge(clk) then
+              if we = '1' then
+                m(to_integer(a)) <= d;
+              end if;
+            end if;
+          end process;
+          q <= m(3) & m(2) & m(1) & m(0);
+        end architecture;",
+        0x5555,
+        0xCBDE,
+    ),
+    (
+        "vhdl partly",
+        // Two elements reset, two not.
+        "library ieee;
+        use ieee.std_logic_1164.all;
+        use ieee.numeric_std.all;
+        entity t is
+          port (clk, rst_n, we : in std_logic; a : in unsigned(1 downto 0);
+                d : in std_logic_vector(3 downto 0);
+                q : out std_logic_vector(15 downto 0));
+        end entity;
+        architecture rtl of t is
+          type mem_t is array (0 to 3) of std_logic_vector(3 downto 0);
+          signal m : mem_t;
+        begin
+          process (clk, rst_n)
+          begin
+            if rst_n = '0' then
+              m(0) <= x\"9\";
+              m(2) <= x\"6\";
+            elsif rising_edge(clk) then
+              if we = '1' then
+                m(to_integer(a)) <= d;
+              end if;
+            end if;
+          end process;
+          q <= m(3) & m(2) & m(1) & m(0);
+        end architecture;",
+        0xC6D9,
+        0xCBDE,
+    ),
+    (
+        "vhdl part",
+        // Each element reset whole, then written two bits at a time.
+        "library ieee;
+        use ieee.std_logic_1164.all;
+        use ieee.numeric_std.all;
+        entity t is
+          port (clk, rst_n, we : in std_logic; a : in unsigned(1 downto 0);
+                d : in std_logic_vector(3 downto 0);
+                q : out std_logic_vector(15 downto 0));
+        end entity;
+        architecture rtl of t is
+          type mem_t is array (0 to 3) of std_logic_vector(3 downto 0);
+          signal m : mem_t;
+        begin
+          process (clk, rst_n)
+          begin
+            if rst_n = '0' then
+              for i in 0 to 3 loop
+                m(i) <= x\"5\";
+              end loop;
+            elsif rising_edge(clk) then
+              for i in 3 downto 0 loop
+                if we = '1' and to_integer(a) = i then
+                  m(i)(1 downto 0) <= d(1 downto 0);
+                end if;
+              end loop;
+            end if;
+          end process;
+          q <= m(3) & m(2) & m(1) & m(0);
+        end architecture;",
+        0x5555,
+        0x4756,
+    ),
+];
+
+/// Every shape, Verilog and VHDL.
+fn all_shapes() -> impl Iterator<Item = (&'static str, &'static str, u64, u64)> {
+    SHAPES.into_iter().chain(VHDL_SHAPES)
+}
+
+/// How many bits of a shape's `q` reset: `partly`'s two elements the
+/// reset does not write have none, as the source says.
+fn reset_bits(name: &str) -> u32 {
+    if name.ends_with("partly") { 8 } else { 16 }
+}
+
 fn elaborate(name: &str, text: &str) -> (Design, SourceMap, Diagnostics) {
+    if name.starts_with("vhdl") {
+        return elaborate_vhdl(name, text);
+    }
     let mut map = SourceMap::new();
     let source = map.add(format!("{name}.v"), text).unwrap();
     let mut diags = Diagnostics::new();
@@ -168,6 +376,22 @@ fn elaborate(name: &str, text: &str) -> (Design, SourceMap, Diagnostics) {
         &mut diags,
     )
     .expect("the design elaborates");
+    assert!(!diags.has_errors(), "{name}: {}", diags.render(&map));
+    (design, map, diags)
+}
+
+fn elaborate_vhdl(name: &str, text: &str) -> (Design, SourceMap, Diagnostics) {
+    use reticle::vhdl::sema::Design as VhdlDesign;
+    use reticle::vhdl::{ElabOptions, Standard, elaborate};
+
+    let mut map = SourceMap::new();
+    let mut diags = Diagnostics::new();
+    let mut vhdl = VhdlDesign::with_stdlib(&mut map, Standard::Vhdl2008, &mut diags);
+    let id = map.add(format!("{name}.vhd"), text).unwrap();
+    vhdl.add_source(&map, id, "work", &mut diags);
+    let analysis = vhdl.analyze(&map, &mut diags);
+    assert!(!diags.has_errors(), "{name}: {}", diags.render(&map));
+    let design = elaborate(&analysis, &ElabOptions::new(), &mut diags).expect("a design");
     assert!(!diags.has_errors(), "{name}: {}", diags.render(&map));
     (design, map, diags)
 }
@@ -223,7 +447,7 @@ fn exercise(design: &Design) -> Vec<Logic> {
 
 #[test]
 fn an_array_reset_asynchronously_is_built_with_that_reset() {
-    for (name, text, reset, written) in SHAPES {
+    for (name, text, reset, written) in all_shapes() {
         let (source, _, _) = elaborate(name, text);
         let wanted = exercise(&source);
         assert_eq!(
@@ -269,7 +493,7 @@ fn an_array_reset_asynchronously_is_built_with_that_reset() {
                 asynchronous += r.value.width();
             }
         }
-        let reset_bits = if name == "partly" { 8 } else { 16 };
+        let reset_bits = reset_bits(name);
         assert_eq!(
             asynchronous, reset_bits,
             "{name}: {asynchronous} bits reset asynchronously, not {reset_bits}"
@@ -300,7 +524,7 @@ fn every_family_builds_the_arrays_reset_with_asynchronous_flip_flops() {
         ),
         ("ecp5-12f-CABGA256", &["TRELLIS_FF"], &[]),
     ];
-    for (name, text, _, _) in SHAPES {
+    for (name, text, _, _) in all_shapes() {
         for (device, asynchronous, synchronous) in families {
             let (mut design, map, mut diags) = elaborate(name, text);
             let top = design.top.expect("a top");
@@ -347,7 +571,7 @@ fn every_family_builds_the_arrays_reset_with_asynchronous_flip_flops() {
                     bad += 1;
                 }
             }
-            let reset_bits = if name == "partly" { 8 } else { 16 };
+            let reset_bits = reset_bits(name);
             assert_eq!(
                 (good, bad),
                 (reset_bits, 0),
@@ -392,6 +616,68 @@ fn an_array_reset_asynchronously_that_cannot_be_registers_is_refused() {
                 end
                 assign q = m[0];
             endmodule",
+            "in the asynchronous reset branch of `rst_n`",
+        ),
+        (
+            "vhdl two clocks",
+            "library ieee;
+            use ieee.std_logic_1164.all;
+            use ieee.numeric_std.all;
+            entity t is
+              port (clk, clk2, rst_n, we : in std_logic; a : in unsigned(3 downto 0);
+                    d : in std_logic_vector(7 downto 0);
+                    q : out std_logic_vector(7 downto 0));
+            end entity;
+            architecture rtl of t is
+              type mem_t is array (0 to 15) of std_logic_vector(7 downto 0);
+              signal m : mem_t;
+            begin
+              process (clk, rst_n)
+              begin
+                if rst_n = '0' then
+                  m <= (others => (others => '0'));
+                elsif rising_edge(clk) then
+                  if we = '1' then
+                    m(to_integer(a)) <= d;
+                  end if;
+                end if;
+              end process;
+              process (clk2)
+              begin
+                if rising_edge(clk2) then
+                  if we = '0' then
+                    m(to_integer(a)) <= not d;
+                  end if;
+                end if;
+              end process;
+              q <= m(to_integer(a));
+            end architecture;",
+            "memory `m` is reset asynchronously",
+        ),
+        (
+            "vhdl load",
+            "library ieee;
+            use ieee.std_logic_1164.all;
+            entity t is
+              port (clk, rst_n : in std_logic; d : in std_logic_vector(3 downto 0);
+                    q : out std_logic_vector(3 downto 0));
+            end entity;
+            architecture rtl of t is
+              type mem_t is array (0 to 1) of std_logic_vector(3 downto 0);
+              signal m : mem_t;
+            begin
+              process (clk, rst_n)
+              begin
+                if rst_n = '0' then
+                  m(0) <= d;
+                  m(1) <= x\"0\";
+                elsif rising_edge(clk) then
+                  m(0) <= m(1);
+                  m(1) <= d;
+                end if;
+              end process;
+              q <= m(0);
+            end architecture;",
             "in the asynchronous reset branch of `rst_n`",
         ),
     ];
