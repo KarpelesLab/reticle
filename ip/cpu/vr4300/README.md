@@ -97,8 +97,11 @@ What makes it faster, in order of what each buys:
 
 1. **An instruction cache in front of the SDRAM**, which the console
    needs anyway: the SDRAM answers in several cycles, not one.
-2. **A real pipeline.** The right time is after the FPU, the caches and
-   the test ROMs exist, so that it can be held to them.
+2. **A real pipeline.** Its front end now exists as `PREFETCH = 2`: a
+   fetch/decode register fed two instructions ahead by a branch predictor,
+   which takes the cache block RAM off EXEC's critical path (it closes the
+   console's 16 ns on every seed) while a correct prediction keeps one clock
+   an instruction. See [The console's clock](#the-consoles-clock-16-ns).
 
 The first of the three that was listed here — **fetch during execute** —
 is now done, on the bus core and the cached one alike, below.
@@ -141,6 +144,8 @@ core, a warm loop in kseg0):
 | the same, `PREFETCH = 1` | **1.016** (one each but the first) |
 | a warm straight-line loop, cached core, `PREFETCH = 0` | 2.000 |
 | the same, `PREFETCH = 1` | **1.000** |
+| the same with a taken branch a round, `PREFETCH = 1` | **1.000** |
+| the same with a taken branch a round, `PREFETCH = 2` (predicted) | **1.000** |
 
 So on processor-bound code either core is about twice as fast, and the
 win now lands on the console's own configuration.
@@ -229,13 +234,13 @@ point a placement can miss it. It is on by default (`PREFETCH = 1`, which
 the console sets), because that is where the win must land and where the
 lockstep validates it; **`PREFETCH = 0` is the escape hatch** — the
 earlier multi-cycle cached core, bit for bit, at 12–13 ns — for a build
-that will not close 16 ns with the overlap. A fetch/decode pipeline
-register would take the block RAM off this path but not for free: it
-trades the overlap's CPI 1.000 for a bubble on every taken branch, so it
-is a slower point at the console's fixed clock — the reasoning and the
-numbers are under [The console's clock](#the-consoles-clock-16-ns).
-Closing the path at full CPI is the real pipeline of item 2, not a single
-register, and is left for when it is built.
+that will not close 16 ns with the overlap. `PREFETCH = 2` is the third
+point: a fetch/decode register that takes the block RAM off this path
+*and* a branch predictor that feeds it two instructions ahead, so it
+closes 16 ns on every seed at CPI 1.000 — the real pipeline front end of
+item 2. Its design and numbers are under
+[The console's clock](#the-consoles-clock-16-ns); it is opt-in, not the
+default, for the save-state reason given there.
 
 `Count` is not tied to any of this. It advances on `count_tick`, which
 the console pulses at 46.875 MHz — half the part's clock, as the manual
@@ -856,6 +861,7 @@ reticle fpga testdata/ip/vr4300_timing.v ip/cpu/vr4300/rtl/*.v \
 | yes | yes | and Status.RE | 14.39 ns | 14.08 ns | | the floating-point registers' write data, by way of the adder; `u_md.hi_r` |
 | yes | yes | **and the two below: `PREFETCH = 0`** | **12.17 ns** | **12.95 ns** | **12.31 ns** | the TLB entries' write enables: EXEC's commit |
 | yes | yes | **and the cached fetch overlap: `PREFETCH = 1`, the default** | **15.80 ns** | **16.71 ns** | **15.36 ns** | the I-cache block RAM → the adder → `st_lo` |
+| yes | yes | **and the pipelined front end: `PREFETCH = 2`** | **14.28 ns** | **13.96 ns** | **13.81 ns** | `st_lo` / `state`: EXEC's commit — the block RAM gone from it |
 | yes | no | as it is | 12.08 ns | | | the same |
 | no | yes | as it is | 13.60 ns | 13.03 ns | | the register file's write enable: EXEC's commit |
 | no | no | as it is | 11.97 ns | | | the TLB's registered match; `st_lo` |
@@ -870,60 +876,91 @@ over the console's 16 ns.** `PREFETCH = 0` (the row above it) is the escape
 hatch, the multi-cycle cached core at 12–13 ns. Both bitstreams decode
 whole, 0 unexplained.
 
-**A fetch/decode pipeline register was investigated to close that path at
-full speed, and it cannot do both** (2026-12-10; this is a reasoned
-result anchored on two measurements, not itself built). The idea item 2
-of [the costs section](#a-multi-cycle-machine-and-what-that-costs) names —
-capture the instruction word coming out of the I-cache block RAM into a
-fabric flip-flop at the end of the fetch, and start EXEC from that
-register the next cycle — would take the block RAM's clock-to-out off
-EXEC's commit cone: a register-fed EXEC is the `PREFETCH = 0` row above,
-12.2–13.0 ns, closing 16 ns on every seed. But it cannot also keep the
-overlap's CPI 1.000, for the same reason the *bus* overlap is cheap and
-the *cached* one dear.
+The third row is the pipelined front end, `PREFETCH = 2`, measured
+2026-12-11 with the same command and `--param PREFETCH=2`, three seeds.
+**It does both: 13.8–14.3 ns, every seed inside the console's 16 ns, at
+CPI 1.000 on the console-config loop** — the win the register alone could
+not reach on its own. Its endpoint is `st_lo`/`state`, EXEC's commit cone,
+the one the `PREFETCH = 0` row lives on: the block RAM is gone from the
+path. The bitstreams decode whole (0 bits unexplained, the arcs exactly
+the router's, 951k–1001k bits set). How it does both is below.
 
-The bus overlap (`CACHE = 0`) already has this register. The bus answers
-in the cycle it is asked, so the prefetched word is latched into `ir`
-(`if (pf_issue & bus_ready) ir <= bus_rdata`) at the retiring edge and the
-next EXEC reads `ir`, a flip-flop — which is why it costs a nanosecond,
-not four. The instruction cache answers the *edge after* the address, so
-its word is not there to latch at the retiring edge: the overlap reads it
-straight from the block-RAM output register the next cycle (`S_EXEC_FWD`),
-the block RAM in series with EXEC.
+### The pipelined front end (`PREFETCH = 2`)
 
-To latch that word into a flip-flop a cycle *before* EXEC wants it — so
-EXEC reads the register, not the block RAM — the fetch must present its
-address two instructions ahead of EXEC: one cycle for the block RAM's
-registered read, one for the register. The present overlap presents only
-the *resolved* next address `npc` (a register, one instruction ahead),
-which is why it has no branch bubble: `npc` after a taken branch is the
-target, known in time, fed from a register, so the word lands exactly when
-the next EXEC reads it. Two ahead, the second address is past the branch,
-and a MIPS branch resolves in its own EXEC with a *single* delay slot
-behind it — one cycle of slack where the register scheme needs two. So
-every taken branch, jump and redirect costs exactly one bubble: the target
-cannot reach the register until the cycle after the delay slot, unless the
-block-RAM address is steered combinationally from the branch's adder in
-EXEC, which is the kind of late-signal-into-the-read-address path
-[The caches](#the-caches) measured at 17.10 ns and took out.
+The idea item 2 of [the costs section](#a-multi-cycle-machine-and-what-that-costs)
+names — capture the instruction word coming out of the I-cache block RAM
+into a fabric flip-flop before EXEC, and start EXEC from that register —
+takes the block RAM's clock-to-out off EXEC's commit cone. A register-fed
+EXEC is the `PREFETCH = 0` row, 12–13 ns, closing 16 ns on every seed. The
+difficulty a bare register has is throughput, and the front end's job is to
+give it back.
 
-The bubble is counted against the console-config loop of
-`the_cached_overlap_folds_the_fetch_on_the_console_config` — eight ALU
-ops, a taken `BEQ` and its delay slot, all in the instruction cache, which
-is 400 clocks for 400 instructions today, CPI 1.000 (measured). With the
-register and its one bubble a round it would be 440, CPI 1.100. At the
-console's *fixed* 16 ns that is 56.8 against 62.5 million instructions a
-second: the pipeline register would spend about a tenth of the throughput
-the overlap won, to buy a timing margin that choosing a placement seed
-already buys — two of the three seeds close 16 ns at CPI 1.000. It is a
-third point on the curve, CPI ≈ 1.1 at ≈ 13 ns, between `PREFETCH = 1`
-(CPI 1.000, 15.4–16.7 ns) and `PREFETCH = 0` (CPI 2.000, 12–13 ns), and
-strictly better than the latter — not the free win "left for when the
-pipeline is built" read as. Closing the path at CPI 1.000 needs the fetch
-to run two instructions ahead with the right next address *before* the
-branch resolves: branch or next-line prediction, a real pipeline front
-end — the pipeline of item 2, not a single register — still left for when
-the FPU, the caches and the ROM the core is held to are all in place.
+To latch the word into a flip-flop a cycle *before* EXEC wants it — so EXEC
+reads the register, not the block RAM — the fetch must present its address
+two instructions ahead of EXEC: one cycle for the block RAM's registered
+read, one for the register. The old overlap presents only the *resolved*
+next address `npc` (a register, one instruction ahead), which is why it has
+no branch bubble but keeps the block RAM in the path. Two ahead, the second
+address is past the branch, and a MIPS branch resolves in its own EXEC with
+a *single* delay slot behind it — one cycle of slack where the register
+needs two. So a bare two-ahead register costs one bubble on every taken
+branch, jump and redirect: CPI ≈ 1.1, a third point between `PREFETCH = 1`
+(CPI 1.000, 15.4–16.7 ns) and `PREFETCH = 0` (CPI 2.000, 12–13 ns). Steering
+the block-RAM address combinationally from the branch's adder to avoid the
+bubble is the late-signal-into-the-read-address path [The caches](#the-caches)
+measured at 17.10 ns and took out — so the two-ahead address has to come
+from a register, which means it has to be *predicted*.
+
+**So the front end predicts it.** A free-running fetch stream presents an
+address to the instruction cache every instruction the core retires; one
+cycle latches the word into a fabric register `id_word` with its address
+`id_pc` and whether it hit; EXEC reads `id_word`. A small direct-mapped
+branch target buffer (16 entries), keyed on the fetched address and holding
+the target of a branch last seen taken there, supplies the two-ahead
+address: it redirects the stream one fetch *after* the branch — past the
+delay slot — so a correctly predicted taken transfer lands the target in
+the register exactly when EXEC wants it, no bubble. A mispredict, or a cold
+or missed line, costs a two-cycle refill: the stream is re-pointed at the
+wanted `pc` and EXEC bubbles until the register holds it.
+
+**Speculation is architecturally invisible, by one guard.** EXEC commits
+`id_word` only when its carried address `id_pc` is the architectural `pc`
+and it hit — `pipe_ready`. Anything else (a misprediction, a refill, a
+flush) fails the guard and is squashed exactly as a missed overlap already
+is (`cf_squash`): no commit, no unit start, no exception, no interrupt
+taken. `id_word` and `id_pc` are always a coherent (address, word) pair —
+`ff_pc_q` tracks the address the cache actually read and `str_q` marks the
+port as the stream's — so a matching address can never hand EXEC a stale
+word. The predictor is therefore a pure hint: it changes only *when* the
+right instruction reaches EXEC, never *which*. Every exception, interrupt,
+NMI, ERET, nullified likely slot, Status/Config write, I-cache miss and TLB
+event redirects `pc`; the next instruction the stream holds then fails the
+guard and the stream refills from the new `pc`. Loads and stores never
+speculate — only the fetch does.
+
+The front-end state (the fetch pointer, `id_word`/`id_pc`, the predictor)
+is a performance hint and is **not** in the save-state `ss_o`, which stays
+`SS_W = 1512` — so the console's wiring, which spells that width out, is
+unchanged. A reset or a restore leaves the front end cold; it refills from
+the restored `pc` before any instruction commits, so the architectural
+result is identical, which
+`the_pipelined_core_restores_to_identical_architectural_results` holds from
+a warm folded-fetch chain. It adds about 625 lookup tables, ~150
+flip-flops and 14 `CARRY4`, and **no** block RAM (the buffer is distributed
+RAM) or DSP.
+
+**Why it is not the default.** `PREFETCH = 1` stays the default the console
+builds. Making mode 2 the default would need the front end either in `ss_o`
+— which the console (`examples/n64/rtl/n64_core.v`) forbids by spelling the
+vr4300 width out as 1512 — or excluded, which it is, but then the console's
+save-state no longer resumes bit-identically clock for clock (the cold
+front end refills), and `tests/n64_savestate.rs` checks exactly that, each
+clock. Both would mean editing files outside this package. So mode 2 is an
+opt-in the console can choose when its save-state is willing to resume to
+*identical results* rather than an identical trace; it was validated the
+same way the default is — 2 000 000 steps of n64-systemtest on the RTL in
+lockstep with the executor, with the module default set to 2 for the run —
+agreeing on every retired instruction.
 
 **With its FPU and its caches the core is 12.2, 12.3 and 13.0 ns on three placement
 seeds, against the console's 16 and the 14 that was asked for.** The

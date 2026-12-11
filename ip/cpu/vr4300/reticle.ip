@@ -2,11 +2,15 @@
 # processor, multi-cycle, on one request/ready bus. COUNT_ON_STEP makes
 # Count follow instructions instead of `count_tick`, which is what its
 # model and its vectors do. FPU adds CP1, the floating-point unit, and
-# CACHE the two caches, in block RAM. PREFETCH (the default) overlaps the
-# next instruction's fetch with this one, so the common case is one clock an
-# instruction instead of two — on the bus core by reading the next word onto
-# the bus during execute, on the cached core by decoding the instruction
-# cache's lookahead directly in a folded fetch cycle.
+# CACHE the two caches, in block RAM. PREFETCH overlaps the next
+# instruction's fetch with this one, so the common case is one clock an
+# instruction instead of two: 1 (the default) reads the next word onto the
+# bus during execute, or decodes the instruction cache's lookahead directly
+# in a folded fetch cycle; 2 (the cached core only) is a pipelined front end
+# — a fetch/decode register fed two instructions ahead by a branch
+# predictor, which takes the cache block RAM off the execute's critical path
+# (it closes the console's 16 ns on every seed) while a correct prediction
+# keeps one clock an instruction. 0 is the plain multi-cycle machine.
 # README.md says what is done and what it was held to.
 name vr4300
 version 0.1.0
@@ -25,7 +29,7 @@ source rtl/vr4300.v
 param COUNT_ON_STEP int 0 0..1
 param FPU int 0 0..1
 param CACHE int 0 0..1
-param PREFETCH int 1 0..1
+param PREFETCH int 1 0..2
 
 port clk in
 port rst_n in

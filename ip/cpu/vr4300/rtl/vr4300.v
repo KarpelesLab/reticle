@@ -136,26 +136,49 @@ module vr4300 #(
     // they did before the save-state existed; a consumer that ties `ce`
     // high and leaves the save ports unconnected pays nothing.
     parameter SS_ENABLE = 0,
-    // 1 overlaps the fetch of the next instruction with the execution of
-    // this one, so the common case is one clock an instruction instead of
-    // two — a two-stage pipeline in effect. How the next word is obtained
-    // depends on whether the caches are in:
+    // How the fetch of the next instruction is overlapped with the execute
+    // of this one, so the common case is one clock an instruction instead of
+    // two. 0 is off; 1 and 2 are two different overlaps.
     //
-    //   CACHE = 0 (the bus core): a simple EXEC-class instruction reads the
-    //   word at `npc` onto the bus while it runs, and when it retires enters
-    //   EXEC (`S_EXEC`) on that word directly, the bus having answered in
-    //   the cycle it was asked.
+    //   0  the plain multi-cycle machine, bit for bit, cached or not.
     //
-    //   CACHE = 1 (the cached core): the instruction cache already reads
-    //   `npc`'s line during EXEC, but its data and tag land the edge after
-    //   the address, too late to capture at the retiring edge. So the core
-    //   enters the overlapped EXEC (`S_EXEC_FWD`) and decodes straight from
-    //   the cache output `ic_q` that next cycle, skipping the FETCH clock
-    //   the hit would have cost. A cache miss there is speculative and
-    //   costs nothing architectural: the cycle is discarded and the word is
-    //   fetched for real.
+    //   1  fetch during execute, the default. How the next word is obtained
+    //      depends on whether the caches are in:
     //
-    // The hazards a FETCH clock stood between are kept, both ways: an
+    //      CACHE = 0 (the bus core): a simple EXEC-class instruction reads
+    //      the word at `npc` onto the bus while it runs, and when it retires
+    //      enters EXEC (`S_EXEC`) on that word directly, the bus having
+    //      answered in the cycle it was asked.
+    //
+    //      CACHE = 1 (the cached core): the instruction cache already reads
+    //      `npc`'s line during EXEC, but its data and tag land the edge
+    //      after the address, too late to capture at the retiring edge. So
+    //      the core enters the overlapped EXEC (`S_EXEC_FWD`) and decodes
+    //      straight from the cache output `ic_q` that next cycle, skipping
+    //      the FETCH clock the hit would have cost. A cache miss there is
+    //      speculative and costs nothing architectural: the cycle is
+    //      discarded and the word is fetched for real. It adds no flip-flop
+    //      (the overlapped EXEC is a spare `state` encoding), so the
+    //      save-state is unchanged.
+    //
+    //   2  the pipelined cached front end (CACHE = 1 only; on the bus core
+    //      it is mode 1). A fetch/decode register fed two instructions ahead
+    //      by a next-address predictor. EXEC reads the instruction from a
+    //      fabric flip-flop loaded the cycle before, not from the cache
+    //      block RAM, so the block RAM comes off EXEC's commit cone — the
+    //      12-13 ns the escape hatch PREFETCH = 0 reaches, not mode 1's
+    //      15-17 ns. The register has to be fed two instructions ahead,
+    //      which a single delay slot cannot bridge, so a small branch target
+    //      buffer predicts the two-ahead address; a correct prediction pays
+    //      no bubble, a mispredict a short refill. A PC-match guard
+    //      (`cf_squash`) lets EXEC commit a word only when its fetched
+    //      address is the architectural `pc`, so every misprediction and
+    //      flush is invisible. The front-end state is a hint, reconstructed
+    //      cold on reset and restore, so the save-state is unchanged too.
+    //      See README.md, "The console's clock" and "The pipelined front
+    //      end", and the front-end block below.
+    //
+    // The hazards a FETCH clock stood between are kept in every mode: an
     // interrupt or NMI is checked on entry to EXEC exactly as FETCH checked
     // it, so it is taken at the same instruction boundary and preempts the
     // instruction; and the next instruction is overlapped only when its
@@ -164,10 +187,7 @@ module vr4300 #(
     // exception — which is the same `fs_good` the fetch pre-judges, and only
     // in a direct (unmapped, so no TLB) segment. A delay slot and a branch
     // target are themselves `npc` in their turn, so a taken branch overlaps
-    // too. At PREFETCH = 0 the core is the plain multi-cycle machine, bit
-    // for bit, cached or not. It adds no flip-flop (the overlapped EXEC is a
-    // spare `state` encoding), so the save-state is unchanged whatever this
-    // is.
+    // too.
     parameter PREFETCH = 1
 ) (
     input  wire        clk,
