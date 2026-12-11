@@ -701,8 +701,8 @@ const FAULTS: &[Fault] = &[
     Fault {
         name: "a seed access does not refetch (EXT_ZKR=1)",
         file: CORE,
-        find: "                           | x_csr_seed;",
-        replace: "                           ;",
+        find: "                           | x_csr_seed\n",
+        replace: "\n",
     },
     Fault {
         name: "the read-only form of seed is legal (EXT_ZKR=1)",

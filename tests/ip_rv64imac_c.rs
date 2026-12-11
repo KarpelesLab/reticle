@@ -14,6 +14,7 @@
 //! | `clocks_per_program` (`#[ignore]`) | prints retirements and clocks for each program under each branch predictor, with memories that answer in the clock they are asked; the README's figures. Nothing is asserted about the numbers |
 //! | `compiled_c_runs_under_sv39` | the same programs for RV64IMAC, started by `CRT0_SV39` in S mode through one identity-mapped Sv39 gigapage, print the host's answer and halt with 0, with no wait states and with up to two: every fetch and every load and store translated, nearly all of them TLB hits |
 //! | `clocks_per_program_under_sv39` (`#[ignore]`) | prints the clocks of each program in M mode Bare and in S mode through Sv39 on the default build: what translation costs in clocks when every access hits the TLB. Nothing is asserted about the numbers |
+//! | `clocks_per_program_with_pmp` (`#[ignore]`) | the same, on a build with `PMP_REGIONS=16`: in M mode Bare with no region set, and in S mode through Sv39 with one NAPOT region over everything (S may not touch memory no region allows). Nothing is asserted about the numbers |
 //!
 //! What this would catch: a wrong result of anything a compiler emits
 //! for RV64 — the `*W` arithmetic, LD/SD, RV64C, calls and a stack — that
@@ -169,7 +170,14 @@ enum Start {
     Bare,
     /// `CRT0_SV39`: S mode through one Sv39 gigapage.
     Sv39,
+    /// `CRT0_SV39`, with PMP region 0 set to NAPOT, RWX, over the whole
+    /// address space first: for a build with PMP, where S may access only
+    /// what a region allows.
+    Sv39Pmp,
 }
+
+/// What `Start::Sv39Pmp` adds to `CRT0_SV39`, before its `sfence.vma`.
+const PMP_ALL: &str = "    li   t0, -1\n    csrw pmpaddr0, t0\n    li   t0, 0x1F\n    csrw pmpcfg0, t0\n";
 
 /// The program compiled and linked for `march`, as bytes from address 0.
 /// The console header is force-included in the C source only, so the
@@ -199,6 +207,7 @@ fn compile_with(tools: &Tools, name: &str, march: &str, scratch: &Path, start: S
     let tag = match start {
         Start::Bare => "",
         Start::Sv39 => ".sv39",
+        Start::Sv39Pmp => ".sv39pmp",
     };
     let obj = scratch.join(format!("{name}.{march}{tag}.o"));
     let crt = scratch.join(format!("crt0.{name}.{march}{tag}.o"));
@@ -208,6 +217,14 @@ fn compile_with(tools: &Tools, name: &str, march: &str, scratch: &Path, start: S
         Start::Sv39 => {
             let path = scratch.join(format!("crt0.{name}.{march}.sv39.S"));
             fs::write(&path, CRT0_SV39).expect("write the Sv39 start-up file");
+            path
+        }
+        Start::Sv39Pmp => {
+            let path = scratch.join(format!("crt0.{name}.{march}.sv39pmp.S"));
+            let fence = "    sfence.vma\n";
+            assert_eq!(CRT0_SV39.matches(fence).count(), 1, "one sfence.vma");
+            let crt = CRT0_SV39.replace(fence, &format!("{PMP_ALL}{fence}"));
+            fs::write(&path, crt).expect("write the Sv39 start-up file with PMP");
             path
         }
     };
@@ -469,10 +486,59 @@ fn clocks_per_program_under_sv39() {
     for (&(s, i), out) in runs.iter().zip(results) {
         let start = match starts[s] {
             Start::Bare => "M/Bare",
-            Start::Sv39 => "S/Sv39",
+            Start::Sv39 | Start::Sv39Pmp => "S/Sv39",
         };
         println!(
             "{:<10} {start:<7} {:>12} {:>11}   {:.4}",
+            PROGRAMS[i],
+            out.retired,
+            out.cycles,
+            out.retired as f64 / out.cycles as f64
+        );
+    }
+}
+
+#[test]
+#[ignore = "prints the README's figures with PMP built; nothing is asserted about them"]
+fn clocks_per_program_with_pmp() {
+    let Some(sources) = bench::sources() else {
+        return;
+    };
+    let Some(tools) = bench::tools() else { return };
+    let Some(cc) = host_cc() else { return };
+    println!("compiled by {}", tools.version);
+    let scratch = bench::scratch("clocks-pmp");
+    let starts = [Start::Bare, Start::Sv39Pmp];
+    let all: Vec<Vec<(String, Vec<u8>, String)>> = starts
+        .iter()
+        .map(|&s| programs_with(&tools, cc, &scratch, s))
+        .collect();
+    let mut build = Build::new("mac");
+    build.pmp = 16;
+    let design = build.design(&sources);
+    let runs: Vec<(usize, usize)> = (0..starts.len())
+        .flat_map(|s| (0..PROGRAMS.len()).map(move |i| (s, i)))
+        .collect();
+    let results = jobs::map(&runs, |&(s, i)| {
+        let (name, image, expected) = &all[s][i];
+        let out = run_on(&design, image, 0);
+        assert_eq!(out.console, *expected, "{name}");
+        assert_eq!(out.halt, Some(0), "{name}");
+        out
+    });
+    let _ = fs::remove_dir_all(&scratch);
+    println!(
+        "RV64IMAC, PMP_REGIONS=16, memories that answer in the clock they are asked \
+         (S/Sv39+PMP: one NAPOT region over everything)"
+    );
+    println!("program    start        instructions      clocks   per clock");
+    for (&(s, i), out) in runs.iter().zip(results) {
+        let start = match starts[s] {
+            Start::Bare => "M/Bare",
+            Start::Sv39 | Start::Sv39Pmp => "S/Sv39+PMP",
+        };
+        println!(
+            "{:<10} {start:<12} {:>12} {:>11}   {:.4}",
             PROGRAMS[i],
             out.retired,
             out.cycles,
