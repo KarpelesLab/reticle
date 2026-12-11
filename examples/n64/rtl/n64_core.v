@@ -203,17 +203,26 @@ module n64_core #(
     // in 512-byte blocks and the most a single transfer moves.
     parameter BLKDEV           = 0,
     parameter BLK_BLOCKS       = 2,
-    // The cartridge save SRAM (`n64_cartsave`) in cartridge domain 2, at
-    // physical 0x0800_0000: the common battery-backed save chip a game's
-    // data persists in. SAVE_KIB is its size in kibibytes; at the default 0
-    // no chip is fitted and domain 2 is the PI's open bus, so the cartridge
-    // bus reaches the ROM cart unchanged and the core is byte-for-byte the
-    // one without it — exactly as BLKDEV gates the block device. When
-    // nonzero, `n64_cartsave` claims the SAVE_KIB window from 0x0800_0000 and
-    // everything else falls through to the ROM cart. The storage infers as
-    // block RAM, not flip-flops, and is not on the save vector.
-    // `tests/n64_cartsave.rs` sets it to 32.
-    parameter SAVE_KIB         = 0
+    // The cartridge save chip in cartridge domain 2, at physical
+    // 0x0800_0000: the battery-backed store a game's data persists in. A
+    // domain-2 cartridge carries at most one such chip, so this is a single
+    // selector across two size parameters, not two independent switches:
+    //   SAVE_KIB  the common save SRAM (`n64_cartsave`), flat memory, in
+    //             kibibytes; `tests/n64_cartsave.rs` sets it to 32.
+    //   FLASH_KIB the save FlashRAM (`n64_cartflash`), the 128 KiB
+    //             command-driven Macronix part, in kibibytes;
+    //             `tests/n64_cartflash.rs` sets it to 128.
+    // Each is 0 when that chip is absent. At the default — both 0 — no chip
+    // is fitted and domain 2 is the PI's open bus, so the cartridge bus
+    // reaches the ROM cart unchanged and the core is byte-for-byte the one
+    // without a save chip, exactly as BLKDEV gates the block device. When
+    // one is nonzero, that chip claims its window from 0x0800_0000 and
+    // everything else falls through to the ROM cart; both nonzero is a
+    // cartridge that cannot exist and is an elaboration error (below). Either
+    // store infers as block RAM, not flip-flops, and neither is on the save
+    // vector, so SS_W is unchanged.
+    parameter SAVE_KIB         = 0,
+    parameter FLASH_KIB        = 0
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -1196,36 +1205,39 @@ module n64_core #(
     end
     endgenerate
 
-    // The cartridge bus between the save-SRAM mux (if any) and the ROM
-    // cartridge. At SAVE_KIB = 0 it is the block-device mux's `cc_*` bus
+    // The cartridge bus between the save-chip mux (if any) and the ROM
+    // cartridge. With no save chip it is the block-device mux's `cc_*` bus
     // unchanged.
     wire        cs_req, cs_we, cs_ready, cs_none;
     wire [31:1] cs_addr;
     wire [15:0] cs_wdata, cs_rdata;
 
-    // The optional cartridge save SRAM on the cartridge bus. At the default
-    // SAVE_KIB = 0 the bus reaches the ROM cart directly and the core is
-    // byte-for-byte the one without it, exactly as the block-device mux above
-    // leaves the ROM cart untouched when off. When nonzero, `n64_cartsave`
-    // claims the domain-2 window from 0x0800_0000 (SAVE_KIB kibibytes) and
-    // answers it, and every other address falls through to the ROM cart,
-    // which never sees the window. `n64_cartsave` is named only in the branch
-    // SAVE_KIB selects, so the default build does not need the file.
+    // The domain-2 save chip: the SRAM (`n64_cartsave`), the FlashRAM
+    // (`n64_cartflash`), or neither. One selector, because a cartridge
+    // carries at most one such chip on domain 2 — the two never coexist. At
+    // the default (both sizes 0) the bus reaches the ROM cart directly and
+    // the core is byte-for-byte the one without a save chip, exactly as the
+    // block-device mux above leaves the ROM cart untouched when off. When a
+    // chip is fitted it claims the domain-2 window from 0x0800_0000 (its own
+    // size in kibibytes, on the halfword cartridge address — `cart_addr` is
+    // the byte address with bit 0 dropped) and answers it, and every other
+    // address falls through to the ROM cart, which never sees the window; the
+    // chip decodes the same window itself, the way the block-device mux
+    // routes its 13FE window. Each device is named only in the branch its
+    // size parameter selects, so the default build needs neither file.
+    //
+    // Fitting both chips at once describes a cartridge that cannot exist; the
+    // `g_two_save_chips` branch makes it an elaboration error rather than
+    // silently letting one win.
     generate
-    if (SAVE_KIB <= 0) begin : g_no_save
-        assign cs_req   = cc_req;
-        assign cs_we    = cc_we;
-        assign cs_addr  = cc_addr;
-        assign cs_wdata = cc_wdata;
-        assign cc_ready = cs_ready;
-        assign cc_none  = cs_none;
-        assign cc_rdata = cs_rdata;
-    end else begin : g_save
-        // The domain-2 save window, the SAVE_KIB kibibytes from 0x0800_0000,
-        // on the halfword cartridge address (`cart_addr` is the byte address
-        // with bit 0 dropped). `n64_cartsave` decodes the same window itself;
-        // this routes only it to the chip and falls the rest through to the
-        // ROM cart, the way the block-device mux routes its 13FE window.
+    if (SAVE_KIB > 0 && FLASH_KIB > 0) begin : g_two_save_chips
+        // A domain-2 cartridge has one save chip, not both. A zero-size array
+        // stops elaboration here with "dimension size must be positive",
+        // pointing at this declaration. (An instance of an undeclared module
+        // only warns and becomes a black box in the sim/elaborate path, so it
+        // would not catch this; a bad array dimension is a hard error.)
+        reg a_domain2_cartridge_has_at_most_one_save_chip [0];
+    end else if (SAVE_KIB > 0) begin : g_save
         localparam [31:1] SAVE_LO = 31'h0400_0000;             // 0x0800_0000 >> 1
         localparam [31:1] SAVE_HI = SAVE_LO + SAVE_KIB * 512;  // exclusive, halfwords
         wire        in_save = (cc_addr >= SAVE_LO) && (cc_addr < SAVE_HI);
@@ -1247,6 +1259,41 @@ module n64_core #(
         assign cc_ready = in_save ? sv_ready : cs_ready;
         assign cc_none  = in_save ? sv_none  : cs_none;
         assign cc_rdata = in_save ? sv_rdata : cs_rdata;
+    end else if (FLASH_KIB > 0) begin : g_flash
+        // The FlashRAM window is the same 0x0800_0000 base, FLASH_KIB
+        // kibibytes wide; its command register at 0x0801_0000 is inside that
+        // window (a 128 KiB part spans 0x0800_0000..0x0802_0000), so routing
+        // the whole window to `n64_cartflash` hands it both the array and the
+        // register, which it decodes apart itself.
+        localparam [31:1] FLASH_LO = 31'h0400_0000;              // 0x0800_0000 >> 1
+        localparam [31:1] FLASH_HI = FLASH_LO + FLASH_KIB * 512; // exclusive, halfwords
+        wire        in_flash = (cc_addr >= FLASH_LO) && (cc_addr < FLASH_HI);
+        wire        fl_ready, fl_none;
+        wire [15:0] fl_rdata;
+
+        assign cs_req   = cc_req && !in_flash;
+        assign cs_we    = cc_we;
+        assign cs_addr  = cc_addr;
+        assign cs_wdata = cc_wdata;
+
+        n64_cartflash #(.FLASH_KIB(FLASH_KIB)) flash (
+            .clk(clk), .rst_n(core_rst_n),
+            .cart_req(cc_req && in_flash), .cart_we(cc_we),
+            .cart_addr(cc_addr), .cart_wdata(cc_wdata),
+            .cart_ready(fl_ready), .cart_none(fl_none), .cart_rdata(fl_rdata)
+        );
+
+        assign cc_ready = in_flash ? fl_ready : cs_ready;
+        assign cc_none  = in_flash ? fl_none  : cs_none;
+        assign cc_rdata = in_flash ? fl_rdata : cs_rdata;
+    end else begin : g_no_save
+        assign cs_req   = cc_req;
+        assign cs_we    = cc_we;
+        assign cs_addr  = cc_addr;
+        assign cs_wdata = cc_wdata;
+        assign cc_ready = cs_ready;
+        assign cc_none  = cs_none;
+        assign cc_rdata = cs_rdata;
     end
     endgenerate
 

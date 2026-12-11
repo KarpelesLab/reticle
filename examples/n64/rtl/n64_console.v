@@ -99,11 +99,15 @@ module n64_console #(
     // off. BLK_BLOCKS is the device's buffer in 512-byte blocks.
     parameter BLKDEV           = 0,
     parameter BLK_BLOCKS       = 2,
-    // The cartridge save SRAM (`n64_cartsave`) in cartridge domain 2, at
-    // 0x0800_0000, passed to `n64_core`. SAVE_KIB is its size in kibibytes;
-    // at the default 0 no chip is fitted and domain 2 is the PI's open bus,
-    // so the console is byte-for-byte the one without it. See `n64_core`.
-    parameter SAVE_KIB         = 0
+    // The cartridge save chip in cartridge domain 2 at 0x0800_0000, passed
+    // to `n64_core`: the save SRAM (`n64_cartsave`, SAVE_KIB kibibytes) or
+    // the save FlashRAM (`n64_cartflash`, FLASH_KIB kibibytes), at most one
+    // of them. Each is 0 when that chip is absent; at the default — both 0 —
+    // no chip is fitted and domain 2 is the PI's open bus, so the console is
+    // byte-for-byte the one without a save chip. Both nonzero is an
+    // elaboration error in `n64_core`. See `n64_core`.
+    parameter SAVE_KIB         = 0,
+    parameter FLASH_KIB        = 0
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -270,7 +274,8 @@ module n64_console #(
         .SD_CACHE_BITS(SD_CACHE_BITS), .SD_CNT_W(SD_CNT_W),
         .SD_CLK_HZ(SD_CLK_HZ), .SD_HIGH_SPEED(SD_HIGH_SPEED),
         .SDRAM_END(SDRAM_END), .SD_RUN(SD_RUN), .SD_PREFETCH(SD_PREFETCH),
-        .BLKDEV(BLKDEV), .BLK_BLOCKS(BLK_BLOCKS), .SAVE_KIB(SAVE_KIB)
+        .BLKDEV(BLKDEV), .BLK_BLOCKS(BLK_BLOCKS),
+        .SAVE_KIB(SAVE_KIB), .FLASH_KIB(FLASH_KIB)
     ) core (
         .clk(clk), .rst_n(rst_n), .hold(hold), .pause(pause),
         .rom_base_lba(rom_base_lba),
