@@ -271,14 +271,18 @@ const AWAITING_VIVADO: [(&str, &str); 5] = [
 /// four, and `bufmr_probe` by five pips for six and the truth table whose
 /// inputs they reach.
 /// The same holds of them.
-const ROUTED_SINCE: [(&str, &str); 8] = [
+///
+/// Later again on 2026-12-12 every piece of a wire read the lookahead at the
+/// piece it knows best (`docs/fpga-xray.md`, "The refinement's searches, read
+/// off the table"), and `ram128x1d_probe` was routed as its entry again, so it
+/// left this list.
+const ROUTED_SINCE: [(&str, &str); 7] = [
     ("bufh_probe", "xc7a100t-ftg256"),
     ("bufmr_probe", "xc7a100t-ftg256"),
     ("fifo18e1_probe", "xc7a100t-ftg256"),
     ("fifo36e1_probe", "xc7a100t-ftg256"),
     ("ibuf_intermdisable_probe", "xc7a100t-ftg256"),
     ("iserdese2_probe", "xc7a100t-ftg256"),
-    ("ram128x1d_probe", "xc7a100t-ftg256"),
     ("ramb18e1_probe", "xc7a100t-ftg256"),
 ];
 

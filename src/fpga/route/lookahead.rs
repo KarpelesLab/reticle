@@ -35,7 +35,12 @@
 //! columns: a hole in a name's cells, where the sample had a tile of another
 //! type, is filled from the cells beside it ([`fill`]). A wire the samples
 //! never reached within [`RADIUS`] tiles has no entry, and its nodes are
-//! estimated by the flat charge alone. Beyond [`RADIUS`] the estimate is the
+//! estimated by the flat charge alone. One wire is a piece of metal named
+//! anew in every tile it crosses, and the pieces named after a column the
+//! wire passes (`CLBLM_EE2BEG1`, `INT_INTERFACE_EE2BEG1`) are filed at the
+//! offsets the samples' columns put them; so every piece of a wire reads the
+//! table at the piece whose name the searches found most often, which for
+//! the interconnect's wires is the interconnect tile's own ([`Lookahead::at`]). Beyond [`RADIUS`] the estimate is the
 //! edge of the table plus the least cost per tile the table's own edge shows.
 //!
 //! An offset the table has no figure for, or none after filling, was not
@@ -88,8 +93,12 @@ pub struct Lookahead {
     table: Vec<[f32; 2]>,
     /// Where each row's cells are.
     boxes: Vec<Row>,
-    /// Each node's row, or [`NO_ROW`].
+    /// Each node's row, or [`NO_ROW`]: its physical node's piece's, see
+    /// [`Lookahead::at`].
     rows: Vec<u32>,
+    /// The tile each node's row is read at: its physical node's piece's, the
+    /// one whose name the backward searches found most often.
+    at: Vec<(u32, u32)>,
     /// What a tile of offset beyond [`RADIUS`] adds, by cost.
     slope: [f32; 2],
 }
@@ -282,6 +291,13 @@ impl Lookahead {
                 }
             }
         }
+        // Which names the searches found, once a node and sample, for the
+        // pieces each wire is read at below.
+        let found_names: Vec<u32> = found
+            .iter()
+            .filter(|at| at.channel == 0)
+            .map(|at| at.name)
+            .collect();
         drop(found);
         fill(&mut table, &boxes);
         // What a tile beyond the table adds: the least a tile costs between
@@ -316,10 +332,44 @@ impl Lookahead {
             }
             *slope = if least.is_finite() { least } else { 0.0 };
         }
+        // Each physical node's piece to read the table at: the one whose name
+        // the searches found most often, the least node of those. The pieces
+        // of one wire are joined by free pips both ways, so the rest of the
+        // way costs the same from each; but a piece named after the column
+        // it crosses (`CLBLM_EE2BEG1`, `INT_INTERFACE_EE2BEG1`) is filed at
+        // the offsets the samples' own columns put it, and elsewhere on the
+        // die it reads another column's figure: 1,174 ps for a hex whose
+        // rest was 76, which kept the refinement's searches off it. The
+        // interconnect's own piece is in every column.
+        let mut seen = vec![0u32; names.len()];
+        for name in &found_names {
+            seen[*name as usize] += 1;
+        }
+        let mut best: Vec<NodeId> = (0..nodes)
+            .map(|node| NodeId::try_from(node).unwrap_or(0))
+            .collect();
+        for (node, at) in geometry.iter().enumerate().take(nodes) {
+            let root = at.root as usize;
+            let held = best[root] as usize;
+            let score = |n: usize| (seen[class[n] as usize], Reverse(n));
+            if score(node) > score(held) {
+                best[root] = NodeId::try_from(node).unwrap_or(0);
+            }
+        }
+        let piece: Vec<NodeId> = (0..nodes)
+            .map(|node| best[geometry[node].root as usize])
+            .collect();
         Lookahead {
             table,
             boxes,
-            rows: class.iter().map(|name| row_of[*name as usize]).collect(),
+            rows: piece
+                .iter()
+                .map(|node| row_of[class[*node as usize] as usize])
+                .collect(),
+            at: piece
+                .iter()
+                .map(|node| geometry[*node as usize].tile)
+                .collect(),
             slope,
         }
     }
@@ -327,6 +377,14 @@ impl Lookahead {
     /// Each node's row, for [`Geometry::ahead`].
     pub(super) fn rows(&self) -> &[u32] {
         &self.rows
+    }
+
+    /// The tile each node's row ([`Lookahead::rows`]) is read at, for
+    /// `Geometry::ahead_at`: the tile of the piece of its wire the table
+    /// knows best, which for the interconnect's wires is the interconnect
+    /// tile's piece.
+    pub(super) fn at(&self) -> &[(u32, u32)] {
+        &self.at
     }
 
     /// The least base cost and the least delay of the way from a node of
@@ -581,5 +639,45 @@ mod tests {
         assert_eq!(at("track0", 0), Some([31.0, 0.0]));
         // An input reaches nothing: no other tile's is in the table.
         assert_eq!(at("in0", 29), None);
+    }
+
+    /// **Every piece of one wire reads the table at the piece it knows best.**
+    /// On a line of two tracks, a sink at tile 30; the track at tile 29 and the
+    /// other input `in1` at tile 5 are made one physical node, as the 7-series
+    /// loader joins the pieces of a wire named anew in each tile. The track's
+    /// name is in the table at every offset of the radius and `in1`'s at none,
+    /// so both read the track's figure at the track's tile: the rest of the
+    /// way is one more of the track and the input, from either piece, as it is
+    /// on the metal.
+    ///
+    /// Would catch a piece read at its own name and tile (`in1` has no figure)
+    /// and a piece read at the other's name but its own tile (26, the track 25
+    /// tiles off). Would not catch a choice of piece
+    /// that is worse on a fabric whose best-known name is not the
+    /// interconnect's.
+    #[test]
+    fn every_piece_of_a_wire_reads_the_table_at_the_piece_it_knows_best() {
+        let (_, graph) = line(40, 2);
+        let mut geometry = Geometry::of(&graph, &[], &[], &[], None);
+        let sink = node(&graph, "in0", 30);
+        let (track, input) = (node(&graph, "track1", 29), node(&graph, "in1", 5));
+        let root = track.min(input);
+        geometry[track as usize].root = root;
+        geometry[input as usize].root = root;
+        let ahead = Lookahead::build(&graph, &geometry, [sink].into_iter());
+        let read = |from: NodeId| {
+            ahead.estimate(
+                ahead.rows()[from as usize],
+                ahead.at()[from as usize],
+                (30, 0),
+            )
+        };
+        assert_eq!(ahead.at()[input as usize], (29, 0));
+        assert_eq!(read(track), Some([2.0, 0.0]));
+        assert_eq!(read(input), Some([2.0, 0.0]));
+        // A wire of one piece reads where it is, as before.
+        let other = node(&graph, "track0", 26);
+        assert_eq!(ahead.at()[other as usize], (26, 0));
+        assert_eq!(read(other), Some([5.0, 0.0]));
     }
 }

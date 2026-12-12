@@ -1076,6 +1076,9 @@ struct Geometry {
     entry: bool,
     /// Its row of the lookahead (`route::lookahead`), or none.
     ahead: u32,
+    /// The tile the row is read at: the tile of the piece of its wire the
+    /// lookahead reads for every piece (`Lookahead::at`).
+    ahead_at: (u32, u32),
 }
 
 impl Geometry {
@@ -1107,6 +1110,7 @@ impl Geometry {
                 root: NodeId::try_from(index).unwrap_or(NodeId::MAX),
                 entry: false,
                 ahead: lookahead::NO_ROW,
+                ahead_at: wire.tile,
             })
             .collect()
     }
@@ -1377,8 +1381,9 @@ pub fn route(
             Some(shared) => Arc::clone(shared.get_or_init(build)),
             None => build(),
         };
-        for (at, row) in geometry.iter_mut().zip(built.rows()) {
+        for ((at, row), tile) in geometry.iter_mut().zip(built.rows()).zip(built.at()) {
             at.ahead = *row;
+            at.ahead_at = *tile;
         }
         state.lookahead = Some(built);
     }
@@ -4023,7 +4028,7 @@ fn maze(
         // and the flat charge is the greedier far from it, which is what kept
         // the searches narrow before there was a table.
         if let Some(ahead) = ahead
-            && let Some([base, delay]) = ahead.estimate(geometry.ahead, geometry.tile, target)
+            && let Some([base, delay]) = ahead.estimate(geometry.ahead, geometry.ahead_at, target)
         {
             let read = options.lookahead * (slack * f64::from(base) + critical * f64::from(delay));
             return flat.max(read);
@@ -5882,6 +5887,7 @@ mod tests {
             root: 0,
             entry: false,
             ahead: lookahead::NO_ROW,
+            ahead_at: tile,
         };
         let b = Bounds {
             x0: 4,
