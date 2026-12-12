@@ -52,6 +52,8 @@ _start:
     PTE(root, 0x100, l1, PTE_V)
     PTE(l1, 0, l0, PTE_V)
     PTE(l0, 1, page_rwx, PTE_V | PTE_R | PTE_W | PTE_A | PTE_D)
+    PTE(l1, 1, l0b, PTE_V)
+    PTE(l0b, 0, page_rwx, PTE_V | PTE_R | PTE_W | PTE_A | PTE_D)
 
     // ---- the PMP regions, then lock-down -------------------------------
     PMPNAPOT(0x3B0, page_rwx)                    // r0  NAPOT page_rwx
@@ -193,6 +195,19 @@ s_b:
 s_c:
     li a2, PAGE(1)
     TRAP(1, 5, 16, ld a4, 0(a2))
+    // 23: a translated load is checked on its physical address, not its
+    //     virtual one: KBASE + 2 MiB maps (through l0b, which r15 allows)
+    //     to page_rwx, which r0 allows, while the virtual address matches
+    //     no region, which S may not touch. (The matcher takes an
+    //     untranslated access's address in X; a translated one's is not
+    //     known there.)
+    li a2, KBASE + 0x200000
+    la s8, 98f
+    li s9, -1
+    ld a4, 0(a2)
+98:
+    NOTRAP(23)
+    CHECKI(a4, 0x55, 23)        // what check 1 stored
     TO_M
 
     // ---- Part D: the fetch's registered check --------------------------
@@ -345,6 +360,8 @@ root:
 l1:
     .zero 4096
 l0:
+    .zero 4096
+l0b:
     .zero 4096
 page_rwx:
     .dword 0x1111

@@ -715,13 +715,14 @@ module rv64imac #(
     // which keeps `ft_same`) and on a PMP CSR write, which refetches
     // (`x_csr_irq`) so that no fetch is made on a check from before it.
     // Where the page's decision is not uniform (a region boundary inside
-    // it), each doubleword is checked with `pmp_ok` and registered
+    // it), each doubleword is checked by the shared matcher and registered
     // (`fd_ok`), valid while `fd_v` says the fetch has neither moved nor
-    // left the page: a clock per doubleword in such a page. Until the
-    // registered answer is valid the fetch waits; it neither asks nor
+    // left the page: the matcher takes its address a clock before it
+    // answers (`fd_ps`), so two clocks per doubleword in such a page. Until
+    // the registered answer is valid the fetch waits; it neither asks nor
     // faults. With PMP_REGIONS = 0 all of this folds to one.
     reg         fp_v, fp_uni, fp_ok;
-    reg         fd_v, fd_ok;
+    reg         fd_ps, fd_v, fd_ok;
     // A PMP CSR write, as it lands on the PMP registers a clock after it
     // commits (below, at `g_pmpw`).
     reg         pw_v;
@@ -743,6 +744,12 @@ module rv64imac #(
     // The fetch stays in its page, under the same translation, across
     // this edge (as `ft_same` keeps it, and `ft_ppn` already this page's).
     wire        fp_nc;
+    // The fetch stays on its doubleword, under the same translation and
+    // PMP setting, across this edge: `ft_same_nx` with neither a redirect
+    // nor a push, written out (the redirect is late, and this way it is
+    // only an AND).
+    wire        fd_hold  = ~itlb_moved & ~satp_we & ~satp_moved & (~f_tr | ft_same) & ~pw_v
+                         & ~redirect & ~f_push;
     wire        f_pmp_k  = (PMP_REGIONS == 0) | (fp_v & (fp_uni | fd_v));
     wire        f_pmp_x  = (PMP_REGIONS == 0) | (fp_uni ? fp_ok : fd_ok);
     wire        f_pmp_fault = f_want & f_iok & f_pmp_k & ~f_pmp_x & ~dbg_exec;
@@ -842,6 +849,7 @@ module rv64imac #(
             pg_v      <= 1'b0;
             fp_uni    <= 1'b0;
             fp_ok     <= 1'b0;
+            fd_ps     <= 1'b0;
             fd_v      <= 1'b0;
             fd_ok     <= 1'b0;
         end else begin
@@ -859,13 +867,12 @@ module rv64imac #(
             fp_v    <= pg_v & fp_nc;
             fp_uni  <= f_pg_chk[1];
             fp_ok   <= f_pg_chk[0];
-            // ... and the doubleword checked now (by the shared matcher,
-            // when it served the fetch) is the next clock's when, besides,
-            // the fetch neither pushes nor is redirected.
-            // (`ft_same_nx` with neither a redirect nor a push, written out:
-            // the redirect is late, and this way it is only an AND.)
-            fd_v    <= ~itlb_moved & ~satp_we & ~satp_moved & (~f_tr | ft_same) & ~pw_v & s_fetch
-                     & ~redirect & ~f_push;
+            // ... and the doubleword the shared matcher takes now, when it
+            // serves the fetch (`fd_ps`), is checked in the next clock and
+            // is the one after's when the fetch has stayed on it across
+            // both edges (`fd_hold`).
+            fd_ps   <= fd_hold & s_fetch;
+            fd_v    <= fd_hold & fd_ps;
             fd_ok   <= s_ok;
             if (f_done) begin
                 bus_busy  <= 1'b0;
@@ -2075,31 +2082,67 @@ module rv64imac #(
     // store/AMO (7) access fault, raised before any bus request. Checked
     // only once translation has a physical address (m_xok); a page fault
     // comes first (it leaves m_xok low and the access never reaches here).
-    // Like the translation's own check it is registered, beside it: made
-    // on M's physical address in the access's first clock in M (`m_pmp_r`,
-    // valid with `m_pmp_v`) and used from the next, so with PMP built an
-    // access spends one clock more in M, and the check is never in front
-    // of the decision that M is done. With PMP_REGIONS = 0 none of it is
+    // Like the translation's own check it is registered, beside it: the
+    // shared matcher takes the physical address in X when the access is
+    // not translated, and in its first clock in M when it is (below); it
+    // is checked in the next clock (`m_pmp_r`, valid with `m_pmp_v`) and
+    // used from the one after. So with PMP built an access spends one clock
+    // more in M untranslated and two translated, and neither the check nor
+    // the choice of what it checks is in front of the decision that M is
+    // done. With PMP_REGIONS = 0 none of it is
     // built and an access is as before.
     reg         m_pmp_v;
     reg         m_pmp_r;
-    // One matcher serves the walker, M and the fetch's per-doubleword
+    reg         m_ps;      // the matcher took M's address on the last edge
+    // One matcher serves the walker, M, X and the fetch's per-doubleword
     // check, in that order: the walker whenever it is busy, then M while
-    // it holds a memory access, and the fetch in any other clock. The
-    // walker and M never both need it (M asks for the port only when no
-    // walk is under way, and waits for its check while one is), and the
-    // fetch wants it only in a page a region boundary crosses. *A matcher
-    // of M's own, measured 2026-12-12, made the build three matchers and
-    // the route congested past converging in hours; M's selection is a
-    // registered AND, which the measurement before it had shown to cost
-    // about a nanosecond.*
-    wire        m_psel   = m_valid & m_mem;
-    assign      s_fetch  = ~wk_busy & ~m_psel;
+    // its access still wants a check, then X when it holds an access that
+    // will not be translated, and the fetch in any other clock. The walker
+    // and M never both need it (M asks for the port only when no walk is
+    // under way, and waits for its check while one is), and the fetch
+    // wants it only in a page a region boundary crosses. *A matcher of M's
+    // own, measured 2026-12-12, made the build three matchers and the
+    // route congested past converging in hours.*
+    //
+    // The matcher's inputs are registered (`s_a_r`, `s_acc_r`, `s_prv_r`)
+    // and it answers in the next clock: the selection, M's physical address
+    // out of the data TLB among it, was half of the PMP build's longest
+    // path. Each client knows the matcher took its address from a register
+    // of its own (`m_ps`, `wk_ps`, `fd_ps`), and waits a clock more for a
+    // check than it did, but for one: an access that is not translated has
+    // its physical address in X already (`x_addr`, what `m_result` will
+    // be), and the matcher takes it there, so that when the access moves
+    // into M on that edge its check is made in its first clock in M, as
+    // before. Nothing the check reads changes between X and M: the
+    // privilege, MPRV and MPP only by a trap, an xRET or a write to
+    // `mstatus`, and the PMP registers only by a CSR write, all of which
+    // refetch X; whether the access is translated is what `m_tr_r` is
+    // loaded with on that edge.
+    wire        m_psel   = m_valid & m_mem & ~m_pmp_v & ~m_ps;
+    wire        x_pmem   = x_valid & (x_load | x_store | x_amo)
+                         & ~(satp_sv39 & (eff_prv != PRV_M) & ~dbg_exec);
+    wire        x_psel   = ~wk_busy & ~m_psel & x_pmem;
+    assign      s_fetch  = ~wk_busy & ~m_psel & ~x_pmem;
     wire [55:0] s_addr   = wk_busy ? {wk_a[52:0], 3'b000}
-                         : m_psel  ? m_pa[55:0] : {f_pword[52:0], 3'b000};
-    wire [1:0]  s_acc    = wk_busy ? (wk_wb ? ACC_W : ACC_R) : m_psel ? m_acc : ACC_X;
-    wire [1:0]  s_prv    = wk_busy ? wk_prv : m_psel ? eff_prv : priv;
-    assign      s_ok     = pmp_ok(s_addr, s_acc, s_prv);
+                         : m_psel  ? m_pa[55:0]
+                         : x_pmem  ? x_addr[55:0] : {f_pword[52:0], 3'b000};
+    wire [1:0]  s_acc    = wk_busy ? (wk_wb ? ACC_W : ACC_R)
+                         : m_psel  ? m_acc : x_pmem ? x_acc : ACC_X;
+    wire [1:0]  s_prv    = wk_busy ? wk_prv : (m_psel | x_pmem) ? eff_prv : priv;
+    reg  [55:0] s_a_r;
+    reg  [1:0]  s_acc_r, s_prv_r;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            s_a_r   <= 56'd0;
+            s_acc_r <= 2'd0;
+            s_prv_r <= 2'd0;
+        end else begin
+            s_a_r   <= s_addr;
+            s_acc_r <= s_acc;
+            s_prv_r <= s_prv;
+        end
+    end
+    assign      s_ok     = pmp_ok(s_a_r, s_acc_r, s_prv_r);
     wire        m_pmp_wait = (PMP_REGIONS != 0) & m_mem & ~m_pmp_v;
     wire        m_pmp_bad  = (PMP_REGIONS != 0) & m_valid & ~m_exc & m_mem & m_xok
                            & m_pmp_v & ~m_pmp_r;
@@ -2248,15 +2291,16 @@ module rv64imac #(
     // PMP on the implicit PTE read (R) or A/D writeback (W): a denial ends
     // the walk in an access fault, before that transfer is issued. The
     // check is made on `wk_a` in the walker's own state and registered
-    // (`wk_pr`), and is valid (`wk_pv`) from the clock after `wk_a` or the
-    // phase last changed, while the privilege it was made at is still the
+    // (`wk_pr`), and is valid (`wk_pv`) from the second clock after `wk_a`
+    // or the phase last changed (the matcher takes its address a clock
+    // before it answers), while the privilege it was made at is still the
     // walk's and no PMP CSR has been written since: with PMP built each PTE
-    // read and each A/D write waits one clock before it is asked for. A
+    // read and each A/D write waits two clocks before it is asked for. A
     // matcher in front of the data port's request was on the PMP build's
     // longest path. Once asked for, a transfer is held until it completes
     // (`wk_asked`), whatever happens to the check meanwhile: a request is
     // never withdrawn. With PMP_REGIONS = 0 all of this folds to one.
-    reg         wk_pv, wk_pr, wk_asked;
+    reg         wk_ps, wk_pv, wk_pr, wk_asked;
     reg  [1:0]  wk_pprv;
     wire        wk_pok     = (PMP_REGIONS == 0) | wk_asked | (wk_pv & (wk_pprv == wk_prv));
     wire        wk_pmp_bad = wk_busy & wk_pok & ~((PMP_REGIONS == 0) | wk_asked | wk_pr);
@@ -2354,15 +2398,20 @@ module rv64imac #(
     // after one the check is made again on the new `wk_a` and phase.
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
+            wk_ps    <= 1'b0;
             wk_pv    <= 1'b0;
             wk_pr    <= 1'b0;
             wk_pprv  <= 2'd0;
             wk_asked <= 1'b0;
         end else begin
             wk_asked <= wk_ask & ~wk_rdy;
-            wk_pv   <= wk_busy & ~wk_rdy & ~pmp_we & ~pw_v;
+            // The matcher takes `wk_a` while the walker is busy (`wk_ps`),
+            // and answers in the next clock: valid when `wk_a` and the
+            // phase have stayed across both edges.
+            wk_ps   <= wk_busy & ~wk_rdy & ~pmp_we & ~pw_v;
+            wk_pv   <= wk_ps & wk_busy & ~wk_rdy & ~pmp_we & ~pw_v;
             wk_pr   <= s_ok;
-            wk_pprv <= wk_prv;
+            wk_pprv <= s_prv_r;
         end
     end
 
@@ -2638,6 +2687,7 @@ module rv64imac #(
             m_canon_r   <= 1'b0;
             sc_chk   <= 1'b0;
             m_pmp_v  <= 1'b0;
+            m_ps     <= 1'b0;
             m_pmp_r  <= 1'b0;
             sc_hit   <= 1'b0;
             dt_sel   <= {TLB_N{1'b0}};
@@ -2724,6 +2774,7 @@ module rv64imac #(
                 m_busy  <= 1'b0;
                 sc_chk  <= 1'b0;
                 m_pmp_v <= 1'b0;
+                m_ps    <= x_go & x_psel;
                 m_pf    <= 1'b0;
                 m_af    <= 1'b0;
                 amo_ph  <= 1'b0;
@@ -2768,8 +2819,12 @@ module rv64imac #(
                 sc_chk <= m_xok;
                 // The check, once made, holds while the access stays in M
                 // (its address, kind and privilege do not change).
+                // The matcher takes M's address in a clock the walker does
+                // not hold it, unless it took it in X (`m_ps`), and answers
+                // in the next.
                 if (~m_pmp_v) begin
-                    m_pmp_v <= m_xok & ~wk_busy;
+                    m_ps    <= m_psel & m_xok & ~wk_busy;
+                    m_pmp_v <= m_ps;
                     m_pmp_r <= s_ok;
                 end
                 sc_hit <= sc_ok;

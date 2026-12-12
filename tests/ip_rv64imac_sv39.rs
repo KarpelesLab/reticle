@@ -814,11 +814,33 @@ const PMP_FAULTS: &[Fault] = &[
         find: "wire        wk_pmp_bad = wk_busy & wk_pok & ~((PMP_REGIONS == 0) | wk_asked | wk_pr);",
         replace: "wire        wk_pmp_bad = 1'b0;",
     },
+    // (Until 2026-12-12 the matcher answered in the clock it was given
+    // the address: `wk_pv <= wk_busy & ~wk_rdy & ...`.)
     Fault {
         name: "the walker's registered check outlives a step to the next level",
         file: "rv64imac.v",
-        find: "wk_pv   <= wk_busy & ~wk_rdy & ~pmp_we & ~pw_v;",
-        replace: "wk_pv   <= wk_busy & ~pmp_we & ~pw_v;",
+        find: "wk_pv   <= wk_ps & wk_busy & ~wk_rdy & ~pmp_we & ~pw_v;",
+        replace: "wk_pv   <= wk_ps & wk_busy & ~pmp_we & ~pw_v;",
+    },
+    // The matcher's inputs registered (2026-12-12): each client's check is
+    // valid only a clock after the matcher took that client's address.
+    Fault {
+        name: "the walker's check is taken before the matcher has `wk_a`",
+        file: "rv64imac.v",
+        find: "wk_pv   <= wk_ps & wk_busy & ~wk_rdy & ~pmp_we & ~pw_v;",
+        replace: "wk_pv   <= wk_busy & ~wk_rdy & ~pmp_we & ~pw_v;",
+    },
+    Fault {
+        name: "M's check is taken before the matcher has M's address",
+        file: "rv64imac.v",
+        find: "m_pmp_v <= m_ps;",
+        replace: "m_pmp_v <= m_xok & ~wk_busy;",
+    },
+    Fault {
+        name: "the doubleword check is taken before the matcher has the doubleword",
+        file: "rv64imac.v",
+        find: "fd_v    <= fd_hold & fd_ps;",
+        replace: "fd_v    <= fd_hold & s_fetch;",
     },
     // The fetch's check, registered a clock ahead (until 2026-12-11 a
     // combinational `pmp_ok` in front of the request).
@@ -873,8 +895,8 @@ const PMP_FAULTS: &[Fault] = &[
     Fault {
         name: "the doubleword check is taken from a clock the matcher served M or the walker",
         file: "rv64imac.v",
-        find: "& ~pw_v & s_fetch",
-        replace: "& ~pw_v",
+        find: "fd_ps   <= fd_hold & s_fetch;",
+        replace: "fd_ps   <= fd_hold;",
     },
     // Not planted, because nothing here catches it: the fetch taking the
     // matcher while the walker has it (`s_fetch = ~m_psel`). A data walk
@@ -885,9 +907,26 @@ const PMP_FAULTS: &[Fault] = &[
     Fault {
         name: "the fetch takes the matcher while M has it",
         file: "rv64imac.v",
-        find: "assign      s_fetch  = ~wk_busy & ~m_psel;",
-        replace: "assign      s_fetch  = ~wk_busy;",
+        find: "assign      s_fetch  = ~wk_busy & ~m_psel & ~x_pmem;",
+        replace: "assign      s_fetch  = ~wk_busy & ~x_pmem;",
     },
+    // The matcher takes an untranslated access's address in X (2026-12-12).
+    Fault {
+        name: "the fetch takes the matcher while X has it",
+        file: "rv64imac.v",
+        find: "assign      s_fetch  = ~wk_busy & ~m_psel & ~x_pmem;",
+        replace: "assign      s_fetch  = ~wk_busy & ~m_psel;",
+    },
+    Fault {
+        name: "the matcher takes a translated access's virtual address in X",
+        file: "rv64imac.v",
+        find: "& ~(satp_sv39 & (eff_prv != PRV_M) & ~dbg_exec);",
+        replace: ";",
+    },
+    // Not planted, because it cannot be seen: X's address taken for M on an
+    // edge M held the matcher (`x_psel` without `~m_psel`). M leaves with
+    // its access unchecked only by trapping, and a trap flushes X, so the
+    // access in X never reaches M on that edge.
     Fault {
         name: "a PMP CSR write does not refetch",
         file: "rv64imac.v",
