@@ -8301,3 +8301,125 @@ pips ahead before relaxing any, as the router's own expansion does.
 `qor/regfile_alu.v` and the Apple II wrote the same bitstreams, byte for
 byte, and the Apple II's refinement took 3.4 and 2.6 s against 4.0 and 3.7
 run beside it.
+
+## A lookahead built from the graph (2026-12-12)
+
+The router's A\* estimate was a flat charge per tile of Manhattan distance:
+`ASTAR_WEIGHT` (2.0) a tile for an uncritical search and
+`CRITICAL_ASTAR_WEIGHT` (1.0) times slack and the tile delay for a critical
+one. On this fabric a tile is not one price. A hex line crosses six rows for
+one node of cost, a long line eighteen, and the last hops into a lookup
+table's input cost what they cost whatever the distance, so the flat charge
+is far over the long lines' cost and blind to which wires near the sink lead
+into it. Under the fitted delay model nearly every connection has some
+criticality after the first pass, so it is the critical charge that guides
+most searches.
+
+**Kept: a table read off the graph, taken where it is more than the flat
+charge** (`route::lookahead`, `RouteOptions::lookahead`,
+`xray::LOOKAHEAD_WEIGHT`). For each kind of sink the design has, a kind
+being the sink's wire name and its tile's type, the sink nearest the die's
+centre is a sample. From all the sink-kind nodes of a sample's tile the
+graph is walked backwards over the tiles within `RADIUS` (8) of it, and
+two Dijkstra searches file, for each wire name and offset to the sample, the
+least base cost and the least delay of the rest of the way. A search's
+estimate at a node is then `max(flat, slack * base + critical * delay)` read
+at the node's name and its offset to its sink, the flat charge alone where
+the table has nothing and for a clock's searches. The table is built once
+per build (`RouteOptions::lookahead_shared`: the flow's second route reads
+the first's), in 0.16 s for `crc32` on the XC7A100T and 0.32 s for the
+Apple II, so it is not cached on disk.
+
+Measured on the corpus of "Routing that settles", one build per design on
+the seedless placer of `76358ad6` (seeds no longer change a default build),
+the same binary with the table and without:
+
+| design | passes before | after | visits before | after | route s before | after | critical ns before | after |
+|---|---|---|---|---|---|---|---|---|
+| adders | 20 | 26 | 1.6 M | 1.5 M | 1.9 | 2.3 | 2.070 | 2.070 |
+| barrel | 47 | 41 | 41.8 M | 31.1 M | 8.4 | 9.5 | 2.280 | 2.290 |
+| bram_fifo | 18 | 21 | 9.3 M | 7.2 M | 2.6 | 2.6 | 4.160 | 3.990 |
+| carry_counter | 16 | 16 | 0.5 M | 0.3 M | 0.5 | 0.6 | 1.870 | 1.870 |
+| counter64 | 38 | 39 | 9.5 M | 5.5 M | 3.4 | 2.8 | 3.330 | 3.330 |
+| crc32 | 35 | 34 | 21.6 M | 11.2 M | 6.8 | 6.5 | 1.980 | 1.950 |
+| fir8 | 7 | 7 | 0.9 M | 0.8 M | 1.0 | 1.2 | 9.170 | 9.170 |
+| fsm | 36 | 36 | 22.5 M | 18.2 M | 5.4 | 6.0 | 2.030 | 2.030 |
+| gray_cdc | 13 | 18 | 1.2 M | 0.5 M | 1.7 | 1.8 | 1.409 | 1.409 |
+| lutram32 | 31 | 35 | 3.0 M | 2.9 M | 2.3 | 2.5 | 2.000 | 2.010 |
+| mul18 | 22 | 22 | 9.6 M | 5.5 M | 2.7 | 2.0 | 2.070 | 2.070 |
+| regfile_alu | 36 | 38 | 66.8 M | 39.7 M | 16.6 | 14.0 | 5.530 | 5.540 |
+| srl_delay | 34 | 34 | 8.8 M | 7.5 M | 3.1 | 3.4 | 1.660 | 1.660 |
+| widemux | 31 | 33 | 26.1 M | 22.1 M | 9.2 | 9.2 | 2.640 | 2.650 |
+| apple2 | 26 | 26 | 83.1 M | 45.3 M | 28.4 | 25.3 | 18.140 | 17.990 |
+| nes | 23 | 23 | 190.9 M | 124.6 M | 62.0 | 49.8 | 23.060 | 23.180 |
+| **all** | **433** | **449** | **497 M** | **324 M** | **155.9** | **139.5** | geomean 3.1945 | 3.1860 |
+
+The visits fell by 35 %, the NES's by a third and the Apple II's by 45 %,
+and route time by 11 %; the small designs, whose route is a second or two,
+pay the table's build and are no faster. Every build routed at its first
+placement. Passes rose by 16 over the corpus, five of them `adders` and five
+`gray_cdc`, both designs whose route is two seconds and whose pass count
+moved by as much between the radii tried below; the critical paths moved
+by a percent either way, `bram_fifo` 4 % earlier, and their geometric mean
+is the same within what one build moves it by. Nothing here was measured
+under Vivado's timer. Route seconds are wall time on a shared machine.
+
+### What was tried and dropped
+
+The first figures are on the placer of 2026-12-12 morning at seeds 1–3, the
+rest on the seedless one; each line compares like with like.
+
+- **The table alone, in place of the flat charge.** At a weight of one
+  (the table a lower bound) over the whole corpus at three seeds: 1,346 M
+  visits against 1,410 M, 1,419 passes against 1,372, and 634 s of route
+  against 484, 101 s of it building a table of radius 24 twice a build. The
+  Apple II visited 310 M against 223 M: far from the sink the table is a
+  lower bound and the flat charge is not, so the table held its searches
+  back less. At two, at seed 1, the searches visited more on every design
+  but `fir8` (`srl_delay` 26 M against 8 M); at four, on eight
+  designs, 797 M against 198 M and 427 passes against 274. Greed in the
+  delay a critical search estimates sends critical connections onto the
+  same fast wires, and the negotiation takes longer.
+- **A node the table has no figure for, charged as unreachable.** For
+  another table's input it is true, and pruning them cut `fsm`'s visits by
+  three quarters and `barrel`'s by half. But a table built round one sample
+  has holes wherever the sample's neighbourhood had another column or a
+  clock row, and the penalty took those wires out: on the same eight
+  designs, 708 M visits
+  and `widemux`'s passes from 33 to 118. Filling the holes from the cells
+  beside them (`lookahead::fill`, kept) brought it to 252 M, but wires of
+  tiles the sample never saw — a break row's pieces of a long line, a block
+  RAM's of a hex, `INT_FEEDTHRU` — still had none, and the Apple II's first
+  pass visited 290 M nodes. A penalty of 3 or 10 cost units instead of ten
+  thousand made 245 M and 425 M against 273 M without the table, the Apple
+  II worse at both. Dropped: no figure means the flat charge.
+- **A kind of sink by its name alone.** A block RAM's pins have the same
+  names in a `BRAM_L` and a `BRAM_R`, whose interconnect is on either side,
+  and the table built round one said the other's inputs could not be
+  reached. Kept: the kind is the name and the tile's type.
+- **The table added to the flat charge** rather than the larger of the two,
+  radius 12: 156 M visits against 184 M for the larger, but 301 passes
+  against 258.
+- **A weight of 1.5** on the table under the larger of the two, radius 12:
+  249 M visits against 184 M at one.
+- **The radius.** Under the larger of the two at a weight of one, on eight
+  designs: 24, 184 M visits and 92.6 s of route, 11.6 s of it building;
+  12, 184 M and 75.7 s; 8, 176 M and 71.8 s; 6, 236 M; 4, 173 M. 6 against
+  4 and 8 is one route's chaos, not a trend; 8 was kept for its critical
+  paths (geometric mean 3.444 ns against 3.472 at 4 and 3.468 without).
+- **The searches in place.** The first backward searches read each pip and
+  the node behind it from the whole graph's tables, twice a sample: a
+  second a build on the XC7A100T at radius 24. Gathering the window once
+  into small arrays (`lookahead::Window`) halved it, and the radius did the
+  rest. Running the samples on threads would have been next; nothing in
+  `fpga` uses threads, and at 0.2 s it was not needed.
+- **A cache on disk** (`docs/cache.md`): the table depends on the design's
+  sink kinds and on the delays of its model and grade, and at a fifth of a
+  second a build it would save less than reading it back costs to get right.
+
+**What this would not catch.** The corpus is the XC7A100T and the XC7A35T,
+both Artix-7; a Kintex part or the ChipWhisperer-Husky Plus, whose routes
+are a thousand seconds, was not built. The table's samples sit near the
+die's centre and a design placed in one corner reads offsets from them
+through other columns; the hole filling covers the columns it has seen, and
+the flat charge the rest.
