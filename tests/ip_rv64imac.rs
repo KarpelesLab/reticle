@@ -638,12 +638,29 @@ const FAULTS: &[Fault] = &[
         find: "wire [63:0] csr_old = (m_csra == 12'h344) ? mip_sw : csr_rdata;",
         replace: "wire [63:0] csr_old = csr_rdata;",
     },
-    // The shift amount is chosen apart from `x_b` (2026-12-12).
+    // The shift amount is chosen apart from `x_b` (2026-12-12), and since
+    // later that day once for each shifter, with the register file's read
+    // last: the fault is planted in each copy. (An immediate's rs2 is x0,
+    // which D decodes as never the file's, so the fault is in the choice
+    // made when the amount is not the file's: rs2's zero there, as `x_r2`
+    // gave it before.)
     Fault {
-        name: "an immediate shift takes its amount from rs2",
+        name: "an immediate left shift takes its amount from rs2",
         file: CORE,
-        find: "wire [5:0]  x_sh_b     = x_ir[5] ? x_r2[5:0] : x_imm[5:0];",
-        replace: "wire [5:0]  x_sh_b     = x_r2[5:0];",
+        find: "wire [5:0]  x_shl_o  = x_ir[5] ? x_o2[5:0] : x_imm[5:0];",
+        replace: "wire [5:0]  x_shl_o  = x_o2[5:0];",
+    },
+    Fault {
+        name: "an immediate right shift takes its amount from rs2",
+        file: CORE,
+        find: "wire [5:0]  x_shr_o  = x_ir[5] ? x_o2[5:0] : x_imm[5:0];",
+        replace: "wire [5:0]  x_shr_o  = x_o2[5:0];",
+    },
+    Fault {
+        name: "a register shift takes its amount from rs2's forward when it is the file's",
+        file: CORE,
+        find: "wire        x_shl_rf = x_ir[5] & x_rf2;",
+        replace: "wire        x_shl_rf = 1'b0;",
     },
     // The register file's read is chosen last (`x_rf1`, 2026-12-12).
     Fault {

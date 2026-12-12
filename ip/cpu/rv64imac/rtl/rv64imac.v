@@ -1368,15 +1368,66 @@ module rv64imac #(
     // taken from `x_b`: the shifter's many readers of the amount pulled
     // `x_b`'s low bits away from the adder, on the cached build's latest
     // path. (For an instruction that is not a shift nothing reads it.)
-    wire [5:0]  x_sh_b     = x_ir[5] ? x_r2[5:0] : x_imm[5:0];
-    wire [5:0]  x_shamt    = x_word ? {1'b0, x_sh_b[4:0]} : x_sh_b;
+    // Each shifter has an amount of its own, chosen as the operands are
+    // with the register file's read last (`x_shl_rf`: the amount is rs2's
+    // and rs2 is the file's; `x_shl_o` otherwise): one amount drove the
+    // selects of both shifters, 128 four-way choices, from one place, a
+    // table after `x_r2`, itself one after the RAM; now each is one table
+    // after the RAM and half the readers. `keep`, so that the two copies
+    // are not merged.
+    (* keep *)
+    wire        x_shl_rf = x_ir[5] & x_rf2;
+    (* keep *)
+    wire [5:0]  x_shl_o  = x_ir[5] ? x_o2[5:0] : x_imm[5:0];
+    (* keep *)
+    wire        x_shr_rf = x_ir[5] & x_rf2;
+    (* keep *)
+    wire [5:0]  x_shr_o  = x_ir[5] ? x_o2[5:0] : x_imm[5:0];
+    wire [5:0]  x_shl_b  = x_shl_rf ? rf_q2[5:0] : x_shl_o;
+    wire [5:0]  x_shr_b  = x_shr_rf ? rf_q2[5:0] : x_shr_o;
+    wire [5:0]  x_shamt_l = x_word ? {1'b0, x_shl_b[4:0]} : x_shl_b;
+    wire [5:0]  x_shamt_r = x_word ? {1'b0, x_shr_b[4:0]} : x_shr_b;
     wire        x_sra      = x_f7[5] & (x_f3 == 3'b101);
     wire [63:0] x_shr_src  = ~x_word ? x_r1
                            : x_sra  ? {{32{x_r1[31]}}, x_r1[31:0]}
                            :          {32'd0, x_r1[31:0]};
-    wire [64:0] x_shr_in   = {x_sra & x_shr_src[63], x_shr_src};
-    wire [64:0] x_shr_full = $signed(x_shr_in) >>> x_shamt;
-    wire [63:0] x_shl      = x_r1 << x_shamt;
+    // Both shifters are three levels of four-way choices, two bits of the
+    // amount each, every choice one lookup table (four data bits and two
+    // of the amount). Written as `>>>` and `<<` they were mapped as six
+    // levels of two-way choices, one per bit, of three inputs each: the
+    // triggers build's latest path, from rs2's register out of the
+    // register file through the amount into `m_result`.
+    wire [63:0]  x_shr_f = {64{x_sra & x_shr_src[63]}};
+    wire [127:0] x_sr0e  = {x_shr_f, x_shr_src};
+    wire [63:0]  x_sr1   = (x_shamt_r[1:0] == 2'd0) ? x_shr_src
+                         : (x_shamt_r[1:0] == 2'd1) ? x_sr0e[64:1]
+                         : (x_shamt_r[1:0] == 2'd2) ? x_sr0e[65:2]
+                         :                          x_sr0e[66:3];
+    wire [127:0] x_sr1e  = {x_shr_f, x_sr1};
+    wire [63:0]  x_sr2   = (x_shamt_r[3:2] == 2'd0) ? x_sr1
+                         : (x_shamt_r[3:2] == 2'd1) ? x_sr1e[67:4]
+                         : (x_shamt_r[3:2] == 2'd2) ? x_sr1e[71:8]
+                         :                          x_sr1e[75:12];
+    wire [127:0] x_sr2e  = {x_shr_f, x_sr2};
+    wire [63:0]  x_shr   = (x_shamt_r[5:4] == 2'd0) ? x_sr2
+                         : (x_shamt_r[5:4] == 2'd1) ? x_sr2e[79:16]
+                         : (x_shamt_r[5:4] == 2'd2) ? x_sr2e[95:32]
+                         :                          x_sr2e[111:48];
+    wire [127:0] x_sl0e  = {x_r1, 64'd0};
+    wire [63:0]  x_sl1   = (x_shamt_l[1:0] == 2'd0) ? x_r1
+                         : (x_shamt_l[1:0] == 2'd1) ? x_sl0e[126:63]
+                         : (x_shamt_l[1:0] == 2'd2) ? x_sl0e[125:62]
+                         :                          x_sl0e[124:61];
+    wire [127:0] x_sl1e  = {x_sl1, 64'd0};
+    wire [63:0]  x_sl2   = (x_shamt_l[3:2] == 2'd0) ? x_sl1
+                         : (x_shamt_l[3:2] == 2'd1) ? x_sl1e[123:60]
+                         : (x_shamt_l[3:2] == 2'd2) ? x_sl1e[119:56]
+                         :                          x_sl1e[115:52];
+    wire [127:0] x_sl2e  = {x_sl2, 64'd0};
+    wire [63:0]  x_shl   = (x_shamt_l[5:4] == 2'd0) ? x_sl2
+                         : (x_shamt_l[5:4] == 2'd1) ? x_sl2e[111:48]
+                         : (x_shamt_l[5:4] == 2'd2) ? x_sl2e[95:32]
+                         :                          x_sl2e[79:16];
 
     reg [63:0] x_alu_raw;
     always @(*) begin
@@ -1386,7 +1437,7 @@ module rv64imac #(
             3'b010:  x_alu_raw = {63'd0, x_less};
             3'b011:  x_alu_raw = {63'd0, x_less};
             3'b100:  x_alu_raw = x_r1 ^ x_b;
-            3'b101:  x_alu_raw = x_shr_full[63:0];
+            3'b101:  x_alu_raw = x_shr;
             3'b110:  x_alu_raw = x_r1 | x_b;
             default: x_alu_raw = x_r1 & x_b;
         endcase
