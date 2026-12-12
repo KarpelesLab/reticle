@@ -12742,6 +12742,7 @@ mod tests {
                     name: (*net).to_owned(),
                     net: (*net).to_owned(),
                     period_ns: 1000.0 / mhz,
+                    high_ns: None,
                     span,
                     origin: super::super::constraints::Origin::File,
                 });

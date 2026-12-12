@@ -10750,6 +10750,41 @@ pub struct PlaceTiming {
     /// edges give. Nothing reads it but the reports, which say of such a pair
     /// why it is not timed or what it is timed against; empty for none.
     pub excepted: Vec<ClockExcepted>,
+    /// Per instance, the most a path that starts at it may take, in ns after
+    /// its launching edge, in place of what its clocks give it: a maximum
+    /// delay from it (`set_max_delay -from`). `NaN`, or past its end, or empty,
+    /// is none.
+    ///
+    /// The paths from the instances given one figure are a path group of
+    /// their own in every analysis here, timed against that figure whatever
+    /// the edges at their two ends and whatever their endpoint is given: a
+    /// maximum delay from a path's start stands over one to its end and over
+    /// a multicycle path, as Vivado ranks them.
+    ///
+    /// It is a field of its own, and not an earlier
+    /// [`PlaceTiming::launch`], because a launch is rewritten once the
+    /// placement says which site a register is on
+    /// ([`PlaceTiming::launch_from`], `xray::place_timing_on_sites`): until
+    /// 2026-12-12 a maximum delay was a launch moved by its difference from
+    /// the period, which the placement's first round read and nothing after
+    /// it did, so the route, its report and the verdict held those paths to
+    /// the period and said nothing.
+    pub max_from: Vec<f64>,
+    /// Per instance, the most a path that ends at it may take, as
+    /// [`PlaceTiming::max_from`] is for one that starts at it
+    /// (`set_max_delay -to`): in place of its period, its cycles and, across
+    /// from a related domain, the relation.
+    pub max_to: Vec<f64>,
+    /// Per domain, the domain of the other edge of the same clock, when the
+    /// design has registers on both: a clock's falling edge is a domain of
+    /// its own, related to the rising one ([`PlaceTiming::related`]) by the
+    /// time from one edge to the other. Empty, or past its end, is none.
+    ///
+    /// What it changes here is which pads a crossing between the two takes:
+    /// a pad timed against one edge of a clock (an input delay) starts paths
+    /// to the registers on the other, where between two clocks of one clock
+    /// manager only registers do.
+    pub other_edge: Vec<Option<usize>>,
 }
 
 /// Two related domains whose relation a constraint changed: see
@@ -11051,6 +11086,41 @@ impl PlaceTiming {
             .flatten()
             .and_then(|arcs| arcs.get(j).copied())
             .unwrap_or(self.cell[instance])
+    }
+
+    /// The maximum delay a path from `instance` is given
+    /// ([`PlaceTiming::max_from`]).
+    fn max_from_of(&self, instance: usize) -> Option<f64> {
+        self.max_from
+            .get(instance)
+            .copied()
+            .filter(|m| m.is_finite())
+    }
+
+    /// The maximum delay a path to `instance` is given
+    /// ([`PlaceTiming::max_to`]).
+    fn max_to_of(&self, instance: usize) -> Option<f64> {
+        self.max_to.get(instance).copied().filter(|m| m.is_finite())
+    }
+
+    /// Every figure of [`PlaceTiming::max_from`], each once, ascending.
+    fn max_from_values(&self) -> Vec<f64> {
+        let mut values: Vec<f64> = self
+            .max_from
+            .iter()
+            .copied()
+            .filter(|m| m.is_finite())
+            .collect();
+        values.sort_by(f64::total_cmp);
+        values.dedup();
+        values
+    }
+
+    /// Whether `a` and `b` are the two edges of one clock
+    /// ([`PlaceTiming::other_edge`]).
+    #[must_use]
+    pub fn edges_of_one_clock(&self, a: usize, b: usize) -> bool {
+        a != b && self.other_edge.get(a).copied().flatten() == Some(b)
     }
 
     /// The domain `pin` of `instance` launches or captures in.
@@ -11442,7 +11512,6 @@ fn analyse_paths_against(
     let mut pin_critical = vec![0.0f64; pins];
     let mut pin_slack = vec![f64::INFINITY; pins];
     let mut longest_ps = Vec::with_capacity(timing.periods.len());
-    let pad = |instance: usize| netlist.instances[instance].kind == "io";
     for (domain, period) in timing.periods.iter().enumerate() {
         let here = |instance: usize| timing.touches(netlist, instance, domain);
         let flag = |flags: &[bool], instance: usize| flags.get(instance).copied().unwrap_or(false);
@@ -11463,37 +11532,41 @@ fn analyse_paths_against(
         // And the paths into this domain from each domain whose clock is
         // related to its own (`PlaceTiming::related`), register to register,
         // each pair a group of its own.
-        let groups = [false, true]
+        let groups: Vec<PathGroup> = [false, true]
             .into_iter()
             .flat_map(|multi| {
                 [(false, false), (true, false), (false, true), (true, true)].map(
                     |(from_pad, to_pad)| PathGroup {
                         launch: domain,
-                        from_pad,
-                        to_pad,
+                        from_pad: Some(from_pad),
+                        to_pad: Some(to_pad),
                         multi: Some(multi),
                         setup: None,
+                        pads: false,
+                        max_from: None,
                     },
                 )
             })
-            .chain(crossings_into(timing, domain));
-        for group in groups {
-            let PathGroup {
-                launch: launch_domain,
-                from_pad,
-                to_pad,
-                multi,
-                setup,
-            } = group;
+            .chain(crossings_into(timing, domain))
+            .collect();
+        // And the paths from the instances given a maximum delay, each
+        // figure's a group of its own beside each of those
+        // (`PlaceTiming::max_from`).
+        for group in with_max_from(timing, groups) {
+            let launch_domain = group.launch;
+            // What an endpoint's path may take, in periods: its cycles, or
+            // across, its relation and any further cycles of this domain's;
+            // or what a maximum delay gives it.
+            let periods_of =
+                |index: usize| group.periods_of(timing, index, cycles_of(index), *period);
             let ends = |index: usize| {
                 here(index)
                     && !flag(&timing.untimed_to, index)
-                    && pad(index) == to_pad
-                    && multi.is_none_or(|multi| (cycles_of(index) > 1.0) == multi)
+                    && group.ends(netlist, timing, domain, index)
+                    && group
+                        .multi
+                        .is_none_or(|multi| (periods_of(index) > 1.0) == multi)
             };
-            // What an endpoint's path may take, in periods: its cycles, or
-            // across, its relation and any further cycles of this domain's.
-            let periods_of = |index: usize| group_periods(setup, cycles_of(index), *period);
             if !(0..netlist.instances.len()).any(ends) {
                 continue;
             }
@@ -11511,7 +11584,7 @@ fn analyse_paths_against(
                         order,
                         wires,
                         launch_domain,
-                        &|instance| pad(instance) == from_pad,
+                        &|instance| group.starts(netlist, timing, instance),
                         *view,
                     )
                 })
@@ -11553,6 +11626,24 @@ fn analyse_paths_against(
                 longest
             } else {
                 period.max(longest)
+            };
+            // What a slack is a part of: the span, or for a group whose
+            // paths are allowed less than a period by what it is — from one
+            // edge of a clock to the other, or from a maximum delay — that
+            // part of it. Against the whole span a connection with half a
+            // period to spare of the half it has read as half critical.
+            let unit = if group.pads || group.max_from.is_some() {
+                (0..netlist.instances.len())
+                    .filter(|index| ends(*index))
+                    .map(periods_of)
+                    .fold(f64::INFINITY, f64::min)
+            } else {
+                1.0
+            };
+            let unit = if unit.is_finite() && unit > 0.0 {
+                unit
+            } else {
+                1.0
             };
             // Each view's endpoints, against its own arrivals.
             for (view, arrival) in arrivals.iter().enumerate() {
@@ -11612,7 +11703,7 @@ fn analyse_paths_against(
                             continue;
                         }
                         let slack = required[*sink] - (arrival[d] + wire(*sink));
-                        let c = (1.0 - slack / span).clamp(0.0, 1.0);
+                        let c = (1.0 - slack / (unit * span)).clamp(0.0, 1.0);
                         critical[index] = critical[index].max(c);
                         pin_critical[*sink] = pin_critical[*sink].max(c);
                         pin_slack[*sink] = pin_slack[*sink].min(slack);
@@ -11643,30 +11734,115 @@ fn analyse_paths_against(
 }
 
 /// One path group of [`analyse_paths_against`]: the paths from the domain
-/// `launch`, from pads or not, to pads or not, of one period or of several
-/// (`None` for either), and across from a related domain with its relation.
+/// `launch`, from pads or not, to pads or not (`None` for either), of one
+/// period or of several (`None` for either), across from a related domain
+/// with its relation, and from the instances given one maximum delay or from
+/// those given none.
 #[derive(Clone, Copy, Debug)]
 struct PathGroup {
     launch: usize,
-    from_pad: bool,
-    to_pad: bool,
+    from_pad: Option<bool>,
+    to_pad: Option<bool>,
     multi: Option<bool>,
     setup: Option<f64>,
+    /// Across, whether a pad of the launching domain starts its paths and
+    /// one of the capturing domain ends them: between the two edges of one
+    /// clock ([`PlaceTiming::other_edge`]). Between two other related
+    /// domains a crossing is register to register, a pad's paths being timed
+    /// in its own domain.
+    pads: bool,
+    /// The paths from the instances given this maximum delay
+    /// ([`PlaceTiming::max_from`]), or from those given none.
+    max_from: Option<f64>,
+}
+
+impl PathGroup {
+    /// Whether a path of the group starts at `instance`, an instance of the
+    /// launching domain.
+    fn starts(&self, netlist: &Netlist, timing: &PlaceTiming, instance: usize) -> bool {
+        let pad = netlist.instances[instance].kind == "io";
+        let admitted = if self.setup.is_some() {
+            !pad || (self.pads
+                && timing.domain.get(instance) == Some(&PathDomain::Clock(self.launch)))
+        } else {
+            self.from_pad.is_none_or(|from_pad| pad == from_pad)
+        };
+        admitted && timing.max_from_of(instance) == self.max_from
+    }
+
+    /// Whether a path of the group ends at `instance`, an instance of the
+    /// domain `capture`, by what kind of instance it is.
+    fn ends(
+        &self,
+        netlist: &Netlist,
+        timing: &PlaceTiming,
+        capture: usize,
+        instance: usize,
+    ) -> bool {
+        let pad = netlist.instances[instance].kind == "io";
+        if self.setup.is_some() {
+            !pad || (self.pads && timing.domain.get(instance) == Some(&PathDomain::Clock(capture)))
+        } else {
+            self.to_pad.is_none_or(|to_pad| pad == to_pad)
+        }
+    }
+
+    /// How many of its domain's periods (`period`) a path of the group may
+    /// take to the endpoint `instance`, which a multicycle path gives
+    /// `cycles`: the group's maximum delay, or the endpoint's
+    /// ([`PlaceTiming::max_to`]), or [`group_periods`].
+    fn periods_of(&self, timing: &PlaceTiming, instance: usize, cycles: f64, period: f64) -> f64 {
+        match self.max_from.or_else(|| timing.max_to_of(instance)) {
+            Some(max) if period > 0.0 => max / period,
+            _ => group_periods(self.setup, cycles, period),
+        }
+    }
+}
+
+/// `groups`, and after them each once more for every maximum delay some
+/// instance's paths are given ([`PlaceTiming::max_from`]): the paths from the
+/// instances given that figure, where the group as it came is the paths from
+/// those given none. Nothing is added when no instance is given one.
+fn with_max_from(timing: &PlaceTiming, groups: Vec<PathGroup>) -> Vec<PathGroup> {
+    let values = timing.max_from_values();
+    if values.is_empty() {
+        return groups;
+    }
+    let mut out = groups.clone();
+    for max in values {
+        for group in &groups {
+            // One figure for every endpoint, so one group whatever their
+            // cycles.
+            if group.multi == Some(true) {
+                continue;
+            }
+            out.push(PathGroup {
+                multi: None,
+                max_from: Some(max),
+                ..*group
+            });
+        }
+    }
+    out
 }
 
 /// The groups of the paths into `domain` from each domain related to it:
-/// register to register, as a pad's paths are timed in its own domain.
+/// register to register, as a pad's paths are timed in its own domain, and
+/// between the two edges of one clock from and to the pads of those two
+/// domains as well.
 fn crossings_into(timing: &PlaceTiming, domain: usize) -> impl Iterator<Item = PathGroup> + '_ {
     timing
         .related
         .iter()
         .filter(move |r| r.capture == domain && r.launch != domain && r.setup > 0.0)
-        .map(|r| PathGroup {
+        .map(move |r| PathGroup {
             launch: r.launch,
-            from_pad: false,
-            to_pad: false,
+            from_pad: Some(false),
+            to_pad: Some(false),
             multi: None,
             setup: Some(r.setup),
+            pads: timing.edges_of_one_clock(r.launch, domain),
+            max_from: None,
         })
 }
 
@@ -11850,28 +12026,28 @@ pub fn late_paths(
     limit: usize,
 ) -> Vec<(f64, Vec<PathStep>)> {
     let order = timing_order(netlist, timing);
-    let pad = |instance: usize| netlist.instances[instance].kind == "io";
     let here = |instance: usize| timing.touches(netlist, instance, domain);
     let ends =
         |index: usize| here(index) && !timing.untimed_to.get(index).copied().unwrap_or(false);
     let views = timing.views(netlist.instances.len(), &ends);
-    let mut late: Vec<EndpointCheck> = endpoint_checks(netlist, timing, wire)
+    let mut late: Vec<(PathGroup, EndpointCheck)> = grouped_checks(netlist, timing, wire)
         .into_iter()
-        .filter(|c| c.capture == domain && c.at > c.required)
+        .filter(|(_, c)| c.capture == domain && c.at > c.required)
         .collect();
-    late.sort_by(|a, b| {
+    late.sort_by(|(_, a), (_, b)| {
         (b.at - b.required)
             .total_cmp(&(a.at - a.required))
             .then(a.pin.cmp(&b.pin))
             .then(a.launch.cmp(&b.launch))
     });
     late.truncate(limit);
-    // Each launching domain's arrivals in each view, worked out once.
-    let mut arrivals: BTreeMap<usize, Vec<Vec<f64>>> = BTreeMap::new();
+    // Each group's arrivals in each view, worked out once: a group is its
+    // launching domain and the maximum delay its starts are given.
+    let mut arrivals: BTreeMap<(usize, Option<u64>), Vec<Vec<f64>>> = BTreeMap::new();
     late.into_iter()
-        .map(|check| {
-            let across = check.launch != domain;
-            let each = arrivals.entry(check.launch).or_insert_with(|| {
+        .map(|(group, check)| {
+            let key = (check.launch, group.max_from.map(f64::to_bits));
+            let each = arrivals.entry(key).or_insert_with(|| {
                 views
                     .iter()
                     .map(|view| {
@@ -11881,7 +12057,7 @@ pub fn late_paths(
                             &order,
                             wire,
                             check.launch,
-                            &|instance| !across || !pad(instance),
+                            &|instance| group.starts(netlist, timing, instance),
                             *view,
                         )
                     })
@@ -12021,10 +12197,25 @@ pub fn endpoint_checks(
     timing: &PlaceTiming,
     wire: &[f64],
 ) -> Vec<EndpointCheck> {
+    grouped_checks(netlist, timing, wire)
+        .into_iter()
+        .map(|(_, check)| check)
+        .collect()
+}
+
+/// [`endpoint_checks`], each with the group its paths are of: within a
+/// domain every start and end, across a relation's, and of each again the
+/// paths from the instances given each maximum delay
+/// ([`PlaceTiming::max_from`]), a check for each group that reaches the
+/// endpoint.
+fn grouped_checks(
+    netlist: &Netlist,
+    timing: &PlaceTiming,
+    wire: &[f64],
+) -> Vec<(PathGroup, EndpointCheck)> {
     let order = timing_order(netlist, timing);
     let wire_of = |pin: usize| wire.get(pin).copied().unwrap_or(0.0);
     let cycles_of = |index: usize| f64::from(timing.cycles.get(index).copied().unwrap_or(1).max(1));
-    let pad = |instance: usize| netlist.instances[instance].kind == "io";
     let mut out = Vec::new();
     for (domain, period) in timing.periods.iter().enumerate() {
         let here = |instance: usize| timing.touches(netlist, instance, domain);
@@ -12033,13 +12224,17 @@ pub fn endpoint_checks(
         let views = timing.views(netlist.instances.len(), &ends);
         let own = PathGroup {
             launch: domain,
-            from_pad: false,
-            to_pad: false,
+            from_pad: None,
+            to_pad: None,
             multi: None,
             setup: None,
+            pads: false,
+            max_from: None,
         };
-        for group in std::iter::once(own).chain(crossings_into(timing, domain)) {
-            let across = group.setup.is_some();
+        let groups: Vec<PathGroup> = std::iter::once(own)
+            .chain(crossings_into(timing, domain))
+            .collect();
+        for group in with_max_from(timing, groups) {
             let arrivals: Vec<Vec<f64>> = views
                 .iter()
                 .map(|view| {
@@ -12049,13 +12244,13 @@ pub fn endpoint_checks(
                         &order,
                         wire,
                         group.launch,
-                        &|instance| !across || !pad(instance),
+                        &|instance| group.starts(netlist, timing, instance),
                         *view,
                     )
                 })
                 .collect();
             for (index, inst) in netlist.instances.iter().enumerate() {
-                if !ends(index) || (across && pad(index)) {
+                if !ends(index) || !group.ends(netlist, timing, domain, index) {
                     continue;
                 }
                 let arrival = &arrivals[timing.view_index(&views, index)];
@@ -12069,14 +12264,17 @@ pub fn endpoint_checks(
                     let at = input_arrival(netlist, arrival, &wire_of, *pin)
                         + timing.capture_at(index, *pin);
                     if at.is_finite() {
-                        out.push(EndpointCheck {
-                            pin: *pin,
-                            launch: group.launch,
-                            capture: domain,
-                            at,
-                            required: group_periods(group.setup, cycles_of(index), *period)
-                                * period,
-                        });
+                        let periods = group.periods_of(timing, index, cycles_of(index), *period);
+                        out.push((
+                            group,
+                            EndpointCheck {
+                                pin: *pin,
+                                launch: group.launch,
+                                capture: domain,
+                                at,
+                                required: periods * period,
+                            },
+                        ));
                     }
                 }
             }
@@ -12223,7 +12421,8 @@ pub struct PadPath {
     /// capture time included.
     pub latest: f64,
     /// When it has to be there: the period, times the cycles a multicycle
-    /// constraint gives its end.
+    /// constraint gives its end, or what a maximum delay gives the pad or
+    /// that end ([`PlaceTiming::max_from`], [`PlaceTiming::max_to`]).
     pub required: f64,
 }
 
@@ -12272,7 +12471,11 @@ pub fn pad_paths(netlist: &Netlist, timing: &PlaceTiming, wire: &[f64]) -> Vec<P
                     let at = input_arrival(netlist, &arrival, &wire_of, *pin)
                         + timing.capture_at(index, *pin);
                     if at.is_finite() && latest.is_none_or(|(l, _)| at > l) {
-                        latest = Some((at, cycles_of(index) * period));
+                        let required = timing
+                            .max_from_of(pad)
+                            .or_else(|| timing.max_to_of(index))
+                            .unwrap_or(cycles_of(index) * period);
+                        latest = Some((at, required));
                     }
                 }
             }
@@ -12310,7 +12513,7 @@ pub fn pad_paths(netlist: &Netlist, timing: &PlaceTiming, wire: &[f64]) -> Vec<P
                         inward: false,
                         pin: Some(*pin),
                         latest,
-                        required: cycles_of(pad) * period,
+                        required: timing.max_to_of(pad).unwrap_or(cycles_of(pad) * period),
                     });
                 }
             }
@@ -12759,6 +12962,9 @@ mod tests {
             region: Vec::new(),
             related: Vec::new(),
             excepted: Vec::new(),
+            max_from: Vec::new(),
+            max_to: Vec::new(),
+            other_edge: Vec::new(),
         };
         (graph, netlist, placement, timing)
     }
@@ -12852,6 +13058,9 @@ mod tests {
             region: Vec::new(),
             related: Vec::new(),
             excepted: Vec::new(),
+            max_from: Vec::new(),
+            max_to: Vec::new(),
+            other_edge: Vec::new(),
         };
         let mut wire = vec![0.0; netlist.pins.len()];
         wire[end] = 5.6;
@@ -12974,6 +13183,9 @@ mod tests {
             region: Vec::new(),
             related,
             excepted: Vec::new(),
+            max_from: Vec::new(),
+            max_to: Vec::new(),
+            other_edge: Vec::new(),
         };
         let mut wire = vec![0.0; netlist.pins.len()];
         wire[end] = 5.6;
@@ -13145,6 +13357,9 @@ mod tests {
             region: Vec::new(),
             related: Vec::new(),
             excepted: Vec::new(),
+            max_from: Vec::new(),
+            max_to: Vec::new(),
+            other_edge: Vec::new(),
         };
         let wire = vec![0.0; netlist.pins.len()];
         let (_, cut) = path_criticality(&netlist, &timing, &wire);
@@ -13552,6 +13767,9 @@ mod tests {
             region: Vec::new(),
             related: Vec::new(),
             excepted: Vec::new(),
+            max_from: Vec::new(),
+            max_to: Vec::new(),
+            other_edge: Vec::new(),
         };
         let mut wire = vec![0.0; netlist.pins.len()];
         wire[netlist.signals[0].sinks[0]] = 0.5;
@@ -13676,6 +13894,9 @@ mod tests {
             region: Vec::new(),
             related: Vec::new(),
             excepted: Vec::new(),
+            max_from: Vec::new(),
+            max_to: Vec::new(),
+            other_edge: Vec::new(),
         };
         let mut wire = vec![0.0; netlist.pins.len()];
         wire[netlist.signals[0].sinks[0]] = 0.5;
@@ -18325,6 +18546,9 @@ mod tests {
             region: Vec::new(),
             related: Vec::new(),
             excepted: Vec::new(),
+            max_from: Vec::new(),
+            max_to: Vec::new(),
+            other_edge: Vec::new(),
         };
         let mut sites_by_kind: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         for (index, site) in graph.sites.iter().enumerate() {

@@ -73,7 +73,23 @@
 //! are outputs of one clock manager (`manager_origin`, `related_domains`),
 //! register to register, against the least time from a launching edge to the
 //! next capturing edge (`PlaceTiming::related`); any other crossing is not
-//! timed. A clock is the signal at a sequential cell's clock pin traced back
+//! timed.
+//!
+//! **A clock's falling edge is a domain of its own** ([`FALLING_EDGE`]),
+//! related to the rising one by the time from one edge to the other
+//! (`edge_relations`): half the period, or what a `create_clock -waveform` or
+//! a manager's `CLKOUTn_DUTY_CYCLE` says. In it are the cells clocked on that
+//! edge: an `FD*_1` (which is what `always @(negedge clk)` and a register on
+//! an inverted clock net become, `techcells::fold_clock_inverters`), a
+//! `RAM*_1`, a cell with its clock inverter set, a block RAM's or FIFO's
+//! port with its own set, and the `Q2` of an `IDDR` and `D2` of an `ODDR` in
+//! `OPPOSITE_EDGE`. Until 2026-12-12 a clock had one domain whatever the
+//! edge, and a path from one edge to the other was held to the whole
+//! period. A latch is left where it was, on its gate's clock's rising edge
+//! whichever way it is open: with time borrowing it has more than half a
+//! period, and a path through an open latch is not followed.
+//!
+//! A clock is the signal at a sequential cell's clock pin traced back
 //! through the global buffers; its period is the `create_clock` on it, and a
 //! clock no constraint names is not timed. Under the legacy model a package pin starts and ends
 //! paths in every timed domain, which is pessimistic for a pin no clock
@@ -89,11 +105,14 @@
 //!
 //! The constraints' exceptions are honoured where they name one end: a
 //! `set_false_path -from` or `-to` takes the instances its glob matches
-//! out of the paths they start or end, and a `set_multicycle_path -to`
-//! gives the paths ending at them that many periods. A constraint naming
-//! both ends is not applied — telling which paths run between the two
-//! takes an analysis per start point — and neither is a hold multicycle,
-//! since nothing here checks hold.
+//! out of the paths they start or end, a `set_multicycle_path -to`
+//! gives the paths ending at them that many periods, and a `set_max_delay
+//! -from` or `-to` gives the paths from or to them that delay in place of
+//! what their clocks give (`PlaceTiming::max_from`, `max_to`). A constraint
+//! naming both ends is not applied — telling which paths run between the two
+//! takes an analysis per start point — and neither is a multicycle path by
+//! its start, nor a hold multicycle, since nothing here checks hold.
+//! [`unapplied_exceptions`] lists what is not applied, and the flow says it.
 //!
 //! An exception between two clocks (`Constraints::clock_exceptions`: an
 //! XDC's `set_false_path`, `set_clock_groups`, `set_multicycle_path` or
@@ -1400,17 +1419,84 @@ pub fn place_timing(
             manager_origin(design, top, netlist, signal),
         )
     };
+    // The part of its period a clock is high for: a manager's output's
+    // `CLKOUTn_DUTY_CYCLE`, a `create_clock`'s waveform, and half for
+    // anything else. What a path from one of its edges to the other has.
+    let duty_of = |signal: usize, clock: &Option<(String, f64)>| -> f64 {
+        if let Some(duty) = manager_duty(design, top, netlist, signal) {
+            return duty;
+        }
+        clock
+            .as_ref()
+            .and_then(|(name, period)| {
+                let def = constraints.clocks.iter().find(|c| c.name == *name)?;
+                let high = def.high_ns?;
+                (*period > 0.0 && high > 0.0 && high < *period).then_some(high / period)
+            })
+            .unwrap_or(0.5)
+    };
+    // Whether a cell is clocked on its clock's falling edge: an `FD*_1` or a
+    // RAM's `_1`, which is how the flow names a flip-flop of an `always
+    // @(negedge clk)` and a distributed RAM written on one, or a cell whose
+    // own clock inverter is set (`IS_C_INVERTED`, `IS_CLK_INVERTED`,
+    // `IS_WCLK_INVERTED`; a block RAM's or a FIFO's per port, below). A
+    // latch is left as it was, on its gate's rising edge whichever way it is
+    // open: see the module docs.
+    let param_set = |index: usize, key: &str| {
+        design.modules[top]
+            .cells
+            .get(netlist.instances[index].cell)
+            .and_then(|c| c.params.get(key))
+            .is_some_and(|value| match value {
+                AttrValue::Const(c) => c.bit(0) == Bit::One,
+                other => other.as_int().is_some_and(|v| v & 1 == 1),
+            })
+    };
+    let falls = |index: usize| -> bool {
+        let inst = &netlist.instances[index];
+        let kind = inst.kind.as_str();
+        if kind == "latch" {
+            return false;
+        }
+        let named = (kind == "ff" || kind == "lutram" || kind.starts_with("lutram_"))
+            && inst.primitive.ends_with("_1");
+        named
+            || netlist.gate_inverted.get(index).copied().unwrap_or(false)
+            || ["IS_C_INVERTED", "IS_CLK_INVERTED", "IS_WCLK_INVERTED"]
+                .iter()
+                .any(|key| param_set(index, key))
+    };
     let mut names: Vec<String> = Vec::new();
     let mut periods: Vec<f64> = Vec::new();
     let mut origins: Vec<Option<(usize, f64)>> = Vec::new();
-    let mut domain_of = |(clock, origin): ClockAt| -> PathDomain {
-        let Some((name, period)) = clock else {
+    // Per domain, its clock's name, which edge of it, and the part of its
+    // period the clock is high for.
+    let mut edges: Vec<(String, bool, f64)> = Vec::new();
+    // A clock's falling edge is a domain of its own, named after the clock
+    // (`FALLING_EDGE`), with the clock's period: the paths between registers
+    // on one edge have the whole period, as they always had, and the paths
+    // from one edge to the other are a crossing between two related domains
+    // (`edge_relations`), timed against the time from edge to edge. A
+    // manager's output's falling edge is that output so much later in its
+    // period, which relates it to every other output of the manager too.
+    let mut domain_on = |(clock, origin): ClockAt, falling: bool, duty: f64| -> PathDomain {
+        let Some((base, period)) = clock else {
             return PathDomain::Untimed;
+        };
+        let origin = match origin {
+            Some((manager, phase)) if falling => Some((manager, phase + duty)),
+            other => other,
+        };
+        let name = if falling {
+            format!("{base}{FALLING_EDGE}")
+        } else {
+            base.clone()
         };
         if let Some(index) = names.iter().position(|n| *n == name) {
             // A domain some of whose clock pins reach the manager another
             // way, or through a buffer choosing between two clocks, is
-            // related to nothing: which clock it is cannot be told.
+            // related to nothing but its own clock's other edge: which
+            // clock it is cannot be told.
             if origins[index] != origin {
                 origins[index] = None;
             }
@@ -1419,7 +1505,15 @@ pub fn place_timing(
         names.push(name);
         periods.push(period);
         origins.push(origin);
+        edges.push((base, falling, duty));
         PathDomain::Clock(names.len() - 1)
+    };
+    // The clock on `signal` and the part of its period it is high for, as
+    // `domain_on` takes them.
+    let at = |signal: usize| -> (ClockAt, f64) {
+        let (clock, origin) = clocked(signal);
+        let duty = duty_of(signal, &clock);
+        ((clock, origin), duty)
     };
 
     // A cell a clock reaches on a data pin is frozen: the clock network
@@ -1459,15 +1553,7 @@ pub fn place_timing(
     // An instance answers to its own name and, for a pad's buffer
     // (`LED_ADC$io0`), to its port's (`LED_ADC`), which is what a
     // constraint names and what the constraints' own check knows.
-    let answers = |glob: &str, instance: usize| {
-        let inst = &netlist.instances[instance];
-        matches_glob(glob, &inst.name)
-            || (inst.kind == "io"
-                && inst
-                    .name
-                    .split_once('$')
-                    .is_some_and(|(port, _)| matches_glob(glob, port)))
-    };
+    let answers = |glob: &str, instance: usize| instance_answers(netlist, glob, instance);
     let matching = |glob: &Option<String>| -> Vec<bool> {
         (0..n)
             .map(|i| glob.as_ref().is_some_and(|g| answers(g, i)))
@@ -1587,7 +1673,8 @@ pub fn place_timing(
                     };
                 }
                 if let Some(c) = clock {
-                    domain[index] = domain_of(clocked(c));
+                    let (clock, duty) = at(c);
+                    domain[index] = domain_on(clock, falls(index), duty);
                 }
             }
             kind if kind == "lutram" || kind.starts_with("lutram_") => {
@@ -1617,7 +1704,8 @@ pub fn place_timing(
                     };
                 }
                 if let Some(c) = clock {
-                    domain[index] = domain_of(clocked(c));
+                    let (clock, duty) = at(c);
+                    domain[index] = domain_on(clock, falls(index), duty);
                 }
             }
             "io" => {
@@ -1637,7 +1725,16 @@ pub fn place_timing(
                     .find(|c| answers(&c.net, index))
                     .map(|c| (c.name.clone(), c.period_ns));
                 domain[index] = match carried {
-                    Some(clock) => domain_of((Some(clock), None)),
+                    Some(clock) => {
+                        let duty = constraints
+                            .clocks
+                            .iter()
+                            .find(|c| c.name == clock.0)
+                            .and_then(|c| c.high_ns)
+                            .filter(|high| clock.1 > 0.0 && *high > 0.0 && *high < clock.1)
+                            .map_or(0.5, |high| high / clock.1);
+                        domain_on((Some(clock), None), false, duty)
+                    }
                     // Under the fitted model a pad no constraint puts in a
                     // clock's domain is not timed, as Vivado's timer does not
                     // time one (see the module docs). The legacy model
@@ -1735,7 +1832,8 @@ pub fn place_timing(
                     }
                 }
                 if let Some(c) = clock {
-                    domain[index] = domain_of(clocked(c));
+                    let (clock, duty) = at(c);
+                    domain[index] = domain_on(clock, falls(index), duty);
                 }
             }
             "iodelay" => {
@@ -1758,7 +1856,8 @@ pub fn place_timing(
                     };
                 }
                 if let Some(c) = clock {
-                    domain[index] = domain_of(clocked(c));
+                    let (clock, duty) = at(c);
+                    domain[index] = domain_on(clock, falls(index), duty);
                 }
             }
             "mmcm" | "pll" | "sysmon" => {
@@ -1793,7 +1892,8 @@ pub fn place_timing(
                 };
                 let dclk = clock_of_role("dclk").or_else(|| clock_of_role("psclk"));
                 if let Some(c) = dclk {
-                    domain[index] = domain_of(clocked(c));
+                    let (clock, duty) = at(c);
+                    domain[index] = domain_on(clock, false, duty);
                 }
             }
             _ => {
@@ -1824,7 +1924,8 @@ pub fn place_timing(
                     };
                 }
                 if let Some(c) = clock {
-                    domain[index] = domain_of(clocked(c));
+                    let (clock, duty) = at(c);
+                    domain[index] = domain_on(clock, falls(index), duty);
                 }
                 // A block RAM's two ports may be on two clocks, each port's
                 // pins in its own: see `PlaceTiming::pin_domain`.
@@ -1839,10 +1940,47 @@ pub fn place_timing(
                         else {
                             continue;
                         };
-                        let port_domain = domain_of(clocked(c));
+                        // Each port on the edge its own inverter makes it:
+                        // a block RAM's `IS_CLKARDCLK_INVERTED` and
+                        // `IS_CLKBWRCLK_INVERTED`, a FIFO's `IS_RDCLK_INVERTED`
+                        // and `IS_WRCLK_INVERTED`.
+                        let keys: [&str; 2] = if port == "p0_" {
+                            ["IS_CLKARDCLK_INVERTED", "IS_RDCLK_INVERTED"]
+                        } else {
+                            ["IS_CLKBWRCLK_INVERTED", "IS_WRCLK_INVERTED"]
+                        };
+                        let falling = keys.iter().any(|key| param_set(index, key));
+                        let (clock, duty) = at(c);
+                        let port_domain = domain_on(clock, falling, duty);
                         for pin in &inst.pins {
                             if netlist.pins[*pin].role.starts_with(port) {
                                 pin_domain[*pin] = Some(port_domain);
+                            }
+                        }
+                    }
+                }
+                // An `IDDR`'s `Q2` and an `ODDR`'s `D2` are on the other edge
+                // of the cell's clock than `Q1` and `D1` when the cell is
+                // `OPPOSITE_EDGE`, which is the primitives' default: what
+                // leaves `Q2` for the fabric left on the falling edge, and
+                // what reaches `D2` is taken on it. `SAME_EDGE` and
+                // `SAME_EDGE_PIPELINED` present both on the one edge.
+                // UG471's account of the modes, quoted and not measured.
+                if matches!(inst.primitive.as_str(), "IDDR" | "IDDR_2CLK" | "ODDR")
+                    && let Some(c) = clock
+                {
+                    let opposite = design.modules[top]
+                        .cells
+                        .get(inst.cell)
+                        .and_then(|cell| cell.params.get("DDR_CLK_EDGE"))
+                        .and_then(AttrValue::as_str)
+                        .is_none_or(|mode| mode == "OPPOSITE_EDGE");
+                    if opposite {
+                        let (clock, duty) = at(c);
+                        let other = domain_on(clock, !falls(index), duty);
+                        for pin in &inst.pins {
+                            if matches!(netlist.pins[*pin].role.as_str(), "q2" | "d2") {
+                                pin_domain[*pin] = Some(other);
                             }
                         }
                     }
@@ -1856,8 +1994,24 @@ pub fn place_timing(
     // clock that clocks nothing here has no domain, and its delays nothing
     // to apply to.
     for delay in &constraints.input_delays {
-        let Some(index) = names.iter().position(|n| *n == delay.clock) else {
-            continue;
+        let index = match names.iter().position(|n| *n == delay.clock) {
+            Some(index) => index,
+            None => {
+                // A clock only whose falling edge clocks anything here: the
+                // delay is after its rising edge all the same, so the pad is
+                // in a rising domain made for it, and its paths to those
+                // registers are a crossing from one edge to the other.
+                let falling = format!("{}{FALLING_EDGE}", delay.clock);
+                let Some(fall) = names.iter().position(|n| *n == falling) else {
+                    continue;
+                };
+                let duty = edges[fall].2;
+                names.push(delay.clock.clone());
+                periods.push(periods[fall]);
+                origins.push(origins[fall].map(|(manager, phase)| (manager, phase - duty)));
+                edges.push((delay.clock.clone(), false, duty));
+                names.len() - 1
+            }
         };
         for (i, inst) in netlist.instances.iter().enumerate() {
             if inst.kind == "io" && delay.ports.iter().any(|g| answers(g, i)) {
@@ -1867,34 +2021,50 @@ pub fn place_timing(
         }
     }
     // A maximum delay with one end gives the paths from or to the
-    // instances it names that delay instead of their clock's period: their
-    // launch is that much earlier, or their capture that much later, which
-    // in a block-based analysis is exact for one end. NewAE give the Husky
-    // Plus's bus 15 ns where `clk_usb` is 10.4, through the registers its
-    // address and FIFO count are held in and the data pads' tristates.
-    // A pad's or anything else's not in one clock's domain is left alone.
+    // instances it names that delay instead of what their clocks give them
+    // (`PlaceTiming::max_from`, `PlaceTiming::max_to`): the time from the
+    // launching edge to when the data must be settled at its end, with or
+    // without `-datapath_only`, which this timing does not tell apart. NewAE
+    // give the Husky Plus's bus 15 ns where `clk_usb` is 10.4, through the
+    // registers its address and FIFO count are held in and the data pads'
+    // tristates. Of two on one instance the shorter stands. A pad's or
+    // anything else's not in one clock's domain is left alone, and
+    // `unapplied_exceptions` says so.
+    //
+    // Until 2026-12-12 this was the instance's launch made that much
+    // earlier, or its capture that much later, than the period: which the
+    // placement's first round read, and nothing after it, a register's launch
+    // and setup being rewritten for the site it is placed on
+    // (`place_timing_on_sites`, `PlaceTiming::launch_from`). The route, its
+    // report and the verdict held those paths to the period, and nothing
+    // said so.
+    let mut max_from = vec![f64::NAN; n];
+    let mut max_to = vec![f64::NAN; n];
     for delay in &constraints.max_delays {
-        let (glob, from) = match (&delay.path.from, &delay.path.to) {
-            (Some(g), None) => (g, true),
-            (None, Some(g)) => (g, false),
+        let (glob, slot) = match (&delay.path.from, &delay.path.to) {
+            (Some(g), None) => (g, &mut max_from),
+            (None, Some(g)) => (g, &mut max_to),
             _ => continue,
         };
         for i in 0..n {
-            let PathDomain::Clock(d) = domain[i] else {
-                continue;
-            };
-            if !answers(glob, i) {
+            if !matches!(domain[i], PathDomain::Clock(_)) || !answers(glob, i) {
                 continue;
             }
-            let relief = delay.delay_ns - periods[d];
-            if from {
-                launch[i] -= relief;
+            slot[i] = if slot[i].is_nan() {
+                delay.delay_ns
             } else {
-                capture[i] -= relief;
-            }
+                slot[i].min(delay.delay_ns)
+            };
         }
     }
+    if max_from.iter().all(|m| m.is_nan()) {
+        max_from.clear();
+    }
+    if max_to.iter().all(|m| m.is_nan()) {
+        max_to.clear();
+    }
     let mut related = related_domains(&periods, &origins);
+    let other_edge = edge_relations(&periods, &edges, &mut related);
     let excepted = except_clocks(netlist, constraints, &names, &periods, &mut related);
     let mut pin_delays = own_pin_delays(netlist, &pins, f, model);
     if model == DelayModel::Vivado {
@@ -1944,9 +2114,218 @@ pub fn place_timing(
             region: Vec::new(),
             related,
             excepted,
+            max_from,
+            max_to,
+            other_edge,
         },
         names,
     )
+}
+
+/// Whether `instance` answers to `glob`, a path constraint's end: by its own
+/// name and, for a pad's buffer (`LED_ADC$io0`), by its port's (`LED_ADC`),
+/// which is what a constraint names and what the constraints' own check
+/// knows.
+fn instance_answers(netlist: &Netlist, glob: &str, instance: usize) -> bool {
+    let inst = &netlist.instances[instance];
+    matches_glob(glob, &inst.name)
+        || (inst.kind == "io"
+            && inst
+                .name
+                .split_once('$')
+                .is_some_and(|(port, _)| matches_glob(glob, port)))
+}
+
+/// What the name of a clock's falling-edge domain ends in, after the clock's
+/// own: `clk (falling edge)`. See [`place_timing`].
+pub const FALLING_EDGE: &str = " (falling edge)";
+
+/// The clock a domain is an edge of, by the domain's name: the name itself,
+/// or for a falling-edge domain ([`FALLING_EDGE`]) the name before that.
+#[must_use]
+pub fn clock_of_domain(name: &str) -> &str {
+    name.strip_suffix(FALLING_EDGE).unwrap_or(name)
+}
+
+/// The relations between the two edges of each clock that has registers on
+/// both, added to `related` where it has none for the pair, and each
+/// domain's other edge ([`PlaceTiming::other_edge`]; empty when no clock has
+/// both).
+///
+/// `edges` is each domain's clock, whether it is the falling edge, and the
+/// part of the period the clock is high for. From the rising edge to the
+/// falling one a path has that part of the period, and from the falling edge
+/// to the next rising one the rest: half each for an even clock, which is
+/// every clock no `create_clock -waveform` or `CLKOUTn_DUTY_CYCLE` says
+/// otherwise of. The two edges of a clock manager's output are related
+/// already ([`related_domains`], the falling edge being the output so much
+/// later), to the same figures, and are left as they are.
+fn edge_relations(
+    periods: &[f64],
+    edges: &[(String, bool, f64)],
+    related: &mut Vec<ClockRelation>,
+) -> Vec<Option<usize>> {
+    let mut other = vec![None; edges.len()];
+    for (rise, (clock, falling, duty)) in edges.iter().enumerate() {
+        if *falling {
+            continue;
+        }
+        let Some(fall) = edges.iter().position(|(c, f, _)| *f && c == clock) else {
+            continue;
+        };
+        other[rise] = Some(fall);
+        other[fall] = Some(rise);
+        let period = periods[rise];
+        if period.is_nan() || period <= 0.0 {
+            continue;
+        }
+        for (launch, capture, setup) in [
+            (rise, fall, duty * period),
+            (fall, rise, (1.0 - duty) * period),
+        ] {
+            let known = related
+                .iter()
+                .any(|r| r.launch == launch && r.capture == capture);
+            if !known && setup > 0.0 {
+                related.push(ClockRelation {
+                    launch,
+                    capture,
+                    setup,
+                });
+            }
+        }
+    }
+    if other.iter().all(Option::is_none) {
+        other.clear();
+    }
+    other
+}
+
+/// A path constraint that changes nothing, or less than it says: see
+/// [`unapplied_exceptions`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct Unapplied {
+    /// What is not applied and why, a sentence without its full stop.
+    pub message: String,
+    /// Where the constraint was written.
+    pub span: crate::source::Span,
+    /// Whether it is one naming both ends of its paths, which an XDC's
+    /// reading has said of it already.
+    pub both_ends: bool,
+}
+
+/// The path constraints naming cells (`Constraints::false_paths`,
+/// `multicycle_paths`, `max_delays`) that [`place_timing`] does not apply to
+/// `netlist`, or applies to less than they name, each with why. `timing` is
+/// what it made.
+///
+/// One naming both ends is not applied at all: this analysis is by blocks,
+/// and telling the paths between two sets of cells apart from the rest takes
+/// one a set. A multicycle path is applied by where it ends, so one with a
+/// start alone is not. An end that no instance of the placed design answers
+/// to changes nothing; the cells may have been optimised away, or the glob
+/// mistyped. And a maximum delay is applied to cells in one clock's domain:
+/// a pad no constraint puts in one, or a cell no clock reaches, is left as it
+/// was.
+///
+/// Until 2026-12-12 each of these was silent from a `.rcf`, and the last two
+/// from an XDC too.
+#[must_use]
+pub fn unapplied_exceptions(
+    netlist: &Netlist,
+    constraints: &Constraints,
+    timing: &PlaceTiming,
+) -> Vec<Unapplied> {
+    let mut out = Vec::new();
+    let matched = |glob: &str| -> Vec<usize> {
+        (0..netlist.instances.len())
+            .filter(|i| instance_answers(netlist, glob, *i))
+            .collect()
+    };
+    let clocked = |i: usize| matches!(timing.domain.get(i), Some(PathDomain::Clock(_)));
+    let false_paths = constraints
+        .false_paths
+        .iter()
+        .map(|path| ("set_false_path", path, false, false));
+    let multicycles = constraints
+        .multicycle_paths
+        .iter()
+        .filter(|multi| !multi.hold)
+        .map(|multi| ("set_multicycle_path", &multi.path, true, false));
+    let max_delays = constraints
+        .max_delays
+        .iter()
+        .map(|delay| ("set_max_delay", &delay.path, false, true));
+    for (command, path, by_end, in_domain) in false_paths.chain(multicycles).chain(max_delays) {
+        let mut say = |message: String, both_ends: bool| {
+            out.push(Unapplied {
+                message,
+                span: path.span,
+                both_ends,
+            });
+        };
+        let (flag, glob) = match (&path.from, &path.to) {
+            (Some(from), Some(to)) => {
+                say(
+                    format!(
+                        "`{command} -from {from} -to {to}` is not applied: this timing names a \
+                         path by one of its ends, and cannot tell the paths between two sets of \
+                         cells from the rest, so those paths are timed as any others"
+                    ),
+                    true,
+                );
+                continue;
+            }
+            (Some(from), None) if by_end => {
+                say(
+                    format!(
+                        "`{command} -from {from}` is not applied: a multicycle path is applied \
+                         by where it ends (`-to`), so the paths from there are given one period"
+                    ),
+                    false,
+                );
+                continue;
+            }
+            (Some(from), None) => ("-from", from),
+            (None, Some(to)) => ("-to", to),
+            (None, None) => continue,
+        };
+        let named = matched(glob);
+        if named.is_empty() {
+            say(
+                format!(
+                    "`{command} {flag} {glob}` names no cell or pad of the placed design, so it \
+                     changes nothing"
+                ),
+                false,
+            );
+            continue;
+        }
+        if !in_domain {
+            continue;
+        }
+        let outside = named.iter().filter(|i| !clocked(**i)).count();
+        if outside == named.len() {
+            say(
+                format!(
+                    "`{command} {flag} {glob}` names {outside} cell(s) or pad(s), none in one \
+                     clock's domain, so it changes nothing: a maximum delay is applied to what a \
+                     clock times (a pad, once an input delay puts it in a clock's domain)"
+                ),
+                false,
+            );
+        } else if outside > 0 {
+            say(
+                format!(
+                    "`{command} {flag} {glob}`: {outside} of the {} cell(s) or pad(s) it names \
+                     are in no one clock's domain and are left as they were",
+                    named.len()
+                ),
+                false,
+            );
+        }
+    }
+    out
 }
 
 /// A clock manager's output by its netlist role, or by its pin's name: its
@@ -1972,8 +2351,9 @@ fn manager_output(name: &str) -> Option<(u32, bool)> {
 /// (`u_mmcm.u_mmcm`, a library wrapper's), so either answers.
 fn domains_named(netlist: &Netlist, names: &[String], clock: &ClockName) -> Vec<usize> {
     match clock {
+        // Both edges of a clock answer to its name.
         ClockName::Named(glob) => (0..names.len())
-            .filter(|d| matches_glob(glob, &names[*d]))
+            .filter(|d| matches_glob(glob, clock_of_domain(&names[*d])))
             .collect(),
         ClockName::ManagerOutput { cell, pin } => {
             let Some(wanted) = manager_output(pin) else {
@@ -1994,10 +2374,10 @@ fn domains_named(netlist: &Netlist, names: &[String], clock: &ClockName) -> Vec<
                         continue;
                     }
                     let name = format!("{}.{role}", inst.name);
-                    if let Some(d) = names.iter().position(|n| *n == name)
-                        && !found.contains(&d)
-                    {
-                        found.push(d);
+                    for (d, domain) in names.iter().enumerate() {
+                        if clock_of_domain(domain) == name && !found.contains(&d) {
+                            found.push(d);
+                        }
                     }
                 }
             }
@@ -2090,7 +2470,11 @@ fn except_clocks(
             let (from, to) = (all(&exception.from), all(&exception.to));
             for &launch in &from {
                 for &capture in &to {
-                    if launch == capture {
+                    // Between two clocks: the two edges of one are not a
+                    // pair an exception between clocks is about.
+                    if launch == capture
+                        || clock_of_domain(&names[launch]) == clock_of_domain(&names[capture])
+                    {
                         continue;
                     }
                     let Some(at) = related
@@ -2200,6 +2584,51 @@ fn manager_origin(
                 };
                 let half = if inverted { 0.5 } else { 0.0 };
                 return Some((instance, degrees / 360.0 + half));
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// The part of its period the clock on `signal` is high for, when it is a
+/// clock manager's output: its `CLKOUTn_DUTY_CYCLE`, half when the cell does
+/// not set it, and for an inverted output (`CLKOUTnB`) what is left of one.
+/// `None` for anything [`manager_origin`] does not follow to a manager's
+/// output, or a parameter set to no number.
+fn manager_duty(design: &Design, top: ModuleId, netlist: &Netlist, signal: usize) -> Option<f64> {
+    let mut signal = signal;
+    for _ in 0..8 {
+        let driver = netlist.signals[signal].driver?;
+        let instance = netlist.pins[driver].instance;
+        let inst = &netlist.instances[instance];
+        match inst.kind.as_str() {
+            "gb" | "bufh" => {
+                let input = |role: &str| {
+                    inst.pins
+                        .iter()
+                        .find(|p| !netlist.pins[**p].output && netlist.pins[**p].role == role)
+                        .and_then(|p| netlist.pins[*p].signal)
+                };
+                if input("i1").is_some() {
+                    return None;
+                }
+                signal = input("i")?;
+            }
+            "mmcm" | "pll" => {
+                let (n, inverted) = manager_output(netlist.pins[driver].role.as_str())?;
+                let name = format!("CLKOUT{n}_DUTY_CYCLE");
+                let set = design.modules[top]
+                    .cells
+                    .get(inst.cell)
+                    .is_some_and(|c| c.params.get(&name).is_some());
+                let duty = match real_param(design, top, netlist, instance, &name) {
+                    Some(d) if d > 0.0 && d < 1.0 => d,
+                    Some(_) => return None,
+                    None if set => return None,
+                    None => 0.5,
+                };
+                return Some(if inverted { 1.0 - duty } else { duty });
             }
             _ => return None,
         }
@@ -3428,6 +3857,9 @@ mod tests {
             region: Vec::new(),
             related: Vec::new(),
             excepted: Vec::new(),
+            max_from: Vec::new(),
+            max_to: Vec::new(),
+            other_edge: Vec::new(),
         };
         let setups = |model: DelayModel, ways: &[NodeId]| {
             let mut timing = timing.clone();
@@ -3810,6 +4242,9 @@ mod tests {
             region: Vec::new(),
             related: Vec::new(),
             excepted: Vec::new(),
+            max_from: Vec::new(),
+            max_to: Vec::new(),
+            other_edge: Vec::new(),
         };
         let on = |model: DelayModel| {
             let mut timing = timing.clone();
@@ -4824,8 +5259,11 @@ mod tests {
         // domain alone.
         assert_eq!(timing.domain[0], PathDomain::Clock(0));
 
-        // A maximum delay of 15 ns from `rd` launches it five earlier than
-        // its 10 ns clock would; one to `q` captures there five later.
+        // A maximum delay of 15 ns from `rd` is what a path from it may
+        // take, and one to `q` what a path to it may: held apart from the
+        // launch and the capture, which the placement rewrites for the
+        // sites (`PlaceTiming::max_from`). Until 2026-12-12 they were the
+        // launch five earlier and the capture five later, and lost there.
         let relaxed = Constraints::parse(
             "create_clock -name bus -period 10 clk\nset_input_delay -clock bus 12 rd\n\
              set_max_delay 15 -from rd\nset_max_delay 15 -to q\n",
@@ -4841,11 +5279,69 @@ mod tests {
             DelayModel::Legacy,
             SpeedGrade::Three,
         );
-        assert!((timing.launch[2] - eased.launch[2] - 5.0).abs() < 1e-9);
-        assert!((timing.capture[4] - eased.capture[4] - 5.0).abs() < 1e-9);
+        assert!((timing.launch[2] - eased.launch[2]).abs() < 1e-9);
+        assert!((timing.capture[4] - eased.capture[4]).abs() < 1e-9);
         assert!(
-            (timing.launch[3] - eased.launch[3]).abs() < 1e-9,
+            (eased.max_from[2] - 15.0).abs() < 1e-9,
+            "{:?}",
+            eased.max_from
+        );
+        assert!((eased.max_to[4] - 15.0).abs() < 1e-9, "{:?}", eased.max_to);
+        assert!(
+            eased.max_from[3].is_nan() && eased.max_to[3].is_nan(),
             "`data` is untouched"
+        );
+        assert!(timing.max_from.is_empty() && timing.max_to.is_empty());
+        // `rd`'s path to `q.d` is checked against the delay from `rd`, which
+        // stands over the one to `q`; `data`'s to `q.ce`, from a pad given
+        // none, against the one to `q`.
+        let checks = crate::fpga::place::endpoint_checks(&netlist, &eased, &[]);
+        let required = |pin: usize| -> Vec<f64> {
+            checks
+                .iter()
+                .filter(|c| c.pin == pin)
+                .map(|c| c.required)
+                .collect()
+        };
+        assert_eq!(required(6), vec![15.0], "{checks:?}");
+        assert_eq!(required(7), vec![15.0], "{checks:?}");
+        let tighter = Constraints::parse(
+            "create_clock -name bus -period 10 clk\nset_input_delay -clock bus 12 rd\n\
+             set_max_delay 4 -from rd\nset_max_delay 15 -to q\nset_max_delay 7 -from nothing\n\
+             set_max_delay 7 -from data\n",
+            file,
+            &mut diags,
+        );
+        let (tight, _) = place_timing(
+            &design,
+            top,
+            &netlist,
+            &tighter,
+            DelayModel::Legacy,
+            SpeedGrade::Three,
+        );
+        let checks = crate::fpga::place::endpoint_checks(&netlist, &tight, &[]);
+        let of = |pin: usize| -> Vec<f64> {
+            checks
+                .iter()
+                .filter(|c| c.pin == pin)
+                .map(|c| c.required)
+                .collect()
+        };
+        assert_eq!(of(6), vec![4.0], "{checks:?}");
+        assert_eq!(of(7), vec![15.0], "{checks:?}");
+        // And the two that change nothing are said: an end no cell answers
+        // to, and a pad in no one clock's domain.
+        let unapplied = unapplied_exceptions(&netlist, &tighter, &tight);
+        let said: Vec<&str> = unapplied.iter().map(|u| u.message.as_str()).collect();
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert!(
+            said[0].contains("`set_max_delay -from nothing` names no cell"),
+            "{said:?}"
+        );
+        assert!(
+            said[1].contains("`set_max_delay -from data` names 1 cell(s) or pad(s), none in one"),
+            "{said:?}"
         );
 
         // Under the fitted model `data`, which no constraint names, is not
@@ -4862,6 +5358,167 @@ mod tests {
         assert_eq!(fitted.domain[3], PathDomain::Untimed);
         assert_eq!(fitted.domain[2], PathDomain::Clock(0));
         assert_eq!(fitted.domain[0], PathDomain::Clock(0));
+    }
+
+    /// **A clock's falling edge is a domain of its own, half a period from
+    /// the rising one.** A clock pad through a global buffer clocks `a` and
+    /// `p` on its rising edge (`FDRE`) and `n` on its falling one (`FDRE_1`),
+    /// `a` to `n` to `p`. `n` is in `bus (falling edge)`, related to `bus`
+    /// at 5 ns of the 10 each way, so `n.d` and `p.d` are each checked
+    /// against 5 ns and nothing against 10; with a waveform that falls 3 ns
+    /// after it rises, 3 ns to the falling edge and 7 back. A maximum delay
+    /// from `n` is what `p.d` is checked against instead. A latch on the
+    /// same clock stays in the rising domain.
+    ///
+    /// Until 2026-12-12 all three registers were in `bus` and both paths had
+    /// 10 ns. Would catch the falling register left in the rising domain,
+    /// the relation missing either way or not the waveform's, an exception
+    /// between clocks reaching between the edges, and a latch moved. Would
+    /// not catch the edge being wrong about the cell (`FDRE_1` is the flow's
+    /// own name for a falling-edge flip-flop, checked on the bitstream's
+    /// `CLKINV` elsewhere), nor a part.
+    #[test]
+    fn a_falling_edge_register_is_in_its_clocks_falling_domain() {
+        let pin = |instance: usize, role: &str, output: bool, signal: usize| NetPin {
+            instance,
+            port: role.to_uppercase(),
+            bit: 0,
+            role: role.to_owned(),
+            output,
+            signal: Some(signal),
+            constant: None,
+        };
+        let instance =
+            |i: usize, name: &str, kind: &str, primitive: &str, pins: Vec<usize>| Instance {
+                cell: CellId::from_index(i),
+                name: name.to_owned(),
+                primitive: primitive.to_owned(),
+                kind: kind.to_owned(),
+                pins,
+                pin: None,
+            };
+        // Signals: 0 the clock pad, 1 the buffered clock, 2 `a`, 3 `n`,
+        // 4 `p`.
+        let pins = vec![
+            pin(0, "din", true, 0),
+            pin(1, "i", false, 0),
+            pin(1, "o", true, 1),
+            pin(2, "clk", false, 1),
+            pin(2, "d", false, 4),
+            pin(2, "q", true, 2),
+            pin(3, "clk", false, 1),
+            pin(3, "d", false, 2),
+            pin(3, "q", true, 3),
+            pin(4, "clk", false, 1),
+            pin(4, "d", false, 3),
+            pin(4, "q", true, 4),
+            pin(5, "clk", false, 1),
+            pin(5, "d", false, 4),
+        ];
+        let signal = |name: &str, driver: usize, sinks: Vec<usize>| Signal {
+            name: name.to_owned(),
+            driver: Some(driver),
+            sinks,
+        };
+        let netlist = Netlist {
+            instances: vec![
+                instance(0, "clk$io0", "io", "IBUF", vec![0]),
+                instance(1, "clk$gbuf", "gb", "BUFG", vec![1, 2]),
+                instance(2, "a", "ff", "FDRE", vec![3, 4, 5]),
+                instance(3, "n", "ff", "FDRE_1", vec![6, 7, 8]),
+                instance(4, "p", "ff", "FDRE", vec![9, 10, 11]),
+                instance(5, "l", "latch", "LDCE", vec![12, 13]),
+            ],
+            signals: vec![
+                signal("clk", 0, vec![1]),
+                signal("clk$gb", 2, vec![3, 6, 9, 12]),
+                signal("a", 5, vec![7]),
+                signal("n", 8, vec![10]),
+                signal("p", 11, vec![4, 13]),
+            ],
+            pins,
+            off_fabric: Vec::new(),
+            sterilises: Vec::new(),
+            gate_inverted: Vec::new(),
+        };
+        let mut map = crate::source::SourceMap::new();
+        let file = map.add("t.rcf", "").unwrap();
+        let mut design = Design::new();
+        let top = design.add_module(crate::ir::Module::new(
+            "t",
+            crate::source::Span::new(file, 0, 0),
+        ));
+        let timed = |text: &str| {
+            let mut diags = crate::diag::Diagnostics::new();
+            let constraints = Constraints::parse(text, file, &mut diags);
+            assert!(!diags.has_errors(), "{text}");
+            place_timing(
+                &design,
+                top,
+                &netlist,
+                &constraints,
+                DelayModel::Vivado,
+                SpeedGrade::Three,
+            )
+        };
+        let relations = |timing: &PlaceTiming| -> Vec<(usize, usize, f64)> {
+            let mut all: Vec<(usize, usize, f64)> = timing
+                .related
+                .iter()
+                .map(|r| (r.launch, r.capture, r.setup))
+                .collect();
+            all.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            all
+        };
+        let required = |timing: &PlaceTiming, pin: usize| -> Vec<(usize, f64)> {
+            crate::fpga::place::endpoint_checks(&netlist, timing, &[])
+                .iter()
+                .filter(|c| c.pin == pin)
+                .map(|c| (c.launch, c.required))
+                .collect()
+        };
+
+        let (timing, names) = timed("create_clock -name bus -period 10 clk\n");
+        assert_eq!(names, vec!["bus".to_owned(), format!("bus{FALLING_EDGE}")]);
+        assert_eq!(timing.periods, vec![10.0, 10.0]);
+        assert_eq!(timing.domain[2], PathDomain::Clock(0));
+        assert_eq!(timing.domain[3], PathDomain::Clock(1));
+        assert_eq!(timing.domain[4], PathDomain::Clock(0));
+        assert_eq!(timing.domain[5], PathDomain::Clock(0), "a latch is left");
+        assert_eq!(relations(&timing), vec![(0, 1, 5.0), (1, 0, 5.0)]);
+        assert_eq!(timing.other_edge, vec![Some(1), Some(0)]);
+        assert!(timing.edges_of_one_clock(0, 1) && timing.edges_of_one_clock(1, 0));
+        // `n.d` from the rising edge, `p.d` from the falling one, each
+        // against half the period and against nothing else; `a.d`, from `p`
+        // on its own edge, against the whole of it.
+        assert_eq!(required(&timing, 7), vec![(0, 5.0)]);
+        assert_eq!(required(&timing, 10), vec![(1, 5.0)]);
+        assert_eq!(required(&timing, 4), vec![(0, 10.0)]);
+
+        // A clock high for 3 ns of its 10.
+        let (uneven, _) = timed("create_clock -name bus -period 10 -waveform 0,3 clk\n");
+        assert_eq!(relations(&uneven), vec![(0, 1, 3.0), (1, 0, 7.0)]);
+        assert_eq!(required(&uneven, 7), vec![(0, 3.0)]);
+        assert_eq!(required(&uneven, 10), vec![(1, 7.0)]);
+
+        // A maximum delay from `n` stands in the relation's place, and one
+        // to `n` likewise.
+        let (maxed, _) = timed(
+            "create_clock -name bus -period 10 clk\nset_max_delay 4 -from n\n\
+             set_max_delay 2.5 -to n\n",
+        );
+        assert_eq!(required(&maxed, 10), vec![(1, 4.0)]);
+        assert_eq!(required(&maxed, 7), vec![(0, 2.5)]);
+        assert_eq!(required(&maxed, 4), vec![(0, 10.0)]);
+
+        // An exception between clocks naming the one clock at both ends is
+        // not about its two edges.
+        let (excepted, _) = timed(
+            "create_clock -name bus -period 10 clk\n\
+             set_false_path -from_clock bus -to_clock bus\n",
+        );
+        assert_eq!(relations(&excepted), vec![(0, 1, 5.0), (1, 0, 5.0)]);
+        assert!(excepted.excepted.is_empty());
     }
 
     /// **What a buffer choosing between two clocks drives is timed at the

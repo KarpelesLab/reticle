@@ -1,10 +1,9 @@
 == clocks
-3: warning F0113 clock `c2` has waveform {0 3}, and Reticle's timing holds only a period: half-cycle paths are timed as if it were even
 4: warning F0113 clock `virt` is virtual, which Reticle's timing has no way to hold: each delay against it is dropped, with a warning of its own
 5: warning F0113 clock `c2add`: `clk2` already has a clock, and Reticle's timing holds one a net, so this `-add` is dropped
 8: warning F0113 clock `g_scale` is on `div_reg[1]/Q`, one bit of a register, and Reticle's clocks are on whole nets: it is dropped, and what it clocks is untimed
 9: warning F0212 net `m` does not clock anything in `design_top`
-10: warning F0113 clock `q_reg[0]/Q` has waveform {10 20}, and Reticle's timing holds only a period: half-cycle paths are timed as if it were even
+10: note F0114 clock `q_reg[0]/Q` has waveform {10 20}: Reticle's timing keeps how long it is high, 10 ns, for the paths between its two edges, and not when its first edge comes, which nothing here is timed against
 10: warning F0113 clock `q_reg[0]/Q` is on `q_reg[0]/Q`, one bit of a register, and Reticle's clocks are on whole nets: it is dropped, and what it clocks is untimed
 12: note F0114 generated clock `g_mmcm` needs nothing done here: Reticle's timing works out `u_mmcm/CLKOUT0` from `MMCME2_BASE`'s parameters, as Vivado would without being asked
 15: warning F0113 clock `twice` overrides clock `twice`, which is gone, as it is in Vivado
@@ -14,7 +13,7 @@
 21: warning F0113 clock `taker` overrides clock `gone`, which is gone, as it is in Vivado
 21: warning F0212 net `single` does not clock anything in `design_top`
 clock clk on clk period 10.000
-clock c2 on clk2 period 7.500
+clock c2 on clk2 period 7.500 high 3.000
 clock g_div on clk_div period 20.000
 clock g_edges on m period 20.000
 clock twice on rst period 31.000
@@ -36,9 +35,9 @@ bitstream_option CONFIG_VOLTAGE=3.3
 8: warning F0113 `set_input_delay -clock virt` is not honoured: that clock has no net here, so this pad is timed in every domain from its buffer alone
 9: warning F0113 `set_input_delay -clock_fall` is not honoured: Reticle's holds a delay after a rising edge of a clock, so this one is dropped
 11: warning F0113 `set_input_delay -add_delay` against a second clock is not honoured: Reticle's holds a pad in one domain, so this one is dropped
-15: warning F0113 `set_output_delay` is not honoured: Reticle's timing has no output delays, so this pad is timed from its buffer alone
-16: warning F0113 `set_output_delay` is not honoured: Reticle's timing has no output delays, so this pad is timed from its buffer alone
-17: warning F0113 `set_output_delay` is not honoured: Reticle's timing has no output delays, so this pad is timed from its buffer alone
+15: warning F0113 `set_output_delay` is not honoured: Reticle's timing has no output delays, so the paths to this pad are not held to one (on the 7 series they are not timed at all, except under the legacy delay model, which holds them to the period)
+16: warning F0113 `set_output_delay` is not honoured: Reticle's timing has no output delays, so the paths to this pad are not held to one (on the 7 series they are not timed at all, except under the legacy delay model, which holds them to the period)
+17: warning F0113 `set_output_delay` is not honoured: Reticle's timing has no output delays, so the paths to this pad are not held to one (on the 7 series they are not timed at all, except under the legacy delay model, which holds them to the period)
 clock clk on clk period 10.000
 clock c2 on clk2 period 7.000
 input_delay clk 2.000 ["rst"]

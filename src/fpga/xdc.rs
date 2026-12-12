@@ -4087,7 +4087,9 @@ impl Translate<'_> {
                 "set_output_delay" => self.warn(
                     read.span,
                     "`set_output_delay` is not honoured: Reticle's timing has no output delays, \
-                     so this pad is timed from its buffer alone",
+                     so the paths to this pad are not held to one (on the 7 series they are \
+                     not timed at all, except under the legacy delay model, which holds them \
+                     to the period)",
                 ),
                 _ => self.clock_groups(read),
             }
@@ -4170,19 +4172,33 @@ impl Translate<'_> {
                 );
                 continue;
             }
-            let default = (0.0, clock.period / 2.0);
-            if (clock.waveform.0 - default.0).abs() > 1e-9
-                || (clock.waveform.1 - default.1).abs() > 1e-9
-            {
+            // How long the clock is high is kept (`ClockDef::high_ns`), and a
+            // path between its two edges timed against it; when its first
+            // edge comes is not, which only a path from or to another clock
+            // would read, and none such is timed by a waveform here.
+            let high = clock.waveform.1 - clock.waveform.0;
+            let even = (high - clock.period / 2.0).abs() <= 1e-9;
+            if !(high > 0.0 && high < clock.period) {
                 self.warn(
                     clock.span,
                     format!(
-                        "clock `{name}` has waveform {{{} {}}}, and Reticle's timing holds only \
-                         a period: half-cycle paths are timed as if it were even",
+                        "clock `{name}` has waveform {{{} {}}}, which is not a rise and then a \
+                         fall inside one period: it is timed as an even clock",
+                        clock.waveform.0, clock.waveform.1
+                    ),
+                );
+            } else if clock.waveform.0.abs() > 1e-9 {
+                self.note(
+                    clock.span,
+                    format!(
+                        "clock `{name}` has waveform {{{} {}}}: Reticle's timing keeps how long \
+                         it is high, {high} ns, for the paths between its two edges, and not \
+                         when its first edge comes, which nothing here is timed against",
                         clock.waveform.0, clock.waveform.1
                     ),
                 );
             }
+            let high_ns = (high > 0.0 && high < clock.period && !even).then_some(high);
             if clock.sources.len() > 1 {
                 self.warn(
                     clock.span,
@@ -4212,6 +4228,7 @@ impl Translate<'_> {
                 name: name.clone(),
                 net,
                 period_ns: clock.period,
+                high_ns,
                 span: clock.span,
                 origin: Origin::File,
             });

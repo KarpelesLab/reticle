@@ -307,8 +307,12 @@ fn translation(dir: &Path, name: &str) -> String {
         out.push('\n');
     }
     for clock in &constraints.clocks {
+        let high = clock
+            .high_ns
+            .map(|high| format!(" high {high:.3}"))
+            .unwrap_or_default();
         out.push_str(&format!(
-            "clock {} on {} period {:.3}\n",
+            "clock {} on {} period {:.3}{high}\n",
             clock.name, clock.net, clock.period_ns
         ));
     }

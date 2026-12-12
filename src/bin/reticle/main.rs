@@ -5242,9 +5242,21 @@ fn write_xc7_bitstream(
                     .any(|e| e.launch == r.launch && e.capture == r.capture)
             })
             .collect();
-        if !by_edges.is_empty() {
+        // The two edges of one clock apart from two clocks of one manager:
+        // see `PlaceTiming::other_edge`.
+        for (edges, what) in [
+            (
+                false,
+                "clocks of one clock manager, timed across from edge to next edge",
+            ),
+            (
+                true,
+                "the two edges of one clock, timed across from one edge to the other",
+            ),
+        ] {
             let pairs: Vec<String> = by_edges
                 .iter()
+                .filter(|r| timing.edges_of_one_clock(r.launch, r.capture) == edges)
                 .map(|r| {
                     format!(
                         "{} to {} {:.3} ns",
@@ -5254,10 +5266,22 @@ fn write_xc7_bitstream(
                     )
                 })
                 .collect();
-            eprintln!(
-                "note: clocks of one clock manager, timed across from edge to next edge: {}",
-                pairs.join(", ")
-            );
+            if !pairs.is_empty() {
+                eprintln!("note: {what}: {}", pairs.join(", "));
+            }
+        }
+        // A path constraint that changes nothing, or less than it says, is
+        // said: see `xray::unapplied_exceptions`. One naming both ends is
+        // said by an XDC's own reading already.
+        let from_xdc = args
+            .repeated("constraints")
+            .iter()
+            .all(|f| f.to_ascii_lowercase().ends_with(".xdc"));
+        for unapplied in reticle::fpga::xray::unapplied_exceptions(&netlist, constraints, &timing) {
+            if unapplied.both_ends && from_xdc {
+                continue;
+            }
+            eprintln!("warning: {}", unapplied.message);
         }
         // An exception between clocks that names no clock of the design is
         // one that changes nothing, which its writer did not mean.
@@ -6012,10 +6036,25 @@ fn write_xc7_bitstream(
                 let mine = arrivals.iter().filter(|a| a.1 == d);
                 let late = mine.clone().filter(|a| a.2 > a.3 + 0.0005).count();
                 let worst = mine.max_by(|a, b| (a.2 - a.3).total_cmp(&(b.2 - b.3))).map(
-                    |&(pin, _, at, _)| {
+                    |&(pin, _, at, required)| {
                         let pin = &netlist.pins[pin];
+                        // A path not allowed the period — from the clock's
+                        // other edge, from a related clock, or by a
+                        // constraint — is in the estimate in periods of
+                        // this clock, and here as it is.
+                        let allowed = if (required - period).abs() > 0.0005 {
+                            format!(
+                                " (a path allowed {required:.2} ns, which the estimate counts \
+                                 in this clock's periods)"
+                            )
+                        } else {
+                            String::new()
+                        };
                         (
-                            format!("`{}`.{}", netlist.instances[pin.instance].name, pin.role),
+                            format!(
+                                "`{}`.{}{allowed}",
+                                netlist.instances[pin.instance].name, pin.role
+                            ),
                             at,
                         )
                     },
@@ -6031,7 +6070,7 @@ fn write_xc7_bitstream(
                     span: constraints
                         .clocks
                         .iter()
-                        .find(|c| c.name == *name)
+                        .find(|c| c.name == reticle::fpga::xray::clock_of_domain(name))
                         .map(|c| c.span),
                 }
             })
@@ -6055,25 +6094,42 @@ fn write_xc7_bitstream(
         // between any other two. See `place::clock_crossings`.
         let name_of = |d: usize| domains.get(d).map_or("?", String::as_str);
         let crossings = reticle::fpga::place::clock_crossings(&netlist, paths, &wire);
-        let timed: Vec<String> = crossings
-            .iter()
-            .filter_map(|c| {
-                let (setup, slack) = (c.setup?, c.slack?);
-                Some(format!(
-                    "{} to {} {} endpoint(s), latest {:.2} ns of {setup:.2} ns between edges, \
-                     slack {slack:.2} ns",
-                    name_of(c.launch),
-                    name_of(c.capture),
-                    c.endpoints,
-                    c.latest
-                ))
-            })
-            .collect();
-        if !timed.is_empty() {
-            eprintln!(
-                "note: routed paths between clocks of one clock manager, timed: {}",
-                timed.join("; ")
-            );
+        for (edges, what) in [
+            (
+                false,
+                "routed paths between clocks of one clock manager, timed",
+            ),
+            (
+                true,
+                "routed paths between the two edges of one clock, timed",
+            ),
+        ] {
+            let timed: Vec<String> = crossings
+                .iter()
+                .filter(|c| paths.edges_of_one_clock(c.launch, c.capture) == edges)
+                .filter_map(|c| {
+                    let (setup, slack) = (c.setup?, c.slack?);
+                    // The least slack is the relation less the latest
+                    // arrival unless an endpoint is allowed another time: a
+                    // maximum delay's, or a multicycle path's periods.
+                    let other = if (setup - c.latest - slack).abs() > 0.0005 {
+                        ", a constraint giving some of them another time"
+                    } else {
+                        ""
+                    };
+                    Some(format!(
+                        "{} to {} {} endpoint(s), latest {:.2} ns of {setup:.2} ns between \
+                         edges, slack {slack:.2} ns{other}",
+                        name_of(c.launch),
+                        name_of(c.capture),
+                        c.endpoints,
+                        c.latest
+                    ))
+                })
+                .collect();
+            if !timed.is_empty() {
+                eprintln!("note: {what}: {}", timed.join("; "));
+            }
         }
         // A pair a constraint leaves untimed is said apart from the pairs
         // not known to be related: it is the user's own statement, and the
@@ -6435,8 +6491,21 @@ fn write_xc7_bitstream(
             if (*ps as f64) / 1000.0 <= *period {
                 continue;
             }
-            let path = reticle::fpga::place::worst_path(&netlist, paths, &wire, domain);
-            eprintln!("note: {name}'s latest path, {} pins:", path.len());
+            // The path furthest past what it is allowed, which is the
+            // domain's longest unless a path into it is allowed less than
+            // the period: from the clock's other edge, from a related clock,
+            // or by a maximum delay.
+            let late = reticle::fpga::place::late_paths(&netlist, paths, &wire, domain, 1);
+            let (allowed, path) = match late.into_iter().next() {
+                Some((required, path)) if (required - period).abs() > 0.0005 => {
+                    (format!(", allowed {required:.2} ns"), path)
+                }
+                _ => (
+                    String::new(),
+                    reticle::fpga::place::worst_path(&netlist, paths, &wire, domain),
+                ),
+            };
+            eprintln!("note: {name}'s latest path, {} pins{allowed}:", path.len());
             let tile = |instance: usize| {
                 placement
                     .site_of(instance)

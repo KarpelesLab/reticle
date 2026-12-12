@@ -781,6 +781,9 @@ mod tests {
             region: Vec::new(),
             related: Vec::new(),
             excepted: Vec::new(),
+            max_from: Vec::new(),
+            max_to: Vec::new(),
+            other_edge: Vec::new(),
         }
     }
 

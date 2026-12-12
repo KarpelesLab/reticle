@@ -326,6 +326,12 @@ pub struct ClockDef {
     pub net: String,
     /// The period in nanoseconds.
     pub period_ns: f64,
+    /// How long after its rising edge the clock falls, in nanoseconds: what a
+    /// path from a register on its rising edge to one on its falling edge
+    /// has, the rest of the period being what the path back has. `None` is
+    /// half the period. A `create_clock -waveform`'s second edge less its
+    /// first.
+    pub high_ns: Option<f64>,
     /// Where the constraint was written.
     pub span: Span,
     /// Which front door it came through.
@@ -785,6 +791,7 @@ impl Constraints {
                     name: port.name.as_str().to_owned(),
                     net: net.name.as_str().to_owned(),
                     period_ns: period,
+                    high_ns: None,
                     span: net.span,
                     origin: Origin::Attribute,
                 });
@@ -810,6 +817,7 @@ impl Constraints {
                 name: net.name.as_str().to_owned(),
                 net: net.name.as_str().to_owned(),
                 period_ns: period,
+                high_ns: None,
                 span: net.span,
                 origin: Origin::Attribute,
             });
@@ -1671,9 +1679,13 @@ impl Constraints {
     fn timing_sdc(&self) -> String {
         let mut out = String::new();
         for clock in &self.clocks {
+            let waveform = clock
+                .high_ns
+                .map(|high| format!(" -waveform {{0.000 {high:.3}}}"))
+                .unwrap_or_default();
             let _ = writeln!(
                 out,
-                "create_clock -name {} -period {:.3} [get_ports {{{}}}]",
+                "create_clock -name {} -period {:.3}{waveform} [get_ports {{{}}}]",
                 clock.name, clock.period_ns, clock.net
             );
         }
@@ -2711,11 +2723,33 @@ impl<'a> LineParser<'a> {
         let net = words[0].as_str().to_owned();
         let mut name = None;
         let mut period = None;
+        let mut high_ns = None;
         for (option, value) in &options {
             match option.as_str() {
                 "name" => name = Some(value.as_str().to_owned()),
                 "period" => period = self.float(value),
-                _ => {}
+                // `<rise>,<fall>`: what is kept is how long the clock is
+                // high (`ClockDef::high_ns`). Until 2026-12-12 the option was
+                // taken and nothing read it.
+                _ => {
+                    let edges: Vec<Option<f64>> = value
+                        .as_str()
+                        .split(',')
+                        .map(|e| e.trim().parse::<f64>().ok())
+                        .collect();
+                    match edges.as_slice() {
+                        [Some(rise), Some(fall)] if fall > rise => high_ns = Some(fall - rise),
+                        _ => {
+                            let span = self.line.span;
+                            self.error(
+                                span,
+                                "`create_clock -waveform` takes `<rise>,<fall>` in ns, the \
+                                 second after the first",
+                            );
+                            return;
+                        }
+                    }
+                }
             }
         }
         let Some(period_ns) = period else {
@@ -2725,10 +2759,19 @@ impl<'a> LineParser<'a> {
             }
             return;
         };
+        if high_ns.is_some_and(|high| high >= period_ns) {
+            let span = self.line.span;
+            self.error(
+                span,
+                "`create_clock -waveform`: the clock is high for its whole period or longer",
+            );
+            return;
+        }
         out.clocks.push(ClockDef {
             name: name.unwrap_or_else(|| net.clone()),
             net,
             period_ns,
+            high_ns,
             span: self.line.span,
             origin: Origin::File,
         });
