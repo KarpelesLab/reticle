@@ -427,27 +427,19 @@ const FAULTS: &[Fault] = &[
         replace: "                     : x_fw1_w ? w_result\n                     : x_fw1_m ? m_result",
     },
     // X's operand choices are registers loaded with the edge that loads X,
-    // M and W (2026-12-12): each is planted wrong where it could be. Since
-    // the comparisons are made for D's source registers and X's own before
-    // `d_go` chooses (also 2026-12-12), each fault is in the comparison
-    // that the choice it was planted in takes.
+    // M and W (2026-12-12): each is planted wrong where it could be.
     Fault {
         name: "forwarding from M misses the instruction D moves into X",
         file: CORE,
-        find: "wire       x_fm1_xd = x_rd_ok & (x_rd == d_rs1);",
-        replace: "wire       x_fm1_xd = x_rd_ok & (x_rd == x_rs1);",
+        find: "x_fm1_r <= m_free ? (x_rd_ok & (x_rd == x_rs1_n))",
+        replace: "x_fm1_r <= m_free ? (x_rd_ok & (x_rd == x_rs1))",
     },
     Fault {
         name: "an instruction waiting in X loses M's forward while M waits",
         file: CORE,
-        find: "wire       x_fm1_mx = m_rd_ok & (m_rd == x_rs1);",
-        replace: "wire       x_fm1_mx = 1'b0;",
+        find: ": (m_rd_ok & (m_rd == x_rs1_n));",
+        replace: ": 1'b0;",
     },
-    // Not planted: the same for an instruction D moves into an empty X
-    // while M waits (`x_fm1_md`). It is read for one clock only, X's own
-    // comparison taking over in the next, and is wrong only if M is done
-    // in exactly that clock; no program arranges it, and the fault
-    // (`x_fm1_md = 1'b0`) was tried and went unnoticed.
     Fault {
         name: "M's forward is taken when M has emptied",
         file: CORE,
@@ -457,14 +449,14 @@ const FAULTS: &[Fault] = &[
     Fault {
         name: "forwarding from W misses the instruction D moves into X",
         file: CORE,
-        find: "wire       x_fw1_d = m_rd == d_rs1;",
-        replace: "wire       x_fw1_d = m_rd == x_rs1;",
+        find: "x_fw1_r <= w_ld & (m_rd == x_rs1_n);",
+        replace: "x_fw1_r <= w_ld & (m_rd == x_rs1);",
     },
     Fault {
         name: "x0 as an operand is decided on the instruction before",
         file: CORE,
-        find: "wire       x_z1_d  = d_rs1 == 5'd0;",
-        replace: "wire       x_z1_d  = x_rs1 == 5'd0;",
+        find: "x_z1_r  <= x_rs1_n == 5'd0;",
+        replace: "x_z1_r  <= x_rs1 == 5'd0;",
     },
     Fault {
         name: "no load-use stall",
