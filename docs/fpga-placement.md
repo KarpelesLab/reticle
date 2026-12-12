@@ -902,6 +902,9 @@ II 18.88, `rv32_mcu` 8.12. Dropped.
 
 ### What is the default
 
+*Superseded the same evening: the default makes one walk, its macros
+displacing the cells in their way. See "A macro that displaces" below.*
+
 `xray::PLACE_REFINE` is now `Refine::Sweep` and `xray::PLACE_WALKS` 2, walks
 0 and 1 — the pair that is the first two, not the best of the pairs above.
 Measured as built, seed 1:
@@ -966,6 +969,165 @@ two walks keeping the better and reading none.
 - **More of the corpus at more walks.** Sixteen designs and three walks are
   what the numbers above rest on; the SoCs were not measured.
 
+
+## A macro that displaces
+
+*Measured 2026-12-12, the evening after the section above, on its base
+(`b10f63ad`, the router of `37bec54f`) and with the same harness, flags and sixteen designs: `--timing --report
+--route-attempts 1`, the 13 of `qor/` on the XC7A100T, `rv32_mcu`, the Apple
+II and the NES for the Basys 3. The baseline was measured again on this
+branch's base and gave the section above's numbers to the hundredth, every
+design. The seconds are wall-clock on a shared machine, two builds at a
+time.*
+
+The section above made the default two walks because one walk was a draw and
+the gain was in choosing. The question here was the other way round: a
+single walk strong enough that the default needs one, and less time.
+
+### Where a walk's time goes
+
+Timed inside one walk of the default (instrumentation since removed), the
+NES and the Apple II, in seconds:
+
+| | wirelength stage: anneal, passes and descent | timing round 1 | round 2 | round 3 |
+|---|---|---|---|---|
+| the NES | 10.7 + 3.0 | 18.0 + 1.8 | 28.4 + 2.0 | 26.7 + 1.3 |
+| the Apple II | 2.3 + 1.0 | 3.3 + 0.7 | 4.9 + 0.8 | 2.6 + 0.8 |
+
+**Three quarters of a walk is its timing rounds**, each round's anneal
+longer than the wirelength stage's. So a cheaper multi-start that shares the
+wirelength stage and branches only for the timing rounds would save a
+quarter of the second walk, not most of it; it was not built.
+
+### What was built
+
+**`--place-displace`** (`PlaceOptions::displace`, `place::displaced`). A
+macro — a carry chain and its tables, a table and the flip-flop it feeds,
+anything `build_macros` or `build_clusters` holds together — moved only to
+sites that were all free, while a single cell swaps with the one in its way.
+With it, a macro may move onto sites that single cells hold (not fixed, not
+in a macro, not confined to a region), and those cells go to the sites the
+macro leaves, each to one of its own kind; the whole move is then judged by
+`SiteRules::allows`, as a swap is. A free placement is still taken first: a
+macro displaces only where no anchor of the tile drawn has its sites all
+free. Both the anneal's moves and the descent's are made so. No random
+number, no arithmetic beyond what was there.
+
+It was measured in several forms, three walks each (walks 0, 1 and 2, each
+alone, `--place-walks 1`; the walk's offset was set for the measurement and
+is not an option):
+
+| build | ratio to the default of two walks | the NES | the Apple II | `rv32_mcu` | placement s, all 16 |
+|---|---|---|---|---|---|
+| the default before: two walks, no displacing (`--place-walks 2`) | 1 | 22.43 | 18.45 | 7.82 | 378 |
+| one walk, no displacing | 1.0008 | 22.55 | 18.71 | 7.86 | 178 |
+| one walk, the round with the earliest estimate kept (`--place-rounds best`), walk 0 only | 1.0016 | 22.46 | 19.18 | 7.92 | 177 |
+| one walk, displacing in every stage | 0.9979 | 23.10 | 18.54 | 7.87 | 242 |
+| one walk, displacing in the timing rounds only | 0.9981 | 22.87 | 18.72 | 7.88 | 228 |
+| one walk, only carry chains displacing, wirelength stage | 1.0017 | 23.39 | 18.24 | 7.97 | 193 |
+| one walk, all but carry chains displacing, wirelength stage (walks 0, 1) | 0.9987 | 22.98 | 18.46 | 7.94 | 182 |
+| **one walk, displacing in the wirelength stage (the default)** | **0.9948** | 23.07 | **18.46** | **7.64** | **192** |
+
+Ratios are the geometric mean over the sixteen designs of each design's
+routed critical path, averaged over the build's walks, against the default
+before. The large designs' columns are those averages.
+
+### What that says
+
+- **Displacing in the wirelength stage is the strongest single walk**: 0.5 %
+  earlier on average than the two walks it replaces, and 0.6 % earlier than
+  one walk without it, in about half the two walks' placement time (192 s
+  against 378 for all sixteen; the NES's walk 0 in 90 s against 225). It
+  shortens the wirelength stage's placement — the Apple II's from 23,139 to
+  23,381 over the three walks without it to 20,738 to 21,172 with it — and
+  costs that stage little time, because a displacing move is still one move.
+- **In the timing rounds it is worse and dearer.** A round anneals the
+  wirelength stage's placement in a narrow window toward the critical
+  connections; a macro that displaces its neighbours there is a larger step
+  than a round is for. Displacing in every stage took a quarter longer
+  (242 s) and was 0.3 % later; in the rounds alone it was no better (0.9981).
+  So `refine_walk` builds the rounds' options with it off.
+- **Neither half of the macros alone does as well.** Only the carry chains
+  displacing was 1.0017; all but the carry chains, 0.9987. The two gains
+  come from different designs — `rv32_mcu`'s from its tables and flip-flops,
+  the Apple II's from both — and they add up.
+- **The NES is the one large design it routes later**, every form of it:
+  over five walks, 23.32 ns against 22.80 without displacing, 2.3 %, where
+  the Apple II is 2.4 % earlier (18.56 against 19.02) and `rv32_mcu` 3.4 %
+  (7.65 against 7.92). The placement estimate does not see it (31.2 to
+  32.5 ns either way). The route's own report counts more connections
+  routed a nanosecond or more over their estimate on the late walks (192 to
+  260 on the displacing walks past 23 ns, 91 and 117 on the two at 22.58;
+  137 to 201 without displacing), which reads as congestion that the cost,
+  with no congestion term, cannot see — a reading, not checked further.
+- **Choosing between displacing walks no longer helps.** The better of two
+  by their last estimates, read offline from the walks above (*checked*
+  only that way): 1.0029 for walks 0 and 1, 0.9961 for 0 and 2, 0.9890 for
+  1 and 2 — on average no better than one walk, at twice the time. For
+  walks 0 and 1 the estimate kept walk 1 on the NES and the Apple II, and
+  walk 1 routed later on both. With the estimate as it is, a second walk is
+  a second draw and not a better one. So the default is **one walk**
+  (`xray::PLACE_WALKS`), not two.
+- **Keeping the best timing round within the walk** (`--place-rounds best`)
+  is no substitute for a second walk: 1.0016 against one walk's 1.0008,
+  the Apple II 19.18 against 19.44 and nothing else much moved.
+
+### Measured as built
+
+`xray::PLACE_WALKS` is 1 and `xray::PLACE_DISPLACE` true, so the default is
+walk 0 of the last row above. Built from the committed code, it gave the
+experiment's walk 0 to the hundredth on every design:
+
+| design | before: two walks, ns | now: one walk, ns | placement s, before → now |
+|---|---|---|---|
+| `adders` | 2.17 | 2.07 | 29.6 → 20.1 |
+| `barrel` | 2.33 | 2.28 | 2.0 → 1.5 |
+| `bram_fifo` | 3.73 | 4.16 | 2.3 → 1.7 |
+| `counter64` | 3.31 | 3.33 | 15.0 → 5.6 |
+| `crc32` | 1.99 | 1.98 | 3.3 → 2.1 |
+| `fir8` | 9.17 | 9.17 | 1.4 → 1.2 |
+| `fsm` | 2.13 | 2.03 | 1.5 → 1.2 |
+| `gray_cdc` | 1.49 | 1.45 | 1.9 → 1.6 |
+| the Apple II | 18.45 | 18.14 | 34.4 → 21.1 |
+| the NES | 22.43 | 23.06 | 224.9 → 100.1 |
+| `rv32_mcu` | 7.82 | 7.62 | 17.6 → 11.8 |
+| `lutram32` | 1.90 | 2.00 | 1.5 → 1.3 |
+| `mul18` | 2.07 | 2.07 | 1.4 → 1.2 |
+| `regfile_alu` | 5.66 | 5.53 | 10.3 → 6.1 |
+| `srl_delay` | 1.66 | 1.66 | 1.4 → 1.3 |
+| `widemux` | 2.55 | 2.64 | 29.7 → 15.3 |
+
+**1.0008 of the default before on this one walk** (the three walks' mean is
+0.9948), in 193 s of placement for all sixteen against 378. Walk 0 is one
+draw: on `bram_fifo` (4.16 against 3.73), `lutram32` and `widemux` it is the
+worst of the three walks, and on the NES it is 23.06 against 22.43; `adders`,
+`fsm`, `regfile_alu`, `rv32_mcu` and the Apple II are earlier than before. Every build routed every signal; every
+bitstream decoded with 0 bits unexplained and its arcs exactly the
+router's (*checked*, each build's own report, every build in this section).
+
+### What a seed does
+
+Still nothing under the default. `--route-attempts`' retry anneals with the
+next seed (`both`) as before, one walk now, its macros displacing as the
+default's do.
+
+### What is left
+
+- **The NES.** Something in how a displacing walk places it routes half a
+  nanosecond later, and the estimate does not show it. A congestion term
+  in the cost is the first thing to look at, and would be worth having
+  anyway (see below).
+- **A better estimate to choose with.** On the NES the placement's estimate
+  is about 31 ns for a route of 22 to 24, and it ordered the walks no better
+  than chance. With an estimate that did, the second walk would be worth its
+  time again.
+- **The timing rounds' time.** Three quarters of a walk; a round that stops
+  when its estimate stops improving, or fewer rounds on a design whose first
+  already met the period, would buy time back without touching the
+  wirelength stage.
+- **Moving groups of cells together** beyond the macros (an
+  independent-set matching), and a timing weight in the wirelength stage's
+  last steps, were not tried.
 
 ## What was not done, and would be next
 
