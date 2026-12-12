@@ -4007,6 +4007,25 @@ module rv64imac #(
             // always cacheable (it addresses RAM).
             wire cd_in_dev    = ((cd_addr & DEV_MASK) == (DEV_BASE & DEV_MASK));
             wire cd_cacheable = wk_busy | ~cd_in_dev;
+            // The set index of M's address from a register of its own,
+            // loaded with `m_result` from the low twelve bits of rs1 plus
+            // the immediate (`x_lo12`, which for every access is what
+            // `m_result`'s low bits will be: `x_addr`'s, the sum's), and
+            // `keep` so that it is not merged into `m_result`. The cache
+            // reads its tags asynchronously on the index, and `m_result`'s
+            // own bits, pulled towards those 72 RAMs, put the die's width
+            // between X's result and its register (the cached build's
+            // latest path). A copy loaded from `x_result` was tried and
+            // was pulled there the same way, late as X's result is; this
+            // one has a short adder in front of it rather than all of X.
+            // For anything in M but an access the index is another value,
+            // and the cache is asked nothing on it.
+            (* keep *) reg [8:0] cd_idx;
+            always @(posedge clk or negedge rst_n) begin
+                if (!rst_n)              cd_idx <= 9'd0;
+                else if (m_free & x_go)  cd_idx <= x_lo12[11:3];
+            end
+            wire [63:0] cd_addr_c = wk_busy ? cd_addr : {m_pa[63:12], cd_idx, 3'b000};
             rv64imac_dcache #(
                 .SETS       (DCACHE_SETS),
                 .WAYS       (DCACHE_WAYS),
@@ -4019,7 +4038,7 @@ module rv64imac #(
                 .dmem_req   (cd_req),
                 .dmem_we    (cd_we),
                 .dmem_be    (cd_be),
-                .dmem_addr  (cd_addr),
+                .dmem_addr  (cd_addr_c),
                 .dmem_wdata (cd_wdata),
                 .dmem_ready (cd_ready),
                 .dmem_rdata (cd_rdata),
