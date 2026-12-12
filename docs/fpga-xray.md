@@ -9129,3 +9129,61 @@ clock enters far from its buffer, a standard or a drive other than
 `LVCMOS33`'s default, and anything about hold. Nothing here has been
 compared with `report_timing` on an output pad, which is the measurement
 that would turn the two quoted figures into checked ones.
+
+## The paths between two ends: exceptions naming both (2026-12-13)
+
+The first real use of an output delay met a path it should not have
+timed. A board with an XC7A100T and a ULPI PHY that supplies the clock
+gates the strobe it drives with the direction signal, sampled in a
+falling-edge register: `stp = stp_q & ~dir_f`. The strobe's pad has an
+output delay of 5 ns, so the path from `dir_f` through the gate to the
+pad was held to the next rising edge less the delay, 8.334 − 5 = 3.334
+ns from the clock's edge at its pad, where the clock's way in and the
+output buffer alone are 8 ns. One path a port; the clock's estimate read
+about two periods because of it, and the pad was listed late whatever
+the design's real paths did.
+
+The file can say what that path is: `set_false_path -from [get_cells
+dir_f_reg] -to [get_ports stp]`, or `set_multicycle_path 2` between the
+same two. Both were read and **not applied**, with a warning that this
+timing names a path by one of its ends. The one-ended forms do not say
+it: from the register alone takes out everything else it drives, and to
+the pad alone takes out `stp_q`'s own path, the one the output delay is
+there for.
+
+They are applied now, on the 7-series (`docs/timing.md`, "Exceptions
+naming both ends", is the account of the forms). The analysis is still by
+blocks. What makes it possible is the device the maximum delays already
+used: the paths from a set of starts are a path group of their own. Cells
+are classed by which lines' `-from` they are among
+(`place::Betweens`), each class's paths are timed apart in every domain
+and across every relation, and within a class an exception is a property
+of the endpoint. A design with no such line has no class and the groups
+it always had.
+
+On a stand-in of the case (eight registers and the gate, a 16.667 ns
+clock, grade 2, `tests/fpga_xray_between.rs`):
+
+| Constraints | The pad's checks, required by | Slack | Clock's estimate |
+|---|---|---|---|
+| the output delay alone | from the rising edge 11.667; from the falling 3.334 | 1.60; **−6.75** | 30.17 ns of 16.667 |
+| and `set_false_path -from dir_f -to stp` | from the rising edge 11.667 | 1.60 | 15.07 |
+| and `set_multicycle_path 2` between them | 11.667; from the falling edge 20.001 | 1.59; 9.60 | 15.08 |
+
+The false path written from the cell, from its clock pin, and as globs in
+a `.rcf` gives the same. A pad-to-pad gate (`stp_q & ~dir` with an input
+delay on `dir`) is the same form from a port, and was tried by hand:
+15.96 ns against 11.667 without, and timed from `stp_q` alone with.
+
+**The corpus is unchanged**: the thirteen designs of
+`testdata/fpga/vivado/qor`, from `.rcf` and `.xdc`, 26 bitstreams, logs
+and endpoints files byte for byte those of the commit before.
+
+**What this would not catch**, beyond what `docs/timing.md` lists as not
+covered: that the placement is no longer drawn by an excepted path is
+argued from every analysis reading the same groups, and from the
+confinement near a held pad skipping a false path; no test measures a
+placement with and without. Nothing was compared with Vivado's timer.
+And whether the gate's path *is* false on a given transceiver is not a
+question this flow can answer: `ip/usb/usb_device_ulpi/README.md` §9
+says what each line states.
