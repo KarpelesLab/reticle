@@ -594,14 +594,17 @@ module rv64imac #(
     // shift and D's redirect). The two sides are far apart on the die,
     // and one signal between them was pulled to X's and made the fetch's
     // enables pay two crossings (the triggers build's latest path, out of
-    // M's decision into `f_pc`'s enable). The fetch's copy leaves out M's
+    // M's decision into `f_pc`'s enable). Whether X moves is copied for it
+    // too (`x_go_f`), since `x_go`, which enables every register X loads
+    // into M, was pulled the same way. The fetch's copies leave out M's
     // flush: in a clock M or the debugger flushes, `redirect` is set by
     // them and their target taken, and the queue is emptied, so nothing
-    // the fetch does reads it then; in every other clock the two agree.
+    // the fetch does reads it then; in every other clock each copy agrees.
     // (The walker's `wk_stale` keeps `d_redirect`, from `d_go`.) `keep`,
-    // so that the two are not merged.
+    // so that the copies are not merged.
     (* keep *) wire d_go;
     (* keep *) wire d_go_f;
+    (* keep *) wire x_go_f;
     wire        x_go;
     wire        m_free;
     wire        m_free_nt;    // `m_free` if M does not trap
@@ -1120,7 +1123,7 @@ module rv64imac #(
 
     wire x_free = ~x_valid | x_go;
     assign d_go   = d_has & x_free & ~m_flush;
-    assign d_go_f = d_has & x_free;
+    assign d_go_f = d_has & (~x_valid | x_go_f);
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -1581,6 +1584,8 @@ module rv64imac #(
                          :             x_rest;
 
     assign x_go = x_valid & x_ready & ~x_md_wait & m_free_nt & ~m_flush;
+    // The fetch's copy (`d_go_f`, above, says why), without M's flush.
+    assign x_go_f = x_valid & x_ready & ~x_md_wait & m_free_nt;
 
     // Whether the fetch went the wrong way after this instruction: a
     // branch predicted wrongly, a jump not predicted, and every JALR.
