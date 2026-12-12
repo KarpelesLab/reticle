@@ -7283,6 +7283,110 @@ only the `IOB` tile's features). Making the table's net cheaper to give way
 (one table a clock region, or a net the router may rip up first) was not
 done, since nothing measured still has one.
 
+#### A zero whose ground fan is taken (2026-12-12)
+
+**What stopped.** A full design on a board with an XC7A100T, most of the
+part's lookup tables in use, placed, routed and met its timing on several
+seeds and then stopped at the bitstream on each: `tying a flip-flop's data to Zero:
+no free GND_WIRE path reaches <tile>/CLBL?_?_AX within two pips`. Hours of
+placement and route, lost at the last step.
+
+**Why the flip-flops are there at all.** Not a constant that stopped at a
+module's port: the hierarchy is inlined before synthesis, and a register
+that can only ever hold its constant is removed. Of seven registers loading
+zero through a port (`fpga_xray_ffdata`'s `THROUGH_PORTS`), the five that
+start at zero or at nothing, and reset to zero if they reset, leave no
+flip-flop. The two that stay have to: one starts at one and is zero from its
+first edge, one is set to one by its reset and loaded with zero after. A
+status bit that a reset raises and an event clears is that register, and a
+real design has many. (A module kept whole with `keep_hierarchy` is not a
+way for a constant to stop at a port either: `reticle fpga` refuses an
+instance that is left, since it places one flat netlist.)
+
+**Why the tie could not be made.** A bypass input's ground is one of its
+interconnect tile's two fans: `BYP_ALT0`, `1`, `4` and `5` hang off `GFAN0`,
+`BYP_ALT2`, `3`, `6` and `7` off `GFAN1` (`segbits_int_l.db`), and the tile
+has no other ground. The fan is reserved before routing
+(`bypass_tie_wires`): closed to every signal but one on the clock network,
+which pays a base cost of a million for it. And a signal on the clock
+network has **no other way** to a slice's control pins: `GCLK_B*` reaches
+`CTRL0`/`CTRL1` (`SR`, `CE`) only through `GFAN0` or `GFAN1`. So a reset or
+an enable on a global buffer takes a fan in every tile where it resets a
+flip-flop, whatever the fan costs, and a flip-flop there whose constant zero
+is on a lane of that fan has no ground. The tie is made after routing, finds
+the fan carrying the reset, and that was an error.
+
+*Reproduced* on `297abcff`, small: sixteen bytes that a `BUFG`'s output sets
+to ones and an enable loads with zero (128 `FDSE`, 170 tables,
+XC7A100T-FGG484): `error: cell X17Y109/CLBLM_L_CX: tying a flip-flop's data
+to Zero: no free GND_WIRE path reaches X17Y109/CLBLM_L_CX within two pips`,
+after a route that had finished. The same registers with the reset off the
+fabric built (1,024 of them, with the clock itself read as data beside
+each): it is the clock network's signal on the control pin that makes it
+happen, and density that makes it likely.
+
+*How certain it is depends on the router*, which is why it came and went by
+seed. A reserved fan costs the reset a million, so it takes the tile's other
+fan, or a neighbour's and a bounce, wherever one is not wanted for a tie,
+and a tied tile loses its fan only where the reset has nothing cheaper left.
+The router's lookahead of the same day (`05f0cdb1`, `454e901f`) finds such a
+way for all sixteen bytes: on `840a97c0` that design builds with or without
+what follows, the reset leaving the clock network over 32 fans, none of them
+a tie's. At sixty-four bytes (512 `FDSE`, `fpga_xray_ffdata`'s
+`GLOBAL_RESET`) it leaves over 67 and six tied lanes lose theirs, and
+`840a97c0` stops as `297abcff` did.
+
+**The tie now.** A zero whose fan is not free waits until every other tie is
+made, and then takes its ground from **an empty slice's lookup table**
+(`bram::tie_zero_from_table`): back from `BYP_ALT<n>` over the interconnect
+tiles' own wires that nothing uses, the fewest pips first, to where a table
+of a slice with nothing placed in it enters the interconnect
+(`LOGIC_OUTS8` to `15`), or to a wire an earlier such tie already holds at
+zero. A table nothing configures holds zeros and reads zero whatever its
+inputs do, with no bit of the slice's to set; it is the ground Vivado's `GND`
+net takes where the fans are spent, measured on a `PLLE2_ADV`'s `CLKIN2`
+(`tie_zero_over_slice`). The way is switched on with the other ties' pips,
+so every bit is still accounted for and the arcs are exactly the router's
+and the ties'. It passes over no cell's input or a hop to one (`IMUX`,
+`CTRL`, `CLK`, `BYP`, `FAN` and their bounces), which would drive that input
+too, and over no wire of a logic tile but the table's own output: a fixed hop
+followed backwards there would be a way through a cell. The search goes 16
+pips and 400,000 wires before it gives up, and then the error says both what
+took the fan and that no table was near; on the reproduction 6 of the 512
+zeros come from tables (4 of the 128 at sixteen bytes on `297abcff`, each
+two pips away, from the tile beside its own: `LOGIC_OUTS11`, `NL1BEG2`, and
+`BYP_ALT2.NL1END2` a tile south).
+
+*Inferred, not measured*: that Vivado ties a flip-flop's data this way where
+its fan is taken, as that it ties one on the bypass input at all (above).
+**Nothing of it has been on a part.**
+
+*Not done*, and why. Reserving the fan outright, so that the reset cannot
+take it, would trade a failed tie for a failed route, the reset having no
+other way in. Telling the placer (no zero tie on a lane whose fan a
+global control signal of the same slice will take) would keep the fan for
+the tie, and is the better end state: it needs the placer to know which fan
+a control pin's way in will take, which the router decides. Synthesising the
+zero as a table beside the flip-flop costs a table a flip-flop, on a design
+that was short of them. The tie after the route costs nothing until it is
+needed, and what it needs then, an empty slice within a few tiles, a design
+with four tables in five in use still has; one with no empty slice in reach
+is told so.
+
+*Tests.* `bram`'s `a_bypass_zero_with_no_fan_comes_from_an_empty_table`, on
+a tile of eleven wires: the fan routed over, the zero comes from the table
+over the one free way, its two pips recorded and every wire of it held; that
+way routed over as well, the other table's, which is over a cell's input, is
+refused. `fpga_xray_ffdata`'s
+`a_constant_through_a_port_leaves_only_the_registers_that_must_stay`
+(synthesis alone: two flip-flops of seven) and
+`a_zero_whose_ground_fan_a_global_reset_took_comes_from_an_empty_table` (the
+sixty-four bytes: builds, 512 ties of which some from tables, the decoded
+bitstream's data muxes and grounded `BYP_ALT`s adding up, every bit
+decoded). The last asks that at least one zero came from a table, so that a
+router that keeps every fan free makes it fail and say so, rather than pass
+without meeting the case.
+
 ### A second route only where it can matter (2026-12-03)
 
 **This changes which builds are routed twice, and so can change a
