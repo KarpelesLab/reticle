@@ -18,7 +18,11 @@
 //       doublewords) and written one doubleword a request under the lanes
 //       they cover;
 //     * port 1's read bursts read a doubleword a request and handed to
-//       the decoder a word a clock;
+//       the decoder a word a clock, from a buffer of two doublewords: the
+//       next doubleword is asked for as the one before is answered, so a
+//       burst reaches the memory as a run, and the next burst, taken
+//       while one is out, is asked for as the last doubleword of the one
+//       before is answered (README.md, "MPEG-2 through the bridge");
 //     * one sequencer serving one of those at a time, start to finish. A
 //       read command is taken only when no collected write waits, so
 //       every write that joined before a read has been answered before
@@ -42,9 +46,9 @@
 //   reset for 16 clocks; `rst_busy` is high until then.
 //
 // What it does not do
-//   One burst at a time, as `h264_accel`: the decoders' 16-bit ports are
-//   the bound, not the 64-bit port. No check that the region or the
-//   bitstream is in RAM.
+//   More than one request at a time: the master port has one out, and a
+//   write burst, a read burst and the stream's fetch take turns. No
+//   check that the region or the bitstream is in RAM.
 module gpu2d_dec #(
     parameter KIND      = 0,
     parameter AW        = 32,
@@ -353,25 +357,53 @@ module gpu2d_dec #(
     endgenerate
 
     // -----------------------------------------------------------------
-    // Port 1: a read burst, a doubleword at a time
+    // Port 1: read bursts, a doubleword a request, the next asked for as
+    // the one before is answered
     // -----------------------------------------------------------------
+    // Two sides. The asking side walks a burst's doublewords from r_next
+    // to r_end; the hand-over side gives the words to the decoder a clock
+    // each from rbuf, with a second doubleword waiting in wbuf. A request
+    // is made whenever the doubleword it brings will find wbuf free, so a
+    // burst's doublewords are asked for back to back (the memory sees a
+    // run), and the next burst's first is asked for as the last of the
+    // one before is answered.
     reg  [23:0] r_next;        // the next word to request
     reg  [23:0] r_end;         // the burst's last word
-    reg         r_asked;       // every doubleword has been requested
-    reg  [4:0]  r_left;        // words still to hand over
-    reg  [1:0]  r_lane;        // the next word's lane
+    reg         r_act;         // r_next .. r_end still to be asked for
+    // What the request out brings: its first lane, its words, whether it
+    // ends its burst.
+    reg  [1:0]  rp_lane;
+    reg  [2:0]  rp_n;
+    reg         rp_last;
+    // The doubleword being handed over.
     reg  [63:0] rbuf;
+    reg  [1:0]  r_lane;        // the next word's lane
     reg  [2:0]  rb_n;          // words of rbuf still to hand over
-    reg  [2:0]  rp_n;          // words the requested doubleword holds
+    reg         rb_last;       // its last word ends a burst
+    // The doubleword waiting.
+    reg  [63:0] wbuf;
+    reg  [1:0]  wb_lane;
+    reg  [2:0]  wb_n;
+    reg         wb_last;
+    reg         wb_full;
 
-    wire        rd_go = q == Q_RD && rb_n != 3'd0;
+    wire        rd_go = rb_n != 3'd0 && dec_run;
     assign rd_valid = {rd_go, 1'b0};
-    assign rd_last  = {rd_go && r_left == 5'd1, 1'b0};
+    assign rd_last  = {rd_go && rb_last && rb_n == 3'd1, 1'b0};
     assign rd_data  = {rbuf[{r_lane, 4'b0000} +: 16], 16'd0};
 
     wire        r_same = r_end[23:2] == r_next[23:2];
     wire [1:0]  r_hi   = r_same ? r_end[1:0] : 2'd3;
     wire [2:0]  r_cnt  = {1'b0, r_hi} - {1'b0, r_next[1:0]} + 3'd1;
+
+    // A doubleword answered at this edge, whether rbuf is free for one
+    // after it, and whether wbuf will be: a request may go out at this
+    // edge only if wbuf will be free when its answer comes, which is at
+    // least one edge later, and nothing else fills wbuf meanwhile.
+    wire        r_arrive = q == Q_RD && c_req && c_ready;
+    wire        r_hfree  = rb_n <= 3'd1;
+    wire        wb_next  = r_hfree ? (wb_full & r_arrive) : (wb_full | r_arrive);
+    wire        r_ask    = r_act && !wb_next && (!c_req || c_ready);
 
     // The fetch goes first after a memory burst when it has nothing.
     reg         f_prio;
@@ -383,8 +415,10 @@ module gpu2d_dec #(
     reg         k_v;
     reg  [23:0] k_addr;
     reg  [3:0]  k_len;
-    assign cmd_ready[1] = q == Q_IDLE && !k_v && !rst_req && dec_run && cst != C_FULL
-                          && !(f_want && f_prio);
+    // Taken while idle, or while a read burst is out, so that the next
+    // is ready when the one before has all been asked for.
+    assign cmd_ready[1] = (q == Q_IDLE || q == Q_RD) && !k_v && !rst_req && dec_run
+                          && cst != C_FULL && !(f_want && f_prio);
     wire        r_take = cmd_valid[1] && cmd_ready[1];
 
     reg  [2:0]  w_i;           // the doubleword of the burst being written
@@ -430,9 +464,11 @@ module gpu2d_dec #(
             fp_ptr <= 3'd0;    fp_n <= 4'd0;
             cst <= C_FREE;     c_dw0 <= 22'd0;  c_lane <= 2'd0; c_dw <= 3'd0;
             c_left <= 4'd0;    c_last <= 3'd0;
-            r_next <= 24'd0;   r_end <= 24'd0;  r_asked <= 1'b0;
-            r_left <= 5'd0;    r_lane <= 2'd0;  rbuf <= 64'd0;
-            rb_n <= 3'd0;      rp_n <= 3'd0;
+            r_next <= 24'd0;   r_end <= 24'd0;  r_act <= 1'b0;
+            rp_lane <= 2'd0;   rp_n <= 3'd0;    rp_last <= 1'b0;
+            rbuf <= 64'd0;     r_lane <= 2'd0;  rb_n <= 3'd0;   rb_last <= 1'b0;
+            wbuf <= 64'd0;     wb_lane <= 2'd0; wb_n <= 3'd0;   wb_last <= 1'b0;
+            wb_full <= 1'b0;
             f_prio <= 1'b0;
             k_v <= 1'b0;       k_addr <= 24'd0; k_len <= 4'd0;
             q <= Q_IDLE;       w_i <= 3'd0;
@@ -484,7 +520,7 @@ module gpu2d_dec #(
 
             // ---------------- the stream's end ----------------
             if (!ended || go || q != Q_IDLE || k_v || cst != C_FREE
-                || cmd_valid != 2'b00 || disp_valid)
+                || rb_n != 3'd0 || wb_full || cmd_valid != 2'b00 || disp_valid)
                 quiet <= {QW{1'b0}};
             else if (quiet != DONE_WAIT[QW-1:0])
                 quiet <= quiet + 1'b1;
@@ -512,11 +548,30 @@ module gpu2d_dec #(
             end
 
             // ---------------- port 1's hand-over ----------------
-            if (rd_go) begin
-                r_lane <= r_lane + 2'd1;
-                r_left <= r_left - 5'd1;
-                rb_n   <= rb_n - 3'd1;
+            // rbuf takes the doubleword waiting first, else the one
+            // arriving, once its last word goes; wbuf what arrives while
+            // rbuf is busy or already has a successor.
+            if (r_hfree && wb_full) begin
+                rbuf    <= wbuf;
+                r_lane  <= wb_lane;
+                rb_n    <= wb_n;
+                rb_last <= wb_last;
+            end else if (r_hfree && r_arrive) begin
+                rbuf    <= c_rdata;
+                r_lane  <= rp_lane;
+                rb_n    <= rp_n;
+                rb_last <= rp_last;
+            end else if (rd_go) begin
+                r_lane  <= r_lane + 2'd1;
+                rb_n    <= rb_n - 3'd1;
             end
+            if (r_arrive && !(r_hfree && !wb_full)) begin
+                wbuf    <= c_rdata;
+                wb_lane <= rp_lane;
+                wb_n    <= rp_n;
+                wb_last <= rp_last;
+            end
+            wb_full <= wb_next;
 
             // ---------------- the sequencer ----------------
             if (r_take) begin
@@ -535,10 +590,7 @@ module gpu2d_dec #(
                         k_v     <= 1'b0;
                         r_next  <= k_addr;
                         r_end   <= k_addr + {20'd0, k_len};
-                        r_asked <= 1'b0;
-                        r_left  <= {1'b0, k_len} + 5'd1;
-                        r_lane  <= k_addr[1:0];
-                        rb_n    <= 3'd0;
+                        r_act   <= 1'b1;
                     end else if (cst == C_FULL) begin
                         q       <= Q_WR;
                         w_i     <= 3'd0;
@@ -574,23 +626,31 @@ module gpu2d_dec #(
                     end
                 end
                 Q_RD: begin
-                    if (c_req) begin
-                        if (c_ready) begin
-                            c_req <= 1'b0;
-                            rbuf  <= c_rdata;
-                            rb_n  <= rp_n;
-                        end
-                    end else if (!r_asked && rb_n <= 3'd1) begin
+                    if (r_ask) begin
                         c_req   <= 1'b1;
                         c_we    <= 1'b0;
                         c_addr  <= dw_r;
                         c_be    <= 8'hFF;
+                        rp_lane <= r_next[1:0];
                         rp_n    <= r_cnt;
+                        rp_last <= r_same;
                         r_next  <= {r_next[23:2] + 22'd1, 2'b00};
-                        r_asked <= r_same;
-                    end else if (r_asked && rb_n == 3'd0) begin
-                        q      <= Q_IDLE;
-                        f_prio <= 1'b1;
+                        r_act   <= !r_same;
+                        // The stream's fetch goes first after a burst.
+                        if (r_same) f_prio <= 1'b1;
+                    end else if (c_req) begin
+                        if (c_ready) c_req <= 1'b0;
+                    end else if (!r_act && !k_v) begin
+                        q <= Q_IDLE;
+                    end
+                    // The next burst, taken while this one was out, once
+                    // this one has all been asked for: its first
+                    // doubleword is asked for as the last is answered.
+                    if (!r_act && k_v) begin
+                        k_v     <= 1'b0;
+                        r_next  <= k_addr;
+                        r_end   <= k_addr + {20'd0, k_len};
+                        r_act   <= 1'b1;
                     end
                 end
                 Q_FETCH: if (c_ready) begin
@@ -611,7 +671,7 @@ module gpu2d_dec #(
                     cst <= C_FREE;
                     k_v <= 1'b0;
                     fetching <= 1'b0; f_left <= 32'd0;
-                    fb_n <= 4'd0; rb_n <= 3'd0;
+                    fb_n <= 4'd0; rb_n <= 3'd0; wb_full <= 1'b0; r_act <= 1'b0;
                     ended <= 1'b0; done <= 1'b0; done_given <= 1'b0;
                     disp_wait <= 1'b0;
                     f_prio <= 1'b0;

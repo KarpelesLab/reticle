@@ -5789,6 +5789,14 @@ const VFAULTS: &[(&str, Fault, VCheck)] = &[
         VCheck::Mpeg2,
     ),
     (
+        "port 1 asks for a doubleword with nowhere to put its answer",
+        Fault {
+            from: "wire        r_ask    = r_act && !wb_next && (!c_req || c_ready);",
+            to: "wire        r_ask    = r_act && (!c_req || c_ready);",
+        },
+        VCheck::Mpeg2,
+    ),
+    (
         "DEC_RELEASE never reaches the decoder",
         Fault {
             from: "rel_q <= rel && dec_run && !rst_req;",

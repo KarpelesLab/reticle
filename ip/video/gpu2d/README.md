@@ -1099,7 +1099,11 @@ README, "The master port" and "Ordering"; not an instance of it):
   doublewords, a byte mask) and written a doubleword a request under
   the lanes they cover;
 * port 1's **read bursts** read a doubleword a request and handed over a
-  word a clock;
+  word a clock, from two doublewords' buffer: the next doubleword is
+  asked for as the one before is answered, so a burst reaches the memory
+  as a run, and a burst taken while the one before is out is asked for
+  as that one's last doubleword is answered (*MPEG-2 through the bridge,
+  measured*);
 * one **sequencer** serving one of those at a time, start to finish. A
   read command is taken only when no collected write waits, so every
   write that joined before a read has been answered before the read's
