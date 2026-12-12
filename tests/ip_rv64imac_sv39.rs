@@ -1415,6 +1415,21 @@ const TRIG_FAULTS: &[Fault] = &[
         find: "& (tdata2_r[mi] == {x_pc, 1'b0});",
         replace: "& 1'b1;",
     },
+    // The address match is made on rs1 and the immediate (`sum_eq`), not
+    // on their sum; trig.S's checks 18 to 20 reach the address through
+    // offsets whose sum carries.
+    Fault {
+        name: "the address match ignores the carries of rs1 + imm",
+        file: "rv64imac.v",
+        find: "sum_eq = ((a ^ b ^ c) == {co[62:0], 1'b0});",
+        replace: "sum_eq = ((a ^ b ^ c) == 64'd0);",
+    },
+    Fault {
+        name: "the address match takes each carry from the bit above",
+        file: "rv64imac.v",
+        find: "sum_eq = ((a ^ b ^ c) == {co[62:0], 1'b0});",
+        replace: "sum_eq = ((a ^ b ^ c) == {1'b0, co[63:1]});",
+    },
     Fault {
         name: "action 1 (enter debug) is allowed without dmode",
         file: "rv64imac.v",

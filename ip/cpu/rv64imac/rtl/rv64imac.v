@@ -534,6 +534,19 @@ module rv64imac #(
         end
     endfunction
 
+    // Whether a + b == c (mod 2^64), without the adder's carry chain: the
+    // carry into each bit must be a ^ b ^ c there, and the carry out of it
+    // is then a & b, or ~c where a and b differ; so the sum is c exactly
+    // when each bit's needed carry is the one the bit below gives.
+    function sum_eq;
+        input [63:0] a, b, c;
+        reg   [63:0] co;
+        begin
+            co     = (a & b) | ((a | b) & ~c);
+            sum_eq = ((a ^ b ^ c) == {co[62:0], 1'b0});
+        end
+    endfunction
+
     // The packed `pmpcfg0` / `pmpcfg2` word (eight region bytes, 0 for any
     // region beyond PMP_REGIONS) and a `pmpaddr` value, for CSR reads.
     function [63:0] pmp_cfg_word;
@@ -3135,10 +3148,13 @@ module rv64imac #(
                     // Only exact match (t1[10:7] == 0) is supported.
                     hit_e  = t1[2] & (t1[10:7] == 4'd0) & ~t1[19] & pmE
                            & (tdata2_r[mi] == {x_pc, 1'b0});
+                    // `x_addr` is rs1 plus the immediate; its comparison
+                    // is made on the two addends (`sum_eq`), without the
+                    // adder's carry chain in front of it.
                     hit_la = t1[0] & trg_is_load  & (t1[10:7] == 4'd0) & ~t1[19] & pmD
-                           & (tdata2_r[mi] == x_addr);
+                           & sum_eq(x_r1, x_imm64, tdata2_r[mi]);
                     hit_sa = t1[1] & trg_is_store & (t1[10:7] == 4'd0) & ~t1[19] & pmD
-                           & (tdata2_r[mi] == x_addr);
+                           & sum_eq(x_r1, x_imm64, tdata2_r[mi]);
                     // Data match (select = 1): a 64-bit store only.
                     hit_sd = t1[1] & trg_is_store & (t1[10:7] == 4'd0) & t1[19] & pmD
                            & (x_be == 8'hFF) & (tdata2_r[mi] == x_sdata);
