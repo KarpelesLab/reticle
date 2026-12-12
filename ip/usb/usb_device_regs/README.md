@@ -413,6 +413,36 @@ set_false_path -to [get_cells -hier -filter {NAME =~ *stage1_q_reg*}]
 **QUOTED, not run**: no build of this block has been through Vivado, and
 the cell names are what its synthesis usually makes of these registers.
 
+For `reticle fpga`, which reads the same file (`--constraints x.xdc`),
+those lines do less, and say so. **Run**, with the three lines given beside
+the timing harness's own constraints (section 12's command, 2026-12-12):
+
+- the two `set_max_delay` find their cells (64 at each end of the first)
+  and are **kept and not applied**, a warning each: the flow's timing names
+  a path by one of its ends, and cannot tell the paths between two sets of
+  cells from the rest (`docs/timing.md`, "Maximum delays, and what else a
+  path constraint may say"). Nor would one end do here: `-from` the held
+  word alone would give its own hold multiplexer, in `clk`, the other
+  clock's period;
+- more to the point, the flow times **no path between two clocks** unless
+  both are outputs of one clock manager, and `clk` and `clk60` are not:
+  the transceiver makes its own. So the two words' paths are in no
+  estimate, and nothing in the flow bounds them. With both clocks off one
+  MMCM or PLL the pair can be given whole, `set_max_delay 16.6 -from
+  [get_clocks bus] -to [get_clocks ulpi]`, which is applied;
+- the `set_false_path -to` is applied, and between the two clocks changes
+  nothing, those paths being untimed already;
+- `[get_property PERIOD [get_clocks bus]]` is read where the same file
+  makes the clock; with the clock in a `.rcf` beside it, the number is
+  refused and the line not read, so write the period.
+
+Until 2026-12-12 these lines were worse than unapplied on a large design:
+reading and checking them took time quadratic in the design's cells, and a
+large design sat at its constraints for minutes with nothing printed. They
+are read in linear
+time now (`tests/fpga_xdc.rs`,
+`a_delay_between_filtered_cells_is_read_and_checked_in_linear_time`).
+
 ### A transceiver with no clock
 
 A transceiver that is unpowered, held in reset by something else, or not
