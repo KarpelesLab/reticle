@@ -334,8 +334,14 @@ fn build(root: &str, verilog: &str, rcf: &str, half: Option<&str>) -> Built {
             placement.place(index, there);
         }
     }
-    let (routing, _) = route(&netlist, &graph, &placement, &RouteOptions::default())
-        .expect("the design does not route");
+    // Every constant pin's wires first, and the route around them.
+    let plan = fabric
+        .plan_ties(&design, top, &graph, &netlist, &placement)
+        .unwrap();
+    let mut options = RouteOptions::default();
+    plan.close(graph.nodes.len(), &mut options.closed);
+    let (routing, _) =
+        route(&netlist, &graph, &placement, &options).expect("the design does not route");
     assert!(routing.verify(&netlist, &graph, &placement).is_empty());
 
     let mut tiles = bitstream::generate(
@@ -356,7 +362,7 @@ fn build(root: &str, verilog: &str, rcf: &str, half: Option<&str>) -> Built {
         .unwrap();
     let report = fabric
         .configure_block_rams(
-            &design, top, &graph, &netlist, &placement, &routing, &mut tiles,
+            &design, top, &graph, &netlist, &placement, &routing, &plan, &mut tiles,
         )
         .unwrap();
     let frames = xc7::frames_from_bitstream(&fabric.part, &tiles, &fabric.frames).unwrap();

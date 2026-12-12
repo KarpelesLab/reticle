@@ -7385,14 +7385,76 @@ reproduction, which is all it is made of; 76 on the N64 console harness by
 the count above (its 79 less the three ones). Two of them could share a table (`O6`
 for the lane's flip-flop, `O5` for its second), which was not done.
 
-*What is still tied after the route*, and can in principle still find its
-fan taken: a `CARRY4` generate left on a bypass input
-(`tie_bypass_generates`), which keeps the fan and the empty table behind
-it; a distributed RAM's and a block RAM's constant inputs; a shift
-register's enable. None of these was the failure reported, and none has a
-table of the slice's to take instead: a generate is on the bypass input
-because its lane's table is full. They are what a check before routing, or
-a fan closed outright to the router, would be for. **Not done.**
+#### Every constant's wires before the route (2026-12-12)
+
+A flip-flop's zero was one class of tie. The others were still made after
+the route, from what it left: a `CARRY4` generate on a bypass input, a
+distributed RAM's and a block RAM's constant inputs, a `DSP48E1`'s, a shift
+register's enable, an IO or configuration cell's. Each could in principle
+find its fan taken, at the bitstream, after hours.
+
+**They are all decided after placement now, before anything is routed**
+(`XrayFabric::plan_ties`, `TiePlan`). Once the cells are placed, every
+constant pin that needs fabric is known, and with nothing routed every wire
+is free to give it: the ties are made then, by the code that made them
+afterwards, and the wires they take are handed to the router as taken
+(`TiePlan::close`, `RouteOptions::closed`), from its first pass and for
+every signal, a clock's too. A placement whose constants cannot all be
+given wires stops there, before it is routed, naming the cell and the pin
+and how many pins had theirs. After the route nothing of a tie is left to
+decide: `configure_block_rams` checks that the same pins want the same
+constants now the routes are known and that no route crosses a wire of the
+plan, and switches the plan's pips on. Either check failing is a fault of
+the flow, and is said as one, not as something the design did.
+
+**The tie wins, and is not negotiated.** Where a tie and a signal want one
+fan, the tie has it: the signal has other ways (the tile's other fan, a
+neighbour's and a bounce, ordinary wires) and the tie has none. The
+alternative was to give the router each tie as a net with a constant for
+its source and let it negotiate. It was not taken, because there is nothing
+among ties to negotiate: a fan serves every zero of its tile at once, and a
+tie's way is one or two pips fixed by its pin. The only contest is between
+a tie and a signal, and that one has one right answer.
+
+What this changes for a design that built before: its ground fans were
+kept from ordinary signals already (`block_ram_ground_fans`,
+`bypass_tie_wires`) and open to signals on the clock network at a price;
+they are now closed to those too. And a pin whose tie was optional (an
+input nothing reads, `TiePolicy::Idle`), which was left untied where a
+route had its wire, is now always tied, since it is tied first.
+
+*Measured*, the timing corpus (`testdata/fpga/vivado/qor` on the
+XC7A100T-FTG256 at its own grade, and the two harnesses on the FGG484 at
+grade 2), routed estimate before (`7263e2cd`) and after, one build each:
+
+| design | before | after | bitstream |
+|---|---|---|---|
+| `adders` | 2.07 ns | 2.07 ns | the same |
+| `barrel` | 2.31 ns | 2.31 ns | the same |
+| `bram_fifo` | 4.16 ns | 4.16 ns | the same |
+| `counter64` | 3.33 ns | 3.33 ns | the same |
+| `crc32` | 2.04 ns | 2.04 ns | the same |
+| `fir8` | 9.17 ns | 9.17 ns | differs |
+| `fsm` | 2.03 ns | 2.03 ns | the same |
+| `gray_cdc` | 1.37 and 1.45 ns | 1.37 and 1.45 ns | the same |
+| `lutram32` | 2.00 ns | 2.00 ns | the same |
+| `mul18` | 2.07 ns | 2.07 ns | differs |
+| `regfile_alu` | 5.50 ns | 5.47 ns | differs |
+| `srl_delay` | 1.66 ns | 1.66 ns | the same |
+| `widemux` | 2.62 ns | 2.62 ns | the same |
+| `cpu5a22` harness | 11.44 ns | 11.44 ns | the same |
+| `snes_apu` harness | 10.07 ns | 10.03 ns | differs |
+
+Nothing is later. The four whose bitstreams differ have DSP blocks or
+memories with inputs nothing reads, tied now where a route had been over
+them, or a route moved off a wire now kept.
+
+*Not measured*: a design that failed. None was to hand: the small
+reproductions route round their ties, as the router does when it can. What
+is tested is that the ties are made first, are said, and hold
+(`fpga_xray_ffdata`'s `every_constant_pin_has_its_wires_before_routing`,
+384 `CARRY4`s under a reset on a global buffer, 240 generates tied, none
+from a table), and `bram`'s `a_plans_wires_are_closed_outright`.
 
 *Tests.* `bram`'s `a_bypass_zero_with_no_fan_comes_from_an_empty_table`, on
 a tile of eleven wires, for the tie a carry generate still takes: the fan

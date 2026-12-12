@@ -5451,6 +5451,8 @@ fn write_xc7_bitstream(
     // The router's lookahead, built by the first route and read by the second:
     // see `RouteOptions::lookahead_shared`.
     let lookahead = std::sync::Arc::new(std::sync::OnceLock::new());
+    // The constants' wires are said once, for the first placement routed.
+    let mut tie_plan_said = false;
     let (placement, placement_report, routed_at) = loop {
         options.timing.clone_from(&unplaced_timing);
         let fresh = refined.is_none();
@@ -5570,6 +5572,26 @@ fn write_xc7_bitstream(
             .map_err(|e| e.to_string())?;
         let fitted = delay_model == reticle::fpga::xray::DelayModel::Vivado;
         let mut closed = Vec::new();
+        // Every constant pin's wires, decided now and the router's to keep
+        // off from its first pass: a tie chosen after the route had what the
+        // route left it, which was sometimes nothing. A placement whose
+        // constants cannot all be given wires stops here, before it is
+        // routed. See `xray::TiePlan`.
+        let tie_plan = fabric
+            .plan_ties(design, top, &graph, &netlist, &placement)
+            .map_err(|e| format!("before routing, giving each constant pin its wires: {e}"))?;
+        tie_plan.close(graph.nodes.len(), &mut closed);
+        if !tie_plan_said && tie_plan.nodes().next().is_some() {
+            tie_plan_said = true;
+            eprintln!(
+                "note: before routing, {} wire(s) kept for the design's constant pins: {} held \
+                 at zero over {} pip(s), {} left undriven for a one",
+                tie_plan.zero.len() + tie_plan.one.len(),
+                tie_plan.zero.len(),
+                tie_plan.pips.len(),
+                tie_plan.one.len()
+            );
+        }
         ties.close(graph.nodes.len(), &mut node_base, &mut network, &mut closed);
         // And the wires Vivado's ground to a carry lane nothing reads will
         // hold, under the fitted model, whose builds are given to Vivado to
@@ -6740,9 +6762,14 @@ fn write_xc7_bitstream(
     // alone: an undriven interconnect input reads one on this family. See
     // `xray::bram`.
     let block_rams = if failure.is_none() {
+        // The plan the route was made around, of the placement kept: the
+        // same placement gives the same plan.
+        let tie_plan = fabric
+            .plan_ties(design, top, &graph, &netlist, &placement)
+            .map_err(|e| e.to_string())?;
         fabric
             .configure_block_rams(
-                design, top, &graph, &netlist, &placement, &routing, &mut tiles,
+                design, top, &graph, &netlist, &placement, &routing, &tie_plan, &mut tiles,
             )
             .map_err(|e| e.to_string())?
     } else {

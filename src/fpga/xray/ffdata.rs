@@ -21,9 +21,9 @@
 //! GFAN<k> -> BYP_ALT<n>`, and `BYP<n>` and `<L>X` behind it have no switch; a
 //! one is the input left undriven, which reads `VCC_WIRE`. That is exactly the
 //! tie a `CARRY4` generate on the bypass input has (`carry::
-//! tie_bypass_generates`), made with the same code after routing
-//! (`XrayFabric::configure_block_rams`) over the same held wires
-//! (`XrayFabric::bypass_tie_wires`), plus the mux's own bits.
+//! tie_bypass_generates`), made with the same code (after routing until
+//! 2026-12-12, before it since: `XrayFabric::plan_ties`) over the same held
+//! wires (`XrayFabric::bypass_tie_wires`), plus the mux's own bits.
 //!
 //! # A zero is no longer this (2026-12-12)
 //!

@@ -401,3 +401,98 @@ fn a_zero_under_a_global_reset_is_a_table_and_asks_for_no_fan() {
         .count();
     assert_eq!(on_fans, 0, "{grounded:?}");
 }
+
+/// Forty-eight counters of sixteen bits that a reset on a global buffer
+/// clears, each with an enable of its own, and a comparison of each.
+const GLOBAL_RESET_CARRIES: &str = "\
+module carries #(parameter N = 48) (input clk, input en, input rst, input [1:0] a, output y);
+  wire rst_g;
+  BUFG rb (.I(rst), .O(rst_g));
+  reg [16*N-1:0] c = 0;
+  reg [N-1:0] hit = 0;
+  genvar i;
+  generate for (i = 0; i < N; i = i + 1) begin : g
+    wire [15:0] step = {c[16*((i + 1) % N) +: 12], a, en, 1'b1};
+    always @(posedge clk)
+      if (rst_g) c[16*i +: 16] <= 16'd0;
+      else if (en ^ hit[(i + 3) % N]) c[16*i +: 16] <= c[16*i +: 16] + step;
+    always @(posedge clk) hit[i] <= c[16*i +: 16] == {a, 14'd77 + i};
+  end endgenerate
+  reg o = 0;
+  always @(posedge clk) o <= ^hit;
+  assign y = o;
+endmodule
+";
+
+/// **Every constant pin has its wires before anything is routed, and the
+/// route goes round them.** 384 `CARRY4`s whose flip-flops a reset on a
+/// global buffer clears: 240 of their generates are a constant zero on a
+/// lane's bypass input, grounded over the interconnect tile's fans, the
+/// same fans the reset reaches each slice's `SR` over. The wires are chosen
+/// after placement, said, and closed to the router; the design routes, each
+/// tie is where it was planned (the flow checks that itself, and a route
+/// over a tie's wire is a fault it reports as its own), and none took a
+/// ground from an empty slice's table, which is what a tie made after the
+/// route fell back to when the reset had its fan. Every bit decodes.
+///
+/// Until 2026-12-12 the ties were made after the route from what it left.
+/// This design was not seen to fail then: the router keeps off a fan a tie
+/// will want when it can, and here it could. A full design could not, on
+/// some seeds, and lost hours at its bitstream. **What this pins is that
+/// the ties are decided first**, not that this design used to fail.
+///
+/// Would catch the plan not made or not said, a tie made over a wire a
+/// route holds (the build stops, by the flow's own check), and a ground
+/// taken from a table (the plan found its fan gone). Would not catch a
+/// placement whose constants cannot be given wires at all, which stops
+/// before routing with the cell and the pin named and which nothing here
+/// provokes; nor what the part does: **nothing here has been on a board**.
+#[test]
+fn every_constant_pin_has_its_wires_before_routing() {
+    let Some(root) = chipdb() else { return };
+    if !Path::new(&format!("{root}/artix7/xc7a100tfgg484-1/package_pins.csv")).is_file() {
+        eprintln!("skipped: the database has no XC7A100T FGG484 package");
+        return;
+    }
+    let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join("ffdata_carries");
+    let _ = std::fs::remove_dir_all(&out);
+    std::fs::create_dir_all(&out).unwrap();
+    let source = out.join("carries.v");
+    let pins = out.join("carries.rcf");
+    std::fs::write(&source, GLOBAL_RESET_CARRIES).unwrap();
+    std::fs::write(&pins, GLOBAL_RESET_PINS).unwrap();
+    let build = out.join("build");
+    std::fs::create_dir_all(&build).unwrap();
+    let run = Command::new(env!("CARGO_BIN_EXE_reticle"))
+        .args(["fpga", "--device", "xc7a100t-fgg484", "--chipdb", &root])
+        .args(["--speed-grade", "2", "--offline"])
+        .arg("--constraints")
+        .arg(&pins)
+        .arg("--output-dir")
+        .arg(&build)
+        .arg("--bitstream")
+        .arg(build.join("carries.bit"))
+        .arg(&source)
+        .output()
+        .expect("the reticle binary runs");
+    let log = String::from_utf8_lossy(&run.stderr).into_owned();
+    assert!(run.status.success(), "{log}");
+    for said in [
+        "note: before routing, ",
+        " wire(s) kept for the design's constant pins: ",
+        "note: 240 carry generate(s) tied to zero on their lane's bypass input, 0 left at its \
+         VCC default",
+        " 0 bit(s) unexplained, 0 tile(s) with no segbits file",
+        "the interconnect arcs those bits select are exactly the ones the router chose",
+    ] {
+        assert!(log.contains(said), "nothing said `{said}`:\n{log}");
+    }
+    assert!(
+        !log.contains("take it from an empty slice's lookup table"),
+        "a tie found its fan taken:\n{log}"
+    );
+    // The plan is said before the route's result is.
+    let planned = log.find("note: before routing, ").unwrap();
+    let routed = log.find("signal(s) with a reader routed").unwrap();
+    assert!(planned < routed, "{log}");
+}

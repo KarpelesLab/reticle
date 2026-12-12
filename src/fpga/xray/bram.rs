@@ -1450,6 +1450,67 @@ impl TieWires {
     }
 }
 
+/// The wires every constant pin of a placed design is given, decided before
+/// anything is routed ([`XrayFabric::plan_ties`]).
+///
+/// A constant on a pin of the fabric is not free: a zero is a ground fan of
+/// the pin's interconnect tile and the pips from it, or an empty slice's
+/// table and the way from that; a one is the pin's wires left undriven, which
+/// then nothing else may drive. Until 2026-12-12 those were chosen after the
+/// route, from what the route had left, and what it had left was sometimes
+/// nothing: a build of hours stopped at its bitstream, on some seeds. The
+/// fans a tie would want were kept from ordinary signals beforehand, but not
+/// from a signal on the clock network, which has no other way to a slice's
+/// control pins.
+///
+/// Chosen before the route, a tie has every wire to choose from, and the
+/// router is given what it chose as taken ([`TiePlan::close`]), from its
+/// first pass and for every signal: where a tie and a signal want one fan
+/// the tie has it, because the signal has other ways and the tie has none.
+/// A placement whose constants cannot all be given wires is refused then,
+/// before it is routed. After the route there is nothing left to decide, and
+/// [`XrayFabric::configure_block_rams`] only checks that the plan held.
+///
+/// The ties are not nets the router negotiates over, with a constant for a
+/// source. A fan serves every zero of its tile at once and a tie's wires are
+/// one or two pips long, fixed by the pin: there is no congestion among ties
+/// for a negotiation to resolve, only between a tie and a signal, and that
+/// one the tie must win.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TiePlan {
+    /// The pips the ties switch on, in the order they were made.
+    pub pips: Vec<PipId>,
+    /// The wires held at zero, sorted.
+    pub zero: Vec<NodeId>,
+    /// The wires left undriven for a one, sorted.
+    pub one: Vec<NodeId>,
+    /// Each constant pin's policy, cell, role and wire, in the order tied.
+    pub(super) wants: Vec<Want>,
+    /// The counts, as [`XrayFabric::configure_block_rams`] reports them.
+    pub report: BlockRamReport,
+}
+
+impl TiePlan {
+    /// Every wire of the plan.
+    pub fn nodes(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.zero.iter().chain(&self.one).copied()
+    }
+
+    /// Closes the plan's wires in a route's options over `nodes` nodes
+    /// ([`RouteOptions::closed`](crate::fpga::route::RouteOptions::closed)):
+    /// to every signal, a clock's too. Nothing is grown for a plan with no
+    /// wire.
+    pub fn close(&self, nodes: usize, closed: &mut Vec<bool>) {
+        if self.zero.is_empty() && self.one.is_empty() {
+            return;
+        }
+        closed.resize(nodes, false);
+        for node in self.nodes() {
+            closed[node as usize] = true;
+        }
+    }
+}
+
 /// What configuring the block RAMs did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BlockRamReport {
@@ -3214,19 +3275,75 @@ impl XrayFabric {
         TieWires { fans, held }
     }
 
+    /// The wires every constant pin of the placed design is given, decided
+    /// before anything is routed: each zero's ground and the way from it,
+    /// each one's wires left undriven, for a block RAM's, a `DSP48E1`'s, a
+    /// distributed RAM's, a shift register's and an IO or configuration
+    /// cell's inputs, a `CARRY4` generate on a bypass input and a
+    /// flip-flop's constant one. See [`TiePlan`].
+    ///
+    /// # Errors
+    ///
+    /// [`BlockRamError`] naming the cell and the pin that can be given no
+    /// wires, with how many pins had theirs before it. Before routing: a
+    /// placement whose constants cannot be tied is not routed at all.
+    pub fn plan_ties(
+        &self,
+        design: &Design,
+        module: ModuleId,
+        graph: &RoutingGraph,
+        netlist: &Netlist,
+        placement: &Placement,
+    ) -> Result<TiePlan, BlockRamError> {
+        // Before routing, a signal that will have a route is one the router
+        // takes up: something drives it and something reads it. An output
+        // nothing reads has neither a route nor a reader, and a block RAM's
+        // port is sized by which of its outputs do.
+        // `configure_block_rams` holds this to the routes afterwards.
+        let driven = |signal: usize| netlist.signals[signal].is_routable();
+        let (report, ties, wants) = self.tie_constants(
+            design,
+            module,
+            graph,
+            netlist,
+            placement,
+            &driven,
+            &HashSet::new(),
+            None,
+        )?;
+        let mut zero: Vec<NodeId> = ties.zero.into_iter().collect();
+        let mut one: Vec<NodeId> = ties.one.into_iter().collect();
+        zero.sort_unstable();
+        one.sort_unstable();
+        Ok(TiePlan {
+            pips: ties.pips,
+            zero,
+            one,
+            wants,
+            report,
+        })
+    }
+
     /// Configures every placed `RAMB18E1`: its mode features and a value
     /// on every input the
     /// design does not drive. Run after routing and after
     /// [`bitstream::generate`](crate::fpga::bitstream::generate), which has
     /// already written the contents.
     ///
+    /// The values are `plan`'s, [`XrayFabric::plan_ties`] of the same
+    /// placement, whose wires the router was told are taken
+    /// ([`TiePlan::close`]): nothing of a tie is decided here. That the plan
+    /// still holds — the same pins want the same constants now that the
+    /// routes are known, and no route crosses a wire of it — is checked, and
+    /// a failure of that check is a fault in this flow, said as one.
+    ///
     /// See the module documentation for what each part rests on.
     ///
     /// # Errors
     ///
     /// [`BlockRamError`] for a mode [`mode_features`] does not describe, a
-    /// feature the database has not got, an input that cannot be given
-    /// the value it needs, or a bit that falls outside its tile.
+    /// feature the database has not got, a bit that falls outside its tile,
+    /// or a plan that does not hold.
     #[allow(clippy::too_many_arguments)]
     pub fn configure_block_rams(
         &self,
@@ -3236,23 +3353,94 @@ impl XrayFabric {
         netlist: &Netlist,
         placement: &Placement,
         routing: &Routing,
+        plan: &TiePlan,
         bits: &mut Bitstream,
     ) -> Result<BlockRamReport, BlockRamError> {
-        let mut report = BlockRamReport::default();
-        let Some(m) = design.modules.get(module) else {
-            return Ok(report);
+        let internal = |what: String| BlockRamError {
+            instance: "the constants' wires".to_owned(),
+            message: format!(
+                "internal error: {what}. The wires of every constant pin are decided before \
+                 routing and the router is told they are taken, so this is a fault in the flow \
+                 and not in the design; please report it"
+            ),
         };
-        let used: HashSet<NodeId> = routing
+        let routed = |signal: usize| routing.route(signal).is_some();
+        let (mut report, ties, wants) = self.tie_constants(
+            design,
+            module,
+            graph,
+            netlist,
+            placement,
+            &routed,
+            &HashSet::new(),
+            Some(bits),
+        )?;
+        if wants != plan.wants || ties.pips != plan.pips {
+            let moved = wants
+                .iter()
+                .find(|want| !plan.wants.contains(want))
+                .or_else(|| plan.wants.iter().find(|want| !wants.contains(want)));
+            return Err(internal(match moved {
+                Some((_, instance, role, _)) => format!(
+                    "the constant pins after routing are not the ones planned before it, \
+                     `{instance}`'s `{role}` among them"
+                ),
+                None => "the ties made after routing are not the ones planned before it".to_owned(),
+            }));
+        }
+        let taken: HashSet<NodeId> = plan.nodes().collect();
+        if let Some(node) = routing
             .routes()
             .flat_map(|route| route.nodes.iter().copied())
-            .collect();
+            .find(|node| taken.contains(node))
+        {
+            return Err(internal(format!(
+                "a route crosses `{}`, a wire kept for a constant",
+                graph.wire(node).full_name()
+            )));
+        }
+        for pip in &plan.pips {
+            let tile = graph.pip(*pip).tile;
+            for bit in graph.pip_bits(*pip) {
+                bits.set(tile, *bit).map_err(|e| BlockRamError {
+                    instance: graph.wire(graph.pip(*pip).to).full_name(),
+                    message: e.to_string(),
+                })?;
+            }
+        }
+        report.tie_pips.clone_from(&plan.pips);
+        Ok(report)
+    }
+
+    /// What [`XrayFabric::plan_ties`] and
+    /// [`XrayFabric::configure_block_rams`] share: every constant pin's want
+    /// and the ties that answer them, over the wires `used` leaves, with
+    /// `routed` saying which signals reach their pins; and with `bits`, the
+    /// block RAMs' and DSP blocks' own features written. The ties' pips are
+    /// returned, not written.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn tie_constants(
+        &self,
+        design: &Design,
+        module: ModuleId,
+        graph: &RoutingGraph,
+        netlist: &Netlist,
+        placement: &Placement,
+        routed: &dyn Fn(usize) -> bool,
+        used: &HashSet<NodeId>,
+        mut bits: Option<&mut Bitstream>,
+    ) -> Result<(BlockRamReport, Ties, Vec<Want>), BlockRamError> {
+        let mut report = BlockRamReport::default();
+        let Some(m) = design.modules.get(module) else {
+            return Ok((report, Ties::default(), Vec::new()));
+        };
         let mut ties = Ties::default();
         let mut wants: Vec<Want> = Vec::new();
         // The lookup tables' direct outputs of every slice nothing was placed
         // in, which read zero: the grounds of last resort, as Vivado's `GND`
         // net takes one where the interconnect's fans are spent
         // ([`tie_zero_over_slice`]).
-        let empty_slice_outputs = empty_slice_outputs(graph, netlist, placement, &used);
+        let empty_slice_outputs = empty_slice_outputs(graph, netlist, placement, used);
 
         for (index, instance) in netlist.instances.iter().enumerate() {
             if instance.primitive == super::dsp::DSP_PRIMITIVE {
@@ -3266,23 +3454,18 @@ impl XrayFabric {
                 let site = &graph.sites[site];
                 let cell = m.cells.get(instance.cell);
                 let params = |name: &str| cell.and_then(|c| c.params.get(name)).cloned();
-                let routed = |signal: usize| routing.route(signal).is_some();
-                report.dsp_features +=
-                    self.configure_dsp(&params, instance, site, netlist, &routed, bits)?;
+                if let Some(bits) = bits.as_deref_mut() {
+                    report.dsp_features +=
+                        self.configure_dsp(&params, instance, site, netlist, routed, bits)?;
+                }
                 report.dsps += 1;
-                super::dsp::wants(&params, instance, site, netlist, &routed, &mut wants)
+                super::dsp::wants(&params, instance, site, netlist, routed, &mut wants)
                     .map_err(fail)?;
                 continue;
             }
             if !is_block_ram(&instance.primitive) {
                 if let Some(site) = placement.site_of(index) {
-                    io_logic_wants(
-                        instance,
-                        &graph.sites[site],
-                        netlist,
-                        &|signal| routing.route(signal).is_some(),
-                        &mut wants,
-                    );
+                    io_logic_wants(instance, &graph.sites[site], netlist, routed, &mut wants);
                     // A configuration primitive's open and tied inputs, as
                     // Vivado ties them: see `super::config`.
                     super::config::wants(instance, &graph.sites[site], netlist, &mut wants);
@@ -3352,8 +3535,10 @@ impl XrayFabric {
                 let Some(ones) = table.get(&full) else {
                     return Err(fail(format!("the database has no feature `{full}`")));
                 };
-                for bit in ones {
-                    bits.set(site.tile, *bit).map_err(|e| fail(e.to_string()))?;
+                if let Some(bits) = bits.as_deref_mut() {
+                    for bit in ones {
+                        bits.set(site.tile, *bit).map_err(|e| fail(e.to_string()))?;
+                    }
                 }
                 report.features += 1;
             }
@@ -3364,7 +3549,7 @@ impl XrayFabric {
                 instance,
                 site,
                 netlist,
-                &|signal| routing.route(signal).is_some(),
+                routed,
                 &mut wants,
             )
             .map_err(fail)?;
@@ -3391,10 +3576,14 @@ impl XrayFabric {
                     | TiePolicy::ClockZeroOverMux
             )
         });
-        for (want, instance, role, node) in wants {
+        let total = wants.len();
+        for (done, (want, instance, role, node)) in wants.iter().cloned().enumerate() {
             let fail = |message: String| BlockRamError {
                 instance: instance.clone(),
-                message,
+                message: format!(
+                    "{message} ({done} of the design's {total} such constant pin(s) had been \
+                     given their wires before it)"
+                ),
             };
             let vcc = &self.block_ram.vcc_defaults;
             let value = if matches!(want, TiePolicy::One | TiePolicy::OneOverMux) {
@@ -3404,18 +3593,17 @@ impl XrayFabric {
             };
             let mut tied = match want {
                 TiePolicy::OneOverMux => {
-                    tie_one_over_mux(&self.arch, graph, vcc, &used, &mut ties, node)
+                    tie_one_over_mux(&self.arch, graph, vcc, used, &mut ties, node)
                 }
-                TiePolicy::ClockZeroOverMux => tie_zero_over_mux(
-                    &self.arch, graph, vcc, &used, &mut ties, node,
-                )
-                .or_else(|_| {
-                    tie_zero_over_slice(graph, &used, &empty_slice_outputs, &mut ties, node)
-                }),
-                _ => tie(&self.arch, graph, vcc, &used, &mut ties, node, value),
+                TiePolicy::ClockZeroOverMux => {
+                    tie_zero_over_mux(&self.arch, graph, vcc, used, &mut ties, node).or_else(|_| {
+                        tie_zero_over_slice(graph, used, &empty_slice_outputs, &mut ties, node)
+                    })
+                }
+                _ => tie(&self.arch, graph, vcc, used, &mut ties, node, value),
             };
             if want == TiePolicy::ClockZero && tied.is_err() {
-                tied = tie_over_bounce(graph, &used, &mut ties, node);
+                tied = tie_over_bounce(graph, used, &mut ties, node);
             }
             match (tied, want) {
                 (Ok(()), _) if lutrams.contains(instance.as_str()) => {
@@ -3460,7 +3648,7 @@ impl XrayFabric {
             } else {
                 "a carry generate"
             };
-            match tie(&self.arch, graph, vcc, &used, &mut ties, bypass, value) {
+            match tie(&self.arch, graph, vcc, used, &mut ties, bypass, value) {
                 Ok(()) => {}
                 Err(_)
                     if value == Bit::Zero
@@ -3494,10 +3682,10 @@ impl XrayFabric {
         let table_grounds = if fanless.is_empty() {
             HashMap::new()
         } else {
-            table_grounds(graph, &used, &empty_slice_outputs)
+            table_grounds(graph, used, &empty_slice_outputs)
         };
         for (bypass, what) in fanless {
-            tie_zero_from_table(&self.arch, graph, &used, &table_grounds, &mut ties, bypass)
+            tie_zero_from_table(&self.arch, graph, used, &table_grounds, &mut ties, bypass)
                 .map_err(|message| BlockRamError {
                     instance: graph.wire(bypass).full_name(),
                     message: format!(
@@ -3510,17 +3698,7 @@ impl XrayFabric {
             report.table_zeros += 1;
         }
 
-        for pip in &ties.pips {
-            let tile = graph.pip(*pip).tile;
-            for bit in graph.pip_bits(*pip) {
-                bits.set(tile, *bit).map_err(|e| BlockRamError {
-                    instance: graph.wire(graph.pip(*pip).to).full_name(),
-                    message: e.to_string(),
-                })?;
-            }
-        }
-        report.tie_pips = ties.pips;
-        Ok(report)
+        Ok((report, ties, wants))
     }
 }
 
@@ -4168,6 +4346,32 @@ mod tests {
                 Bit::Zero
             )
             .is_err()
+        );
+    }
+
+    /// **A plan's wires are closed to every signal, and a plan with none
+    /// grows nothing.** Would catch a wire of a tie left open to the router,
+    /// which is what lets a route take what a tie was given; the flow's own
+    /// check after routing would then stop the build as a fault of the flow.
+    #[test]
+    fn a_plans_wires_are_closed_outright() {
+        let plan = TiePlan {
+            zero: vec![1, 4],
+            one: vec![2],
+            ..TiePlan::default()
+        };
+        let mut closed = Vec::new();
+        plan.close(6, &mut closed);
+        assert_eq!(closed, [false, true, true, false, true, false]);
+        let mut nodes: Vec<NodeId> = plan.nodes().collect();
+        nodes.sort_unstable();
+        assert_eq!(nodes, [1, 2, 4]);
+
+        let mut closed = Vec::new();
+        TiePlan::default().close(6, &mut closed);
+        assert!(
+            closed.is_empty(),
+            "a design with no constant pin grew a list"
         );
     }
 
