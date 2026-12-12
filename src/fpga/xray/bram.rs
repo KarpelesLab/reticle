@@ -1487,6 +1487,11 @@ pub struct BlockRamReport {
     /// (`xray::ffdata`): to zero over a ground fan, and left at the input's
     /// `VCC_WIRE` default for a one.
     pub flip_flop_ties: (usize, usize),
+    /// Of the bypass inputs tied to zero ([`BlockRamReport::bypass_zeros`],
+    /// [`BlockRamReport::flip_flop_ties`]), those whose ground fan carried a
+    /// signal and that take their zero from an empty slice's lookup table
+    /// instead (`tie_zero_from_table`).
+    pub table_zeros: usize,
 }
 
 impl BlockRamReport {
@@ -1506,6 +1511,13 @@ impl BlockRamReport {
                 "note: {} flip-flop data input(s) tied to zero on their lane's bypass input, {} \
                  left at its VCC default\n",
                 self.flip_flop_ties.0, self.flip_flop_ties.1
+            );
+        }
+        if self.table_zeros > 0 {
+            out += &format!(
+                "note: {} of the bypass inputs tied to zero take it from an empty slice's lookup \
+                 table, their tile's ground fan carrying a signal\n",
+                self.table_zeros
             );
         }
         if self.lutram_ties != (0, 0) {
@@ -1926,6 +1938,197 @@ fn tie_zero_over_slice(
         return Ok(());
     }
     Err("no empty slice's table reaches the mux's input from the interconnect".to_owned())
+}
+
+/// How many programmable pips [`tie_zero_from_table`] goes back from a pin
+/// for a ground, and how many wires it looks at before giving up.
+const TABLE_TIE_PIPS: usize = 16;
+const TABLE_TIE_WIRES: usize = 400_000;
+
+/// Whether a tie's way from a table may pass over `name`, a wire of the
+/// interconnect: not over one that is a cell's input or a hop to one (an
+/// `IMUX`, a control or clock wire, a bypass or fan wire and its bounce),
+/// which would drive that input as well, nor over a ground fan or the clock
+/// network.
+fn tie_passes(name: &str) -> bool {
+    ![
+        "IMUX", "CTRL", "CLK", "BYP", "FAN", "BOUNCE", "_ALT", "GND_WIRE", "VCC_WIRE",
+    ]
+    .iter()
+    .any(|part| name.contains(part))
+}
+
+/// Each wire an empty slice's table output reaches with no switch between
+/// (`grounds`, [`empty_slice_outputs`]: the output itself, the site pin's hop
+/// and the tile's joins, as far as the interconnect's `LOGIC_OUTS`), with the
+/// wires from the output to it: where a table's zero enters the interconnect.
+fn table_grounds(
+    graph: &RoutingGraph,
+    used: &HashSet<NodeId>,
+    grounds: &HashSet<NodeId>,
+) -> HashMap<NodeId, Vec<NodeId>> {
+    let mut sorted: Vec<NodeId> = grounds.iter().copied().collect();
+    sorted.sort_unstable();
+    let mut out: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+    for ground in sorted {
+        if used.contains(&ground) {
+            continue;
+        }
+        let mut work = vec![vec![ground]];
+        while let Some(path) = work.pop() {
+            let node = path[path.len() - 1];
+            if out.contains_key(&node) {
+                continue;
+            }
+            if path.len() < 4 {
+                for pip in graph.outgoing(node) {
+                    let to = graph.pip(*pip).to;
+                    if graph.pip_bits(*pip).is_empty() && !used.contains(&to) && !path.contains(&to)
+                    {
+                        let mut longer = path.clone();
+                        longer.push(to);
+                        work.push(longer);
+                    }
+                }
+            }
+            out.insert(node, path);
+        }
+    }
+    out
+}
+
+/// Ties a slice's bypass input `pin` to zero from an empty slice's lookup
+/// table, when its tile's ground fan is not free: back from the wire behind
+/// the pin (`BYP_ALT<n>`) over wires of the interconnect nothing uses, the
+/// fewest pips first, to where an empty slice's table enters the
+/// interconnect (`grounds`, [`table_grounds`]) or to a wire an earlier such
+/// tie already holds at zero.
+///
+/// A bypass input's ground is one fan of its interconnect tile ([`tie`]):
+/// `BYP_ALT0`, `1`, `4` and `5` hang off `GFAN0` and the other four off
+/// `GFAN1`, and nothing else in the tile is a ground. The same two fans are
+/// the only way a signal on the global clock network reaches a slice's
+/// control pins, so a reset or an enable on a global buffer takes one in
+/// every tile it resets a flip-flop in, and a flip-flop there whose data is a
+/// constant zero on a lane of that fan had no ground: the build stopped after
+/// its route, `no free GND_WIRE path`, on every seed (2026-12-12; a design
+/// with a `BUFG` on its reset and registers that reset to one and load
+/// zero). The fan is reserved for the tie before routing
+/// ([`XrayFabric::bypass_tie_wires`]), at a cost the reset pays because it
+/// has no other way in.
+///
+/// The way back is over the interconnect tiles' own wires alone, and of
+/// those only the ones that are no cell's input ([`tie_passes`]): a
+/// programmable pip, or a wire's join from one tile to the next. Never a
+/// wire of a logic tile but the table's own output and its hop to the
+/// interconnect, since a fixed hop followed backwards there would be a way
+/// through a cell.
+///
+/// A table nothing configures holds zeros and its output reads zero, which
+/// is the ground Vivado's `GND` net takes where the fans are spent
+/// ([`tie_zero_over_slice`], measured on a `PLLE2_ADV`'s `CLKIN2`). That
+/// Vivado ties a flip-flop's data so is inferred, as the tie itself is
+/// (`super::ffdata`).
+fn tie_zero_from_table(
+    arch: &Arch,
+    graph: &RoutingGraph,
+    used: &HashSet<NodeId>,
+    grounds: &HashMap<NodeId, Vec<NodeId>>,
+    ties: &mut Ties,
+    pin: NodeId,
+) -> Result<(), String> {
+    let chain = fixed_chain(graph, pin);
+    let free = |ties: &Ties, node: NodeId| {
+        !used.contains(&node) && !ties.one.contains(&node) && !ties.zero.contains(&node)
+    };
+    if !chain.iter().all(|node| free(ties, *node)) {
+        return Err("the wire behind the pin carries a signal or another tie".to_owned());
+    }
+    // Backwards over the interconnect's own wires, a programmable pip a
+    // step and a wire's joins from tile to tile free: `came` is how each
+    // wire was reached, the pip out of it.
+    let passes = |node: NodeId| {
+        matches!(tile_type_of(arch, graph, node), "INT_L" | "INT_R")
+            && tie_passes(&graph.wire(node).name)
+    };
+    // A wire an earlier tie of this kind holds at zero is a ground as good
+    // as the table it came from.
+    let ground_at = |ties: &Ties, node: NodeId| {
+        (ties.zero.contains(&node) && !used.contains(&node) && passes(node))
+            || grounds
+                .get(&node)
+                .is_some_and(|path| path.iter().all(|n| free(ties, *n)))
+    };
+    let mut came: HashMap<NodeId, PipId> = HashMap::new();
+    let mut seen: HashSet<NodeId> = chain.iter().copied().collect();
+    let mut level = chain.clone();
+    let mut found = None;
+    'search: for depth in 0..=TABLE_TIE_PIPS {
+        // The level's joins first, which cost nothing; not the pin's own
+        // chain's, which is the pin.
+        let mut i = 0;
+        while depth > 0 && i < level.len() {
+            let node = level[i];
+            i += 1;
+            for pip in graph.incoming(node) {
+                let from = graph.pip(*pip).from;
+                if !graph.pip_bits(*pip).is_empty() || !seen.insert(from) {
+                    continue;
+                }
+                if ground_at(ties, from) {
+                    came.insert(from, *pip);
+                    found = Some(from);
+                    break 'search;
+                }
+                if passes(from) && free(ties, from) {
+                    came.insert(from, *pip);
+                    level.push(from);
+                }
+            }
+        }
+        let mut next = Vec::new();
+        for node in &level {
+            for pip in graph.incoming(*node) {
+                let from = graph.pip(*pip).from;
+                if graph.pip_bits(*pip).is_empty() || !seen.insert(from) {
+                    continue;
+                }
+                if ground_at(ties, from) {
+                    came.insert(from, *pip);
+                    found = Some(from);
+                    break 'search;
+                }
+                if passes(from) && free(ties, from) {
+                    came.insert(from, *pip);
+                    next.push(from);
+                }
+            }
+        }
+        if next.is_empty() || seen.len() > TABLE_TIE_WIRES {
+            break;
+        }
+        level = next;
+    }
+    let Some(ground) = found else {
+        return Err(format!(
+            "and no empty slice's lookup table reaches it over free wires within \
+             {TABLE_TIE_PIPS} pips"
+        ));
+    };
+    if let Some(path) = grounds.get(&ground) {
+        ties.zero.extend(path.iter().copied());
+    }
+    let mut node = ground;
+    ties.zero.insert(node);
+    while let Some(pip) = came.get(&node) {
+        if !graph.pip_bits(*pip).is_empty() {
+            ties.pips.push(*pip);
+        }
+        node = graph.pip(*pip).to;
+        ties.zero.insert(node);
+    }
+    ties.zero.extend(chain);
+    Ok(())
 }
 
 /// Ties a clock pin's node to zero over a bounce: the first node of its
@@ -3245,6 +3448,11 @@ impl XrayFabric {
         // `bypass_tie_wires`, which kept those wires clear of the routes.
         // A flip-flop's constant data is the same tie, and its data mux set to
         // the bypass input: see `xray::ffdata`.
+        //
+        // A zero whose fan carries a signal waits until every other is made,
+        // and then takes an empty slice's table for its ground: see
+        // `tie_zero_from_table`.
+        let mut fanless: Vec<(NodeId, &str)> = Vec::new();
         for (bypass, value, mux) in bypass_ties(graph, netlist, placement) {
             let vcc = &self.block_ram.vcc_defaults;
             let what = if mux.is_some() {
@@ -3252,12 +3460,23 @@ impl XrayFabric {
             } else {
                 "a carry generate"
             };
-            tie(&self.arch, graph, vcc, &used, &mut ties, bypass, value).map_err(|message| {
-                BlockRamError {
-                    instance: graph.wire(bypass).full_name(),
-                    message: format!("tying {what} to {value:?}: {message}"),
+            match tie(&self.arch, graph, vcc, &used, &mut ties, bypass, value) {
+                Ok(()) => {}
+                Err(_)
+                    if value == Bit::Zero
+                        && fixed_chain(graph, bypass)
+                            .iter()
+                            .all(|node| !used.contains(node) && !ties.one.contains(node)) =>
+                {
+                    fanless.push((bypass, what));
                 }
-            })?;
+                Err(message) => {
+                    return Err(BlockRamError {
+                        instance: graph.wire(bypass).full_name(),
+                        message: format!("tying {what} to {value:?}: {message}"),
+                    });
+                }
+            }
             let count = match (mux, value) {
                 (Some(_), Bit::One) => &mut report.flip_flop_ties.1,
                 (Some(_), _) => &mut report.flip_flop_ties.0,
@@ -3270,6 +3489,25 @@ impl XrayFabric {
             {
                 ties.pips.push(mux);
             }
+        }
+
+        let table_grounds = if fanless.is_empty() {
+            HashMap::new()
+        } else {
+            table_grounds(graph, &used, &empty_slice_outputs)
+        };
+        for (bypass, what) in fanless {
+            tie_zero_from_table(&self.arch, graph, &used, &table_grounds, &mut ties, bypass)
+                .map_err(|message| BlockRamError {
+                    instance: graph.wire(bypass).full_name(),
+                    message: format!(
+                        "tying {what} to zero: the ground fan of its interconnect tile that \
+                         reaches `{}` carries a signal (a reset or an enable on the global \
+                         clock network enters a tile over one), {message}",
+                        graph.wire(bypass).full_name()
+                    ),
+                })?;
+            report.table_zeros += 1;
         }
 
         for pip in &ties.pips {
@@ -3931,5 +4169,143 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    /// One interconnect tile's worth of a slice's bypass input and what
+    /// reaches it: `GND_WIRE -> GFAN0 -> BYP_ALT0`, with `BYP_L0` and `AX`
+    /// behind it unswitched; a table's output `TBL_A` onto `LOGIC_OUTS12`
+    /// (no switch), `LOGIC_OUTS12 -> NL1BEG2 -> BYP_ALT0`; and a second
+    /// table, `TBL_B` onto `LOGIC_OUTS13`, whose only way is over a cell's
+    /// input, `LOGIC_OUTS13 -> IMUX5 -> BYP_ALT0`.
+    fn bypass() -> (Arch, RoutingGraph) {
+        let mut arch = Arch::new("t", "xc7", 1, 1);
+        let mut t = TileType::new("INT_L", "INT_L", 1, 16);
+        for w in [
+            "GND_WIRE",
+            "GFAN0",
+            "BYP_ALT0",
+            "BYP_L0",
+            "AX",
+            "TBL_A",
+            "LOGIC_OUTS12",
+            "NL1BEG2",
+            "TBL_B",
+            "LOGIC_OUTS13",
+            "IMUX5",
+        ] {
+            t.wires.push(WireDecl {
+                name: w.to_owned(),
+                dx: 0,
+                dy: 0,
+            });
+        }
+        let pip = |from: &str, to: &str, bit: Option<u32>| PipDecl {
+            from: WireRef::local(from),
+            to: WireRef::local(to),
+            bits: bit.map(|b| ConfigBit::new(0, b)).into_iter().collect(),
+        };
+        for (from, to, bit) in [
+            ("GND_WIRE", "GFAN0", Some(1)),
+            ("GFAN0", "BYP_ALT0", Some(2)),
+            ("BYP_ALT0", "BYP_L0", None),
+            ("BYP_L0", "AX", None),
+            ("TBL_A", "LOGIC_OUTS12", None),
+            ("LOGIC_OUTS12", "NL1BEG2", Some(3)),
+            ("NL1BEG2", "BYP_ALT0", Some(4)),
+            ("TBL_B", "LOGIC_OUTS13", None),
+            ("LOGIC_OUTS13", "IMUX5", Some(5)),
+            ("IMUX5", "BYP_ALT0", Some(6)),
+        ] {
+            t.pips.push(pip(from, to, bit));
+        }
+        arch.tile_types.push(t);
+        arch.set_tile(0, 0, 0);
+        let graph = arch.build_graph();
+        (arch, graph)
+    }
+
+    /// **A bypass input whose ground fan carries a signal takes its zero
+    /// from an empty slice's table, over free wires that are no cell's
+    /// input.** With `GFAN0` routed over, [`tie`] has no ground for `AX`,
+    /// which until 2026-12-12 stopped the build; [`tie_zero_from_table`]
+    /// switches on `LOGIC_OUTS12 -> NL1BEG2 -> BYP_ALT0` from `TBL_A`, and
+    /// holds every wire of that way at zero. With `NL1BEG2` routed over as
+    /// well, the only way left is `TBL_B`'s over `IMUX5`, a cell's input,
+    /// and it is refused; and with no empty table there is none.
+    ///
+    /// Would catch the tie from a table lost or its pips not recorded
+    /// (their bits would go unset, and the zero read one), a way over a
+    /// routed wire, and a way over a cell's input. Would not catch a table
+    /// taken for empty that is not, which is `empty_slice_outputs`' to say
+    /// and the decode's to find, nor what the part does.
+    #[test]
+    fn a_bypass_zero_with_no_fan_comes_from_an_empty_table() {
+        let (arch, graph) = bypass();
+        let vcc: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let at = |name: &str| node(&graph, name);
+        let empty: HashSet<NodeId> = HashSet::from([at("TBL_A"), at("TBL_B")]);
+
+        // The fan free: the tie as it always was.
+        let mut ties = Ties::default();
+        let free = HashSet::new();
+        tie(&arch, &graph, &vcc, &free, &mut ties, at("AX"), Bit::Zero).unwrap();
+        assert_eq!(ties.pips.len(), 2, "ground hop and fan hop");
+
+        // The fan taken: no ground by the fan, one from the table.
+        let used = HashSet::from([at("GFAN0")]);
+        let mut ties = Ties::default();
+        let err = tie(&arch, &graph, &vcc, &used, &mut ties, at("AX"), Bit::Zero).unwrap_err();
+        assert!(err.contains("no free GND_WIRE path"), "{err}");
+        let grounds = table_grounds(&graph, &used, &empty);
+        assert!(grounds.contains_key(&at("LOGIC_OUTS12")), "{grounds:?}");
+        tie_zero_from_table(&arch, &graph, &used, &grounds, &mut ties, at("AX")).unwrap();
+        let switched: Vec<(String, String)> = ties
+            .pips
+            .iter()
+            .map(|p| {
+                let pip = graph.pip(*p);
+                (
+                    graph.wire(pip.from).name.clone(),
+                    graph.wire(pip.to).name.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            switched,
+            [
+                ("LOGIC_OUTS12".to_owned(), "NL1BEG2".to_owned()),
+                ("NL1BEG2".to_owned(), "BYP_ALT0".to_owned()),
+            ]
+        );
+        for held in [
+            "TBL_A",
+            "LOGIC_OUTS12",
+            "NL1BEG2",
+            "BYP_ALT0",
+            "BYP_L0",
+            "AX",
+        ] {
+            assert!(
+                ties.zero.contains(&at(held)),
+                "`{held}` is not held at zero"
+            );
+        }
+        assert!(!ties.zero.contains(&at("GFAN0")));
+
+        // The free way routed over too: the other table's is over a cell's
+        // input, and is not taken.
+        let used = HashSet::from([at("GFAN0"), at("NL1BEG2")]);
+        let grounds = table_grounds(&graph, &used, &empty);
+        let mut ties = Ties::default();
+        let err =
+            tie_zero_from_table(&arch, &graph, &used, &grounds, &mut ties, at("AX")).unwrap_err();
+        assert!(err.contains("no empty slice's lookup table"), "{err}");
+        assert!(ties.pips.is_empty() && ties.zero.is_empty());
+
+        // No empty table: nothing to take.
+        let used = HashSet::from([at("GFAN0")]);
+        let grounds = table_grounds(&graph, &used, &HashSet::new());
+        let mut ties = Ties::default();
+        assert!(tie_zero_from_table(&arch, &graph, &used, &grounds, &mut ties, at("AX")).is_err());
     }
 }
