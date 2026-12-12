@@ -1749,6 +1749,57 @@ pub struct PlaceOptions {
     /// than that and took a quarter longer. See `docs/fpga-placement.md`, "A
     /// macro that displaces".
     pub displace: bool,
+    /// What the placement's estimate of each domain's longest path
+    /// ([`TimingRound::longest_ps`]) takes a connection's delay to be, in
+    /// place of [`PlaceTiming::wire`]'s line; `None` for that line. It is what
+    /// the report says, what [`PlaceOptions::walks`] and
+    /// [`PlaceOptions::best_round`] choose by; the rounds' criticalities, and
+    /// so the placement, are the line's still, and [`estimated_wire`], which
+    /// the router starts from, is the line.
+    ///
+    /// Weighed by the curve too, the rounds placed the sixteen designs of
+    /// `docs/fpga-placement.md` no earlier over three walks (0.9943 of the
+    /// line's routed paths against 0.9939) in a sixth more time.
+    pub wire_curve: Option<WireCurve>,
+}
+
+/// A connection's delay by its tile distance `t`, bent where a routed
+/// connection's is: `base + near * min(t, knee) + far * max(t - knee, 0)`, and
+/// `wide * t` more on a signal of more than [`WIDE_FANOUT`] sinks
+/// ([`PlaceOptions::wire_curve`]). In nanoseconds.
+///
+/// A straight line through every connection's routed delay is what
+/// [`PlaceTiming::wire`] is, and it is the mean connection's: a long
+/// connection a timing-driven router takes on the fabric's long wires is
+/// much faster than the line says. A placement's estimate made by the line
+/// is dominated by the paths with the most long connections, which are not
+/// the paths the route makes late.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WireCurve {
+    /// The delay of a connection inside one tile.
+    pub base: f64,
+    /// What each tile adds up to [`WireCurve::knee`].
+    pub near: f64,
+    /// Where the curve bends, in tiles.
+    pub knee: u32,
+    /// What each tile past the knee adds.
+    pub far: f64,
+    /// What each tile adds on a wide signal, over the rest.
+    pub wide: f64,
+}
+
+impl WireCurve {
+    /// The delay of a connection `tiles` long, on a wide signal or not.
+    #[must_use]
+    pub fn delay(&self, tiles: u32, wide: bool) -> f64 {
+        let near = f64::from(tiles.min(self.knee));
+        let far = f64::from(tiles.saturating_sub(self.knee));
+        let mut d = self.base + self.near * near + self.far * far;
+        if wide {
+            d += self.wide * f64::from(tiles);
+        }
+        d
+    }
 }
 
 /// What improves a legalised placement: [`PlaceOptions::refine`].
@@ -1849,6 +1900,7 @@ impl Default for PlaceOptions {
             reach: 6,
             walks: 1,
             displace: false,
+            wire_curve: None,
         }
     }
 }
@@ -4571,7 +4623,15 @@ fn refine_walk(
         for _ in 0..timing.rounds {
             timing.skew_from(placement);
             timing.launch_from(netlist, placement);
+            // The weights from the line, the estimate from the curve: see
+            // `PlaceOptions::wire_curve`.
             let (critical, round) = estimate_timing(netlist, graph, placement, timing, &order);
+            let round = match &options.wire_curve {
+                Some(curve) => {
+                    estimate_timing_by(netlist, graph, placement, timing, &order, Some(curve)).1
+                }
+                None => round,
+            };
             if options.best_round
                 && best
                     .as_ref()
@@ -4623,7 +4683,14 @@ fn refine_walk(
         }
         timing.skew_from(placement);
         timing.launch_from(netlist, placement);
-        let (_, round) = estimate_timing(netlist, graph, placement, timing, &order);
+        let (_, round) = estimate_timing_by(
+            netlist,
+            graph,
+            placement,
+            timing,
+            &order,
+            options.wire_curve.as_ref(),
+        );
         let last = round.longest_ps.clone();
         report.timing.push(TimingRound {
             hpwl: hpwl(netlist, graph, placement),
@@ -11171,8 +11238,40 @@ fn estimate_timing(
     timing: &PlaceTiming,
     order: &[Step],
 ) -> (Criticality, TimingRound) {
-    let wire = estimated_wire(netlist, graph, placement, timing);
+    estimate_timing_by(netlist, graph, placement, timing, order, None)
+}
+
+/// [`estimate_timing`], each connection by `curve` when one is given
+/// ([`PlaceOptions::wire_curve`]).
+fn estimate_timing_by(
+    netlist: &Netlist,
+    graph: &RoutingGraph,
+    placement: &Placement,
+    timing: &PlaceTiming,
+    order: &[Step],
+    curve: Option<&WireCurve>,
+) -> (Criticality, TimingRound) {
+    let wire = match curve {
+        Some(curve) => curved_wire(netlist, graph, placement, timing, curve),
+        None => estimated_wire(netlist, graph, placement, timing),
+    };
     analyse_paths(netlist, timing, order, &wire)
+}
+
+/// [`estimated_wire`], each connection between two tiles by `curve` in place
+/// of [`PlaceTiming::wire`]'s line: what the timing rounds estimate with under
+/// [`PlaceOptions::wire_curve`].
+#[must_use]
+pub fn curved_wire(
+    netlist: &Netlist,
+    graph: &RoutingGraph,
+    placement: &Placement,
+    timing: &PlaceTiming,
+    curve: &WireCurve,
+) -> Vec<f64> {
+    wire_by(netlist, graph, placement, timing, |tiles, wide| {
+        curve.delay(tiles, wide)
+    })
 }
 
 /// Each sink pin's estimated connection delay from its driver, in
@@ -11186,10 +11285,26 @@ pub fn estimated_wire(
     placement: &Placement,
     timing: &PlaceTiming,
 ) -> Vec<f64> {
-    let pins = netlist.pins.len();
+    let (a, b, c) = timing.wire;
+    wire_by(netlist, graph, placement, timing, |tiles, wide| {
+        let tiles = f64::from(tiles);
+        a + b * tiles + if wide { c * tiles } else { 0.0 }
+    })
+}
+
+/// Each sink pin's connection delay from its driver, `delay` of the tiles
+/// between them and whether the signal is wide, or [`PlaceTiming::local_wire`]
+/// for a connection a dedicated group makes.
+fn wire_by(
+    netlist: &Netlist,
+    graph: &RoutingGraph,
+    placement: &Placement,
+    timing: &PlaceTiming,
+    delay: impl Fn(u32, bool) -> f64,
+) -> Vec<f64> {
     let tile = |instance: usize| placement.site_of(instance).map(|s| graph.sites[s].tile);
     // Each input pin's connection delay, from its driver.
-    let mut wire = vec![0.0f64; pins];
+    let mut wire = vec![0.0f64; netlist.pins.len()];
     for signal in &netlist.signals {
         let Some(driver) = signal.driver else {
             continue;
@@ -11208,9 +11323,7 @@ pub fn estimated_wire(
                 wire[*sink] = local;
                 continue;
             }
-            let tiles = f64::from(from.0.abs_diff(to.0) + from.1.abs_diff(to.1));
-            let (a, b, c) = timing.wire;
-            wire[*sink] = a + b * tiles + if wide { c * tiles } else { 0.0 };
+            wire[*sink] = delay(from.0.abs_diff(to.0) + from.1.abs_diff(to.1), wide);
         }
     }
     wire
@@ -13991,6 +14104,89 @@ mod tests {
         }
         eprintln!("{kept} of 24 seeds kept a round that was not the last");
         assert!(kept > 0, "no seed had a round later than one before it");
+    }
+
+    /// **A wire curve bends where it says.** Up to its knee each tile adds
+    /// `near`, past it `far`, and a wide signal `wide` a tile on top.
+    #[test]
+    fn a_wire_curve_bends_at_its_knee() {
+        let curve = WireCurve {
+            base: 0.5,
+            near: 0.25,
+            knee: 2,
+            far: 0.125,
+            wide: 0.0625,
+        };
+        assert_eq!(curve.delay(0, false), 0.5);
+        assert_eq!(curve.delay(2, false), 1.0);
+        assert_eq!(curve.delay(6, false), 1.5);
+        assert_eq!(curve.delay(6, true), 1.875);
+    }
+
+    /// **The curve is the estimate's and not the weights'.** The five
+    /// register-to-register paths of [`the_best_round_is_the_placement_kept`],
+    /// placed with and without a [`WireCurve`] that bends hard at one tile:
+    /// the same placement, because the rounds weigh their connections by the
+    /// line either way, and estimates that are the curve's. Would catch the
+    /// curve leaking into the criticalities, which moved cells and cost the
+    /// corpus a sixth more placement time for no earlier route
+    /// (`docs/fpga-placement.md`, "An estimate that bends"); would not catch a
+    /// curve fitted wrong, which is a measurement and not a rule.
+    #[test]
+    fn the_curve_changes_the_estimate_and_not_the_placement() {
+        let (arch, graph) = grid(7, 7);
+        let netlist = chain(40);
+        let mut pins = vec![PinTiming::Through; netlist.pins.len()];
+        let mut domain = vec![PathDomain::Untimed; 40];
+        for (index, pin) in netlist.pins.iter().enumerate() {
+            if pin.instance % 5 == 0 || pin.instance == 39 {
+                pins[index] = if pin.output {
+                    PinTiming::Start
+                } else {
+                    PinTiming::End
+                };
+                domain[pin.instance] = PathDomain::Clock(0);
+            }
+        }
+        let (_, _, _, small) = timed_chain();
+        let timing = PlaceTiming {
+            pins,
+            cell: vec![0.1; 40],
+            launch: vec![0.3; 40],
+            capture: vec![0.05; 40],
+            domain,
+            rounds: 3,
+            frozen: vec![false; 40],
+            ..small
+        };
+        let curve = WireCurve {
+            base: timing.wire.0,
+            near: timing.wire.1 * 2.0,
+            knee: 1,
+            far: timing.wire.1 / 8.0,
+            wide: 0.0,
+        };
+        let placed = |wire_curve: Option<WireCurve>| {
+            let options = PlaceOptions {
+                moves_per_temperature: Some(60),
+                max_temperatures: 5,
+                timing: Some(timing.clone()),
+                wire_curve,
+                ..PlaceOptions::default()
+            };
+            place(&netlist, &arch, &graph, &Constraints::default(), &options).expect("it fits")
+        };
+        let (line, line_report) = placed(None);
+        let (bent, report) = placed(Some(curve));
+        assert_eq!(bent, line);
+        assert_ne!(report.timing, line_report.timing);
+        let local = PlaceTiming {
+            local: report.local.clone(),
+            ..timing.clone()
+        };
+        let order = timing_order(&netlist, &local);
+        let last = estimate_timing_by(&netlist, &graph, &bent, &local, &order, Some(&curve)).1;
+        assert_eq!(report.timing.last().unwrap().longest_ps, last.longest_ps);
     }
 
     /// **A timing round that moves nothing ends the rounds.** The chain of

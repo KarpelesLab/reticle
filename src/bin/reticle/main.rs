@@ -5289,6 +5289,11 @@ fn write_xc7_bitstream(
                 given.join(", ")
             );
         }
+        // The placement's estimate by the curve the routes follow, with the
+        // fitted model: see `xray::PLACE_WIRE_CURVE`.
+        if delay_model == reticle::fpga::xray::DelayModel::Vivado {
+            options.wire_curve = Some(reticle::fpga::xray::place_wire_curve(timing.wire));
+        }
         if timing_driven {
             options.timing = Some(timing);
         } else {
@@ -6358,7 +6363,15 @@ fn write_xc7_bitstream(
                     ..unplaced.clone()
                 };
                 text.push_str(&placement_estimate_lines(
-                    &netlist, &graph, &placement, &routing, &placer, paths, &wire, &domains,
+                    &netlist,
+                    &graph,
+                    &placement,
+                    &routing,
+                    &placer,
+                    paths,
+                    &wire,
+                    &domains,
+                    options.wire_curve.as_ref(),
                 ));
             }
             text.push_str(&io_register_connections(
@@ -7472,6 +7485,7 @@ fn placement_estimate_lines(
     paths: &reticle::fpga::place::PlaceTiming,
     wire: &[f64],
     domains: &[String],
+    curve: Option<&reticle::fpga::place::WireCurve>,
 ) -> String {
     use reticle::fpga::place::{endpoint_arrivals, estimated_wire, path_slack};
     let mut placer = placer.clone();
@@ -7541,14 +7555,25 @@ fn placement_estimate_lines(
             .into_iter()
             .map(key)
             .collect();
+    // And by the placement's own curve (`place::WireCurve`), when it has one.
+    let curved: std::collections::BTreeMap<(usize, usize), (f64, f64)> = curve
+        .map(|curve| {
+            let wire = reticle::fpga::place::curved_wire(netlist, graph, placement, &placer, curve);
+            endpoint_arrivals(netlist, &placer, &wire)
+                .into_iter()
+                .map(key)
+                .collect()
+        })
+        .unwrap_or_default();
     for (pin, domain, at, _) in endpoint_arrivals(netlist, &placer, &estimate) {
         let (Some((sited, _)), Some((routed, required))) =
             (site_figures.get(&(domain, pin)), after.get(&(domain, pin)))
         else {
             continue;
         };
+        let bent = curved.get(&(domain, pin)).map_or(at, |(a, _)| *a);
         text.push_str(&format!(
-            "estimate_endpoint {} {at:.3} {sited:.3} {routed:.3} {required:.3} {}.{}\n",
+            "estimate_endpoint {} {at:.3} {sited:.3} {routed:.3} {required:.3} {}.{} {bent:.3}\n",
             domains.get(domain).map_or("?", String::as_str),
             netlist.instances[netlist.pins[pin].instance].name,
             netlist.pins[pin].role

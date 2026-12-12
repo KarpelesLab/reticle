@@ -4697,6 +4697,43 @@ pub const PLACE_WALKS: u32 = 1;
 /// walks.
 pub const PLACE_DISPLACE: bool = true;
 
+/// The bend of this fabric's placement estimate
+/// ([`PlaceOptions::wire_curve`](crate::fpga::place::PlaceOptions)), in
+/// multiples of the delay model's line's slope a tile
+/// (`place::PlaceTiming::wire`): `near` a tile up to `knee` tiles, `far` a tile
+/// past it, and `wide` a tile more on a signal of more than
+/// [`WIDE_FANOUT`](crate::fpga::place::WIDE_FANOUT) sinks. The base is the
+/// line's.
+///
+/// **Fitted**, on 2026-12-12, to the routed delay of the connections the
+/// route left more than 0.8 critical, in the default build of the sixteen
+/// designs of `docs/fpga-placement.md` ("An estimate that bends"), 8,449
+/// connections at grades 1 and 3, each grade's in its own line's terms. The
+/// line is the mean connection's, and a critical connection more than a few
+/// tiles long is routed on the long wires at little more than a short one's
+/// delay: on the Apple II for the Basys 3 the line put a critical connection
+/// of 13 to 20 tiles at 1.85 ns where it was routed in 0.89. Over the sixteen
+/// designs the placement's estimate of the routed critical path was 17 % from
+/// it on average by the line (11 % over), and 10 % by the curve (3 % over):
+/// the Apple II's 19.85 ns against a route of 18.14 where the line said 31.05,
+/// the NES's 27.18 against 23.06 where it said 32.46. The placement is the
+/// line's still ([`PlaceOptions::wire_curve`](crate::fpga::place::PlaceOptions)).
+pub const PLACE_WIRE_CURVE: (f64, u32, f64, f64) = (1.6, 3, 0.11, 0.23);
+
+/// [`PLACE_WIRE_CURVE`] on the line `wire`, a delay model's
+/// `place::PlaceTiming::wire`.
+#[must_use]
+pub fn place_wire_curve(wire: (f64, f64, f64)) -> crate::fpga::place::WireCurve {
+    let (near, knee, far, wide) = PLACE_WIRE_CURVE;
+    crate::fpga::place::WireCurve {
+        base: wire.0,
+        near: wire.1 * near,
+        knee,
+        far: wire.1 * far,
+        wide: wire.1 * wide,
+    }
+}
+
 /// How many clocks a 7-series clock region's horizontal lines carry
 /// (`HCLK_CK_BUFHCLK0` to `11`), for
 /// [`PlaceOptions::clock_region_lines`](super::place::PlaceOptions).
