@@ -8966,3 +8966,166 @@ standard deviation of about 1 %), not to rule out a per-design effect of
 a percent or two: `crc32`'s 1.4 % would need many more to call. Every
 figure is Reticle's own routed estimate; nothing was measured under
 Vivado's timer.
+
+## A pad held before its clock's edge: output delays (2026-12-12)
+
+`set_output_delay` was a warning. Under the fitted delay model no pad is
+timed unless a constraint puts it in a clock's domain, and only an input
+delay did, so a path from a register to an output pad was in no estimate:
+it could take any time and every check of the flow passed. A board with an
+XC7A100T and a ULPI PHY is the case that asks for it. The PHY supplies the
+60 MHz clock (16.667 ns) and wants what the part drives, `STP` and the
+eight data lines, settled 5 ns before each rising edge at its own pins;
+the part launches them on that clock, which comes in at a pad and through
+a global buffer. From the clock's edge at its pad there are 11.667 ns for
+the clock to reach a register, the register to launch, the route to the
+pad, and the output buffer.
+
+It is honoured now, from an XDC and from a `.rcf`
+(`set_output_delay -clock <clock> [-clock_fall] [-max] <ns> <port>...`).
+`docs/timing.md`, "Output delays", is the account of what is read and what
+is said of the rest; this is what was built and how it was checked.
+
+### What a held pad is
+
+A pad already ended paths at its buffer's inputs, with a capture of the
+output buffer's delay, in whatever domain it was in: none, under the
+fitted model. An output delay makes those inputs endpoints of its clock
+(`xray::timing::place_timing`), on the edge it names, with a capture of
+
+    the output buffer + the delay + the clock's way in to a register
+
+so that an arrival at the pad's buffer, counted as every arrival is from
+the launching register's ideal clock edge, is held to the period by the
+same analysis that holds a flip-flop's `D` to it. Nothing downstream is
+special to pads: the placement's criticalities, the router's, the routed
+estimate, `F0410`, the latest path and the endpoints file have them
+because they are endpoints. `-clock_fall` is the clock's falling-edge
+domain, which is made for the pad when no register is on that edge, and
+the registers on the rising edge reach it across the relation between the
+two edges that 2026-12-12's other change added.
+
+What the pad carries *in* is a different pin of the same buffer, and an
+output delay says nothing of it. A bidirectional pad's input side stays in
+the domain an input delay gave it, or in none
+(`PlaceTiming::pin_domain`): otherwise every bus with an output delay
+would have had its inputs timed as if they arrived an input buffer's delay
+after an ideal edge, which nobody wrote.
+
+**Held near, not only weighed.** The registers that drive a held pad,
+directly or through one table, are confined to the sites its budget
+reaches, as an input delay's are (`place::confine_to_input_budget`), for
+the reason found on the Husky's bus: one connection to a pad is outweighed
+in the anneal by a register's many others. A register a region holds
+elsewhere is left to the region. The first design this was tried on had
+such a register, and holding it to sites it may not take stopped the
+placement with "may take none"; the cells held for an *input* are still
+held as they were, so that nothing with input delays alone moves.
+
+### The figures, and what they are not
+
+Two of the capture's three parts are single figures a speed grade, both
+Vivado 2026.1's and both read off the timing corpus, not off this design:
+
+- **The clock's way in**, `CLOCK_INSERTION`: 4.2, 4.62 and 5.27 ns at
+  grades 3, 2 and 1. It is the figure an input delay uses, Vivado's
+  clock delay to the registers of `qor/gray_cdc.v`.
+  For an input delay it is taken *off* the pad's launch, where too small a
+  figure errs late; here it is *added*, and too small a figure errs
+  **early**: a clock that enters at a pad far from its buffer reaches its
+  registers later than this, and its pads are later than reported. The
+  router's own delays along the clock network are not a substitute: on the
+  test design they put the global buffer's output 0.68 to 0.70 ns from the
+  registers, where Vivado's whole way in is over four, and the pad's road
+  to the buffer is not among the clock routes the endpoints file lists.
+- **The output buffer**, `OUTPUT_BUFFER`: 3.151, 3.274 and 3.529 ns, the
+  corpus's `OBUF`s at `LVCMOS33`, whatever the pad's standard, drive and
+  slew.
+
+**What the device data does not have.** Project X-Ray's timing files time
+neither the output buffer nor the `OLOGIC` (`LIOB33.sdf` times only
+`IBUFDISABLE`), and nothing here asked Vivado for an `OLOGIC` register's
+clock to output or for when the clock reaches an IO tile. This flow never
+puts a plain register in an `OLOGIC`, so every held path starts in a
+slice; an `ODDR` by name is in one, and is timed as a slice flip-flop
+with no clock arrival of its own. That is a stand-in and is said as one.
+
+Two clocks the figure does not fit are warned of when a held pad is
+behind them: one no global buffer drives (fewer than eight clock pins:
+its route through the interconnect is not counted, and the check does not
+hold), and a clock manager's output (the feedback takes out some of the
+way in, how much is not known here, and the check errs late).
+
+### Hold
+
+Not checked, and said once a file for `-min`. There is no minimum-delay
+analysis in this flow. For the PHY above, which asks for no hold after
+the edge, the data cannot leave the pad before the clock's way in, a
+clock to output, a route and the buffer have all passed, each positive:
+that is an argument about a clock that comes straight from a pad, not a
+check, and it does not carry to a clock a manager has aligned.
+
+### What was checked
+
+**Against the flow's own reports, never a part and never Vivado's timer
+for a pad.**
+
+- `fpga::xray::timing`, `an_output_delay_holds_its_pad_before_its_clocks_edge`:
+  a netlist of a clock pad, a global buffer, a register on each edge and
+  six pads. The capture is the three parts and no more, under both delay
+  models; the later of two delays on one pad stands; `-clock_fall` and a
+  falling register to a rising pad are each held to half the period; a
+  bidirectional pad's input side and a pad with no delay are where they
+  were; a delay against a clock nothing is on, and one naming no pad, are
+  each said; a clock no global buffer drives is warned of.
+- `fpga::place`, `a_register_driving_a_held_pad_is_confined_to_what_its_budget_reaches`:
+  the confinement, its thirds through a table, a pad in a clock's domain
+  with no output delay left alone, and a register in a far region left to
+  it.
+- `fpga::constraints` and `tests/fpga_xdc.rs`: the `.rcf` line and each
+  form of the XDC's, kept or spoken of.
+- `tests/fpga_xray_output_delay.rs`, on the XC7A100T's real fabric at
+  grade 2, every bit decoded and every arc the router's: eleven registers
+  on a 20 ns clock, every output given 8 ns. With one register held by a
+  pblock in the opposite corner of the die its pad arrives at 12.93 ns of
+  12 (4.69 for the clock, 4.97 from the register to the buffer, 3.27 for
+  the buffer) and is reported late, the clock is warned of (`F0410`) and
+  the five other paths have about 2 ns to spare; free, all six do; with
+  no delay no pad is an endpoint. From a `.rcf`, a pad against the falling
+  edge has 10 ns less its delay.
+
+**The corpus is unchanged.** The thirteen designs of
+`testdata/fpga/vivado/qor`, none of which has an output delay, built
+timing-driven on `xc7a100t-ftg256` from their `.rcf` and from their
+`.xdc` by the commit before this and by this one: the 26 bitstreams are
+byte for byte the same, and so are the 26 logs and the 26 endpoints
+files.
+
+**The case that asked for it, as far as a design of this shape goes.** A
+stand-in written for the measurement and not committed, with the PHY's
+shape (a 16.667 ns clock at a clock-capable pad, `STP` and eight
+bidirectional data pads all given 5 ns, twenty-seven registers, one
+register enabling all eight tristates), on `xc7a100t-fgg484`:
+
+| Speed grade | The clock's way in | The buffer | Latest register to buffer | Least slack |
+|---|---|---|---|---|
+| 3 | 4.270 | 3.151 | 2.132 | 2.114 |
+| 2 | 4.691 | 3.274 | 2.399 | 1.303 |
+| 1 | 5.338 | 3.529 | 2.951 | **−0.151** |
+
+At grade 1 the two fixed figures take 8.87 of the 11.67 ns, and the
+latest pad is one of two late: both the enable, which one register
+drives to eight pads spread over a bank. The data pads and `STP` have
+0.51 to 0.66 ns. The nearest slice to these pads is about ten tiles away, 1.2 ns
+of route, and that is the floor of a path this flow can build: Vivado
+would put such a register in the pad's `OLOGIC`, with no route at all,
+and this flow has no such packing. That is the next thing an interface
+like this wants, with a figure for the `OLOGIC`'s clock to output, which
+has to be measured first.
+
+**What this would not catch.** Either figure being wrong for a design:
+they are one corpus design's clock and the corpus's buffers. A pad whose
+clock enters far from its buffer, a standard or a drive other than
+`LVCMOS33`'s default, and anything about hold. Nothing here has been
+compared with `report_timing` on an output pad, which is the measurement
+that would turn the two quoted figures into checked ones.
