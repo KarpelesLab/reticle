@@ -629,12 +629,12 @@ check that failed, or 0. `tests/ip_rv64imac_sv39.rs`.
 | Program | Checks | What |
 |---|---|---|
 | `deleg.S` | 37 + 3 (and 38–43) | `misa`; the writable bits of `medeleg` and `mideleg`; `sstatus` as a view; MPP's WARL; where each trap lands with and without delegation, a delegated cause raised in M staying in M; `sepc`, `stval`, SPP; SRET into U; in U, SRET, `sstatus`, WFI, SFENCE.VMA and counters illegal; TSR, TW and TVM in S; `mcounteren` and `scounteren` for `cycle`, `time` and `instret`; the three Svinval instructions illegal in U (38–40) and in S under TVM (41–43) |
-| `irq.S` | 26 + 3 | `sie` / `sip` through `mideleg`; a delegated interrupt not taken in M, nor in S with SIE clear; SSIP and STIP from software, STIP not clearable through `sip`; SEIP from `irq_s_external`; a machine interrupt in S taken in M with MIE clear; M-level before S-level, shown by where M's interrupt was taken; vectored `stvec` for interrupts and not exceptions; WFI in S waking with SIE clear |
+| `irq.S` | 28 + 3 | `sie` / `sip` through `mideleg`; a delegated interrupt not taken in M, nor in S with SIE clear; SSIP and STIP from software, STIP not clearable through `sip`; SEIP from `irq_s_external`; a machine interrupt in S taken in M with MIE clear; M-level before S-level, shown by where M's interrupt was taken; vectored `stvec` for interrupts and not exceptions; WFI in S waking with SIE clear; a vectored `stvec` (27) and `mtvec` (28) based 4 bytes below a 64-byte boundary, so that every vector carries out of the base's low four bits |
 | `sv39.S` | 64 + 3 | a page table built in memory: a 4 KiB page through three levels; a 1 GiB identity page the S code runs from; a 2 MiB page with data and code through it; a misaligned 2 MiB and 1 GiB page; an invalid PTE, a read-only page, A clear, D clear for a store, an AMO and (not) for LR; W without R, a level-0 pointer, a reserved bit; SFENCE.VMA after software sets D and after a page is moved; SUM for loads and stores, and S never executing a U page under SUM; MXR; a fetch from a page without X; an instruction straddling into an unmapped page (`xepc` the instruction, `xtval` the second half); non-canonical load, store and fetch; page faults delegated to S; U running code through a U mapping and faulting on its return to an S page; MPRV with MPP = S and with MPP = U; back to Bare; SINVAL.VMA flushing a stale entry and the two ordering fences as no-ops (65, 66); a 64 KiB Svnapot leaf mapping sixteen pages, the TLB entry covering the block, and a wrong NAPOT encoding faulting (67–69); Svpbmt PBMT faulting without PBMTE, NC accepted as PMA once PBMTE is set, and a reserved PBMT (11) faulting (70–73) |
 | `asid.S` | 6 + 3 | **full (four-entry) build** (`asid_program_passes`): `satp.ASID` keeping all sixteen bits; an ASID-specific SFENCE.VMA not dropping another ASID's entry (3) and dropping the named one (4); a satp write that changes only the ASID keeping the TLB (5); and `SFENCE.VMA x0, x0` flushing all (6). It relies on stale entries surviving, so it is the full build only |
 | `svadu.S` | 12 + 3 | **built with `SVADU=1`** (`svadu_program_passes`): `menvcfg.ADUE` writable; a load setting A only, a store setting A and D, a store to an A=1 leaf setting D, LR setting A only (a load), an AMO setting A and D; a fetch from an A=0 executable page running and setting A, not D (until 2026-12-11 it checked the opposite, a fault); and, with ADUE cleared, an A=0 leaf faulting again (Svade), for a load and for a fetch |
 | `accessfault.S` | 12 + 3 | **uncached builds** (`accessfault_program_passes`): the bench's FAULT register armed on a physical doubleword; a load (5), store (7), AMO (7), LR (5) and SC (7) bus-erroring with the address in `mtval`; a fetch bus-erroring (1, `mepc` and `mtval` the address); the same doubleword reading normally once disarmed; a walker PTE read bus-erroring as a load (5) and a store (7) access fault under MPRV MPP = S; a fetch walk's PTE read bus-erroring in S (1); a page fault winning over an armed physical page (a store to a read-only page is cause 15, not the armed 7). Runs uncached only, because the caches have no bus-error path |
-| `pmp.S` | 32 + 3 | **built with `PMP_REGIONS=16`** (`pmp_program_passes`, all three builds including caches): locked NAPOT regions checked in M (RWX, R-only store faulting 7, no-permission load 5 / store 7, no-execute fetch 1 with `mepc` / `mtval`); a TOR region's bound, an NA4 region with a word; the lowest-numbered of two overlapping regions winning; M bypassing an unlocked region; an unmatched access allowed in M and a load access fault (5) in S; a walker PTE read whose page a region denies (5); and a locked region's `pmpaddr` / `pmpcfg` ignoring writes. Then the registered fetch checks (17–22), a translated load checked on its physical address (23), and the decisions the data TLB's entries keep (24–32): through 4 KiB pages a region decides for (R only, none, TOR) and one a region boundary crosses, through a megapage and the identity gigapage several regions cross, and through a megapage and a gigapage no region touches, each access twice; an entry refilled with another page, for a store walking into it and a store right behind the load that walked; a PMP CSR write with no SFENCE.VMA, both ways; and an access in M on an address a kept decision denies |
+| `pmp.S` | 33 + 3 | **built with `PMP_REGIONS=16`** (`pmp_program_passes`, all three builds including caches): locked NAPOT regions checked in M (RWX, R-only store faulting 7, no-permission load 5 / store 7, no-execute fetch 1 with `mepc` / `mtval`); a TOR region's bound, an NA4 region with a word; the lowest-numbered of two overlapping regions winning; M bypassing an unlocked region; an unmatched access allowed in M and a load access fault (5) in S; a walker PTE read whose page a region denies (5); and a locked region's `pmpaddr` / `pmpcfg` ignoring writes. Then the registered fetch checks (17–22), a translated load checked on its physical address (23), and the decisions the data TLB's entries keep (24–33): through 4 KiB pages a region decides for (R only, none, TOR) and one a region boundary crosses, through a megapage and the identity gigapage several regions cross, and through a megapage and a gigapage no region touches, each access twice; an entry refilled with another page, for a store walking into it and a store right behind the load that walked; a PMP CSR write with no SFENCE.VMA, both ways; an access in M on an address a kept decision denies; and a scan that must not compare the region it read ahead for the range before (33) |
 | `sstc.S` | 12 + 3 | **built with `EXT_SSTC=1`** (`sstc_program_passes`, all three builds): `menvcfg.STCE` and `stimecmp` writable; STIP in `mip` hardware-driven from (`time` >= `stimecmp`), clear when `stimecmp` is far ahead and set at 0; a software STIP write ignored under Sstc; STIP software again with STCE clear; `stimecmp` in S illegal without STCE or `mcounteren.TM` and legal with both; a delegated supervisor timer interrupt taken in S; and `stimecmp` illegal in U |
 | `trig.S` | 17 + 3 | **built with `TRIGGERS=2`** (`trigger_program_passes`, all three builds including caches): `tinfo` reads type 2; `tselect` WARL; an untouched `tdata1` reads a disabled type-2; `action` cannot become 1 without debug mode; a type-2 `mcontrol` fires a breakpoint (cause 3) on an execute-address, load-address, store-address and 64-bit store-data match, each with the right `xtval`; a non-matching load and a non-matching store value do not fire; an unselected trigger is independent. `trigger_planted_faults_are_caught` plants six RTL faults, each caught |
 
@@ -730,7 +730,7 @@ that is not an access fault (hang at check 8), and a bus-errored data
 access that still completes (check 1).
 
 `pmp_planted_faults_are_caught` does the same against `pmp.S`
-(`PMP_REGIONS=16`; thirty-five faults now, the later ones described with
+(`PMP_REGIONS=16`; thirty-six faults now, the later ones described with
 the timing work below that added them), first these seven: PMP never denying (check 2), M not bypassing an
 unlocked match (check 12), a locked region bypassed in M (check 2), the
 highest match winning instead of the lowest (check 2), an unmatched access
@@ -1765,7 +1765,8 @@ yes for a region that does not, which only leaves the entry without a
 decision. A region a clock rather than all sixteen at once, because a
 walk is rare and a third set of sixteen comparators is not (*a third
 matcher, the second pass found, congested the route for hours*); until the
-scan ends, at most sixteen clocks, the entry has no decision. A new fill
+scan ends, at most seventeen clocks (each region is read into registers a
+clock before it is compared, below), the entry has no decision. A new fill
 restarts the scan on its own entry and clears that entry's decision; M,
 whose walk filled an entry, takes no decision for it; and **a PMP CSR
 write forgets every decision**, on the edge it lands on the registers, and
@@ -1798,7 +1799,7 @@ in M, Bare: 46 858, 62 046, 163 365 and 66 623, unchanged).
 `cache_clocks_per_program` print what they printed before, to the clock:
 nothing here is built with `PMP_REGIONS = 0`.
 
-`pmp.S` gained checks 24 to 32 (above, in its table), and each new
+`pmp.S` gained checks 24 to 33 (above, in its table), and each new
 register path a planted fault, all caught: a kept decision that never
 denies (check 24), a store taking the load's answer (24), an access in M
 using one (32, a load at 2 GiB in M after S's loads left an entry there
@@ -1813,11 +1814,118 @@ range no region touches as allowed (29). A hang is an access that should
 pass faulting and its handler returning into a loop, which the bench
 reports by where it stopped. Not planted, because no program
 arranges them: a scan carried across a PMP write, which needs a walk to
-fill the data TLB within sixteen clocks before the write commits, and the
+fill the data TLB within seventeen clocks before the write commits, and the
 `~pw_v` in `dt_pmv_x`, which only matters to an access in X on the edge a
 write lands, and the write's refetch has emptied X by then. Writing check
 32 found a fault in the first version of this: the denial vector was not
 gated by whether the access is translated, and M's load at 2 GiB faulted.
+
+**Then the clock.** Each build was routed on the flow as it is at this
+branch's base (`627906f4`'s sources, which since the second pass place
+with one walk whose macros displace, and route with a lookahead), first
+on that commit's RTL (before) and then on this branch's (after), the same
+harness, XC7A100T-FGG484 grade 2, timing-driven, the seedless default
+placer, and the PMP build in `--region 43,26,147,187`. Counts are from
+the structural netlist the flow wrote, the estimate, endpoints and bits
+from its log and endpoint report.
+
+| Build | | LUT6 | Flip-flops | RAMB36E1 | RAM64M | CARRY4 | Routed estimate | Late endpoints | Latest endpoint | Bits set (all decode) |
+|---|---|---|---|---|---|---|---|---|---|---|
+| `PMP_REGIONS=16 EXT_SSTC=1` | before | 16 508 | 7147 | 2 | 0 | 1140 | 11.35 ns | 425 | `q_cnt` (the fetch queue) | 1 117 604 |
+| | **after** | 17 847 | 7370 | 2 | 0 | 1153 | **9.98 ns** | 0 | (`m_result`, 9.98) | 1 210 334 |
+| `TRIGGERS=2 DEBUG=1` | before | 16 257 | 5991 | 2 | 0 | 758 | 10.65 ns | 26 | `m_result` (X's result) | 1 115 758 |
+| | after | 16 023 | 5991 | 2 | 0 | 758 | 10.62 ns | 27 | `x_z1_r` (an operand choice) | 1 109 836 |
+| `ICACHE=1 DCACHE=1` | before | 13 653 | 5704 | 6 | 72 | 706 | 9.88 ns | 0 | (`m_result`, 9.88) | 941 646 |
+| | after | 13 672 | 5705 | 6 | 72 | 706 | 10.12 ns | 1 | 1ST | 943 808 |
+| default (every feature off) | before | 11 824 | 5020 | 2 | 0 | 686 | 10.00 ns | 1 | `x_fm2_r` | 803 094 |
+| | **after** | 11 825 | 5021 | 2 | 0 | 686 | **9.75 ns** | 0 | (`f_pc`'s enable, 9.75) | 804 374 |
+
+Every bitstream in the table decodes back through the database with **0
+bits unexplained and 0 tiles with no segbits**, and the arcs its bits
+select are exactly the ones the router chose and the block RAM ties added.
+**Nothing was loaded into a part**; Vivado's timer was not run. The
+"before" rows are the second pass's "after" RTL measured again, because
+the flow moved beneath it: the default build, the same netlist to the
+table (11 824 LUT6), routed at 10.00 ns here and at 9.50 there, the PMP
+build at 11.35 against 10.22, the triggers build at 10.65 against 10.17,
+and the cached build at 9.88 against 10.85. *So a figure here moves by
+half a nanosecond and more with placement alone, in both directions, and
+the table is two samples, not a measurement of each change.*
+
+**The PMP build meets 10 ns (11.35 → 9.98) and the default still does
+(10.00 → 9.75); the triggers build does not (10.62), and the cached build
+misses it by 0.12 ns, where the starting RTL made it with 0.12 to
+spare.** What changed, each routed and the next latest path read from the
+endpoint report:
+
+- **The PMP scanner reads each region a clock before comparing it.** Its
+  first version, one region read and compared in the same clock, was
+  itself the PMP build's latest path (10.50 ns into `dp_v`: the selection
+  of one of sixteen `pmpaddr` in front of the comparison with the range).
+  The region is now read into registers (`ps_ai`, `ps_mk`, `ps_cfg`) a
+  clock ahead; a scan takes a clock more, which no clock table shows.
+  `pmp.S` check 33 and a planted fault (a region compared before it is
+  read) cover it.
+- **WFI wakes from a registered pending-and-enabled bit** (`wfi_wake`).
+  The pending lines and the selection through `mie` stood in front of
+  whether M is done (the cached build's path from `mip_st` into `f_pc`'s
+  enable, the PMP build's from `mie_ss` through D's decision). WFI now
+  completes a clock after an interrupt becomes pending rather than in that
+  clock, which the spec allows; which instruction an interrupt is taken
+  on is `m_irq`'s, which does not read it, and every suite agrees record
+  for record. A planted fault (the registered wake kept once set) is
+  caught, and the old one moved onto the comparison it registers.
+- **The shift amount is chosen apart from `x_b`**, rs2's for OP and OP-32
+  and the immediate's otherwise: the shifter reads the amount at every
+  level of the barrel, and the placer pulled `x_b`'s low bits towards it
+  and away from the adder, on the cached and triggers builds' latest
+  paths (x_b[1] and x_b[3], 1.3 to 1.8 ns each way).
+
+Tried and not kept, each measured: **the trap vector added before M
+decides** (the cause into the base's low four bits, the carry choosing
+the upper bits or those plus one, `m_irq` choosing after the sums), the
+second pass's PMP path. The PMP build routed at 9.49 ns with it, its
+latest path elsewhere; but it cost the default build 241 LUT6 and took it
+to 10.40 ns (9.75 without), through paths that do not pass the vector,
+and the default build must stay under 10 ns. It was reverted; `irq.S`
+keeps the checks it was given (27, 28: a vectored `stvec` and `mtvec`
+whose every vector carries out of the base's low four bits, which no
+program reached before), their planted faults moved into the adder.
+**The D-cache's tags in block RAM, read a clock ahead** on X's address
+and on the live one (so that `m_result`'s index bits no longer drive the
+read address of 72 RAM64M, the second pass's cached path): in two pairs
+of cached builds differing only in it, 9.88 without and 10.30 with on the
+starting RTL, 10.12 without and 10.68 with on the later RTL, the latest
+path the core's own each time and four block RAMs more. It was reverted
+whole. *What the cached build shows instead is that its index path was
+one placement's: on this flow the starting RTL routed it at 9.88 ns.*
+
+**What it costs, in clocks.** Nothing beyond the first part's: every
+clock table (`clocks_per_program`, `clocks_per_program_under_sv39`,
+`clocks_per_program_with_pmp`, `cache_clocks_per_program`) prints what it
+did after the kept PMP decisions, to the clock; a WFI waits a clock more
+for its interrupt, which none of them runs.
+
+Checked on the result: every suite of the core (`tests/ip_rv64imac*.rs`,
+`rv64imac_model.rs`, `rv64imac_spike.rs`), `rv64_soc`,
+`a_long_random_run_agrees_with_the_model` (300 programs, 2 753 828
+records, 0 disagree), and `ip_library` with the footprint table
+refreshed (`rv64imac`'s rows only: 312 flip-flops, the registered wake).
+
+**What is left**, read from the endpoint reports. Triggers and debug,
+0.62 ns, 27 endpoints: X's result and the operand choices, out of the
+register file's block RAM (2.2 ns of clock-to-out) through the
+forwarding choice and then nets of 1.2 to 1.8 ns between single tables,
+the X datapath spread across the die; the cached build, 0.12 ns, one
+endpoint: `f_pc`'s enable, out of `priv` through seven tables joined by
+nets of 0.6 to 1.6 ns. The default and PMP builds' latest paths are the
+same core paths with less spread. What would take them, not tried: X's operands read out of the register file a clock
+earlier, into the block RAM's own output register, which needs D's
+source registers a clock before D has its instruction (D decodes the
+queue head combinationally, so they would come from the queue's next
+contents); and the operand and result multiplexers replicated per reader,
+so that no one copy is pulled between the shifter, the adder and the
+multiplier.
 
 ## What is not done
 
