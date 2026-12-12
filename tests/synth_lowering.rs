@@ -364,3 +364,217 @@ fn a_signed_variable_keeps_its_sign_when_a_parallel_case_gave_it_its_value() {
         }
     }
 }
+
+/// A vector written one bit at a time in a combinational process, each bit
+/// tested in an `if` before the next is written: the shape that made
+/// process lowering recurse until the stack overflowed (over 60 GB under a
+/// raised stack limit), and one simulation always handled.
+///
+/// Deciding whether the `if`'s condition was constant resolved `live`
+/// through its blocking value, `{live[1], x[0]}` after the first bit. The
+/// `live` inside that value is the vector before the process, but it was
+/// resolved through the blocking value again, which contains it again.
+/// Each module below is the same fault reached another way: a wider
+/// vector, a nested `if`, a `case` subject and a `case` item, a constant
+/// part-select and an indexed one, and a register tested after its own
+/// increment, which is not a partial write at all and recursed the same.
+/// `stale` is the other half of the fault: where the resolution did not
+/// recurse it read the value assigned *after* the copy, and folded the
+/// `if` to the wrong branch.
+const PARTIAL_READS: &str = r#"
+module bits2(input [1:0] x, output reg [1:0] live, output reg any);
+    integer j;
+    always @(*) begin
+        any = 1'b0;
+        for (j = 0; j < 2; j = j + 1) begin
+            live[j] = x[j];
+            if (live[j] && !any) any = 1'b1;
+        end
+    end
+endmodule
+
+module bits8(input [7:0] x, output reg [7:0] live, output reg any,
+             output reg [2:0] first);
+    integer j;
+    always @(*) begin
+        any = 1'b0;
+        first = 3'd0;
+        for (j = 0; j < 8; j = j + 1) begin
+            live[j] = x[j];
+            if (live[j] && !any) begin
+                any = 1'b1;
+                first = j[2:0];
+            end
+        end
+    end
+endmodule
+
+module nested(input [3:0] x, input [3:0] m, input en, output reg [3:0] live,
+              output reg [2:0] n, output reg [3:0] seen);
+    integer j;
+    always @(*) begin
+        n = 3'd0;
+        seen = 4'd0;
+        for (j = 0; j < 4; j = j + 1) begin
+            live[j] = x[j] & m[j];
+            if (en) begin
+                if (live[j]) n = n + 3'd1;
+                else if (m[j]) seen[j] = 1'b1;
+            end
+        end
+    end
+endmodule
+
+module cases(input [3:0] x, input [1:0] k, output reg [3:0] live,
+             output reg [3:0] code, output reg [1:0] hit);
+    integer j;
+    always @(*) begin
+        code = 4'd0;
+        hit = 2'd0;
+        for (j = 0; j < 4; j = j + 1) begin
+            live[j] = x[j] ^ k[0];
+            case (live[j])
+                1'b1: code[j] = k[1];
+                default: code[j] = ~k[1];
+            endcase
+            case (1'b1)
+                live[j]: hit = j[1:0];
+                default: ;
+            endcase
+        end
+    end
+endmodule
+
+module parts(input [7:0] x, output reg [7:0] live, output reg low_full,
+             output reg [1:0] full);
+    integer j;
+    always @(*) begin
+        low_full = 1'b0;
+        full = 2'd0;
+        live[3:0] = x[3:0];
+        if (live[3:0] == 4'hf) low_full = 1'b1;
+        live[7:4] = x[7:4];
+        for (j = 0; j < 2; j = j + 1) begin
+            live[4 * j +: 4] = ~x[4 * j +: 4];
+            if (live[4 * j +: 4] == 4'h0) full[j] = 1'b1;
+        end
+    end
+endmodule
+
+module counter(input clk, input rst, output reg [3:0] cnt, output reg hit);
+    always @(posedge clk) begin
+        // One expression, the increment evaluated first. A value an `if`
+        // merged was never resolved, so `if (rst) cnt = 0; else cnt =
+        // cnt + 1;` did not recurse; nor did `rst ? 0 : cnt + 1`, whose
+        // unknown `rst` ended the evaluation before it reached `cnt`.
+        cnt = (cnt + 4'd1) & {4{~rst}};
+        if (cnt == 4'd3) hit <= 1'b1; else hit <= 1'b0;
+    end
+endmodule
+
+module stale(input clk, input clr, output reg q, output reg b);
+    reg a;
+    always @(posedge clk) begin
+        a = b;
+        b = 1'b1;
+        if (a) q <= 1'b1; else q <= 1'b0;
+        if (clr) b = 1'b0;
+    end
+endmodule
+"#;
+
+/// A combinational module of [`PARTIAL_READS`]: its name, its inputs with
+/// their widths, and its outputs.
+type Comb = (
+    &'static str,
+    &'static [(&'static str, u32)],
+    &'static [&'static str],
+);
+
+/// Every input of each combinational module of [`PARTIAL_READS`], against
+/// the process it was lowered from.
+///
+/// With the fault back these do not fail as such: lowering any of them
+/// overflows the stack and aborts the test binary, a failure of a cruder
+/// kind. What they would catch beyond that is a fix that stops the
+/// recursion and gets the logic wrong, such as reading a bit not yet
+/// written as unknown, or as the value written later: every output is
+/// compared on every input, and `assert_eq!` on a `Logic` tells `x` from
+/// a value. They would not catch the lowering building more logic than it
+/// needs, and they say nothing of a process shape not written here.
+#[test]
+fn a_vector_written_in_part_and_tested_in_a_condition_lowers_to_what_it_computes() {
+    const COMB: [Comb; 5] = [
+        ("bits2", &[("x", 2)], &["live", "any"]),
+        ("bits8", &[("x", 8)], &["live", "any", "first"]),
+        (
+            "nested",
+            &[("x", 4), ("m", 4), ("en", 1)],
+            &["live", "n", "seen"],
+        ),
+        ("cases", &[("x", 4), ("k", 2)], &["live", "code", "hit"]),
+        ("parts", &[("x", 8)], &["live", "low_full", "full"]),
+    ];
+    for (name, inputs, outputs) in COMB {
+        let a = design(name, PARTIAL_READS, false);
+        let b = design(name, PARTIAL_READS, true);
+        let mut p = Pair::new(name, a, b);
+        let bits: u32 = inputs.iter().map(|(_, w)| w).sum();
+        for v in 0..1u64 << bits {
+            let mut rest = v;
+            for (input, width) in inputs {
+                p.set(input, word(*width, rest & ((1 << width) - 1)));
+                rest >>= width;
+            }
+            p.settle();
+            for out in outputs {
+                let what = format!("{name} with inputs {v:#x}");
+                p.agree(out, &what);
+                // Every output is a function of the inputs alone, so an
+                // unknown would be both sides agreeing on nothing.
+                let value = p.proc.get(top(&p.proc, out));
+                assert!(value.is_fully_known(), "{out} is {value} for {what}");
+            }
+        }
+    }
+}
+
+/// `counter` of [`PARTIAL_READS`], a register tested after its own
+/// increment, cycle by cycle against its process. With the fault back it
+/// aborts the binary like the combinational ones.
+#[test]
+fn a_register_tested_after_its_own_increment_lowers_to_what_it_computes() {
+    let a = design("counter", PARTIAL_READS, false);
+    let b = design("counter", PARTIAL_READS, true);
+    let mut p = Pair::new("counter", a, b);
+    p.set("clk", bit(false));
+    p.set("rst", bit(true));
+    p.cycle("clk");
+    for step in 0..40u32 {
+        p.set("rst", bit(step % 23 == 22));
+        p.cycle("clk");
+        p.agree("cnt", &format!("counter at step {step}"));
+        p.agree("hit", &format!("counter at step {step}"));
+    }
+}
+
+/// `stale` of [`PARTIAL_READS`], cycle by cycle against its process. This
+/// one fails as a test with the fault back: `q` became a register loading
+/// a constant one, where it is the `b` of the cycle before, which `clr`
+/// clears.
+#[test]
+fn a_condition_on_a_copy_reads_the_value_copied_and_not_a_later_one() {
+    let a = design("stale", PARTIAL_READS, false);
+    let b = design("stale", PARTIAL_READS, true);
+    let mut p = Pair::new("stale", a, b);
+    // Primed: `b` is unknown until the first clock assigns it.
+    p.set("clk", bit(false));
+    p.set("clr", bit(false));
+    p.cycle("clk");
+    for step in 0..32u32 {
+        p.set("clr", bit((step / 3) % 2 == 1));
+        p.cycle("clk");
+        p.agree("b", &format!("stale at step {step}"));
+        p.agree("q", &format!("stale at step {step}"));
+    }
+}
