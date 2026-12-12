@@ -2597,8 +2597,20 @@ module rv64imac #(
     // ---- completion -------------------------------------------------------
     // From `mip_i`: under Sstc its STIP is `stip_r`, so WFI wakes for the
     // timer in the clock the interrupt logic takes it, and the 64-bit
-    // comparison is not in front of M's decision.
-    wire wfi_wake  = ((mip_i & mie_w[11:0]) != 12'd0);
+    // comparison is not in front of M's decision. And registered
+    // (`wfi_wake`, from `wfi_wake_d`): the pending lines and the selection
+    // through `mie` stood in front of whether M is done, and so of whether
+    // anything moves, on the feature builds' latest paths. WFI wakes a
+    // clock after an interrupt becomes pending rather than in that clock,
+    // which the Privileged spec allows (WFI may complete at any time); the
+    // instruction an interrupt is taken on is decided by `m_irq`, which
+    // does not read this.
+    wire wfi_wake_d = ((mip_i & mie_w[11:0]) != 12'd0);
+    reg  wfi_wake;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) wfi_wake <= 1'b0;
+        else        wfi_wake <= wfi_wake_d;
+    end
     wire m_satp_w  = m_csr & csr_wr & m_csr_satp;
     // A satp write whose MODE or PPN changes is a remap and flushes both
     // TLBs; one that changes only the ASID needs no flush, since every

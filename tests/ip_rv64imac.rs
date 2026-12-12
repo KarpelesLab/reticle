@@ -636,11 +636,19 @@ const FAULTS: &[Fault] = &[
         find: ": m_wfi ? wfi_wake",
         replace: ": m_wfi ? 1'b1",
     },
+    // (Until 2026-12-12 `wfi_wake` was this comparison itself, and the
+    // fault was planted there; now it is registered from it.)
     Fault {
         name: "WFI wakes only for an interrupt it could take",
         file: CORE,
-        find: "wire wfi_wake  = ((mip_i & mie_w[11:0]) != 12'd0);",
-        replace: "wire wfi_wake  = irq_any;",
+        find: "wire wfi_wake_d = ((mip_i & mie_w[11:0]) != 12'd0);",
+        replace: "wire wfi_wake_d = irq_any;",
+    },
+    Fault {
+        name: "WFI's registered wake is kept once set",
+        file: CORE,
+        find: "else        wfi_wake <= wfi_wake_d;",
+        replace: "else        wfi_wake <= wfi_wake | wfi_wake_d;",
     },
     Fault {
         name: "WFI is legal in U",
