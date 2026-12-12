@@ -516,6 +516,11 @@ const VARIANTS: &[Variant] = &[
         params: &[("CLK_MHZ", "50"), ("CAS_LATENCY", "2")],
     },
     Variant {
+        package: "sdram_burst",
+        top: "sdram_dw_bridge",
+        params: &[],
+    },
+    Variant {
         package: "hyperram_ctrl",
         top: "hyperram_ctrl",
         params: &[("ADDR_WIDTH", "22"), ("CK_DELAY", "100")],
@@ -1389,6 +1394,19 @@ fn footprint_table() -> String {
     out
 }
 
+/// `options` with more patterns, more attempts a node and more conflicts
+/// a SAT call: the same proof, with more effort before it gives up.
+fn harder_proof(
+    options: &reticle::synth::techmap::MapVerifyOptions,
+) -> reticle::synth::techmap::MapVerifyOptions {
+    let mut harder = options.clone();
+    harder.sim_words *= 8;
+    harder.fraig.words *= 8;
+    harder.fraig.max_attempts *= 16;
+    harder.fraig.sat_conflicts *= 100;
+    harder
+}
+
 /// Every block's lookup-table mapping computes the logic it was mapped
 /// from, proved rather than sampled, at LUT4 and LUT6.
 ///
@@ -1430,6 +1448,17 @@ fn footprint_table() -> String {
 /// is outside this check is the memory itself, which is the backend's to
 /// build and `tests/fpga_flow.rs`'s
 /// `the_logic_fallback_answers_like_the_memory_it_replaced` to answer for.
+///
+/// `sdram_dw_bridge` is proved with more effort than the rest
+/// (`harder_proof`): with the defaults three of its five mappings came
+/// out unproved (some 2 900 AND nodes left in each miter), not wrong,
+/// and with it all five are proved equivalent. Why, as read and not
+/// measured: its lookup is many wide equalities of registers against one
+/// address, true in almost no random pattern, so the simulation that
+/// sorts nodes into candidate classes leaves large classes of nodes that
+/// only look alike, and three attempts a node do not reach the right
+/// partner. More effort is a stronger check, not a weaker one: what it
+/// proves is the same, and it costs this test some seconds.
 #[test]
 fn every_block_maps_to_the_logic_it_was_mapped_from() {
     use reticle::synth::techmap::{MapVerifyOptions, map_module_checked};
@@ -1485,6 +1514,11 @@ fn every_block_maps_to_the_logic_it_was_mapped_from() {
             map.late_hard_outputs = true;
             map.case_trees = true;
         }
+        let options = if variant.top == "sdram_dw_bridge" {
+            harder_proof(&options)
+        } else {
+            options.clone()
+        };
         let (stats, equivalence) =
             map_module_checked(&mut design.modules[id], &map, Some(&options));
         let equivalence = equivalence.expect("the check was asked for");

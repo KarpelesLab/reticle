@@ -3402,6 +3402,10 @@ exactly what this table is for.
 | `sdram_ctrl` | `sdram_ctrl` | CLK_MHZ=50, CAS_LATENCY=2 | LUT6 | 39 x dff, 342 x lut | 6 |
 | `sdram_ctrl` | `sdram_ctrl` | CLK_MHZ=50, CAS_LATENCY=2 | iCE40 HX1K | 24 x SB_CARRY, 180 x SB_DFFER, 3 x SB_DFFR, 36 x SB_DFFS, 1 x SB_GB, 121 x SB_IO, 414 x SB_LUT4 | 7 |
 | `sdram_ctrl` | `sdram_ctrl` | CLK_MHZ=50, CAS_LATENCY=2 | ECP5 45F | 16 x CCU2C, 1 x DCCA, 413 x LUT4, 1 x ODDRX1F, 219 x TRELLIS_FF, 121 x TRELLIS_IO | 7 |
+| `sdram_burst` | `sdram_dw_bridge` | (defaults) | LUT4 | 62 x dff, 1417 x lut, 4 x memory 32x16, 4 x memrd, 4 x memwr | 12 |
+| `sdram_burst` | `sdram_dw_bridge` | (defaults) | LUT6 | 62 x dff, 1049 x lut, 4 x memory 32x16, 4 x memrd, 4 x memwr | 11 |
+| `sdram_burst` | `sdram_dw_bridge` | (defaults) | iCE40 HX1K | 72 x SB_CARRY, 2048 x SB_DFFE, 501 x SB_DFFER, 5 x SB_DFFR, 1 x SB_GB, 231 x SB_IO, 5424 x SB_LUT4 | 12 |
+| `sdram_burst` | `sdram_dw_bridge` | (defaults) | ECP5 45F | 45 x CCU2C, 1 x DCCA, 1409 x LUT4, 32 x TRELLIS_DPR16X4, 506 x TRELLIS_FF, 231 x TRELLIS_IO | 12 |
 | `hyperram_ctrl` | `hyperram_ctrl` | ADDR_WIDTH=22, CK_DELAY=100 | LUT4 | 26 x dff, 213 x lut | 6 |
 | `hyperram_ctrl` | `hyperram_ctrl` | ADDR_WIDTH=22, CK_DELAY=100 | LUT6 | 26 x dff, 185 x lut | 5 |
 | `hyperram_ctrl` | `hyperram_ctrl` | ADDR_WIDTH=22, CK_DELAY=100 | iCE40 HX1K | 13 x SB_CARRY, 102 x SB_DFFER, 4 x SB_DFFES, 11 x SB_DFFR, 1 x SB_DFFS, 1 x SB_GB, 91 x SB_IO, 213 x SB_LUT4 | 7 |
