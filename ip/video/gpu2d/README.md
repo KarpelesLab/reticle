@@ -2011,6 +2011,28 @@ instead of 40), 3 more flip-flops (`m_dsel`), one more `DSP48E1` (where
 was not read). Asking 9.5 ns gave the same build bit for bit, as it did
 in round 3.
 
+**With the bridge's reads changed** (*MPEG-2 through the bridge,
+measured*), 12 December 2026: the same command with `gpu2d_layer.v` and
+`gpu2d_lay.v`, the default seed, 10 ns asked, a release build of the
+flow, about seventeen minutes (4.2 GB resident when looked at), once. `mpeg2_dec`'s README
+has this build at **9.89 ns** before (its *In `gpu2d`'s build, closed*,
+default seed):
+
+| | after the change |
+|---|---|
+| routed estimate, `clk` | **9.73 ns of 10**; `pix_clk` 3.74 ns of 16.026 |
+| endpoints later than 10 ns | **none** |
+| the latest | `mpeg2_dec`'s state `st` (its enable, 9.73 ns), as before the latest paths were the decoder's |
+| the GPU's own latest | 9.12 ns, the layer's `l_sub0`; the bridge's latest 7.09 ns (`ended`), its read buffer `rbuf` 6.43, `mpeg2_mc`'s `outrow` from it 6.86 |
+| LUT6, flip-flops (`FDCE` + `FDRE` + `FDPE`) | 28 462; 13 998 (12 663 + 1 306 + 29) |
+| `CARRY4`, `SRL16E`, `RAMB36E1` + `RAMB18E1` | 2 326, 49, 12 + 5 |
+| the bitstream | 1 938 474 bits decoded, **0 unexplained**, the arcs **exactly the router's** |
+
+So the second doubleword's buffer costs no late path: its registers are
+under 6.5 ns, and the build's estimate is within the placer's variation
+of the one before (9.61 to 10.98 ns between seeds and rounds of these
+netlists). *One seed only; the second was not run.*
+
 What the figures are: the flow's delay model, fitted to Vivado's timer,
 not a measurement on a part. How the estimate treats paths between the
 two clocks was not examined, and the harness gives the flow no exception
