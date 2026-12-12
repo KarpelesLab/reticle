@@ -1173,7 +1173,9 @@ Which of the four suspects it was:
   budget, *arithmetic*. So **beside the panel's display, Main Level
   does not fit at 100 MHz memory** (133 to 157 % of real time), and at
   166.7 MHz fits I and P pictures (96 % on `ip_64x48`, 103 % with the
-  pan's long vectors) but not B pictures (114 %).
+  pan's long vectors) but not B pictures (114 %). *With the writes posted
+  since (Writes, posted): 103 to 130 % at 100 MHz, and 76 to 94 % at
+  166.7 MHz, B pictures included.*
 
 **The change** (`gpu2d_dec`, port 1): a second doubleword's buffer
 beside the one being handed over, so the next doubleword is asked for
@@ -1188,7 +1190,8 @@ count, 1 004 clocks a macroblock on ipb (900 and 932 on the others,
 against 894 and 913: the bridge's DMA and the arbiter's clock).
 JPEG and H.264 go through the same bridge; their tests here pass
 unchanged (H.264's ignored one included), and their pace was not
-measured.
+measured. *It has been since, and the bridge's writes changed: Writes,
+posted; JPEG and H.264 through the bridge, measured.*
 
 **Tried, measured, not taken: a macroblock's rows as its prediction's
 rows are written.** `mpeg2_dec` starts a macroblock's rows only once
@@ -1209,6 +1212,169 @@ macroblocks are few and the stream's start is in the count, as it is
 in `mpeg2_dec`'s; the memory is this file's model, not `sdram_burst`;
 and the probe counts clocks, never time.
 
+### Writes, posted; JPEG and H.264 through the bridge, measured
+
+`jpeg_pace_measured` and `h264_pace_measured` (ignored, as
+`mpeg2_pace_measured`; minutes in a release build, two at a time) run
+the other two decoders the same way: the stream alone through the GPU, DEC_START, then DEC_WAIT and DEC_RELEASE for each picture,
+every picture held against ffmpeg's (JPEG within 2, H.264 by md5).
+JPEG decodes the corpus's two photographs, `ff420_128x96_photo` (48
+MCUs of 16 x 16) and `ff420_192x256_portrait` (192), at a 6 x 8 tile
+layout; H.264, in the Constrained Baseline build at 3 x 2 tiles,
+`p_64x48_parts` (6 pictures, every partition), `p_64x48_ref4` (10, four
+references) and `p_80x48_pan` (6, a panning window). The three tests
+share the run and the probe (`pace_run`), which now also counts the
+clocks a decoder held a write or a read command its bridge did not
+take. *Budgets, arithmetic:* H.264 at 1280 x 720 and 30 frames a second
+is 108 000 macroblocks a second, **926 clocks a macroblock at 100 MHz**
+(the target board's 720 x 1280 is the same count); a 4:2:0 JPEG MCU at
+the same rate is the same 926, which Motion JPEG at 720p30 would need.
+
+**What they found first.** With the SDRAM model JPEG's decoder sat
+waiting on its own writes for 63 396 of the portrait's 184 773 clocks,
+and beside the display for 343 764 of 453 605; H.264's for 98 531 of
+`p_64x48_ref4`'s 209 568. The bridge collected a write burst whole and
+took no other until every doubleword of it had been answered, so each
+8-sample row (`blk_wr`'s four words, one doubleword) cost the decoder the
+memory's whole latency, and beside the display that latency is mostly
+the display's turn. That was the largest loss of the three decoders'
+measured here, and the same one in each.
+
+**The change** (`gpu2d_dec`, port 0): the collector is replaced by a
+**queue of 32 doublewords** (`WQ_DEPTH`). A burst's beats fill a
+doubleword's lanes, and the beat that ends a doubleword puts it in the
+queue with its byte mask; the beats wait only while the queue is full,
+and the next burst's command is taken as soon as the burst before has
+all been taken. The sequencer writes from the queue's head, the next
+doubleword at once after the one answered when its address follows (a
+run) or when the decoder is not waiting for its stream. What did not
+change: a read command is taken only when the queue is empty, so every
+write before a read is answered before the read's first request; the
+offer waits until the queue is empty (*The offer*); a soft reset empties
+it, as it dropped the collector. Its depth, measured on the portrait
+beside the display: 8 doublewords 1 927 / 1 359 clocks an MCU (100 /
+166.7 MHz), 16 1 800 / 1 294, **32 1 655 / 1 234**, 64 1 633 / 1 207;
+32 is where doubling stops paying.
+
+Clocks an MCU or a macroblock, measured on 12 December 2026, *before*
+the bridge as it was (`e4fc7fed`), *after* with the queue; in brackets
+the share of the 926-clock budget:
+
+| JPEG: photo / portrait, a MCU | before | after |
+|---|---|---|
+| at once | 909 / 896 | 909 / 896 |
+| SDRAM | 983 / 962 | **915 / 897** |
+| shared, 100 MHz | 2 366 / 2 362 | **1 809 / 1 655** |
+| shared, 166.7 MHz | 1 753 / 1 708 | **1 324 / 1 234** |
+| `sdram_burst` (below) | — | 914 / 897 |
+
+| H.264: parts / ref4 / pan, a macroblock | before | after |
+|---|---|---|
+| at once | 1 059 / 986 / 805 | 1 041 / 968 / 732 |
+| SDRAM | 1 868 / 1 746 / 1 215 | **1 721 / 1 600 / 990** (186 / 173 / 107 %) |
+| shared, 100 MHz | 4 640 / 4 414 / 3 014 | **4 216 / 3 918 / 2 324** |
+| shared, 166.7 MHz | 3 390 / 3 147 / 2 120 | **3 070 / 2 826 / 1 758** (332 / 305 / 190 %) |
+| `sdram_burst` (below) | — | 3 016 / 2 727 / 1 569 |
+
+| MPEG-2: ip / ipb / pan, a macroblock, of 2 469 | before (*MPEG-2 through the bridge*'s after) | after |
+|---|---|---|
+| at once | 900 / 1 004 / 932 | 900 / 1 003 / 932 |
+| SDRAM | 1 236 / 1 455 / 1 338 | **1 112 / 1 334 / 1 194** (45 / 54 / 48 %) |
+| shared, 100 MHz | 3 273 / 3 878 / 3 550 | **2 544 / 3 202 / 2 788** (103 / 130 / 113 %) |
+| shared, 166.7 MHz | 2 361 / 2 827 / 2 546 | **1 871 / 2 317 / 2 027** (76 / 94 / 82 %) |
+| `sdram_burst` (below) | — | 1 515 / 1 995 / 1 649 (61 / 81 / 67 %) |
+
+So: **JPEG now decodes at its own pace against the SDRAM model** (897
+clocks an MCU on the portrait, against 896 with a memory that answers at
+once), and beside the display 30 % faster at 100 MHz and 28 % at 166.7.
+A 768 x 1280 photograph (3 840 MCUs) at the portrait's pace is some 6.4
+M clocks beside the display at 100 MHz, 4.7 M at 166.7 *(arithmetic)*.
+**MPEG-2 at Main Level now fits beside the display at 166.7 MHz, B
+pictures included** (94 % on `ipb_64x48`, from 114 %), and still not at
+100 MHz (103 to 130 %). H.264 gained 8 to 23 %; it is far from 720p30
+at either memory clock, and with a memory that answers at once it is
+already at 732 to 1 041 clocks a macroblock: the decoder's own pace is
+near the budget, and H.264's every read waits for the memory (below).
+
+**The writes as runs: what the layout allows.** A row of eight samples
+is one doubleword in `frame_addr`'s layout (a tile's line is sixteen
+words), and the next row of the same block is four doublewords on; the
+row beside it in the next block is the next doubleword. So within a
+macroblock luma can make runs of two doublewords — block 0's row r and
+block 1's row r — and chroma none, and `mpeg2_dec` and `jpeg_dec` write a
+block's eight rows before the next block's, so not even those two follow
+each other in time; gathering them means holding a block's rows until
+its neighbour's come (eight rows apart, sixteen with field DCT). Against
+the SDRAM model it would not pay: a write that continues a run is
+answered four clocks after the one before, a fresh one four clocks after
+it is seen, one or two clocks apart, and with the writes posted neither
+is on the decoder's path any more. H.264 writes a luma segment as eight
+words, two doublewords, and its runs continue (1 907 of 5 760 writes on
+`p_64x48_ref4`). A layout with longer runs for 8-sample rows would be
+`sdram_burst`'s to change, for every client of it (the display, the
+row loader, three decoders), and nothing measured here asks for it:
+**not changed**.
+
+**Tried, measured, not taken.**
+
+* *The stream read ahead*: a second doubleword of bitstream fetched
+  while the first goes in, at the lowest priority unless the decoder is
+  waiting for it. The portrait beside the display went from 1 655 to
+  1 607 clocks an MCU at 100 MHz and from 1 234 to 1 211 at 166.7 (3 %
+  and 2 %), and nothing against the SDRAM model alone. Not worth a
+  second buffer and a second way for the stream's end to be wrong.
+* *Reads overtaking queued writes* (the read command taken with the
+  queue not empty, which needs an address check against every queued
+  doubleword to be safe; measured without one, so unsafe, only to bound
+  it): H.264 against the SDRAM model 1 600 to 1 573 on `p_64x48_ref4`,
+  990 to 966 on `p_80x48_pan` (2 %). Not worth 32 comparators.
+
+**What is left, and why it is not the bridge's.** H.264's and MPEG-2's
+remaining time against the memory is their reads: a prediction's rows
+are 16 words apart, every row is a fresh access, and the master port
+has one request out at a time (*Not done*), so each row waits the
+memory's latency, and the decoder waits for its prediction. The bridge
+asks for a burst's doublewords back to back already (*MPEG-2 through
+the bridge*). More would need several reads in flight, which the port's
+shape forbids, or a decoder that fetches ahead.
+
+**On `sdram_burst` itself.** `PaceMem::Controller` runs the same streams
+on the real controller: `sdram_burst` at 100 MHz, CAS latency 3, one
+client port, on the part's model its own tests hold it to
+(`tests/sdram_model`), in step with the GPU's clock, every doubleword it
+reads back held to what the GPU wrote there. Between the GPU's port and
+the controller is a test-only bridge (`SDR_BRIDGE` in the test: no
+package has one): a read asks for the rest of its aligned group of four
+doublewords (up to 16 words) and answers each from that burst as its
+words arrive; a write is posted as one four-word burst; one command at a
+time. The figures are in the tables' last rows. **JPEG is the model's,
+to the clock** (897), its writes posted; **MPEG-2 is 36 to 50 % slower
+than the model says and H.264 58 to 75 %**: on `ipb_64x48` the sequencer
+spent 142 149 clocks reading against the model's 68 013, 16.0 clocks a
+doubleword where the model's average is 7.7 (9 for a fresh read, 4 for
+a run's next). *Why, by reading, not measured apart:* the bridge keeps one read
+in the controller at a time, and a read's first word comes after the
+controller's command buffer, two arbiter steps, its queue, ACTIVE when
+the row is not open, READ, the CAS latency and the PHY's four cycles —
+so the model's fresh read is optimistic for this bridge by about half.
+A bridge that kept the next group's read queued in the controller while
+the one before arrives (the controller chains bursts with no gap, its
+README's *Bursts that the next command ends*) would close part of it;
+it is the SoC's bridge to write, and the model's 9 clocks should be
+read as what such a bridge would have to reach.
+
+What these figures are not: the pictures are 64 x 48 to 192 x 256, so
+a stream's start is in the count; the shared runs are the model's; the
+controller ran at 100 MHz only and alone; nothing here ran on a part.
+
+**Not looked into: the album's first photo.** The Linux album in
+`examples/rv64_soc` decodes its first photo after a reset in about
+125 000 clocks against about 53 000 for later ones (its driver's
+README, *Third run*). That SoC's RAM answers in the clock, and with a
+memory that answers at once JPEG's clocks here are the same before and
+after the queue (909 and 896 an MCU), so this change does not bear on
+it; it was not measured, and is left where that README leaves it.
+
 ## The decoders
 
 **Built this round, in simulation only.** The video decoders belong to
@@ -1222,7 +1388,7 @@ its sources are not even needed (the tests elaborate a build without
 them). The decoders are instantiated unchanged.
 
 ```text
-  ring: DEC_START ──► gpu2d_dec: DMA ─► in_byte ─► decoder ─► port 0 writes ─► collector ─┐
+  ring: DEC_START ──► gpu2d_dec: DMA ─► in_byte ─► decoder ─► port 0 writes ─► queue ─────┐
         DEC_WAIT  ◄── the offer (once its last write is in memory) ◄─ disp_*               ├─► arbiter
         YUV_BLIT  ──► row loader: tiled Y, Cb, Cr ─► gpu2d_ycc ─► row buffers ─► SCALE     │   client 1..3
         DEC_RELEASE ─► rel_*                        port 1 reads ◄─ hand-over ◄────────────┘
@@ -1239,9 +1405,12 @@ README, "The master port" and "Ordering"; not an instance of it):
 * a **DMA** that reads the chunk DEC_START gave, a doubleword a request
   (all eight lanes), into `in_byte`, `in_last` with the final byte when
   LAST was set;
-* port 0's **write bursts collected** whole (up to 16 words, five
-  doublewords, a byte mask) and written a doubleword a request under
-  the lanes they cover;
+* port 0's **write bursts gathered** by doubleword into a **queue of 32**
+  (`WQ_DEPTH`), each doubleword with its byte mask, and written a
+  doubleword a request under the lanes it covers: a burst's beats are
+  taken while the queue has room, whatever is being written, so the
+  decoder goes on while its writes wait for the memory (*Writes,
+  posted; JPEG and H.264 through the bridge, measured*);
 * port 1's **read bursts** read a doubleword a request and handed over a
   word a clock, from two doublewords' buffer: the next doubleword is
   asked for as the one before is answered, so a burst reaches the memory
@@ -1249,10 +1418,13 @@ README, "The master port" and "Ordering"; not an instance of it):
   as that one's last doubleword is answered (*MPEG-2 through the bridge,
   measured*);
 * one **sequencer** serving one of those at a time, start to finish. A
-  read command is taken only when no collected write waits, so every
+  read command is taken only when the write queue is empty, so every
   write that joined before a read has been answered before the read's
   first request — the one ordering the decoders need (a reference read
-  of picture n + 1 after every write of picture n).
+  of picture n + 1 after every write of picture n). The queue is written
+  as runs: the next doubleword follows the one answered at once when it
+  is the next address, or when the decoder is not waiting for the
+  stream.
 
 The decoder's word address w (`frame_addr`'s `{row, bank, column}`) is
 the byte `FB_x + 2 w`: the decoder's **frame region** starts at its
@@ -1308,10 +1480,13 @@ measured: no endpoint of the GPU's later than 10 ns, nor than 9.5 in the
 engine, in a build with JPEG at 24 x 40 and MPEG-2 at 23 x 18.
 
 **The offer.** The engine sees a decoder's picture only once every
-write the decoder made before offering it has been answered: if the
-collector is not empty in the clock the offer rises, the offer stays
-hidden until it is. *As first written the rule was `h264_accel`'s — a
-register set at the offer's rising edge — and that register is set a
+write the decoder made before offering it has been answered: if a
+burst's beats are still coming or the write queue is not empty in the
+clock the offer rises, the offer stays hidden until both are done (the
+doubleword being written stays in the queue until it is answered). It
+was the five-doubleword collector until the queue took its place
+(*Writes, posted; JPEG and H.264 through the bridge, measured*). *As
+first written the rule was `h264_accel`'s — a register set at the offer's rising edge — and that register is set a
 clock late: in the rising clock itself the offer showed. A CPU reading
 a register is unlikely to land in that one clock; the engine, waiting
 in DEC_WAIT, always did, and the JPEG test's 4:4:4 image was blitted
@@ -2033,6 +2208,27 @@ under 6.5 ns, and the build's estimate is within the placer's variation
 of the one before (9.61 to 10.98 ns between seeds and rounds of these
 netlists). *One seed only; the second was not run.*
 
+**With the writes posted** (*Writes, posted*), 12 December 2026: the
+same command, the default seed, 10 ns asked, a release build of the
+flow, eighteen minutes, once:
+
+| | with the write queue |
+|---|---|
+| routed estimate, `clk` | **9.06 ns of 10**; `pix_clk` 3.77 ns of 16.026 |
+| endpoints later than 10 ns | **none** |
+| the latest | `mpeg2_dec`'s state `st` (its enable, 9.06 ns), as before |
+| the GPU's own latest | 8.86 ns, the layer's `p1g`; the engine's `ld_addr` 8.76; the bridge's latest 7.77 ns, the enable of `c_wdata`, the doubleword the queue hands the port |
+| LUT6, flip-flops (`FDCE` + `FDRE` + `FDPE`) | 28 522; 13 445 (12 750 + 666 + 29) |
+| `CARRY4`, `SRL16E`, `RAMB36E1` + `RAMB18E1`, `DSP48E1` | 2 345, 49, 12 + 5, 50 |
+| distributed RAM | 203 `RAM32M`, 70 `RAM64M`, 12 `RAM32X1D`, 1 `RAM64X1D` |
+| the bitstream | 1 956 568 bits decoded, **0 unexplained**, the arcs **exactly the router's** |
+
+So the queue costs 60 lookup tables more than the build before it and
+553 flip-flops fewer — the two collectors' five doublewords of registers
+each are gone, and the two queues are distributed RAM — and no late
+path: the bridge's latest is 7.77 ns. The estimate, 9.06 ns against 9.73,
+is within the placer's variation, as before. *One seed only.*
+
 What the figures are: the flow's delay model, fitted to Vivado's timer,
 not a measurement on a part. How the estimate treats paths between the
 two clocks was not examined, and the harness gives the flow no exception
@@ -2096,6 +2292,9 @@ every other byte of memory.
 | the conversion's constants are the formulas; the narrowing's division and that it has no ties | `the_colour_constants_are_the_formulas` (no simulation) | |
 | the display's margin with JPEG and MPEG-2 built and MPEG-2 decoding and blitting beside the drawing | `scanout_margin_with_the_decoders_running` | a decoder's worst case at full size |
 | MPEG-2's clocks a picture and a macroblock through the bridge against four memories, and where the bridge's clocks went; every picture against ffmpeg's decode (*MPEG-2 through the bridge, measured*) | `mpeg2_pace_measured` (ignored: two and a half minutes in a release build) | a change of pace: it prints and asserts none; a full-size stream |
+| JPEG's and H.264's clocks an MCU or a macroblock the same way, and all three on `sdram_burst` itself behind a test bridge, every doubleword the controller reads back held to what was written (*Writes, posted; JPEG and H.264 through the bridge, measured*) | `jpeg_pace_measured`, `h264_pace_measured`, and the `Controller` rows of all three (ignored) | a change of pace; the controller at 166 MHz, or beside the display |
+| the bridge's ordering, from outside and on every video test: when a decoder's read command is taken, every doubleword it gave its port 0 in an earlier clock has been written on the master port | every test that decodes (the `Order` probe) | a read and a write given in the same clock, which the two ports leave unordered and so does the bridge |
+| the write queue full: JPEG with every write answered 40 clocks after it is seen, the queue seen holding 32, the picture and its blits still right | `jpeg_decodes_with_its_write_queue_full` | a queue deeper than 32 |
 | H.264, Constrained Baseline: I and P pictures and a cropped one (30 x 18 of 32 x 32), every frame's md5 ffmpeg's, PIC_SIZE the cropped size, the blits byte for byte | `h264_streams_decode_through_the_gpu` (ignored: 27.6 s in a release build), run on 10 December 2026: `intra_32x32_qp26`, `p_32x32_dump`, `crop_30x18`, **10 frames, every one ffmpeg's** | a crop with a left or top offset: no stream here has one; the rest of the Baseline corpus, which `h264_dec`'s own tests decode |
 
 **Against deliberate faults**: `the_bench_catches_deliberate_faults`
@@ -2150,9 +2349,14 @@ their messages are from the run of 10 December 2026, package 0.3.2):
 | the 4:2:0 chroma row not halved | JPEG | "4391 bytes of memory differ" in the run of 0.3.2 (4499 when this table was first written, before the timing rounds moved the engine's clocks) |
 | full range converted with limited range's luma offset | JPEG | "3845 bytes of memory differ" |
 | green narrowed to six bits without rounding | JPEG | "1179 bytes of memory differ" |
-| a picture offered in the clock it rises, its last burst unwritten | the JPEG test as it stands (stalling memory) | "16 bytes of memory differ": the 4:4:4 image's last Cr row (31 bytes in the run of 0.3.2) |
+| a picture offered in the clock it rises, its last burst unwritten | the JPEG test as it stands (stalling memory) | "16 bytes of memory differ": the 4:4:4 image's last Cr row (31 bytes in the run of 0.3.2; 77 with the write queue) |
 | port 1 hands over the word in the next lane | MPEG-2 | "ipb_64x48 picture 1: 214 from ffmpeg's decode": the first P picture |
 | port 1 asks for a doubleword with nowhere to put its answer (added 12 December 2026 with the second doubleword's buffer) | MPEG-2 | "no interrupt in 5000000 clocks (STATUS 0x11, PEND 0x26)": a reference's words lost, the decoder waits for ever |
+| a picture offered with its last rows still in the write queue (added 12 December 2026 with the queue, as are the four after it) | JPEG, writes slow | "66 bytes of memory differ" |
+| a read command taken with writes queued | MPEG-2 | "decoder 1 had a read command taken with 623 of its doublewords written of 624 gathered": the `Order` probe; the pictures were right |
+| a burst's beats taken with the write queue full | JPEG, writes slow | "ff420_37x21_q5: 246 from ffmpeg's decode" |
+| a run of writes goes on with the head's data again | JPEG, writes slow | "ff420_37x21_q5: 156 from ffmpeg's decode" |
+| a write's third lane gathered into its second | JPEG | "ff420_37x21_q5: 241 from ffmpeg's decode" |
 | DEC_RELEASE never reaches the decoder | Motion JPEG | "no interrupt in 600000 clocks": the fourth picture never comes with three slots held |
 | the bitstream's bytes from the wrong end of each doubleword | JPEG | "PIC_INFO 0x200": the stream ended with no picture |
 | MPEG-2's rows read at JPEG's layout | two layouts | "10027 bytes of memory differ" |
@@ -2260,7 +2464,12 @@ Not proved:
   were asked for. A global alpha is done (*Blending*); a per-pixel one
   would want a surface format with alpha, which RGB565 has not.
 * **More than one request in flight** on the master port: the port's
-  shape forbids it, and the SDRAM bridge has to make up for it.
+  shape forbids it, and the SDRAM bridge has to make up for it. It is
+  now what bounds MPEG-2 and H.264 against the memory: each prediction
+  row is a fresh read, one at a time (*Writes, posted*'s *What is
+  left*); and a bridge to `sdram_burst` that keeps one read in the
+  controller at a time is measured there at twice the model's clocks a
+  read.
 * **The display reading the ring of lines past `SCAN_WHI` mid-line**:
   a line must not cross it.
 * **Timing at 100 MHz** for the build with JPEG and MPEG-2: *Routed
