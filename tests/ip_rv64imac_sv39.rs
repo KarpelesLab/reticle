@@ -238,6 +238,15 @@ const FAULTS: &[Fault] = &[
         find: "(cnt_m & ((priv == PRV_S) | cnt_s))",
         replace: "cnt_m",
     },
+    // A CSR access's legality is decided in X and registered into M
+    // (`m_csr_bad`, 2026-12-12): kept once set, an illegal access leaves
+    // every later one illegal.
+    Fault {
+        name: "a CSR access's illegality is kept for the accesses after it",
+        file: "rv64imac.v",
+        find: "m_csr_bad   <= x_csr_bad;",
+        replace: "m_csr_bad   <= m_csr_bad | x_csr_bad;",
+    },
     Fault {
         name: "a delegated interrupt ignores SIE and the mode",
         file: "rv64imac.v",
@@ -1230,7 +1239,7 @@ const SSTC_FAULTS: &[Fault] = &[
     Fault {
         name: "the stimecmp S-mode gating is ignored",
         file: "rv64imac.v",
-        find: "wire csr_stc_bad = m_csr_stc & (priv == PRV_S) & (~menvcfg_stce | ~mcen[1]);",
+        find: "wire csr_stc_bad = x_csr_stc & (priv == PRV_S) & (~menvcfg_stce | ~mcen[1]);",
         replace: "wire csr_stc_bad = 1'b0;",
     },
 ];

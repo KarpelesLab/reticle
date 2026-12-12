@@ -1271,14 +1271,9 @@ module rv64imac #(
     reg        m_asid_all;
     // Decoded in X (see `x_sys`, `x_csr_known`).
     reg [6:0]  m_sys;
-    reg        m_csr_known;
-    reg        m_csr_rowr;
-    reg        m_csr_ucnt;
-    reg [2:0]  m_csr_cnt;
+    reg        m_csr_bad;  // the CSR access is illegal (`x_csr_bad`)
     reg        m_csr_satp;
     reg        m_csr_irq;
-    reg        m_csr_stc;
-    reg        m_csr_dbg;
     reg        m_csr_seed;
     reg        m_canon_r;  // the address is canonical (`x_canon`)
     reg        m_tr_r;     // the access is translated (`m_tr`)
@@ -1562,8 +1557,10 @@ module rv64imac #(
     // `m_ir` in front of the decision that M traps, and so in front of
     // whether anything in the pipeline moves, which was the core's
     // longest path. What depends on the privilege and the CSRs of the
-    // moment (`csr_prv_ok`, `csr_cnt_ok`, `csr_tvm_bad`) is still decided
-    // in M.
+    // moment (`csr_prv_ok`, `csr_cnt_ok`, `csr_tvm_bad`) is decided in X
+    // too, with the CSR state, and registered as one flag (`m_csr_bad`,
+    // below, which says why that state cannot change in between); xRET's,
+    // WFI's and SFENCE.VMA's privilege checks are still M's.
     wire x_sfence = x_priv & ((x_ir[31:25] == 7'b0001001) | (x_ir[31:25] == 7'b0001011));
     // Svinval's ordering fences (funct7 0001100): a legal no-op here,
     // privilege-checked like SFENCE.VMA but flushing nothing.
@@ -1862,34 +1859,47 @@ module rv64imac #(
         end
     end
 
+    // Whether a CSR access is illegal, decided in X on the instruction in
+    // X and registered into M with it (`m_csr_bad`): decided in M, the
+    // privilege and the enables stood in front of the decision that M
+    // traps, and so of whether anything moves (the cached build's latest
+    // path, out of `priv` into `f_pc`'s enable). Nothing it reads changes
+    // between X and M without flushing X: `priv` and `dbg_mode` change
+    // only with a trap, an xRET or a debug entry, resume or program-buffer
+    // start or end, each of which redirects; and each enable is written
+    // only from a privilege above every one it gates (`mcounteren`,
+    // `mstatus.TVM`, `menvcfg.STCE` and `mseccfg` are M's and gate S and
+    // U; `scounteren` is S's and gates U), so between a write and an
+    // access it affects there is an xRET, which flushes X.
+    //
     // Bits 9:8 of the address are the lowest privilege that may touch it,
-    // bits 11:10 = 11 make it read-only (`m_csr_rowr`, decoded in X). The
-    // counters at C00..C1F are gated by `mcounteren` below M and by
-    // `scounteren` too in U; `m_csr_cnt` says which of the three it is,
-    // and none of them for the unimplemented ones, which no enable lets
-    // through below M.
-    wire cnt_m = |(m_csr_cnt & mcen);
-    wire cnt_s = |(m_csr_cnt & scen);
-    wire csr_cnt_ok  = ~m_csr_ucnt | (priv == PRV_M) | (cnt_m & ((priv == PRV_S) | cnt_s));
-    wire csr_prv_ok  = (priv >= m_csra[9:8]);
-    wire csr_tvm_bad = m_csr_satp & (priv == PRV_S) & mstatus_tvm;
+    // bits 11:10 = 11 make it read-only (`x_csr_rowr`). The counters at
+    // C00..C1F are gated by `mcounteren` below M and by `scounteren` too
+    // in U; `x_csr_cnt` says which of the three it is, and none of them
+    // for the unimplemented ones, which no enable lets through below M.
+    wire cnt_m = |(x_csr_cnt & mcen);
+    wire cnt_s = |(x_csr_cnt & scen);
+    wire csr_cnt_ok  = ~x_csr_ucnt | (priv == PRV_M) | (cnt_m & ((priv == PRV_S) | cnt_s));
+    wire csr_prv_ok  = (priv >= x_csra[9:8]);
+    wire csr_tvm_bad = x_csr_satp & (priv == PRV_S) & mstatus_tvm;
     // stimecmp in S needs menvcfg.STCE and mcounteren.TM (Sstc).
-    wire csr_stc_bad = m_csr_stc & (priv == PRV_S) & (~menvcfg_stce | ~mcen[1]);
+    wire csr_stc_bad = x_csr_stc & (priv == PRV_S) & (~menvcfg_stce | ~mcen[1]);
     // dcsr (0x7B0) and dpc (0x7B1) are accessible only in debug mode; any
     // access to them outside it is illegal (DEBUG only — they are unknown,
     // and so already illegal, when DEBUG = 0).
-    wire csr_dbg_bad = (DEBUG != 0) & m_csr_dbg & ~dbg_mode;
+    wire csr_dbg_bad = (DEBUG != 0) & x_csr_dbg & ~dbg_mode;
     // `seed` below M needs mseccfg.SSEED in S and USEED in U (Zkr's access
     // control table). Debug mode runs at M's privilege whatever `priv`
     // holds (the Debug spec), so a program-buffer access is M's. The
-    // read-only form is illegal in every mode, and is in `m_csr_rowr`.
-    wire csr_seed_bad = m_csr_seed & ~dbg_mode
+    // read-only form is illegal in every mode, and is in `x_csr_rowr`.
+    wire csr_seed_bad = x_csr_seed & ~dbg_mode
                       & (((priv == PRV_S) & ~mseccfg_sseed) | ((priv == PRV_U) & ~mseccfg_useed));
-    wire csr_wsel    = (m_f3[1:0] == 2'b01);
-    wire csr_wr      = csr_wsel | (m_ir[19:15] != 5'd0);
-    wire csr_bad     = ~m_csr_known | m_csr_rowr
+    wire x_csr_bad   = ~x_csr_known | x_csr_rowr
                      | ~csr_prv_ok | ~csr_cnt_ok | csr_tvm_bad | csr_stc_bad | csr_dbg_bad
                      | csr_seed_bad;
+    wire csr_wsel    = (m_f3[1:0] == 2'b01);
+    wire csr_wr      = csr_wsel | (m_ir[19:15] != 5'd0);
+    wire csr_bad     = m_csr_bad;
 
     wire [63:0] csr_old = (m_csra == 12'h344) ? mip_sw : csr_rdata;
     reg  [63:0] csr_wdata;
@@ -2909,14 +2919,9 @@ module rv64imac #(
             m_asid_val <= {ASIDLEN{1'b0}};
             m_asid_all <= 1'b0;
             m_sys       <= 7'd0;
-            m_csr_known <= 1'b0;
-            m_csr_rowr  <= 1'b0;
-            m_csr_ucnt  <= 1'b0;
-            m_csr_cnt   <= 3'd0;
+            m_csr_bad   <= 1'b0;
             m_csr_satp  <= 1'b0;
             m_csr_irq   <= 1'b0;
-            m_csr_stc   <= 1'b0;
-            m_csr_dbg   <= 1'b0;
             m_csr_seed  <= 1'b0;
             m_canon_r   <= 1'b0;
             sc_chk   <= 1'b0;
@@ -3036,14 +3041,9 @@ module rv64imac #(
                     m_asid_val <= x_r2[ASIDLEN-1:0];
                     m_asid_all <= (x_rs2 == 5'd0);
                     m_sys       <= x_sys;
-                    m_csr_known <= x_csr_known;
-                    m_csr_rowr  <= x_csr_rowr;
-                    m_csr_ucnt  <= x_csr_ucnt;
-                    m_csr_cnt   <= x_csr_cnt;
+                    m_csr_bad   <= x_csr_bad;
                     m_csr_satp  <= x_csr_satp;
                     m_csr_irq   <= x_csr_irq;
-                    m_csr_stc   <= x_csr_stc;
-                    m_csr_dbg   <= x_csr_dbg;
                     m_csr_seed  <= x_csr_seed;
                     m_canon_r   <= x_canon;
                     dt_sel   <= xt_sel;
