@@ -577,7 +577,6 @@ module rv64imac #(
     // from D (a prediction). X redirects nothing itself: see `x_misp`.
     wire        m_redirect;
     wire [62:0] m_target;
-    wire        d_redirect;
     wire [62:0] d_target;
     // A debug event (entry, resume, program-buffer start/end) also redirects
     // the fetch, with top priority. All 0 / inert when DEBUG = 0.
@@ -598,8 +597,10 @@ module rv64imac #(
     // flush: in a clock M or the debugger flushes, `redirect` is set by
     // them and their target taken, and the queue is emptied, so nothing
     // the fetch does reads it then; in every other clock the two agree.
-    // (The walker's `wk_stale` keeps `d_redirect`, from `d_go`.) `keep`,
-    // so that the two are not merged.
+    // The walker's `wk_stale`, by the fetch too, reads it with
+    // `~dbg_redirect`: a fetch walk never starts in a clock M redirects,
+    // so where it is read that is exactly D's redirect made from `d_go`.
+    // `keep`, so that the two are not merged.
     (* keep *) wire d_go;
     (* keep *) wire d_go_f;
     wire        x_go;
@@ -1079,7 +1080,6 @@ module rv64imac #(
                        :                      1'b0;
     wire d_pred = (BRANCH_PRED != 0) & d_legal & (has_c | ~d_bt[0])
                 & (d_is_jal | (d_is_branch & d_guess));
-    assign d_redirect   = d_go & d_pred;
     assign d_redirect_f = d_go_f & d_pred;
 
     // -----------------------------------------------------------------
@@ -2536,7 +2536,7 @@ module rv64imac #(
         end else if (wk_start & st_canon) begin
             wk_busy  <= 1'b1;
             wk_src_i <= ~wk_start_d;
-            wk_stale <= ~wk_start_d & d_redirect;
+            wk_stale <= ~wk_start_d & d_redirect_f & ~dbg_redirect;
             wk_wb    <= 1'b0;
             wk_lvl   <= 2'd2;
             wk_vpn   <= st_vpn;

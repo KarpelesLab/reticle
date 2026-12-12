@@ -238,6 +238,12 @@ const FAULTS: &[Fault] = &[
         find: "(cnt_m & ((priv == PRV_S) | cnt_s))",
         replace: "cnt_m",
     },
+    // Not planted: a fetch walk begun beside D's redirect left not stale
+    // (`wk_stale <= 1'b0` where it starts, which since 2026-12-12 reads
+    // the fetch's copy of whether D moves, `d_redirect_f`). It matters only
+    // to a walk that faults after D predicted away from it, which no
+    // program arranges; the fault was tried here and in the main corpus
+    // and went unnoticed in both.
     // A CSR access's legality is decided in X and registered into M
     // (`m_csr_bad`, 2026-12-12): kept once set, an illegal access leaves
     // every later one illegal.
