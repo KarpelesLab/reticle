@@ -461,6 +461,21 @@ pub enum PlaceError {
         others: Vec<String>,
         /// How many sites of the anchor's kind the part has.
         available: usize,
+        /// When a member of the group is assigned to a region, and so the
+        /// group has only the region to fit in: what the region had for it.
+        region: Option<Box<RegionRoom>>,
+    },
+    /// A cell assigned to a region found no site in it that it may take,
+    /// though the region holds as many as were assigned to it: every one
+    /// still free shares a pin, or a tile's own wires, with something placed
+    /// that wants another signal there.
+    RegionRefused {
+        /// The cell.
+        cell: String,
+        /// What the region had for it.
+        room: Box<RegionRoom>,
+        /// How many cells of the kind were assigned to the region.
+        needed: usize,
     },
     /// The netlist could not be read bit by bit, from the emitter's
     /// bit-level view.
@@ -498,6 +513,47 @@ pub enum PlaceError {
     },
 }
 
+/// What a region had for a cell that found no site in it: see
+/// [`PlaceError::NoDedicatedRun`] and [`PlaceError::RegionRefused`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RegionRoom {
+    /// The region's name.
+    pub region: String,
+    /// The cell assigned to it that is counted for, a member of the group.
+    pub member: String,
+    /// The kind of site that cell needs.
+    pub kind: String,
+    /// How many sites of that kind the region holds.
+    pub sites: usize,
+    /// How many of them hold a cell not assigned to the region.
+    pub by_others: usize,
+    /// How many of them hold a cell assigned to it.
+    pub by_its_own: usize,
+    /// The free ones, by the rule that refused the cell each, the most
+    /// common first.
+    pub refused: Vec<(String, usize)>,
+}
+
+impl fmt::Display for RegionRoom {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let free: usize = self.refused.iter().map(|(_, n)| n).sum();
+        write!(
+            f,
+            "region `{}` holds {} `{}` site(s): {} taken by cells assigned to it, {} by cells \
+             that are not, and {free} free",
+            self.region, self.sites, self.kind, self.by_its_own, self.by_others
+        )?;
+        if free > 0 {
+            write!(f, ", of which `{}` may take none:", self.member)?;
+            for (i, (why, n)) in self.refused.iter().enumerate() {
+                let sep = if i == 0 { " " } else { ", " };
+                write!(f, "{sep}{n} because {why}")?;
+            }
+        }
+        Ok(())
+    }
+}
+
 impl fmt::Display for PlaceError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -507,6 +563,7 @@ impl fmt::Display for PlaceError {
                 members,
                 others,
                 available,
+                region: None,
             } => write!(
                 f,
                 "`{cell}` is one of {members} cell(s) that the fabric's own dedicated wiring \
@@ -515,6 +572,33 @@ impl fmt::Display for PlaceError {
                  between its members have no mux on them, so each cell must sit on the one site \
                  the cell before it reaches. With it: {}",
                 others.join(", ")
+            ),
+            // In a region, what ran out is the region's, and what took it
+            // is the answer: the part's count says nothing.
+            PlaceError::NoDedicatedRun {
+                cell,
+                members,
+                others,
+                region: Some(room),
+                ..
+            } => write!(
+                f,
+                "`{cell}` is one of {members} cell(s) that the fabric's own dedicated wiring \
+                 holds in one rigid group (with it: {}), and no run of that shape is free \
+                 where `{}` is assigned: {room}. Such a group cannot be spread — the wires \
+                 between its members have no mux on them — so every member sits in the region \
+                 or none does; a larger region, or fewer different clock enables and resets \
+                 among the flip-flops assigned to it, is what makes room",
+                others.join(", "),
+                room.member
+            ),
+            PlaceError::RegionRefused { cell, room, needed } => write!(
+                f,
+                "`{cell}` found no `{}` site it may take in the region it is assigned to, \
+                 which {needed} cell(s) of that kind are: {room}. A larger region, or fewer \
+                 different clock enables and resets among the flip-flops assigned to it, is \
+                 what makes room",
+                room.kind
             ),
             PlaceError::NoSuchModule => f.write_str("the module is not part of the design"),
             PlaceError::NotAPrimitive { cell, kind } => write!(
@@ -4369,7 +4453,13 @@ pub fn place_keeping_rules(
         &mut placement,
         false,
     ) {
-        Err(PlaceError::RegionTooSmall { .. }) => {
+        Err(
+            PlaceError::RegionTooSmall { .. }
+            | PlaceError::RegionRefused { .. }
+            | PlaceError::NoDedicatedRun {
+                region: Some(_), ..
+            },
+        ) => {
             placement = Placement::new(netlist.instances.len(), graph.sites.len());
             legalise(
                 netlist,
@@ -6413,6 +6503,13 @@ fn exact_sites(
     // Each member's site, by its place in `m.members`, which is ascending:
     // what was an ordered map from member to site, in the same order.
     let mut out = scratch.fresh();
+    let join = scratch.join;
+    let tables = std::mem::take(&mut scratch.join_tables);
+    // With `join`, the first sites that fit but open a group, kept for when
+    // none of the tile's fits without opening one: a tile's two slices are
+    // tried in order, and a group whose own clock enable is on the second
+    // took the first, empty, and closed it to every other.
+    let mut opening: Option<Move> = None;
     let MoveScratch {
         at, taken, spare, ..
     } = scratch;
@@ -6482,15 +6579,29 @@ fn exact_sites(
             continue 'anchor;
         }
         if shared.allows_lifted(placement, &out) {
+            if join
+                && out.iter().any(|(member, site)| {
+                    !tables.contains(member) && shared.opens(placement, *member, *site)
+                })
+            {
+                if opening.is_none() {
+                    let mut kept = spare.pop().unwrap_or_default();
+                    kept.extend_from_slice(&out);
+                    opening = Some(kept);
+                }
+                continue 'anchor;
+            }
             if let Some(mut unused) = fallback {
                 unused.clear();
                 spare.push(unused);
             }
+            scratch.join_tables = tables;
             return Some(out);
         }
     }
     scratch.recycle(out);
-    fallback
+    scratch.join_tables = tables;
+    opening.or(fallback)
 }
 
 /// Whether a cell may be moved out of a macro's way ([`displaced`]): one
@@ -8217,7 +8328,17 @@ fn legalise(
         )
     });
 
-    for m in macros {
+    // The macros in the order they were found, and with `regions_first`
+    // those with a member a region confines before the others, as the
+    // single cells are: a group free to go anywhere that is seated first
+    // takes the region's slices for its own clock enable and reset, and the
+    // region's own group, which has nowhere else, finds none.
+    let confined = |m: &Macro| m.members.iter().any(|(i, _, _)| info[*i].region.is_some());
+    let mut macro_order: Vec<&Macro> = macros.iter().collect();
+    if regions_first {
+        macro_order.sort_by_key(|m| !confined(m));
+    }
+    for m in macro_order {
         legalise_macro(
             netlist,
             graph,
@@ -8227,6 +8348,7 @@ fn legalise(
             sites_by_kind,
             shared,
             placement,
+            regions_first,
         )?;
     }
     // Each kind's sites by tile, for `nearest_free`'s search outwards.
@@ -8239,6 +8361,7 @@ fn legalise(
         let kind = &netlist.instances[index].kind;
         let target = (to_grid(x, graph.width), to_grid(y, graph.height));
         let region = info[index].region.as_ref().map(|(rect, _)| rect);
+        let opening = opening_in(region.filter(|_| regions_first));
         let site = nearest_free(
             sites_by_kind,
             &by_tile,
@@ -8249,6 +8372,7 @@ fn legalise(
             shared,
             index,
             placement,
+            opening,
         );
         // A cell held near its pad for time, with none of those sites
         // left, goes to the nearest legal site of any: a late input is
@@ -8267,6 +8391,7 @@ fn legalise(
                         shared,
                         index,
                         placement,
+                        opening,
                     )
                 })
                 .flatten();
@@ -8291,6 +8416,67 @@ fn legalise(
         }
     }
     Ok(outside)
+}
+
+/// What the region `member` is assigned to has for it, as the placement
+/// stands: its sites of `member`'s kind, who holds the taken ones, and what
+/// refuses `member` each free one. `None` for a cell in no region.
+fn region_room(
+    netlist: &Netlist,
+    graph: &RoutingGraph,
+    sites_by_kind: &BTreeMap<String, Vec<usize>>,
+    member: usize,
+    info: &[Placeable],
+    shared: &SiteRules,
+    placement: &Placement,
+) -> Option<Box<RegionRoom>> {
+    let (rect, name) = info[member].region.as_ref()?;
+    let kind = netlist.instances[member].kind.clone();
+    let empty = Vec::new();
+    let sites = sites_by_kind.get(&kind).unwrap_or(&empty);
+    let (mut total, mut by_others, mut by_its_own) = (0usize, 0usize, 0usize);
+    let mut refused: BTreeMap<String, usize> = BTreeMap::new();
+    for site in sites {
+        let (x, y) = graph.sites[*site].tile;
+        if !rect.holds(x, y) {
+            continue;
+        }
+        total += 1;
+        match placement.instance_at(*site) {
+            Some(other) => {
+                let its_own = info[other]
+                    .region
+                    .as_ref()
+                    .is_some_and(|(_, region)| region == name);
+                if its_own {
+                    by_its_own += 1;
+                } else {
+                    by_others += 1;
+                }
+            }
+            None => {
+                let why = if info[member].may_take(*site) {
+                    shared.refusal(placement, member, *site).unwrap_or_else(|| {
+                        "the rest of its group finds no site beside it".to_owned()
+                    })
+                } else {
+                    "it is held to other sites for time or reach".to_owned()
+                };
+                *refused.entry(why).or_default() += 1;
+            }
+        }
+    }
+    let mut refused: Vec<(String, usize)> = refused.into_iter().collect();
+    refused.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    Some(Box::new(RegionRoom {
+        region: name.clone(),
+        member: netlist.instances[member].name.clone(),
+        kind,
+        sites: total,
+        by_others,
+        by_its_own,
+        refused,
+    }))
 }
 
 /// The error that fits an instance that found no site.
@@ -8327,6 +8513,27 @@ fn no_room(
                             .is_some_and(|(_, other)| other == name)
                 })
                 .count();
+            // A region with as many sites as it was assigned cells is not
+            // too small by the count, and saying so with the two numbers
+            // (`holds 144 site(s) and 128 cell(s) were assigned to it`)
+            // sent the reader nowhere: what refused the free ones is said.
+            if needed <= available
+                && let Some(room) = region_room(
+                    netlist,
+                    graph,
+                    sites_by_kind,
+                    index,
+                    info,
+                    shared,
+                    placement,
+                )
+            {
+                return PlaceError::RegionRefused {
+                    cell: netlist.instances[index].name.clone(),
+                    room,
+                    needed,
+                };
+            }
             PlaceError::RegionTooSmall {
                 region: name.clone(),
                 kind,
@@ -8405,9 +8612,34 @@ fn no_room(
 /// wirelength after annealing was within one per cent of sixty-four's.
 const OPENING: u64 = 16;
 
+/// What opening a group of shared pins costs a cell, in tiles
+/// ([`OPENING`]), or one held to `region` when the region's cells are
+/// seated first: farther than the region is across, so that such a cell
+/// joins a slice of its own clock enable and reset anywhere in the region
+/// before it opens another.
+///
+/// A region's slices are what it runs out of. Sixteen tiles is a fair price
+/// on the open die, where there is always another slice; in a region of a
+/// hundred slices holding eighty registers of four bits, each with an enable
+/// of its own, two bits of one register more than sixteen tiles apart open
+/// a slice each, and the region has none left for the last registers though
+/// it holds twice their flip-flops.
+fn opening_in(region: Option<&Rect>) -> u64 {
+    match region {
+        Some(rect) => {
+            OPENING
+                + u64::from(rect.x1.saturating_sub(rect.x0))
+                + u64::from(rect.y1.saturating_sub(rect.y0))
+                + 1
+        }
+        None => OPENING,
+    }
+}
+
 /// The free site of `kind` closest to `target`, inside `region` and among
 /// `allowed`, that `instance` may legally take, counting a site that opens
-/// a group of shared pins [`OPENING`] tiles farther than it is.
+/// a group of shared pins `opening` tiles farther than it is
+/// ([`opening_in`]).
 ///
 /// `allowed` is [`Placeable::allowed`]: the sites reachability left, or
 /// `None` for every site of the kind.
@@ -8422,6 +8654,7 @@ fn nearest_free(
     shared: &SiteRules,
     instance: usize,
     placement: &Placement,
+    opening: u64,
 ) -> Option<usize> {
     let sites = sites_by_kind.get(kind)?;
     // The answer is the legal site of least distance, counting an opening,
@@ -8438,7 +8671,7 @@ fn nearest_free(
             return;
         }
         let cost = if shared.opens(placement, instance, site) {
-            distance + OPENING
+            distance + opening
         } else {
             distance
         };
@@ -8499,16 +8732,52 @@ fn legalise_macro(
     sites_by_kind: &BTreeMap<String, Vec<usize>>,
     shared: &SiteRules,
     placement: &mut Placement,
+    regions_first: bool,
 ) -> Result<(), PlaceError> {
     let (tx, ty) = positions[m.anchor];
     let target = (to_grid(tx, graph.width), to_grid(ty, graph.height));
     let candidates = tiles_by_distance(target, graph.width, graph.height);
+    // The member a region holds, if any: the group fits in that region or
+    // nowhere, and with `regions_first` opens a slice there only when no
+    // slice of its own signals has room (`opening_in`).
+    let held = m
+        .members
+        .iter()
+        .map(|(i, _, _)| *i)
+        .find(|i| info[*i].region.is_some());
+    let opening = opening_in(
+        held.and_then(|i| info[i].region.as_ref())
+            .map(|(rect, _)| rect)
+            .filter(|_| regions_first),
+    );
     // The nearest tile that fits, counting one where a member would open a
     // slice [`OPENING`] tiles farther, as `nearest_free` does for a single
     // cell: a macro is a flip-flop too, and once [`registered_tables`] made
     // thousands of them, taking the nearest fit regardless gave every slice
     // of the Husky a clock before the flip-flops on their own were placed.
     let mut best: Option<(u64, Vec<(usize, usize)>)> = None;
+    // With the region's cells seated first, what a group opens is judged
+    // by its flip-flops and the like, not by its lookup tables. A table on
+    // a lane nothing else holds "opens" that lane's ways through, which is
+    // a group of shared pins too, and counted, every seating of a table and
+    // its flip-flop opened something: one beside its own clock enable, in a
+    // slice with three lanes free, cost what an empty slice did, the nearer
+    // of the two won, and a register of four bits took two slices or three.
+    let joining = regions_first && held.is_some();
+    let tables: Vec<usize> = if joining {
+        m.members
+            .iter()
+            .map(|(i, _, _)| *i)
+            .filter(|i| netlist.instances[*i].kind == "lut")
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut scratch = MoveScratch {
+        join: joining,
+        join_tables: tables.clone(),
+        ..MoveScratch::default()
+    };
     for (distance, ax, ay) in candidates {
         if best.as_ref().is_some_and(|(cost, _)| distance >= *cost) {
             break;
@@ -8524,12 +8793,12 @@ fn legalise_macro(
             ax,
             ay,
             false,
-            &mut MoveScratch::default(),
+            &mut scratch,
         ) {
-            let opens = sites
-                .iter()
-                .any(|(member, site)| shared.opens(placement, *member, *site));
-            let cost = distance + if opens { OPENING } else { 0 };
+            let opens = sites.iter().any(|(member, site)| {
+                !tables.contains(member) && shared.opens(placement, *member, *site)
+            });
+            let cost = distance + if opens { opening } else { 0 };
             if best.as_ref().is_none_or(|(c, _)| cost < *c) {
                 best = Some((cost, sites));
             }
@@ -8563,13 +8832,26 @@ fn legalise_macro(
             others,
             available: sites_by_kind.get(&kind).map_or(0, Vec::len),
             kind,
+            region: held.and_then(|member| {
+                region_room(
+                    netlist,
+                    graph,
+                    sites_by_kind,
+                    member,
+                    info,
+                    shared,
+                    placement,
+                )
+            }),
         });
     }
+    // By the member a region holds, when one is: the region is what the
+    // group ran out of.
     Err(no_room(
         netlist,
         graph,
         sites_by_kind,
-        m.anchor,
+        held.unwrap_or(m.anchor),
         info,
         shared,
         placement,
@@ -9355,6 +9637,15 @@ struct MoveScratch {
     at: Vec<Option<usize>>,
     /// [`exact_sites`]'s and [`macro_sites`]'s sites taken so far.
     taken: Vec<usize>,
+    /// Whether [`exact_sites`] looks through a tile for sites that open no
+    /// group of shared pins before it takes ones that do: set by the
+    /// legaliser for a group a region holds, when the region's cells are
+    /// seated first ([`opening_in`]). Otherwise the first sites that fit,
+    /// as every move and every other seating has it.
+    join: bool,
+    /// With `join`, the members whose opening is not counted: the group's
+    /// lookup tables (`legalise_macro` has why).
+    join_tables: Vec<usize>,
 }
 
 impl MoveScratch {
@@ -18164,6 +18455,7 @@ mod tests {
                     &shared,
                     instance,
                     &placement,
+                    OPENING,
                 )
             };
             let outwards = ask(&by_tile);
