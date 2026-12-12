@@ -25,7 +25,7 @@ use crate::ir::{
 };
 use crate::source::Span;
 use crate::synth::PassStats;
-use crate::synth::eval::{Env, eval};
+use crate::synth::eval::{Env, NoEnv, eval};
 use crate::synth::opt::const_fold::simplify;
 use crate::synth::opt::replace_operands;
 use crate::synth::util::{
@@ -175,6 +175,24 @@ pub(super) struct Exec<'a> {
 
 /// Resolves nets through the executor's blocking values for constant
 /// evaluation.
+///
+/// It resolves **one level only**. The expression [`Exec::try_const`] is
+/// given is unsubstituted, so a net in it means the net's current blocking
+/// value. But that value was substituted when it was assigned, so a net
+/// *inside* it means the net as it was on entry to the process (or as it
+/// was when the value was built) — never its current blocking value. That
+/// is what [`SNode::Hold`] lowers to: `live[0] = x[0];` leaves `live` the
+/// value `{live[1], x[0]}`, whose `live` is the vector before the
+/// process, and `cnt = cnt + 1;` leaves `cnt + 1` reading the register.
+/// Resolving those inner nets through the blocking map again read the
+/// value inside itself, without end: synthesis recursed until the stack
+/// overflowed on a counter tested after its increment
+/// (`cnt = cnt + 1; if (cnt == 3) ...`), and on a vector written one bit
+/// at a time and tested in an `if` before its last bit was written. Where
+/// it did not recurse it could fold to the wrong constant: after
+/// `a = b; b = 1'b1;`, `a` is the old `b`, not `1`. So the inner nets are
+/// evaluated with nothing known, and the depth of the evaluation is the
+/// depth of the expression, with no cycle possible.
 struct BlockingEnv<'b> {
     m: &'b Module,
     nodes: &'b [SNode],
@@ -185,7 +203,7 @@ impl Env for BlockingEnv<'_> {
     fn net(&mut self, net: NetId) -> Option<Const> {
         let sid = *self.blocking.get(&net)?;
         match self.nodes[sid] {
-            SNode::Expr(e) => eval(self.m, e, self),
+            SNode::Expr(e) => eval(self.m, e, &mut NoEnv),
             _ => None,
         }
     }

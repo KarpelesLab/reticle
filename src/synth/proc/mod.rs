@@ -1778,6 +1778,81 @@ mod tests {
         assert!(text(&m).contains("assign %y = %a"));
     }
 
+    /// `cnt = cnt + 1; if (cnt == 3) hit <= 1; else hit <= 0;`: a
+    /// condition read after a blocking update whose value reads the net
+    /// itself. Deciding whether the condition was constant resolved the
+    /// `cnt` inside `cnt + 1` through the blocking values again, which is
+    /// `cnt + 1` again, and the lowering recursed until the stack
+    /// overflowed. With the fault back this test does not fail: it aborts
+    /// the test binary.
+    #[test]
+    fn a_condition_on_a_value_that_reads_itself_lowers() {
+        let mut b = ModuleBuilder::new("m", span());
+        let clk = b.input("clk", Type::bit());
+        let cnt = b.output_reg("cnt", Type::bits(4));
+        let hit = b.output_reg("hit", Type::bit());
+        let cv = b.net(cnt);
+        let one = b.const_u64(4, 1);
+        let three = b.const_u64(4, 3);
+        let inc = b.add(cv, one);
+        let is3 = b.eq(cv, three);
+        let (t, f) = (b.const_bit(true), b.const_bit(false));
+        let mut p = b.process(None, ProcessKind::posedge(clk));
+        p.blocking(cnt, inc);
+        let mut then = b.block();
+        then.nonblocking(hit, t);
+        let mut els = b.block();
+        els.nonblocking(hit, f);
+        p.if_(is3, then.finish(), els.finish());
+        b.end_process(p);
+        let mut m = b.finish();
+        let (stats, diags) = lower(&mut m);
+        assert!(diags.is_empty());
+        assert_eq!(stats.get("flip-flops"), 2);
+        let t = text(&m);
+        assert!(t.contains("eq(add(%cnt, 4'd1), 4'd3)"), "{t}");
+    }
+
+    /// `a = b; b = 1; if (a) q <= 1; else q <= 0;` in a clocked process:
+    /// `a` is the register `b` as it was, and the condition is not
+    /// constant. Resolving the `b` inside `a`'s value through the blocking
+    /// values read the `1` assigned after it, so the `if` was decided
+    /// statically and `q` loaded a constant one. This test fails with that
+    /// fault back.
+    #[test]
+    fn a_condition_reads_the_value_a_net_had_when_it_was_copied() {
+        let mut b = ModuleBuilder::new("m", span());
+        let clk = b.input("clk", Type::bit());
+        let clr = b.input("clr", Type::bit());
+        let q = b.output_reg("q", Type::bit());
+        let breg = b.output_reg("b", Type::bit());
+        let a = b.add_reg("a", Type::bit());
+        let (av, bv, clrv) = (b.net(a), b.net(breg), b.net(clr));
+        let (t, f) = (b.const_bit(true), b.const_bit(false));
+        let mut p = b.process(None, ProcessKind::posedge(clk));
+        p.blocking(a, bv);
+        p.blocking(breg, t);
+        let mut then = b.block();
+        then.nonblocking(q, t);
+        let mut els = b.block();
+        els.nonblocking(q, f);
+        p.if_(av, then.finish(), els.finish());
+        let mut clear = b.block();
+        clear.blocking(breg, f);
+        p.if_(clrv, clear.finish(), Vec::new());
+        b.end_process(p);
+        let mut m = b.finish();
+        let (_, diags) = lower(&mut m);
+        assert!(diags.is_empty());
+        let t = text(&m);
+        // `q <= b`, which the flip-flop mapping writes as a reset to one
+        // driven by `b` over a data input of zero.
+        assert!(
+            t.contains("cell q$ff dff pos srst pos 1'd1 (clk=%clk, d=1'd0, rst=%b) -> (q=%q)"),
+            "{t}"
+        );
+    }
+
     #[test]
     fn assign_kind_helpers() {
         let mut b = ModuleBuilder::new("m", span());
