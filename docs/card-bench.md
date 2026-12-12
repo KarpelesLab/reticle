@@ -435,6 +435,23 @@ placement; what it does not say is how far the part's own margin goes.
 
 ## What is CHECKED on hardware
 
+**The 12 December 2026 flow, on the part.** Master at `f8242722` -- the
+seedless 7-series placer with macros displacing, the router's graph
+lookahead, timing-driven by default -- built this design as "Building it"
+says in 155 s: `routed timing estimate: clk_pll 7.34 ns of 8.93 ns`, against
+9.08 ns for the build that worked on 11 December. 203 004 bits decoded, 0
+unexplained, the arcs exactly the router's. Loaded into SRAM it answered
+`?` with `00000000000000000000000001000800`, `k` exactly five times out of
+five, and `s` with `00000000000000001458000EC000A500` (the slow etu 5208,
+state idle, `lost_q` 0). A burst of 200 `k` gave 22 lines, all exact: the
+emitter's request queue holds 16 and drops the rest, as written. The card
+was never activated. `examples/basys3/selftest.v` built by the same flow
+(with `ip/bus/uart/rtl/uart_tx.v`, which it instantiates; sys 5.19 ns of
+10 ns) printed `EADBEEF00003FFC200000000A5C31F<seq>` with the sequence
+counting: carry, block RAM, distributed RAM, PLL count and PLL lock all
+pass. What this does not show: margin, temperature, or the card and
+display halves under traffic.
+
 **The FPGA as the SE's MCU, 10 October 2026.** `A`, `P`, `F`, then `W`: the
 board alone ran the secure element -- SESSION_START, then a ticker or a
 status event for every turn the SE ended -- and the SE drew its PIN screen,
