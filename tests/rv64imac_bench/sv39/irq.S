@@ -1,6 +1,7 @@
 // Interrupts with S mode, no paging: delegation by mideleg, the sip /
 // sie views, SEIP from the supervisor external line and from software,
-// priority of M-level over S-level, vectored stvec, WFI in S.
+// priority of M-level over S-level, vectored stvec, WFI in S, and a
+// vectored stvec and mtvec whose base's low bits carry into the rest.
 //
 // Every check is numbered; the program halts with the number of the
 // first that fails, or 0.
@@ -206,7 +207,70 @@ s_5:
     li t5, 0x8000000000000009
     li t6, 26
     bne s9, t5, fail
+
+    // ---- vectors past a boundary of the base's low bits -------------------
+    // The core adds an interrupt's cause into the low four bits of the
+    // vector base (address bits 5:2) and carries out of them separately;
+    // a base 4 bytes below a 64-byte boundary carries for every cause.
+    TO_M
+    la t0, m_vectors2
+    ori t0, t0, 1
+    csrw mtvec, t0
+    la t0, s_vectors2
+    ori t0, t0, 1
+    csrw stvec, t0
+    li t0, MPP_S | SSTATUS_SIE
+    csrw mstatus, t0
+    la t0, s_6
+    csrw mepc, t0
+    mret
+s_6:
+    // 27: an SSI through stvec's vector 1, past the boundary.
+    li s4, 0
+    csrsi sip, 2
+    nop
+    nop
+    CHECKI(s4, 1, 27)
+    // 28: an MSI, taken in M from S, through mtvec's vector 3.
+    li s4, 0
+    li t0, DEV_IRQ
+    li t1, 1
+    sd t1, 0(t0)
+    nop
+    nop
+    CHECKI(s4, 3, 28)
     j pass
+
+    // Each base 4 bytes below a 64-byte boundary; vector 0, where every
+    // exception goes, is the handler itself.
+    .balign 64
+    .skip 60
+s_vectors2:
+    .option push
+    .option rvc
+    c.j s_handler
+    c.nop
+    c.li s4, 1
+    c.j s_handler
+    c.li s4, 2
+    c.j s_handler
+    c.li s4, 3
+    c.j s_handler
+    .option pop
+    .balign 64
+    .skip 60
+m_vectors2:
+    .option push
+    .option rvc
+    c.j m_handler
+    c.nop
+    c.li s4, 1
+    c.j m_handler
+    c.li s4, 2
+    c.j m_handler
+    c.li s4, 3
+    c.j m_handler
+    .option pop
 
     .balign 4
 s_vectors:

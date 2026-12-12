@@ -6,7 +6,7 @@
 //! | Program | What it checks |
 //! |---------|----------------|
 //! | `deleg.S` | `misa`; which bits of `medeleg` and `mideleg` exist; `sstatus` as a view of `mstatus`; MPP's WARL; the mode each trap lands in with and without delegation, a delegated exception from M staying in M; `sepc` / `stval` / SPP; SRET into U; U's illegal SRET, `sstatus`, WFI, SFENCE.VMA and counters; TSR, TW and TVM; `mcounteren` / `scounteren` for `cycle`, `time` and `instret` |
-//! | `irq.S` | `sie` / `sip` as views through `mideleg`; a delegated interrupt not taken in M; SIE in S; SSIP and STIP from software, SEIP from the `irq_s_external` line; a machine interrupt in S going to M with MIE clear; M-level before S-level; vectored `stvec`; WFI in S waking with SIE clear |
+//! | `irq.S` | `sie` / `sip` as views through `mideleg`; a delegated interrupt not taken in M; SIE in S; SSIP and STIP from software, SEIP from the `irq_s_external` line; a machine interrupt in S going to M with MIE clear; M-level before S-level; vectored `stvec`; WFI in S waking with SIE clear; a vectored `stvec` and `mtvec` whose every vector carries out of the base's low four bits |
 //! | `sv39.S` | a three-level walk to a 4 KiB page; a 2 MiB and a 1 GiB superpage, data and code through them; misaligned superpages; an invalid PTE, a read-only page, A clear, D clear (load, store, AMO, LR), W without R, a level-0 pointer, a reserved bit: each the right cause with the virtual address in `xtval`; SFENCE.VMA after setting D and after moving a page; SUM for loads and stores, and S never executing a U page; MXR; fetch faults with `xepc` and `xtval`, including an instruction straddling into an unmapped page; non-canonical addresses on all three kinds of access; page faults delegated to S; U running code through a U mapping and faulting when it returns to an S page; MPRV with MPP = S and U; back to Bare |
 //!
 //! Each also loads a word, a half-word and a byte at known offsets
@@ -178,6 +178,22 @@ struct Fault {
 }
 
 const FAULTS: &[Fault] = &[
+    // An interrupt's vector is added in two parts, the cause into the base's
+    // low four bits and the carry out of them choosing the upper bits or
+    // those plus one (2026-12-12): irq.S's checks 27 and 28 take a vector
+    // past such a carry.
+    Fault {
+        name: "stvec's interrupt vector drops the carry out of the base's low bits",
+        file: "rv64imac.v",
+        find: "wire [61:0] stvec_irq   = {stvec_lo[4] ? stvec_hi1 : stvec_base[61:4], stvec_lo[3:0]};",
+        replace: "wire [61:0] stvec_irq   = {stvec_base[61:4], stvec_lo[3:0]};",
+    },
+    Fault {
+        name: "mtvec's interrupt vector drops the carry out of the base's low bits",
+        file: "rv64imac.v",
+        find: "wire [61:0] mtvec_irq   = {mtvec_lo[4] ? mtvec_hi1 : mtvec_base[61:4], mtvec_lo[3:0]};",
+        replace: "wire [61:0] mtvec_irq   = {mtvec_base[61:4], mtvec_lo[3:0]};",
+    },
     // The data TLB is looked up on rs1 and the immediate, not their sum
     // (2026-12-12): the carries the sum would have are each planted wrong,
     // and sv39.S's checks 74 to 76 reach a page through such a carry.

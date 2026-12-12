@@ -2049,8 +2049,21 @@ module rv64imac #(
     // the core's longest path. (Written as one choice of two sums, the
     // synthesis shares the two adders behind a multiplexer on their
     // operands, which puts the adder back after the decision.)
-    wire [61:0] trap_base_s = stvec_base + ((stvec_vec & m_irq) ? {58'd0, irq_code} : 62'd0);
-    wire [61:0] trap_base_m = mtvec_base + ((mtvec_vec & m_irq) ? {58'd0, irq_code} : 62'd0);
+    //
+    // And the interrupt's vector is added before it is known whether M
+    // takes an interrupt (`m_irq`, which comes late), and in two parts: the
+    // cause (at most 15) into the base's low four bits, and the carry out
+    // of them choosing between the base's upper bits and those plus one,
+    // which is added from the register alone. A 62-bit adder behind the
+    // interrupt lines was the PMP build's latest path.
+    wire [57:0] stvec_hi1   = stvec_base[61:4] + 58'd1;
+    wire [57:0] mtvec_hi1   = mtvec_base[61:4] + 58'd1;
+    wire [4:0]  stvec_lo    = {1'b0, stvec_base[3:0]} + {1'b0, irq_code};
+    wire [4:0]  mtvec_lo    = {1'b0, mtvec_base[3:0]} + {1'b0, irq_code};
+    wire [61:0] stvec_irq   = {stvec_lo[4] ? stvec_hi1 : stvec_base[61:4], stvec_lo[3:0]};
+    wire [61:0] mtvec_irq   = {mtvec_lo[4] ? mtvec_hi1 : mtvec_base[61:4], mtvec_lo[3:0]};
+    wire [61:0] trap_base_s = (stvec_vec & m_irq) ? stvec_irq : stvec_base;
+    wire [61:0] trap_base_m = (mtvec_vec & m_irq) ? mtvec_irq : mtvec_base;
 
     // ---- data translation ---------------------------------------------------
     wire        m_mem   = m_load | m_store | m_amo;
