@@ -443,18 +443,127 @@ as it always has. With several, the testbench drives every clock with
 Only the value at the call counts: a clock set high and low again between
 two calls has no edge. `time()` counts calls to `step` and `advance`.
 
-**A clock the design's own state produces is refused.** A divider
-(`div <= ~div` on `clk`, and processes on `posedge div`) changes at the
-commit of `clk`'s domain, and the event simulator then runs the `div`
-processes in a later delta of the *same* time slot, after that commit:
-a second round of edges in one slot. This model has one round, so the
-clock is refused by name (`GeneratedClock`), and so is a clock out of
-logic that reads a register or a memory (a gate on a registered enable).
-It would fall out of the model as a loop — settle, look at the clocks
+**A clock the design's own state produces runs in rounds.** A divider
+(`div <= ~div` on `clk`, and processes on `posedge div`), a gate on a
+registered enable (`assign g = clk & en_q`), a ripple counter whose
+stages each run on the falling edge of the one before: such a clock
+changes at the commit of another domain, and the event simulator runs
+what it clocks in the next delta of the *same* time slot, after that
+commit. `advance` does the same. After the commit it settles, looks at
+every clock again, and runs the domains whose clocks changed as another
+round, which reads the state the commit left and commits in its turn,
+until a round changes no clock and fires no reset. A ripple counter of
+four stages, with a process on its top stage, is five rounds in one
+call. Each round is one delta of the event simulator: an asynchronous
+reset a commit raises is found in the settle after it, its value read
+from the state the next round's edges read, and its force lands with
+that next round's commit. A design whose clocks all come from inputs
+never runs a second round: after its commit it settles as it always did
+(not measured, since nothing on that path is new but the test for it). A
+slot whose rounds do not end (a clock that keeps toggling itself) stops
+after twice as many rounds as there are domains and resets, with an
+error, as the event simulator stops at its limit of events a slot.
+
+What a later round may read is narrower than what the first may. A
+register read directly has the value the earlier rounds committed: the
+event simulator lands every non-blocking assignment of a delta before
+any process of the next one runs. **A net of logic on such a register
+does not have one answer**: in the event simulator its driver is queued
+in the same active region as the process the new edge wakes, and which
+runs first decides whether the process reads the old value or the new
+one. `a_read_through_logic_at_a_generated_edge_is_a_race` shows it on
+the event simulator itself: a process on `posedge div` reading `cnt`,
+which the same commit counts, gets the new count directly; through one
+gate it gets the old count when the writing process assigns `div` before
+`cnt` and the new one when it assigns `cnt` first; through two gates it
+gets the old count either way. No order a compiled engine could fix
+would copy that, so such a read is refused, by the process, the net and
+the clock, as `GeneratedClock`: a process or cell on a clock out of the
+design's state that reads logic on another domain's registers, or on a
+memory. Logic on its own domain's registers, or on inputs only, has not
+changed in the slot before its edge and is taken; so is a cell's clock
+pin. (`racy` in `generated_clock.rtl` is the shape refused, and stays in
+the census as refused.)
+
+**What this said before, and why it changed.** It said a clock out of a
+register or a memory, directly or through logic, is refused by name
+(`GeneratedClock`), because "this model has one round", and that rounds
+"would fall out of the model as a loop — settle, look at the clocks
 again, run what changed — but which values the second round's processes
 see then depends on how the event simulator orders a commit's fan-out
 against the processes it wakes, and that is not something this engine
-has been checked against.
+has been checked against". It has been now, and the answer split in two:
+for a register read directly the order does not matter, because the whole
+of a delta's non-blocking region lands before the next delta runs
+anything; for logic on such a register it does, and that part is still
+refused, with the reason narrowed to say which read it is. The probe
+that showed it, a divider read directly, through one gate and through
+two, was run on the event simulator before the engine changed, and
+became the race test. The tests that pin the event simulator's side assert its values
+alone, so they say the same whatever the compiled engine does.
+
+The same change moved where a reset raised in the slot of an edge reads
+its value. The engine used to note only a reset's *release* in the
+settle before an edge and find a rise in the settle after the commit,
+which computed the reset's value from the state the edge had just
+committed. The event simulator's reset process runs in the slot's first
+delta, beside the processes the edge woke, and reads what they read: with
+one clock that never showed, because the process a reset belongs to runs
+at its own edge and takes its reset branch from the state before either
+way; with two it did, and
+`a_reset_with_another_clocks_edge_reads_the_state_before_it` (a reset of
+a register on `a` whose value is a register on `b`, raised with `b`'s
+edge) read 9 where the event simulator reads 5. A reset found in the
+settle before an edge now computes its value there and lands with the
+edge's commit, which is the same thing a round does.
+**Checked**, for clocks the design makes, in `tests/sim_compiled.rs`
+against the event simulator. Two tests pin the event simulator's side
+alone: `the_event_simulator_takes_a_generated_edge_in_the_slot_that_made_it`
+(a ripple counter has counted a whole edge, carries included, by the end
+of the slot; a process on a divided clock reads what that slot's earlier
+commits left) and the race test above. `generated_clocks_agree_under_random_stimulus`
+runs the four eligible modules of `testdata/sim/compiled/generated_clock.rtl`
+— a divide-by-2 then divide-by-3 chain with processes on both edges of
+both divided clocks, two clocks gated by registered enables (one taken at
+the falling edge, glitch-free, and one at the rising edge, whose gated
+clock rises and falls a round after the edge that made it), a four-stage
+ripple counter with an asynchronous clear, and `resync`, a reset out of a
+register raised in the same commit as a divided clock's edge — for
+20 000 time slots each, the one input clock flipped in three slots of
+four and the other inputs changed in the fourth, every net and memory
+element compared after every slot, and asserts that the values each
+module is about moved. The corpus sweeps run the same modules too.
+`a_reset_with_another_clocks_edge_reads_the_state_before_it` holds the
+reset change above.
+
+Six faults were planted to see them caught. Taking no second round
+(generated edges a slot late), and committing every domain in a later
+round, were each caught by the random test and both corpus sweeps; the
+second also by the unit test `a_generated_clock_runs_in_a_second_round`.
+Not refusing the race made `racy` eligible, and the sweeps then found
+`racy.snap` diverging within ten slots, besides the race test's and the
+census's own failures: the compiled engine's settled answer is not the
+event simulator's there, which is the refusal's reason measured rather
+than argued. Finding a reset raised with an edge only after the commit
+was caught by the cross-clock reset test (compiled 9, event 5) and by
+`asynchronous_resets_agree_under_random_stimulus`. Forcing a round's
+resets before its edges ran was caught only once `resync` was added for
+it — no other module raises a reset in a later round. Running the side
+effects of combinational processes again in every round was **not**
+caught: no module here has one, and the event simulator counts them its
+own way anyway ([What it does not do](#what-it-does-not-do)).
+
+What these would not catch: a glitch, a clock that changes and changes
+back within one settle — the event simulator may see two edges where
+the engine, which looks only at settled values, sees none; none of these
+clocks can make one, since none has two paths from one change. Nor a
+domain that fires twice in one slot reading its own registers through
+logic, a reset forced by a later round that changes a clock in the same
+commit as an edge does, or an input changed in the slot of an edge. And
+`set` followed by `get` with no `advance` between settles and forces
+resets but takes no edge: a reset that changes a generated clock between
+two calls has that edge taken at the next `advance`, where the event
+simulator takes it in the reset's own slot.
 
 **Checked**, in `tests/sim_compiled.rs` against the event simulator:
 `several_clocks_agree_under_random_stimulus` runs every module of
@@ -516,7 +625,7 @@ before any of their non-blocking assignments lands. The cases:
 | released between edges | `posedge rst_n` is not in the list: nothing | nothing until the edge |
 | held across an edge | the body takes its reset branch | the same: the edge reads the reset as the body does |
 | held, with a second control (`set`) | runs on the edges of each, not their levels: releasing the reset leaves it reset until the next clock | the same, because a reset fires on its rise, not its level |
-| changed together with the clock edge | the edge samples the old values; the reset's assignments land after | `set` then `step` with no settle between: the same |
+| changed together with the clock edge | the edge samples the old values; the reset process runs beside it, reads the same, and its assignments land with the edge's | `set` then `step`: found in the settle before the edge, its value read there, forced with the commit: the same (it used to be found after the commit, and read its value there) |
 | raised by logic the edge changes (`rst_n & run`, `run` cleared at the edge) | acts right after the edge | the settle after the commit, the same |
 | rising and falling between two settles, or a glitch inside one | may act on it | not seen |
 | resets re-triggering each other forever | stops at its limit of events a slot | stops after one settle more than there are resets, with an error |
@@ -585,7 +694,7 @@ be:
 | Requirement | What breaks it |
 |-------------|----------------|
 | every process combinational, clocked or a time-zero initialiser | a `free` process, a `wait`, a delayed assignment |
-| every clock driven from outside, directly or through logic on inputs | a clock out of a register or a memory (a divider, a gate on a registered enable); a process on every change of a vector; a cell whose clock is an expression rather than a net |
+| every clock driven from outside, or from the design's state and read only where that is not a race | a process on a clock out of the design's state that reads logic on another domain's registers or on a memory; a process on every change of a vector; a cell whose clock is an expression rather than a net |
 | no level-sensitive storage | a `dlatch`, or a combinational unit that leaves a bit unassigned on some path, of a net another unit or a port reads |
 | one driver per bit | two drivers of the same bit, `tristate`, an unresolved black box |
 | no combinational loop | a cycle among the combinational units |
@@ -609,6 +718,22 @@ which asserts that they qualify. (That they did not before is read from
 the old `scan`, which refused any second clock net; it was not run.) A
 process on `posedge a or posedge b` was refused as well before, and is a
 domain now.
+
+After that the row was "every clock driven from outside, directly or
+through logic on inputs", refusing "a clock out of a register or a
+memory (a divider, a gate on a registered enable)". Rounds of edges in
+one `advance` took that out, but for a read through logic on another
+domain's state at such a clock's edge, where the event simulator's own
+answer depends on its process order ([Several clocks](#several-clocks)).
+No corpus module and no top of `ip/` was refused for a generated clock,
+so the census only gained `generated_clock.rtl`'s four modules, three
+eligible and `racy` refused, and nothing else moved. For `ip/` that was
+checked rather than assumed: every module declared under an `rtl`
+directory, 242 tops, was run through `check` with the new rule and again
+with the old one put back, and the two listings are identical (226
+eligible). The library's generated clocks (`i2s_bclk`, `sclk_q`,
+`scl_q`, `sd_clk_q` and the like) go to pins; nothing inside clocks on
+them.
 
 ### What it does not do
 
@@ -1324,7 +1449,8 @@ them print what xsim prints, from 18 before this work):
   before and after every clock edge, over every eligible module of
   `testdata/sim/`, `testdata/synth/` and the `ip/` library; a design with
   several clocks is driven by flipping them at random, simultaneous edges
-  included ([Several clocks](#several-clocks)). An `x` on the
+  included, and a design that makes its own clocks by flipping its
+  input clock ([Several clocks](#several-clocks)). An `x` on the
   event side counts as a divergence, not an excuse. It also keeps
   `testdata/sim/compiled_eligibility.txt`, a golden census of which
   corpus module qualifies and, for the rest, exactly why not.
