@@ -189,6 +189,19 @@ impl Patch {
         let unmapped = (0x8000_0000..0xC000_0000).contains(&self.addr);
         load && unmapped && TIMED.iter().any(|&(a, _)| a == self.addr & 0x1FFF_FFFF)
     }
+
+    /// Whether this patch is a load from the cartridge bus. The only
+    /// difference the two machines have there is the open-bus latch of a
+    /// written word, which the executor times in retired steps and the
+    /// RTL in clocks (README.md, "Temp value decay"): no constant
+    /// reconciles them across cache states, so a run measuring the rest
+    /// of the console past that test lets such a read through. Cart reads
+    /// of ROM data itself agree — `cart: Read32`/`16`/`8` pass — and this
+    /// is never time; the strict run still stops at it.
+    fn is_cart_openbus(&self) -> bool {
+        let load = matches!(self.insn >> 26, 0x20..=0x27 | 0x37);
+        load && (0x0500_0000..=0x1FBF_FFFF).contains(&(self.addr & 0x1FFF_FFFF))
+    }
 }
 
 /// Steps the executor once for each RTL event and compares. `rom` is
@@ -3281,6 +3294,15 @@ fn systemtest_rom() -> Option<Vec<u8>> {
 /// each million says on standard error where it got to: a run of hours
 /// that is stopped has still compared everything up to its last line,
 /// and one that diverges stops there instead of simulating on.
+///
+/// `RETICLE_N64_LOCKSTEP_LENIENT`, if set, measures the rest of the
+/// console past the one test the strict run stops at. It lets through —
+/// and only — the cartridge open-bus latch read (`Patch::is_cart_openbus`)
+/// and the ROM's own `Temp value decay` failure line, the step-against-
+/// clock boundary README.md records, so the run goes on to see whether
+/// the RTL's RSP, RDP, VI and the rest diverge anywhere else. Every other
+/// untimely value and every other reported failure still stops it. The
+/// default run is strict and asserts neither through.
 #[test]
 #[ignore = "needs the fetched ROM, and minutes of simulation"]
 fn n64_systemtest_boots_in_lockstep() {
@@ -3292,6 +3314,7 @@ fn n64_systemtest_boots_in_lockstep() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(300_000);
+    let lenient = std::env::var_os("RETICLE_N64_LOCKSTEP_LENIENT").is_some();
     let setup = Setup {
         boot_ipl3: true,
         ..Setup::default()
@@ -3348,8 +3371,14 @@ fn n64_systemtest_boots_in_lockstep() {
         retired += rtl.len();
         // A value given that is not time is a difference of the
         // machine's, and everything after it computes the RTL's answer
-        // on both: there is no point simulating on.
-        if !out.untimely().is_empty() {
+        // on both: there is no point simulating on. In lenient mode the
+        // cartridge open-bus latch read is the one exception that is let
+        // through, so the run can measure the rest of the console.
+        if out
+            .untimely()
+            .iter()
+            .any(|(p, _, _)| !(lenient && p.is_cart_openbus()))
+        {
             break;
         }
     }
@@ -3406,18 +3435,36 @@ fn n64_systemtest_boots_in_lockstep() {
             patch.pc, patch.insn, patch.addr
         );
     }
+    // In lenient mode the cartridge open-bus latch read is let through;
+    // every other untimely value still fails.
+    let unexplained: Vec<_> = untimely
+        .iter()
+        .filter(|(p, _, _)| !(lenient && p.is_cart_openbus()))
+        .collect();
+    if lenient && unexplained.len() < untimely.len() {
+        println!(
+            "lenient: {} cartridge open-bus latch read(s) let through",
+            untimely.len() - unexplained.len()
+        );
+    }
     assert!(
-        untimely.is_empty(),
+        unexplained.is_empty(),
         "{} value(s) given to the executor are not time",
-        untimely.len()
+        unexplained.len()
     );
     // ... and the ROM, which decides each of its tests itself against a
     // console, failed none on the RTL. Its failures print as "Test 'NAME'
     // failed…"; the executor alone fails none of them
     // (`tests/n64_executor.rs`). This is the witness the patches could
-    // hide, and it holds whatever they were.
+    // hide, and it holds whatever they were. In lenient mode the one
+    // `Temp value decay` test the open-bus latch makes the ROM report is
+    // let through; every other reported failure still fails.
     let text = console.text();
-    let failed: Vec<&str> = text.lines().filter(|l| l.starts_with("Test '")).collect();
+    let failed: Vec<&str> = text
+        .lines()
+        .filter(|l| l.starts_with("Test '"))
+        .filter(|l| !(lenient && l.contains("Temp value") && l.contains("decay")))
+        .collect();
     assert!(
         failed.is_empty(),
         "the ROM reported {} failure(s) on the RTL:\n  {}",
