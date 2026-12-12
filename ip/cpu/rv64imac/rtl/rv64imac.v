@@ -1352,8 +1352,14 @@ module rv64imac #(
     wire        x_equal  = (x_r1 == x_r2);
 
     // Shifts: six bits of amount, five for the word forms, whose right
-    // shifts work on the low word extended as the shift wants it.
-    wire [5:0]  x_shamt    = x_word ? {1'b0, x_b[4:0]} : x_b[5:0];
+    // shifts work on the low word extended as the shift wants it. The
+    // amount is rs2's for OP and OP-32 (opcode bit 5 set) and the
+    // immediate's for OP-IMM and OP-IMM-32, chosen on its own rather than
+    // taken from `x_b`: the shifter's many readers of the amount pulled
+    // `x_b`'s low bits away from the adder, on the cached build's latest
+    // path. (For an instruction that is not a shift nothing reads it.)
+    wire [5:0]  x_sh_b     = x_ir[5] ? x_r2[5:0] : x_imm[5:0];
+    wire [5:0]  x_shamt    = x_word ? {1'b0, x_sh_b[4:0]} : x_sh_b;
     wire        x_sra      = x_f7[5] & (x_f3 == 3'b101);
     wire [63:0] x_shr_src  = ~x_word ? x_r1
                            : x_sra  ? {{32{x_r1[31]}}, x_r1[31:0]}

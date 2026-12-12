@@ -630,6 +630,13 @@ const FAULTS: &[Fault] = &[
         find: "wire [63:0] csr_old = (m_csra == 12'h344) ? mip_sw : csr_rdata;",
         replace: "wire [63:0] csr_old = csr_rdata;",
     },
+    // The shift amount is chosen apart from `x_b` (2026-12-12).
+    Fault {
+        name: "an immediate shift takes its amount from rs2",
+        file: CORE,
+        find: "wire [5:0]  x_sh_b     = x_ir[5] ? x_r2[5:0] : x_imm[5:0];",
+        replace: "wire [5:0]  x_sh_b     = x_r2[5:0];",
+    },
     Fault {
         name: "WFI never sleeps",
         file: CORE,
