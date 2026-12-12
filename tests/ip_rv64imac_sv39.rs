@@ -178,21 +178,20 @@ struct Fault {
 }
 
 const FAULTS: &[Fault] = &[
-    // An interrupt's vector is added in two parts, the cause into the base's
-    // low four bits and the carry out of them choosing the upper bits or
-    // those plus one (2026-12-12): irq.S's checks 27 and 28 take a vector
-    // past such a carry.
+    // irq.S's checks 27 and 28 take an interrupt's vector past a carry out
+    // of the base's low four bits (2026-12-12). Planted first in a split of
+    // the adder that was measured and reverted, now in the adder itself.
     Fault {
         name: "stvec's interrupt vector drops the carry out of the base's low bits",
         file: "rv64imac.v",
-        find: "wire [61:0] stvec_irq   = {stvec_lo[4] ? stvec_hi1 : stvec_base[61:4], stvec_lo[3:0]};",
-        replace: "wire [61:0] stvec_irq   = {stvec_base[61:4], stvec_lo[3:0]};",
+        find: "wire [61:0] trap_base_s = stvec_base + ((stvec_vec & m_irq) ? {58'd0, irq_code} : 62'd0);",
+        replace: "wire [61:0] trap_base_s = {stvec_base[61:4], stvec_base[3:0] + ((stvec_vec & m_irq) ? irq_code : 4'd0)};",
     },
     Fault {
         name: "mtvec's interrupt vector drops the carry out of the base's low bits",
         file: "rv64imac.v",
-        find: "wire [61:0] mtvec_irq   = {mtvec_lo[4] ? mtvec_hi1 : mtvec_base[61:4], mtvec_lo[3:0]};",
-        replace: "wire [61:0] mtvec_irq   = {mtvec_base[61:4], mtvec_lo[3:0]};",
+        find: "wire [61:0] trap_base_m = mtvec_base + ((mtvec_vec & m_irq) ? {58'd0, irq_code} : 62'd0);",
+        replace: "wire [61:0] trap_base_m = {mtvec_base[61:4], mtvec_base[3:0] + ((mtvec_vec & m_irq) ? irq_code : 4'd0)};",
     },
     // The data TLB is looked up on rs1 and the immediate, not their sum
     // (2026-12-12): the carries the sum would have are each planted wrong,
@@ -1052,7 +1051,7 @@ const PMP_FAULTS: &[Fault] = &[
     },
     // Not planted, because nothing here can arrange it: a scan carried on
     // across a PMP CSR write (`ps_busy` kept on `pmp_we | pw_v`), which
-    // would need a walk to fill the data TLB within sixteen clocks before
+    // would need a walk to fill the data TLB within seventeen clocks before
     // the write commits; and `~pw_v` in `dt_pmv_x`, which only matters to
     // an access in X on the edge a write lands, and the write's refetch
     // has emptied X by then.
