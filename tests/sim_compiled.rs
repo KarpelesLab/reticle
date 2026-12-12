@@ -212,12 +212,14 @@ fn line_up(subject: &Subject) -> Result<Pair<'_>, Vec<Ineligible>> {
     let plan = check(&subject.design, options)?;
     let mut all_clocks: Vec<NetHandle> = plan.clocks().into_iter().map(|(h, _)| h).collect();
     all_clocks.dedup();
+    let state: Vec<NetHandle> = plan.state_nets().into_iter().map(|(_, h)| h).collect();
     let mut csim = plan.compile();
-    // A clock out of logic is not driven; its inputs are.
+    // A clock out of logic is not driven; its inputs are. Nor is one out
+    // of a register, which the design drives itself.
     let clocks: Vec<NetHandle> = all_clocks
         .iter()
         .copied()
-        .filter(|h| csim.is_settable(*h))
+        .filter(|h| csim.is_settable(*h) && !state.contains(h))
         .collect();
 
     let mut sim = Simulator::new(
@@ -565,6 +567,176 @@ fn several_clocks_agree_under_random_stimulus() {
         let covered = run_clocks(pair, &subject.label, 20_000, 0x2C1C_0000 + i as u64);
         assert_eq!(covered.cycles, 20_000, "{top} stopped early");
         assert!(covered.moved, "{top}: nothing moved");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Clocks the design makes itself
+// ---------------------------------------------------------------------------
+
+fn generated_clock_design() -> Design {
+    parse_rtl(&testdata("testdata/sim/compiled/generated_clock.rtl"))
+        .expect("testdata/sim/compiled/generated_clock.rtl parses")
+}
+
+/// One design on the event simulator, every net cleared to zero, as
+/// [`line_up`] does without the compiled side.
+fn event_from_zero<'d>(design: &'d Design, top: &str) -> Simulator<'d> {
+    let mut sim = Simulator::new(
+        design,
+        SimOptions {
+            top: Some(top.to_owned()),
+            ..SimOptions::default()
+        },
+    )
+    .expect("elaborates");
+    sim.run_until(0);
+    for (_, h) in sim.nets() {
+        let width = sim.get(h).width();
+        sim.set(h, Logic::zero(width));
+    }
+    sim.run_for(1);
+    sim
+}
+
+fn event_value(sim: &mut Simulator<'_>, top: &str, net: &str) -> u64 {
+    let h = sim
+        .net(&format!("{top}.{net}"))
+        .unwrap_or_else(|| panic!("{top}.{net}"));
+    sim.get(h).to_u64().expect("two-state")
+}
+
+/// What the event simulator does with an edge the design makes itself,
+/// pinned before the compiled engine was taught to copy it.
+///
+/// A register's commit that changes a clock wakes that clock's processes
+/// in the next delta of the *same* time slot, after every non-blocking
+/// assignment of the delta before has landed: a ripple counter, each
+/// stage on the falling edge of the one before, has counted a whole clock
+/// edge by the end of the slot that edge is in, carries included, and a
+/// process on a divided clock reads the count the same slot committed.
+///
+/// What it would catch: an engine that takes a generated edge a slot
+/// late, or not at all, or before the commit that made it. It pins the
+/// event simulator, not the compiled engine; the random comparisons below
+/// are what hold the two together.
+#[test]
+fn the_event_simulator_takes_a_generated_edge_in_the_slot_that_made_it() {
+    let design = generated_clock_design();
+
+    // Clearing the stages from `x` is a falling edge of each, so the
+    // count does not start at zero; it counts from wherever it starts.
+    let mut sim = event_from_zero(&design, "ripple");
+    let clk = sim.net("ripple.clk").expect("clk");
+    let start = event_value(&mut sim, "ripple", "count");
+    for n in 1..=40u64 {
+        sim.set(clk, Logic::from_bool(true));
+        sim.run_for(1);
+        let count = (start + n) % 16;
+        assert_eq!(event_value(&mut sim, "ripple", "count"), count, "edge {n}");
+        sim.set(clk, Logic::from_bool(false));
+        sim.run_for(1);
+        assert_eq!(event_value(&mut sim, "ripple", "count"), count);
+        // `q3` rises as the count reaches 8, and `snap` takes the stages
+        // as the same slot left them.
+        if count == 8 {
+            assert_eq!(event_value(&mut sim, "ripple", "snap"), 8, "edge {n}");
+        }
+    }
+
+    // `d2` rises at every other rising edge of `clk`; `by3` runs in that
+    // slot and `d3` rises one `d2` edge in three, one round later still.
+    let mut sim = event_from_zero(&design, "divide");
+    let clk = sim.net("divide.clk").expect("clk");
+    let d = sim.net("divide.d").expect("d");
+    sim.set(d, Logic::from_u64(1, 4));
+    let mut d3 = Vec::new();
+    for _ in 0..12 {
+        sim.set(clk, Logic::from_bool(true));
+        sim.run_for(1);
+        d3.push(event_value(&mut sim, "divide", "d3"));
+        sim.set(clk, Logic::from_bool(false));
+        sim.run_for(1);
+    }
+    assert_eq!(d3, [0, 0, 1, 1, 0, 0, 0, 0, 1, 1, 0, 0]);
+    // `fall2` took `fast` as the twelfth edge's commit left it, 12, xor
+    // `d`; `rise3` added `fast + a2`, four bits wide, at the third edge
+    // (3 + 3) and the ninth (9 + 8 ^ 1), each as that slot's earlier
+    // rounds left them. Read a round early, they would be 2 + 3 and
+    // 8 + 9.
+    assert_eq!(event_value(&mut sim, "divide", "a2"), 12 ^ 1);
+    assert_eq!(
+        event_value(&mut sim, "divide", "a3"),
+        6 + (9 + (8 ^ 1)) % 16
+    );
+}
+
+/// The race that keeps a read through logic off the compiled engine,
+/// shown on the event simulator itself.
+///
+/// `b` runs at the edge of `div`, a register `a` toggles, and reads
+/// `cnt`, which `a` counts in the same commit: directly, through one
+/// gate, and through two. Directly it always reads the new count. Through
+/// one gate it reads the old count or the new one by which of `a`'s two
+/// assignments comes first, because the gate's driver and `b` are queued
+/// in the order the assignments land; through two it reads the old one,
+/// because the second gate is queued only after `b`. No compiled engine
+/// can copy that, so the read through logic is refused, and this test
+/// says why.
+///
+/// What it would catch: the event simulator's scheduling changing under
+/// the refusal, so that the refusal no longer has a reason (or the reason
+/// changed shape). It would not catch anything in the compiled engine
+/// beyond the refusal itself.
+#[test]
+fn a_read_through_logic_at_a_generated_edge_is_a_race() {
+    let template = "\
+module probe
+  net %c u1 wire
+  net %k u4 wire
+  net %div u1 reg
+  net %cnt u4 reg
+  net %near u4 wire
+  net %far u4 wire
+  net %qreg u4 reg
+  net %qnear u4 reg
+  net %qfar u4 reg
+  port c in %c
+  port k in %k
+  assign %near = xor(%cnt, %k)
+  assign %far = xor(%near, %k)
+  process a seq posedge %c
+    ORDER
+  end
+  process b seq posedge %div
+    %qreg <= %cnt
+    %qnear <= %near
+    %qfar <= %far
+  end
+end
+";
+    let div_first = "%div <= not(%div)\n    %cnt <= add(%cnt, 4'd1)";
+    let cnt_first = "%cnt <= add(%cnt, 4'd1)\n    %div <= not(%div)";
+    for (order, near) in [(div_first, 0), (cnt_first, 1)] {
+        let text = template.replace("ORDER", order);
+        let mut map = SourceMap::new();
+        let file = map.add("probe.rtl", &text).expect("adds");
+        let design = Design::parse_text(&text, file).expect("parses");
+        let mut sim = event_from_zero(&design, "probe");
+        let c = sim.net("probe.c").expect("c");
+        sim.set(c, Logic::from_bool(true));
+        sim.run_for(1);
+        assert_eq!(event_value(&mut sim, "probe", "div"), 1);
+        assert_eq!(event_value(&mut sim, "probe", "cnt"), 1);
+        assert_eq!(event_value(&mut sim, "probe", "qreg"), 1, "{order}");
+        assert_eq!(event_value(&mut sim, "probe", "qnear"), near, "{order}");
+        assert_eq!(event_value(&mut sim, "probe", "qfar"), 0, "{order}");
+
+        let options = CompileOptions {
+            zero_init: true,
+            ..CompileOptions::default()
+        };
+        check(&design, options).expect_err("a race is refused");
     }
 }
 

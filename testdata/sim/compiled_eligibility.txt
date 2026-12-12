@@ -88,6 +88,19 @@ testdata/sim/compiled/corner.rtl
   reductions: eligible (6 comb ops, 2 edge ops, 2 reset ops, 1 registers, 4 bits)
   elements: eligible (1 comb ops, 4 edge ops, 1 registers, 32 bits)
 
+testdata/sim/compiled/generated_clock.rtl
+  divide: refused - divide.d2: a clock out of the design's own state changes at another clock's edge, a second edge in one time slot that clock domains do not model
+      also divide.d3: a clock out of the design's own state changes at another clock's edge, a second edge in one time slot that clock domains do not model
+  gated: refused - gated.g: a clock out of the design's own state changes at another clock's edge, a second edge in one time slot that clock domains do not model
+      also gated.h: a clock out of the design's own state changes at another clock's edge, a second edge in one time slot that clock domains do not model
+  ripple: refused - ripple.q0: a clock out of the design's own state changes at another clock's edge, a second edge in one time slot that clock domains do not model
+      also ripple.q1: a clock out of the design's own state changes at another clock's edge, a second edge in one time slot that clock domains do not model
+      also ripple.q2: a clock out of the design's own state changes at another clock's edge, a second edge in one time slot that clock domains do not model
+      also ripple.q3: a clock out of the design's own state changes at another clock's edge, a second edge in one time slot that clock domains do not model
+  resync: refused - resync.div: a clock out of the design's own state changes at another clock's edge, a second edge in one time slot that clock domains do not model
+  racy: refused - racy.q0: a clock out of the design's own state changes at another clock's edge, a second edge in one time slot that clock domains do not model
+      also racy.q1: a clock out of the design's own state changes at another clock's edge, a second edge in one time slot that clock domains do not model
+
 testdata/sim/compiled/multi_clock.rtl
   cross: eligible (1 comb ops, 23 edge ops, 3 reset ops, 5 registers, 22 bits, 2 clock edges)
   ddr: eligible (1 comb ops, 8 edge ops, 4 registers, 16 bits, 3 clock edges)

@@ -1,0 +1,208 @@
+// Clocks the design makes itself, for compiled fast mode, run through
+// both engines by `tests/sim_compiled.rs`: by the corpus sweep and by
+// `generated_clocks_agree_under_random_stimulus`, which flips the one
+// input clock at random and compares every net and memory element after
+// every time slot.
+//
+// A clock out of a register changes at the commit of another clock's
+// edge, and the event simulator runs what it clocks in the next delta of
+// the same time slot. Each of these was refused (`GeneratedClock`) before
+// the compiled engine ran edges in rounds; all but `racy` are taken now.
+
+// A divide-by-2 and then divide-by-3 chain off one input clock: `d2` is
+// `clk / 2`, `d3` is high one `d2` period in three. Processes on the
+// rising and falling edges of `d2`, the rising edge of `d3` and both
+// edges of `d3` read registers of the other domains directly, which the
+// event simulator gives them as the slot's earlier commits left them.
+module divide
+  net %clk u1 wire
+  net %d u4 wire
+  net %fast u4 reg
+  net %d2 u1 reg
+  net %n3 u2 reg
+  net %d3 u1 reg
+  net %a2 u4 reg
+  net %a3 u8 reg
+  net %b3 u4 reg
+  port clk in %clk
+  port d in %d
+  port fast out %fast
+  port d2 out %d2
+  port d3 out %d3
+  port a2 out %a2
+  port a3 out %a3
+  port b3 out %b3
+  process by2 seq posedge %clk
+    %fast <= add(%fast, %d)
+    %d2 <= not(%d2)
+  end
+  process by3 seq posedge %d2
+    if eq(%n3, 2'd2)
+      %n3 <= 2'd0
+    else
+      %n3 <= add(%n3, 2'd1)
+    end
+    %d3 <= eq(%n3, 2'd1)
+  end
+  process fall2 seq negedge %d2
+    %a2 <= xor(%fast, %d)
+  end
+  process rise3 seq posedge %d3
+    %a3 <= add(%a3, {4'd0, add(%fast, %a2)})
+  end
+  process both3 seq posedge %d3, negedge %d3
+    %b3 <= xor(%b3, {2'd0, %n3})
+  end
+end
+
+// Two clocks gated by registered enables. `g` takes its enable at the
+// falling edge of `clk`, so it only ever changes with `clk`. `h` takes
+// its enable at the rising edge, so when the enable rises while `clk` is
+// high, `h` rises in the delta after that commit, and when it falls, `h`
+// falls there: an edge a whole round after the edge of `clk` that made it.
+module gated
+  net %clk u1 wire
+  net %en u1 wire
+  net %d u4 wire
+  net %en_n u1 reg
+  net %en_p u1 reg
+  net %g u1 wire
+  net %h u1 wire
+  net %q u4 reg
+  net %r u4 reg
+  net %s u4 reg
+  port clk in %clk
+  port en in %en
+  port d in %d
+  port g out %g
+  port h out %h
+  port q out %q
+  port r out %r
+  port s out %s
+  assign %g = and(%clk, %en_n)
+  assign %h = and(%clk, %en_p)
+  process latch_n seq negedge %clk
+    %en_n <= %en
+  end
+  process latch_p seq posedge %clk
+    %en_p <= xor(%en, %s[0:0])
+  end
+  process on_g seq posedge %g
+    %q <= add(%q, %d)
+  end
+  process on_h seq posedge %h
+    %r <= add(%r, %q)
+  end
+  process off_h seq negedge %h
+    %s <= xor(%s, %r)
+  end
+end
+
+// A four-bit ripple counter: each stage toggles on the falling edge of
+// the one before, so one edge of `clk` can ripple through all four
+// stages, four rounds in one time slot. An asynchronous reset from an
+// input clears every stage, and a stage the reset clears falls, which is
+// an edge of the next stage's clock with the reset still active. `snap`
+// takes the stages at the top stage's rising edge.
+module ripple
+  net %clk u1 wire
+  net %rst u1 wire
+  net %q0 u1 reg
+  net %q1 u1 reg
+  net %q2 u1 reg
+  net %q3 u1 reg
+  net %count u4 wire
+  net %snap u4 reg
+  port clk in %clk
+  port rst in %rst
+  port count out %count
+  port snap out %snap
+  assign %count = {%q3, %q2, %q1, %q0}
+  process s0 seq posedge %clk async posedge %rst
+    if %rst
+      %q0 <= 1'd0
+    else
+      %q0 <= not(%q0)
+    end
+  end
+  process s1 seq negedge %q0 async posedge %rst
+    if %rst
+      %q1 <= 1'd0
+    else
+      %q1 <= not(%q1)
+    end
+  end
+  process s2 seq negedge %q1 async posedge %rst
+    if %rst
+      %q2 <= 1'd0
+    else
+      %q2 <= not(%q2)
+    end
+  end
+  process s3 seq negedge %q2 async posedge %rst
+    if %rst
+      %q3 <= 1'd0
+    else
+      %q3 <= not(%q3)
+    end
+  end
+  process top seq posedge %q3
+    %snap <= {%q3, %q2, %q1, %q0}
+  end
+end
+
+// A reset out of a register, raised in the same commit as a divided
+// clock's edge. `rq` takes the input `r` at `clk`'s edge, and clears
+// `cnt` asynchronously; `div` toggles at the same edge. In the next delta
+// the reset process and `watch`, on `div`'s rising edge, both run, so
+// `watch` reads `cnt` from before the reset lands.
+module resync
+  net %clk u1 wire
+  net %r u1 wire
+  net %rq u1 reg
+  net %div u1 reg
+  net %cnt u4 reg
+  net %snap u4 reg
+  port clk in %clk
+  port r in %r
+  port cnt out %cnt
+  port snap out %snap
+  process front seq posedge %clk
+    %rq <= %r
+    %div <= not(%div)
+  end
+  process count seq negedge %div async posedge %rq
+    if %rq
+      %cnt <= 4'd0
+    else
+      %cnt <= add(%cnt, 4'd1)
+    end
+  end
+  process watch seq posedge %div
+    %snap <= %cnt
+  end
+end
+
+// Still refused: `snap` reads `count`, logic on the other stages'
+// registers, at an edge that comes rounds after their commits. Whether
+// the event simulator gives it the old count or the new one depends on
+// the order it runs the logic and the process in.
+module racy
+  net %clk u1 wire
+  net %q0 u1 reg
+  net %q1 u1 reg
+  net %count u2 wire
+  net %snap u2 reg
+  port clk in %clk
+  port snap out %snap
+  assign %count = {%q1, %q0}
+  process s0 seq posedge %clk
+    %q0 <= not(%q0)
+  end
+  process s1 seq negedge %q0
+    %q1 <= not(%q1)
+  end
+  process top seq posedge %q1
+    %snap <= %count
+  end
+end
