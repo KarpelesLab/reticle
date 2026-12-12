@@ -269,6 +269,10 @@ fn line_up(subject: &Subject) -> Result<Pair<'_>, Vec<Ineligible>> {
             }
         }
     }
+    // The event simulator has already run whatever edges lining up made
+    // (a ripple counter's stages, cleared from `x`, fall and toggle the
+    // next): the compiled engine starts from where they left it.
+    csim.accept_clocks();
 
     // The top module's input ports, minus the clocks, are what the
     // testbench drives.
@@ -736,7 +740,114 @@ end
             zero_init: true,
             ..CompileOptions::default()
         };
-        check(&design, options).expect_err("a race is refused");
+        let problems = check(&design, options).expect_err("a race is refused");
+        let mut named: Vec<String> = problems.iter().map(|p| p.reason.to_string()).collect();
+        named.sort();
+        assert_eq!(named.len(), 2, "{named:?}");
+        assert!(
+            named[0].starts_with("probe.far, read on probe.div"),
+            "{named:?}"
+        );
+        assert!(
+            named[1].starts_with("probe.near, read on probe.div"),
+            "{named:?}"
+        );
+    }
+}
+
+/// Every module of `testdata/sim/compiled/generated_clock.rtl` that
+/// qualifies, through both engines for twenty thousand time slots each,
+/// the input clock flipped at random and the inputs changed in a quarter
+/// of the slots; every net and memory element is compared after every
+/// slot. The values the designs are about are asserted to have moved, so
+/// that a run in which no generated edge ever fired would not pass.
+///
+/// What it would catch: a generated edge taken a slot late or not at all
+/// (the next slot's state differs at once), a later round reading the
+/// state from before the earlier round's commit, a round that commits
+/// domains that did not fire, a cascade cut short (the ripple counter's
+/// carries), a reset found in a round but landed a round late, or forced
+/// before the round's edges read the register it clears (`resync`, and
+/// only that module).
+///
+/// What it would not: the side effects of combinational processes run
+/// again in every round (none of these modules has one, and the event
+/// simulator's count of them is its own anyway); a glitch, a clock that changes and changes back
+/// within one settle, which the event simulator may see as two edges and
+/// the compiled engine never sees, since it looks at settled values only
+/// (none of these clocks has two paths from one change, which is what
+/// makes one); a domain firing twice in one slot; an input changed in the
+/// slot of an edge, which the event simulator answers by process order;
+/// and anything in `racy`, which is refused.
+#[test]
+fn generated_clocks_agree_under_random_stimulus() {
+    let design = generated_clock_design();
+    let racy = Subject {
+        label: "generated_clock.rtl:racy".into(),
+        design: design.clone(),
+        top: "racy".into(),
+    };
+    let problems = line_up(&racy).err().expect("racy is refused");
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.object == "process racy.top"
+                && p.reason.to_string().starts_with("racy.count")),
+        "{problems:?}"
+    );
+    let moving: [(&str, &[&str]); 4] = [
+        ("divide", &["d3", "a3", "b3", "a2"]),
+        ("gated", &["q", "r", "s"]),
+        ("ripple", &["snap", "count"]),
+        ("resync", &["snap", "cnt"]),
+    ];
+    for (i, (top, watch)) in moving.iter().enumerate() {
+        let subject = Subject {
+            label: format!("generated_clock.rtl:{top}"),
+            design: design.clone(),
+            top: (*top).to_owned(),
+        };
+        let pair = line_up(&subject).unwrap_or_else(|p| panic!("{top} is not eligible: {p:?}"));
+        assert_eq!(pair.clocks.len(), 1, "{top} has one input clock");
+        let watched: Vec<NetHandle> = watch
+            .iter()
+            .map(|n| pair.csim.net(&format!("{top}.{n}")).expect("a net"))
+            .collect();
+        let mut pair = pair;
+        let start: Vec<Logic> = watched.iter().map(|h| pair.csim.get(*h)).collect();
+        let mut changed = vec![false; watched.len()];
+        let mut rng = Rng::new(0x6E4C_0000 + i as u64);
+        let clk = pair.clocks[0];
+        for slot in 0..20_000u64 {
+            let what = if rng.next_u64().is_multiple_of(4) {
+                pair.drive_inputs(&mut rng);
+                "inputs"
+            } else {
+                let now = two_state(&pair.sim.get(clk)).to_u64() == Some(1);
+                let next = Logic::from_bool(!now);
+                pair.sim.set(clk, next.clone());
+                pair.csim.set(clk, next);
+                "the clock"
+            };
+            pair.sim.run_for(1);
+            pair.csim.advance();
+            pair.agree(
+                &subject.label,
+                &format!("in slot {slot}, which changed {what}"),
+                true,
+            );
+            for (k, h) in watched.iter().enumerate() {
+                changed[k] |= pair.csim.get(*h) != start[k];
+            }
+        }
+        for (k, n) in watch.iter().enumerate() {
+            assert!(changed[k], "{top}.{n} never moved");
+        }
+        assert!(
+            !pair.csim.finished(),
+            "{top} stopped: {:?}",
+            pair.csim.messages()
+        );
     }
 }
 
@@ -1465,6 +1576,84 @@ fn asynchronous_resets_agree_under_random_stimulus() {
         // Not a run in which nothing happened.
         assert_ne!(digest_before, s.fast.digest(true), "{top}: nothing moved");
     }
+}
+
+/// A reset raised in the time slot of another clock's edge reads its value
+/// as that edge reads the state: before the edge's commit.
+///
+/// In the event simulator the reset process runs in the slot's first
+/// delta, beside the process the edge of `b` wakes, so `q <= init` takes
+/// `init` before `b`'s commit changes it, and lands with that commit. The
+/// compiled engine used to look at a reset raised with an edge only after
+/// the commit, and took the new `init`: 9 where the event simulator says
+/// 5. It finds the reset in the settle before the edge now, and computes
+/// its value there.
+///
+/// What it would catch: a reset value read after the commit of an edge in
+/// its own slot. It needs two clocks to see: with one, the reset's own
+/// process runs at the edge and takes its reset branch from the state
+/// before, either way.
+#[test]
+fn a_reset_with_another_clocks_edge_reads_the_state_before_it() {
+    let text = "\
+module crossreset
+  net %a u1 wire
+  net %b u1 wire
+  net %rst u1 wire
+  net %d u4 wire
+  net %init u4 reg
+  net %q u4 reg
+  port a in %a
+  port b in %b
+  port rst in %rst
+  port d in %d
+  port q out %q
+  process pb seq posedge %b
+    %init <= %d
+  end
+  process pa seq posedge %a async posedge %rst
+    if %rst
+      %q <= %init
+    else
+      %q <= add(%q, 4'd1)
+    end
+  end
+end
+";
+    let mut map = SourceMap::new();
+    let file = map.add("crossreset.rtl", text).expect("adds");
+    let design = Design::parse_text(text, file).expect("parses");
+    let mut event = event_from_zero(&design, "crossreset");
+    let options = CompileOptions {
+        zero_init: true,
+        ..CompileOptions::default()
+    };
+    let mut fast = CompiledSim::new(&design, options).expect("eligible");
+    let nets = fast.nets();
+    let mut slot = |changes: &[(&str, u64)]| {
+        for (name, value) in changes {
+            let h = fast.net(&format!("crossreset.{name}")).expect("a net");
+            let v = Logic::from_u64(*value, event.get(h).width());
+            event.set(h, v.clone());
+            fast.set(h, v);
+        }
+        event.run_for(1);
+        fast.advance();
+        for (name, h) in &nets {
+            let want = event.get(*h);
+            let got = fast.get(*h);
+            assert!(
+                same(&want, &got),
+                "{name} after {changes:?}: event {want}, compiled {got}"
+            );
+        }
+        let q = fast.net("crossreset.q").expect("q");
+        fast.get(q).to_u64().expect("two-state")
+    };
+    slot(&[("d", 5)]);
+    slot(&[("b", 1)]);
+    slot(&[("b", 0), ("d", 9)]);
+    assert_eq!(slot(&[("b", 1), ("rst", 1)]), 5);
 }
 
 /// Compares `text` with a golden file, rewriting it under `UPDATE_EXPECT`.

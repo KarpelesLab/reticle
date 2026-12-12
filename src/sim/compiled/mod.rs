@@ -92,11 +92,16 @@
 //!    where every process the edges woke runs before any non-blocking
 //!    assignment lands.
 //!
-//! A clock that the design's own state produces (a divider, or a gate on
-//! a register) is refused: it would change at another domain's commit,
-//! and the event simulator would then run its processes in a later delta
-//! of the same slot, after that commit — a cascade this model does not
-//! have.
+//! A clock that the design's own state produces (a divider, a gate on a
+//! register, a ripple counter's stages) changes at another domain's
+//! commit, and the event simulator runs its processes in the next delta
+//! of the same slot, after that commit. `advance` does the same in
+//! rounds: after a commit it settles, takes the clocks' edges again, and
+//! runs and commits what they fire, until no clock changes and no reset
+//! fires. A process on such a clock that reads logic on another domain's
+//! state is refused ([`Reason::GeneratedClock`]): the event simulator
+//! gives it the old value or the new one by its process order. (This used
+//! to refuse every such clock.)
 //!
 //! # Asynchronous resets
 //!

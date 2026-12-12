@@ -281,6 +281,19 @@ impl<'d> CompiledSim<'d> {
         self.status = Status::Finished;
     }
 
+    /// Takes every clock's present value as the one the next
+    /// [`CompiledSim::advance`] compares against, so that nothing set
+    /// before this call makes an edge.
+    ///
+    /// For a testbench that loads a state rather than reaching it by
+    /// edges: one copied from another simulator, as `tests/sim_compiled.rs`
+    /// copies the event simulator's, where a clock out of a register may
+    /// hold a value it had no edge to.
+    pub fn accept_clocks(&mut self) {
+        self.settle();
+        self.state.note_clocks(&self.plan.prog);
+    }
+
     /// The current value of a net, settling first if an input changed.
     pub fn get(&mut self, net: NetHandle) -> Logic {
         self.settle();
@@ -382,6 +395,13 @@ impl<'d> CompiledSim<'d> {
     /// of them commit together, as non-blocking assignments do. A call
     /// in which no clock changed is a time slot of input changes only.
     ///
+    /// A clock out of the design's own state — a divider, a gate on a
+    /// registered enable, a ripple counter's stages — changes at a commit,
+    /// and its edge is taken in the same call: the engine settles, looks
+    /// at the clocks again and runs another round of edges from the state
+    /// that commit left, until no clock changes. That is the event
+    /// simulator's next delta of the same time slot.
+    ///
     /// Only the last value before the call counts: a clock set high and
     /// low again between two calls has no edge.
     ///
@@ -391,7 +411,8 @@ impl<'d> CompiledSim<'d> {
     }
 
     /// One edge: of every domain if `all`, else of the ones the clocks'
-    /// changes fire.
+    /// changes fire; then, in a design with a clock out of its own state,
+    /// every further round of edges those commits make.
     fn edge(&mut self, all: bool) -> bool {
         if self.status == Status::Stopped {
             self.status = Status::Running;
@@ -400,48 +421,88 @@ impl<'d> CompiledSim<'d> {
             return false;
         }
         // What was set since the last settle changes in the time slot of
-        // this edge, so a reset it asserts acts *after* the edge, as the
-        // event simulator's non-blocking assignments land after every
-        // process the edge woke has sampled: settle the logic for the edge
-        // but leave the resets to the settle after the commit. A reset the
-        // last edge raised was applied by that settle, before this edge.
-        // A reset released here is noted, though: if the edge raises it
-        // again, that is a new rise.
+        // this edge, so a reset it asserts acts in that slot's first delta,
+        // as the event simulator's reset process does: it reads the state
+        // the edge reads, and its value lands with the edge's commit. A
+        // reset the last edge raised was applied by the settle after it.
+        let mut reset = false;
         if self.dirty {
             let CompiledSim { plan, state, .. } = self;
             state.run(&plan.prog, super::engine::List::Comb);
             if !plan.prog.late.is_empty() {
-                state.observe_resets(&plan.prog);
+                reset = state.find_resets(&plan.prog);
             }
             self.dirty = false;
         }
-        {
+        let fired = {
             let CompiledSim { plan, state, .. } = self;
             if all {
                 state.fire_all(&plan.prog);
+                true
             } else {
-                state.take_edges(&plan.prog);
+                state.take_edges(&plan.prog)
             }
-            state.effects.clear();
-            state.run(&plan.prog, super::engine::List::Seq);
-        }
-        self.drain_effects();
-        {
-            let CompiledSim { plan, state, .. } = self;
-            state.commit(&plan.prog);
-        }
+        };
+        self.round(true, fired, reset);
         self.cycle += 1;
-        self.dirty = true;
-        // A reset that becomes active in this edge's time slot (one set
-        // with it, or one the edge itself raised) acts in that slot, before
-        // anything can be set for the next edge. Without resets, the settle
-        // can wait for whoever looks next.
-        if !self.plan.prog.late.is_empty() {
-            self.settle();
+        if !self.plan.prog.rounds {
+            self.dirty = true;
+            // A reset that becomes active after this edge's commit (one
+            // the edge itself raised) acts in that slot, before anything
+            // can be set for the next edge. Without resets, the settle can
+            // wait for whoever looks next.
+            if !self.plan.prog.late.is_empty() {
+                self.settle();
+            }
+            return true;
         }
+        // A clock out of the design's own state may have changed at that
+        // commit, and the event simulator runs what it clocks in the next
+        // delta of the same slot, from the state the commit left: settle,
+        // take the edges again, and go on until no clock changes and no
+        // reset fires. Each round is one delta: the resets it finds read
+        // the state its edges read, and land with its commit.
+        let limit = 2 * (self.plan.prog.domains.len() + self.plan.prog.resets) + 2;
+        for _ in 0..limit {
+            if self.status != Status::Running {
+                return true;
+            }
+            let (fired, reset) = {
+                let CompiledSim { plan, state, .. } = self;
+                state.run(&plan.prog, super::engine::List::Comb);
+                let reset = !plan.prog.late.is_empty() && state.find_resets(&plan.prog);
+                (state.take_edges(&plan.prog), reset)
+            };
+            if !fired && !reset {
+                return true;
+            }
+            self.round(false, fired, reset);
+        }
+        self.messages.push(Diagnostic::error(format!(
+            "clocks kept changing within the time slot of cycle {}: the design oscillates",
+            self.cycle
+        )));
+        self.status = Status::Finished;
         true
     }
 
+    /// One round of a time slot: the edge list of the domains chosen to
+    /// fire, the forces of the resets found, if any, and the commit of
+    /// both. The side effects of combinational processes run in the
+    /// `first` round only, once a call, as they always have.
+    fn round(&mut self, first: bool, fired: bool, reset: bool) {
+        if first || fired {
+            let CompiledSim { plan, state, .. } = self;
+            state.effects.clear();
+            state.run_edges(&plan.prog, first);
+        }
+        self.drain_effects();
+        let CompiledSim { plan, state, .. } = self;
+        if reset {
+            state.force_resets(&plan.prog);
+        }
+        state.commit(&plan.prog);
+    }
     /// Runs `n` clock cycles, stopping early on `$finish` or `$stop`.
     ///
     /// Returns the number of cycles actually run.

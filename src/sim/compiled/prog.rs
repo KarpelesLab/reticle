@@ -387,6 +387,13 @@ pub(crate) struct Program {
     /// How many ops at the head of `late` compute the reset conditions
     /// and their edges; the values and the forces follow.
     pub(crate) late_conds: usize,
+    /// Where the forces begin in `late`: every value is computed before
+    /// any force lands.
+    pub(crate) late_forces: usize,
+    /// True when some clock comes out of the design's own state, so that
+    /// one edge's commit can make another clock's edge in the same time
+    /// slot and an edge runs in rounds until no clock changes.
+    pub(crate) rounds: bool,
     /// The register file at reset: constants and initial state.
     pub(crate) init: Vec<u64>,
     /// First word of the current-state block.

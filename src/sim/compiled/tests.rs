@@ -341,52 +341,138 @@ end
 }
 
 #[test]
-fn a_generated_clock_is_refused() {
+fn a_generated_clock_runs_in_a_second_round() {
     // A divider: `div` changes at the commit of `c`'s edge, and the event
-    // simulator runs `b` after that commit in the same time slot.
+    // simulator runs `b` after that commit in the same time slot. `b`
+    // reads `cnt` directly, which has its new value then.
+    let design = parse(
+        "\
+module gen
+  net %c u1 wire
+  net %div u1 reg
+  net %cnt u4 reg
+  net %q u4 reg
+  port c in %c
+  process a seq posedge %c
+    %div <= not(%div)
+    %cnt <= add(%cnt, 4'd1)
+  end
+  process b seq posedge %div
+    %q <= %cnt
+  end
+end
+",
+    );
+    let mut sim = CompiledSim::new(&design, options()).expect("a divider is taken");
+    let c = sim.net("gen.c").unwrap();
+    let q = sim.net("gen.q").unwrap();
+    let mut seen = Vec::new();
+    for _ in 0..4 {
+        sim.set(c, Logic::from_bool(true));
+        sim.advance();
+        sim.set(c, Logic::from_bool(false));
+        sim.advance();
+        seen.push(sim.get(q).to_u64().unwrap());
+    }
+    // `div` rises at the first, third, ... edge of `c`, and `b` takes the
+    // count that edge committed.
+    assert_eq!(seen, [1, 1, 3, 3]);
+}
+
+#[test]
+fn a_read_through_logic_at_a_generated_edge_is_refused() {
+    // `b` reads `near`, logic on `a`'s register: whether the event
+    // simulator gives it the old count or the new one depends on its
+    // process order, so the compiled engine has no answer to copy.
     let problems = refuse(
         "\
 module gen
   net %c u1 wire
   net %div u1 reg
-  net %q u1 reg
-  net %d u1 wire
+  net %cnt u4 reg
+  net %near u4 wire
+  net %q u4 reg
   port c in %c
-  port d in %d
+  assign %near = not(%cnt)
   process a seq posedge %c
     %div <= not(%div)
+    %cnt <= add(%cnt, 4'd1)
   end
   process b seq posedge %div
-    %q <= %d
+    %q <= %near
   end
 end
 ",
     );
-    assert!(has(&problems, &Reason::GeneratedClock), "{problems:?}");
-    assert!(problems.iter().any(|p| p.object == "gen.div"));
+    assert!(
+        has(
+            &problems,
+            &Reason::GeneratedClock("gen.near, read on gen.div".into())
+        ),
+        "{problems:?}"
+    );
+    assert!(problems.iter().any(|p| p.object == "process gen.b"));
 
-    // The same through a gate, which still comes out of a register.
+    // The same through a gate on a registered enable, with the read
+    // logic on a memory's contents.
     let problems = refuse(
         "\
 module gated
   net %c u1 wire
   net %en u1 reg
   net %g u1 wire
-  net %q u1 reg
+  net %q u4 reg
   net %d u1 wire
+  net %peek u4 wire
   port c in %c
   port d in %d
+  memory @mem 2 x u4
   assign %g = and(%c, %en)
+  assign %peek = @mem[%d]
   process a seq posedge %c
     %en <= %d
   end
   process b seq posedge %g
-    %q <= %d
+    %q <= %peek
   end
 end
 ",
     );
-    assert!(has(&problems, &Reason::GeneratedClock), "{problems:?}");
+    assert!(
+        has(
+            &problems,
+            &Reason::GeneratedClock("gated.peek, read on gated.g".into())
+        ),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn logic_on_its_own_registers_or_inputs_is_taken_at_a_generated_edge() {
+    // `b`'s next state is logic on `b`'s own register and on an input:
+    // neither changes before `div`'s edge in the slot, so nothing races.
+    let design = parse(
+        "\
+module own
+  net %c u1 wire
+  net %d u4 wire
+  net %div u1 reg
+  net %q u4 reg
+  net %next u4 wire
+  port c in %c
+  port d in %d
+  assign %next = add(%q, %d)
+  process a seq posedge %c
+    %div <= not(%div)
+  end
+  process b seq posedge %div
+    %q <= %next
+  end
+end
+",
+    );
+    let plan = check(&design, options()).expect("logic on its own state is taken");
+    assert_eq!(plan.clocks().len(), 2);
 }
 
 #[test]

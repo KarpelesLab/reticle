@@ -123,8 +123,6 @@ pub(crate) struct State {
     skip: bool,
     /// Set by an [`Op::Force`] that changed a register.
     forced: bool,
-    /// Set while [`State::observe_resets`] runs.
-    observing: bool,
     /// Set by an [`Op::ResetEdge`] that fired.
     fired: bool,
     /// Bit 0 of each clock at the last edge, by [`Program::clocks`].
@@ -443,7 +441,6 @@ impl State {
             skipped: 0,
             skip: true,
             forced: false,
-            observing: false,
             fired: false,
             clock_was,
             firing: vec![true; prog.domains.len()],
@@ -589,12 +586,27 @@ impl State {
     /// Runs one of the program's two op lists from start to end, leaving
     /// out each group whose inputs are what they were when it last ran.
     pub(crate) fn run(&mut self, prog: &Program, list: List) {
+        self.run_groups(prog, list, true);
+    }
+
+    /// Runs the edge list of the domains chosen to fire, and the side
+    /// effects of the combinational processes only if `common`: a second
+    /// round of edges in one time slot runs the domains alone.
+    pub(crate) fn run_edges(&mut self, prog: &Program, common: bool) {
+        self.run_groups(prog, List::Seq, common);
+    }
+
+    fn run_groups(&mut self, prog: &Program, list: List, common: bool) {
         let (ops, mut groups) = match list {
             List::Comb => (&prog.comb, std::mem::take(&mut self.comb_groups)),
             List::Seq => (&prog.seq, std::mem::take(&mut self.seq_groups)),
         };
         for g in &mut groups {
-            if g.domain != EVERY_EDGE && !self.firing[g.domain as usize] {
+            if g.domain == EVERY_EDGE {
+                if !common {
+                    continue;
+                }
+            } else if !self.firing[g.domain as usize] {
                 continue;
             }
             let run = if g.always || !self.skip {
@@ -886,16 +898,9 @@ impl State {
             Op::ResetEdge { fire, active, prev } => {
                 let now = !words::is_zero(&self.regs[active.range()]);
                 let was = self.regs[prev.off as usize] != 0;
-                if self.observing {
-                    // Only a release is recorded: a rise is the next full
-                    // look's to find, after the edge.
-                    self.regs[fire.off as usize] = 0;
-                    self.regs[prev.off as usize] = u64::from(now && was);
-                } else {
-                    self.regs[fire.off as usize] = u64::from(now && !was);
-                    self.regs[prev.off as usize] = u64::from(now);
-                    self.fired |= now && !was;
-                }
+                self.regs[fire.off as usize] = u64::from(now && !was);
+                self.regs[prev.off as usize] = u64::from(now);
+                self.fired |= now && !was;
             }
             Op::Force { dst, fire, value } => {
                 if self.regs[fire.off as usize] != 0
@@ -908,16 +913,34 @@ impl State {
         }
     }
 
-    /// Looks at the reset conditions after the settle that comes before a
-    /// clock edge, without forcing anything: a reset released there has
-    /// to be seen released, or a reset the edge then raises again would
-    /// look as if it had never fallen (`CompiledSim::step`).
-    pub(crate) fn observe_resets(&mut self, prog: &Program) {
-        self.observing = true;
+    /// The first half of [`State::run_resets`], for a settle in the time
+    /// slot of a clock edge: finds the resets that have become active and
+    /// computes their values, from the state before the edge, but forces
+    /// nothing. True when one fired; [`State::force_resets`], after the
+    /// edge's list has run, lands them.
+    ///
+    /// This is the event simulator's delta: a reset process woken in the
+    /// same active region as the clocked processes reads what they read,
+    /// and its non-blocking assignments land with theirs.
+    pub(crate) fn find_resets(&mut self, prog: &Program) -> bool {
+        self.fired = false;
         for op in &prog.late[..prog.late_conds] {
             self.exec(prog, op);
         }
-        self.observing = false;
+        if self.fired {
+            for op in &prog.late[prog.late_conds..prog.late_forces] {
+                self.exec(prog, op);
+            }
+        }
+        self.fired
+    }
+
+    /// Forces the registers of the resets [`State::find_resets`] found.
+    /// A memory a reset arm writes is queued, and written by the commit.
+    pub(crate) fn force_resets(&mut self, prog: &Program) {
+        for op in &prog.late[prog.late_forces..] {
+            self.exec(prog, op);
+        }
     }
 
     /// Runs the asynchronous resets after a settle; true when one of them
@@ -1273,6 +1296,8 @@ mod tests {
             late: Vec::new(),
             resets: 0,
             late_conds: 0,
+            late_forces: 0,
+            rounds: false,
             init: vec![0; words],
             state_cur: 0,
             state_next: 0,

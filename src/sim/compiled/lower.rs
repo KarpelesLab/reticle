@@ -278,6 +278,11 @@ pub(crate) struct Lowerer<'d> {
     resets: usize,
     /// How many ops at the head of `late` are conditions and edges.
     late_conds: usize,
+    /// Where the forces begin in `late`, after the values.
+    late_forces: usize,
+    /// True when a clock comes out of the design's own state, so an edge
+    /// may make another edge in the same time slot.
+    rounds: bool,
     /// The value that holds each signal's settled value.
     env: Vec<Option<ValId>>,
     /// State index of each signal.
@@ -352,6 +357,8 @@ pub(crate) fn build(
             late: Vec::new(),
             resets: 0,
             late_conds: 0,
+            late_forces: 0,
+            rounds: false,
             init: Vec::new(),
             state_cur: 0,
             state_next: 0,
@@ -370,6 +377,8 @@ pub(crate) fn build(
             late: Vec::new(),
             resets: 0,
             late_conds: 0,
+            late_forces: 0,
+            rounds: false,
             init: Vec::new(),
             state_cur: 0,
             state_next: 0,
@@ -398,6 +407,8 @@ pub(crate) fn build(
         late: Vec::new(),
         resets: 0,
         late_conds: 0,
+        late_forces: 0,
+        rounds: false,
         env: vec![None; signals],
         state_of: vec![None; signals],
         state_sigs: Vec::new(),
@@ -748,17 +759,30 @@ impl<'d> Lowerer<'d> {
         }
     }
 
-    /// Refuses a clock that the design's own state produces.
+    /// Finds the clocks the design's own state produces, and refuses a
+    /// process or cell on one of them that reads, through logic, state
+    /// another domain may just have committed.
     ///
-    /// Every edge is taken from settled values, and every domain it fires
-    /// reads the state from before any of them commits. A clock that
-    /// comes from an input, directly or through combinational logic,
-    /// changes only when the testbench drives it, so that is right. A
-    /// clock out of a register (a divider) or a memory changes *at the
-    /// commit* of another domain's edge, and the event simulator then runs
-    /// its processes in a later delta of the same time slot, after that
-    /// commit: a cascade of edges within one slot, which this engine does
-    /// not model. Such a clock is refused, by name.
+    /// Every edge is taken from settled values. A clock that comes from an
+    /// input, directly or through combinational logic, changes only when
+    /// the testbench drives it. A clock out of a register (a divider) or a
+    /// memory changes *at the commit* of another domain's edge, and the
+    /// event simulator then runs its processes in the next delta of the
+    /// same time slot, after that commit: the engine models that as
+    /// another round of edges in the same call (`Program::rounds`).
+    ///
+    /// What a later round reads is the event simulator's answer only where
+    /// that answer does not depend on its process order. A register read
+    /// directly has its new value: every non-blocking assignment of the
+    /// round before lands before any process of the next one runs. A net
+    /// out of logic on such a register does not: its driver is queued in
+    /// the same active region as the process the new clock edge wakes, so
+    /// the process reads the old value or the new one by the order of the
+    /// assignments in the writing process and by the depth of the logic
+    /// (`a_read_through_logic_at_a_generated_edge_is_a_race` in
+    /// `tests/sim_compiled.rs` shows both). Such a read is refused, by the
+    /// clock and the net, as `GeneratedClock`. Logic on the domain's own
+    /// registers, or on inputs only, has not changed and is taken.
     fn check_clocks(&mut self, units: &[Unit]) {
         let mut writers: HashMap<SigId, Vec<usize>> = HashMap::new();
         for (i, u) in units.iter().enumerate() {
@@ -772,33 +796,115 @@ impl<'d> Lowerer<'d> {
             .flatten()
             .map(|(sig, _)| *sig)
             .collect();
-        for clock in clocks {
-            let mut seen = BTreeSet::from([clock]);
-            let mut work = vec![clock];
-            let mut from_state = false;
-            while let Some(sig) = work.pop() {
-                if self.state_of[sig.idx()].is_some() {
-                    from_state = true;
-                    break;
-                }
-                for u in writers.get(&sig).into_iter().flatten() {
-                    from_state |= units[*u].reads_mem;
-                    for r in &units[*u].reads {
-                        if seen.insert(*r) {
-                            work.push(*r);
-                        }
-                    }
-                }
-                if from_state {
-                    break;
-                }
-            }
-            if from_state {
-                let name = self.sig_name(clock);
-                let span = self.sim.signals[clock.idx()].span;
-                self.err(name, Reason::GeneratedClock, Some(span));
+        let generated: BTreeSet<SigId> = clocks
+            .into_iter()
+            .filter(|clock| !self.cone_state(*clock, &writers, units).is_empty())
+            .collect();
+        if generated.is_empty() {
+            return;
+        }
+        self.rounds = true;
+        // The domain of each state element, by state index.
+        let mut domain_of_state = vec![u32::MAX; self.state_sigs.len()];
+        for (d, range) in self.domain_regs.iter().enumerate() {
+            for i in range.clone() {
+                domain_of_state[i] = u32::try_from(d).expect("domain index fits");
             }
         }
+        for d in 0..self.domain_keys.len() {
+            let key = &self.domain_keys[d];
+            let Some((clock, _)) = key.iter().find(|(sig, _)| generated.contains(sig)) else {
+                continue;
+            };
+            let clock = *clock;
+            let own: BTreeSet<SigId> = key.iter().map(|(sig, _)| *sig).collect();
+            let domain = u32::try_from(d).expect("domain index fits");
+            let mut refused = BTreeSet::new();
+            for (sig, label, span) in self.domain_reads(domain) {
+                if own.contains(&sig) || self.state_of[sig.idx()].is_some() {
+                    continue;
+                }
+                let racy = self
+                    .cone_state(sig, &writers, units)
+                    .iter()
+                    .any(|s| s.is_none_or(|i| domain_of_state[i] != domain));
+                if racy && refused.insert((label.clone(), sig)) {
+                    let what = format!("{}, read on {}", self.sig_name(sig), self.sig_name(clock));
+                    self.err(label, Reason::GeneratedClock(what), Some(span));
+                }
+            }
+        }
+    }
+
+    /// Every net a domain's processes and cells read at its edge, other
+    /// than a cell's clock, with the reader's label and span.
+    fn domain_reads(&self, domain: u32) -> Vec<(SigId, String, Span)> {
+        let mut reads = Vec::new();
+        for p in 0..self.sim.procs.len() {
+            if self.proc_domain[p] != Some(domain) {
+                continue;
+            }
+            let inst = self.sim.procs[p].inst;
+            let process: &'d Process = self.sim.procs[p].process;
+            let mut nets = BTreeSet::new();
+            let mut mems = BTreeSet::new();
+            block_reads(self.module(inst), &process.body, &mut nets, &mut mems);
+            let label = format!("process {}", self.sim.procs[p].name);
+            for n in nets {
+                reads.push((self.sig_of(inst, n), label.clone(), process.span));
+            }
+        }
+        for c in 0..self.sim.cells.len() {
+            if self.cell_domain[c] != Some(domain) {
+                continue;
+            }
+            let inst = self.sim.cells[c].inst;
+            let cell: &'d Cell = self.sim.cells[c].cell;
+            let label = format!("cell {}.{}", self.sim.instances[inst.idx()].path, cell.name);
+            let m = self.module(inst);
+            let mut nets = BTreeSet::new();
+            let mut mems = BTreeSet::new();
+            for (port, e) in &cell.inputs {
+                if port.as_str() != "clk" {
+                    expr_reads(m, *e, &mut nets, &mut mems);
+                }
+            }
+            for n in nets {
+                reads.push((self.sig_of(inst, n), label.clone(), cell.span));
+            }
+        }
+        reads
+    }
+
+    /// The state behind a net's combinational cone: the state index of
+    /// every register it reaches, and `None` for a memory. Empty for a
+    /// net out of inputs and constants only.
+    fn cone_state(
+        &self,
+        sig: SigId,
+        writers: &HashMap<SigId, Vec<usize>>,
+        units: &[Unit],
+    ) -> BTreeSet<Option<usize>> {
+        let mut out = BTreeSet::new();
+        let mut seen = BTreeSet::from([sig]);
+        let mut work = vec![sig];
+        while let Some(s) = work.pop() {
+            if let Some(i) = self.state_of[s.idx()] {
+                out.insert(Some(i));
+                continue;
+            }
+            for u in writers.get(&s).into_iter().flatten() {
+                if units[*u].reads_mem {
+                    out.insert(None);
+                }
+                for r in &units[*u].reads {
+                    if seen.insert(*r) {
+                        work.push(*r);
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Rejects `wait` and delayed assignments anywhere in a block.
@@ -1667,6 +1773,7 @@ impl<'d> Lowerer<'d> {
                 self.emit_async_reset(entry, fire, &mut forces);
             }
         }
+        self.late_forces = self.late.len();
         self.late.append(&mut forces);
         self.in_late = false;
     }
@@ -3499,6 +3606,8 @@ impl<'d> Lowerer<'d> {
             late: self.late,
             resets: self.resets,
             late_conds: self.late_conds,
+            late_forces: self.late_forces,
+            rounds: self.rounds,
             init: self.fold.regs,
             state_cur,
             state_next,

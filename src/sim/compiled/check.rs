@@ -112,12 +112,22 @@ pub enum Reason {
     /// with no clock at all. (Before clock domains, this was any second
     /// clock, or both edges of one.)
     SeveralClocks(String),
-    /// A clock that comes out of the design's own state — a register or a
-    /// memory, directly or through logic — rather than from an input: it
-    /// changes at another clock's commit, and the edge it makes there is a
-    /// second edge in the same time slot, which a run of clock domains
-    /// does not have.
-    GeneratedClock,
+    /// A process or cell on a clock out of the design's own state reads a
+    /// net of logic on state that another domain may have committed
+    /// earlier in the same time slot. The text names the net and the
+    /// clock.
+    ///
+    /// The edge of such a clock comes in a later delta of the slot, after
+    /// that commit, and the event simulator then runs the process in the
+    /// same active region as the logic's own update: it reads the old
+    /// value or the new one by its process order, which a compiled engine
+    /// has no way to follow. A register read directly, or logic on the
+    /// domain's own registers or on inputs, is taken.
+    ///
+    /// (Before the engine ran edges in rounds, this was any clock out of a
+    /// register or a memory, which changes at another clock's commit and
+    /// makes a second edge in the same time slot.)
+    GeneratedClock(String),
     /// An asynchronous control on both edges of its signal, which has no
     /// level that makes it active, or a reset cell with no reset input.
     ///
@@ -194,9 +204,10 @@ impl fmt::Display for Reason {
             Reason::SeveralClocks(what) => {
                 write!(f, "clocked on {what}, which has no edge to take")
             }
-            Reason::GeneratedClock => f.write_str(
-                "a clock out of the design's own state changes at another clock's edge, \
-                 a second edge in one time slot that clock domains do not model",
+            Reason::GeneratedClock(what) => write!(
+                f,
+                "{what}, a clock out of the design's own state: logic on another domain's \
+                 state, which the event simulator reads old or new by its process order"
             ),
             Reason::AsyncResetLogic => f.write_str(
                 "an asynchronous control on both edges of its signal has no level that makes it active",
@@ -339,7 +350,7 @@ mod tests {
             Reason::Latch,
             Reason::CombinationalLoop,
             Reason::SeveralClocks("top.clk".into()),
-            Reason::GeneratedClock,
+            Reason::GeneratedClock("top.n, read on top.div".into()),
             Reason::AsyncResetLogic,
             Reason::IncompleteSensitivity,
             Reason::NonBlockingReadBack,
