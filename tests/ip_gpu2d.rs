@@ -1057,6 +1057,10 @@ enum Pace {
     /// * while the memory is busy with a refresh or the other master, a
     ///   waiting request's answer moves a clock later for each clock.
     Sdram { other: u64 },
+    /// Every write answered `min` clocks after it is seen, every read in
+    /// the clock after: slow enough that a decoder's write queue fills,
+    /// with the display still fed.
+    SlowWrites { min: u32 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1225,12 +1229,14 @@ impl Memory {
                 self.waited = 0;
                 match self.pace {
                     Pace::Random { min, .. } => self.cost = min,
+                    Pace::SlowWrites { min } => self.cost = if r.we { min } else { 0 },
                     Pace::Sdram { .. } => self.due = self.sdram_due(&r, tk),
                 }
             }
         }
         let answer = match self.pace {
             Pace::Random { stall, .. } => self.waited >= self.cost && !self.rng.chance(stall),
+            Pace::SlowWrites { .. } => self.waited >= self.cost,
             Pace::Sdram { .. } => {
                 if tk < self.busy_until {
                     self.due += TICKS;
@@ -1821,6 +1827,11 @@ impl<'d> Bench<'d> {
                 && r.we
             {
                 self.check_write(who, r.addr)?;
+                if let Some(v) = self.vid.as_mut()
+                    && (1..=3).contains(&who)
+                {
+                    v.order[who - 1].written += 1;
+                }
             }
         }
         if self.pace.is_some() {
@@ -3463,6 +3474,7 @@ fn margin_run(
             taken: Vec::new(),
             nets: None,
             fb: FB_REGION,
+            order: Default::default(),
         });
         drv.defer = true;
         for (dec, off) in [reg::FB_JPEG, reg::FB_MPEG2].into_iter().enumerate() {
@@ -4290,6 +4302,29 @@ struct VidProbe {
     nets: Option<[NetHandle; 9]>,
     /// Each decoder's frame region, offsets in RAM.
     fb: [u64; 3],
+    /// Each decoder's writes against its reads (`Order`).
+    order: [Order; 3],
+}
+
+/// The bridge's one ordering rule, held from outside: when a decoder's
+/// read command is taken, every doubleword whose beats the decoder gave
+/// in an earlier clock has been written to memory (README.md, "Each
+/// decoder: `gpu2d_dec`"). Counted from the decoder's port 0 — a
+/// doubleword is gathered by the beat at its last lane or the burst's
+/// last — and the client's writes answered on the master port.
+#[derive(Clone, Copy, Default)]
+struct Order {
+    /// `gpu2d_dec`'s `cmd_valid`, `cmd_ready`, `cmd_addr`, `cmd_len`,
+    /// `wr_valid`, `wr_ready`, `rst_busy` and `wq_n`.
+    nets: Option<[NetHandle; 8]>,
+    /// The next beat's lane, and the beats after it, of the burst being
+    /// given.
+    lane: u64,
+    left: u64,
+    gathered: u64,
+    written: u64,
+    /// The most doublewords the bridge's write queue held at once.
+    most: u64,
 }
 
 impl VidProbe {
@@ -4356,7 +4391,56 @@ impl Bench<'_> {
             v.pics[us(u64::from(dec))].push_back(pic.clone());
             v.taken.push(pic);
         }
+        for (d, o) in v.order.iter_mut().enumerate() {
+            if self.cfg.dec >> d & 1 != 0 {
+                self.probe_order(o, d);
+            }
+        }
         self.vid = Some(v);
+    }
+
+    /// One clock of `Order` for decoder `d`.
+    fn probe_order(&mut self, o: &mut Order, d: usize) {
+        let n = *o.nets.get_or_insert_with(|| {
+            [
+                "u_dec.cmd_valid",
+                "u_dec.cmd_ready",
+                "u_dec.cmd_addr",
+                "u_dec.cmd_len",
+                "u_dec.wr_valid",
+                "u_dec.wr_ready",
+                "u_dec.rst_busy",
+                "u_dec.wq_n",
+            ]
+            .map(|end| self.dec_net(d, end))
+        });
+        o.most = o.most.max(self.g(n[7]));
+        if self.g(n[6]) != 0 {
+            o.gathered = 0;
+            o.written = 0;
+            return;
+        }
+        let took = self.g(n[0]) & self.g(n[1]);
+        if took & 1 != 0 {
+            o.lane = self.g(n[2]) & 3;
+            o.left = self.g(n[3]) & 15;
+        }
+        // A doubleword gathered in the clock the read is taken is not
+        // before it: the two ports are not ordered against each other.
+        if took & 2 != 0 && o.gathered != o.written && self.mem.error.is_none() {
+            self.mem.error = Some(format!(
+                "clock {}: decoder {d} had a read command taken with {} of its doublewords \
+                 written of {} gathered",
+                self.cyc, o.written, o.gathered
+            ));
+        }
+        if self.g(n[4]) & self.g(n[5]) & 1 != 0 {
+            if o.lane == 3 || o.left == 0 {
+                o.gathered += 1;
+            }
+            o.lane = (o.lane + 1) & 3;
+            o.left = o.left.saturating_sub(1);
+        }
     }
 }
 
@@ -4376,6 +4460,7 @@ fn video_bench(
         taken: Vec::new(),
         nets: None,
         fb: FB_REGION,
+        order: Default::default(),
     });
     let d = surface(&mut b, 0x1002, 2 * 130 + 6, 130, 90);
     let fb = surface(&mut b, FB_A, 2 * cfg.h[0], cfg.h[0], cfg.v[0]);
@@ -4578,6 +4663,12 @@ fn jpegs(design: &Design, pace: Pace, seed: u64, names: &[&str]) -> Result<usize
     if pend & P_PIC == 0 || pend & P_DECERR != 0 {
         return Err(format!("PEND {pend:#x} after the pictures"));
     }
+    let most = b.vid.as_ref().expect("a probe").order[0].most;
+    if matches!(pace, Pace::SlowWrites { .. }) && most < 32 {
+        return Err(format!(
+            "JPEG's write queue held {most} at most, never full"
+        ));
+    }
     Ok(taken.len())
 }
 
@@ -4616,6 +4707,22 @@ fn jpeg_images_decode_through_the_gpu() {
     )
     .unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(n, 10, "pictures");
+}
+
+/// JPEG with every write answered 40 clocks after it is seen
+/// (`VCheck::JpegSlow`): the write queue full (its 32 doublewords seen
+/// held at once), and the picture and its blits still right. The check
+/// three of `the_video_bench_catches_deliberate_faults` run on; this is
+/// it on the design as it is, so that their catches are the faults'.
+///
+/// Would catch: beats taken into a full queue (writes lost or
+/// overwritten), a queue that never fills on this memory (then the faults
+/// that need it would prove nothing). Would not catch: a queue deeper
+/// than 32 that fills later.
+#[test]
+fn jpeg_decodes_with_its_write_queue_full() {
+    let design = design(VIDEO, None);
+    run_vcheck(&design, VCheck::JpegSlow).unwrap_or_else(|e| panic!("{e}"));
 }
 
 /// MPEG-2 streams and a Motion JPEG stream decoded at once, their
@@ -5085,6 +5192,7 @@ fn pace_run(
         taken: Vec::new(),
         nets: None,
         fb: FB_REGION,
+        order: Default::default(),
     });
     let mut drv = Driver::new(&mut b)?;
     drv.defer = true;
@@ -5199,15 +5307,21 @@ fn print_pace(name: &str, mem: PaceMem, p: &PaceProbe, units: u64, unit: &str) {
 }
 
 /// A pace test's cases: the streams `var` names if set (comma-separated),
-/// else `default`, each against every memory of `PACE_MEMS`.
+/// else `default`, each against every memory of `PACE_MEMS` — or only
+/// those whose name (`Ideal`, `Sdram`, `Shared`) `PACE_MEM` names.
 fn pace_cases(var: &str, default: &str) -> Vec<(PaceMem, String)> {
     let names: Vec<String> = std::env::var(var)
         .unwrap_or_else(|_| default.to_owned())
         .split(',')
         .map(str::to_owned)
         .collect();
+    let only = std::env::var("PACE_MEM").ok();
     PACE_MEMS
         .into_iter()
+        .filter(|m| {
+            only.as_ref()
+                .is_none_or(|o| format!("{m:?}").contains(o.as_str()))
+        })
         .flat_map(|m| names.iter().map(move |s| (m, s.clone())))
         .collect()
 }
@@ -5860,6 +5974,10 @@ enum VCheck {
     /// `jpeg_images_decode_through_the_gpu` exactly: its images, its
     /// stalling memory and seed.
     JpegStalling,
+    /// 4:2:0 at an odd size under a memory that answers each write 40
+    /// clocks after it is seen: the decoder's write queue fills, and the
+    /// check says so if it never does.
+    JpegSlow,
     /// MPEG-2 beside Motion JPEG, each decoder at its own layout
     /// (`TWO_LAYOUTS`, the build this check runs on).
     TwoLayouts,
@@ -5885,6 +6003,13 @@ fn run_vcheck(design: &Design, check: VCheck) -> Result<(), String> {
             Pace::Random { min: 0, stall: 30 },
             101,
             &JPEG_IMAGES,
+        )
+        .map(|_| ()),
+        VCheck::JpegSlow => jpegs(
+            design,
+            Pace::SlowWrites { min: 40 },
+            205,
+            &["ff420_37x21_q5"],
         )
         .map(|_| ()),
     }
@@ -5974,10 +6099,50 @@ const VFAULTS: &[(&str, Fault, VCheck)] = &[
     (
         "a picture offered in the clock it rises, its last burst unwritten",
         Fault {
-            from: "&& !(d_rise && cst != C_FREE)",
+            from: "&& !(d_rise && w_pend)",
             to: "",
         },
         VCheck::JpegStalling,
+    ),
+    (
+        "a picture offered with its last rows still in the write queue",
+        Fault {
+            from: "assign w_pend = cst != C_FREE || wq_n != {(WQB+1){1'b0}};",
+            to: "assign w_pend = cst != C_FREE;",
+        },
+        VCheck::JpegSlow,
+    ),
+    (
+        "a read command taken with writes queued",
+        Fault {
+            from: "&& wq_n == {(WQB+1){1'b0}} && !(f_want && f_prio);",
+            to: "&& !(f_want && f_prio);",
+        },
+        VCheck::Mpeg2,
+    ),
+    (
+        "a burst's beats taken with the write queue full",
+        Fault {
+            from: "assign wr_ready[0]  = cst == C_FILL && wq_room;",
+            to: "assign wr_ready[0]  = cst == C_FILL;",
+        },
+        VCheck::JpegSlow,
+    ),
+    (
+        "a run of writes goes on with the head's data again",
+        Fault {
+            from: "c_wdata <= wq_d[wq_rp1];",
+            to: "c_wdata <= wq_d[wq_rp];",
+        },
+        VCheck::JpegSlow,
+    ),
+    (
+        "a write's third lane gathered into its second",
+        Fault {
+            from: "2'd2:    begin c_dn[47:32]",
+            to: "2'd2:    begin c_dn[31:16]",
+        },
+        VCheck::Jpeg,
     ),
     (
         "port 1 hands over the word in the next lane",
@@ -6122,6 +6287,7 @@ fn full_size(
         taken: Vec::new(),
         nets: None,
         fb: [FULL_SLOTS, 0, 0],
+        order: Default::default(),
     });
     let a = surface(&mut b, FULL_A, 1440, 720, 1280);
     let fb = surface(&mut b, FULL_B, 1440, 720, 1280);
@@ -6305,6 +6471,7 @@ fn overlap_rows(design: &Design, fmt: u32) -> Result<Vec<(u64, u64)>, String> {
         taken: Vec::new(),
         nets: None,
         fb: FB_REGION,
+        order: Default::default(),
     });
     let d = surface(&mut b, 0x1_0000, 1280, 640, 8);
     let mut drv = Driver::new(&mut b)?;
