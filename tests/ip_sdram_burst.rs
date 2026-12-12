@@ -2264,3 +2264,387 @@ fn a_refresh_held_off_still_comes_in_time() {
     );
     assert!(gaps[2] + 500 <= gaps[0], "{} against {}", gaps[2], gaps[0]);
 }
+
+// ---------------------------------------------------------------------------
+// A doubleword master on port 0: `sdram_dw_bridge`
+// ---------------------------------------------------------------------------
+
+/// `sdram_dw_bridge` on port 0 of a two-port controller, its master port
+/// brought out, and port 1 brought out under the controller's own names
+/// so that the bench drives it as it drives `sdram_burst` alone: the
+/// layout of `examples/snes/tb/snes_rom_sdram_tb.v`.
+const DW_TB: &str = "
+module dw_bridge_tb #(
+    parameter NPORTS      = 1,
+    parameter CLK_MHZ     = 166,
+    parameter CAS_LATENCY = 3,
+    parameter T_INIT_US   = 200,
+    parameter CAL_EN      = 0,
+    parameter PRIO        = 0,
+    parameter NS          = 8,
+    parameter AHEAD       = 2
+) (
+    input  wire        clk,
+    input  wire        rst_n,
+    input  wire        m_req,
+    input  wire        m_we,
+    input  wire [24:3] m_addr,
+    input  wire [63:0] m_wdata,
+    input  wire [7:0]  m_be,
+    output wire        m_ready,
+    output wire [63:0] m_rdata,
+    input  wire        cmd_valid,
+    output wire        cmd_ready,
+    input  wire        cmd_we,
+    input  wire [23:0] cmd_addr,
+    input  wire [3:0]  cmd_len,
+    input  wire        wr_valid,
+    output wire        wr_ready,
+    input  wire [15:0] wr_data,
+    input  wire [1:0]  wr_be,
+    output wire        rd_valid,
+    output wire [15:0] rd_data,
+    output wire        rd_last,
+    output wire        init_done,
+    input  wire        cal_req,
+    output wire        cal_busy,
+    output wire        cal_ok,
+    output wire [4:0]  cal_tap,
+    output wire        cal_edge,
+    output wire [1:0]  cal_lat,
+    output wire        sdram_cke,
+    output wire        sdram_cs_n,
+    output wire        sdram_ras_n,
+    output wire        sdram_cas_n,
+    output wire        sdram_we_n,
+    output wire [1:0]  sdram_ba,
+    output wire [12:0] sdram_a,
+    output wire [1:0]  sdram_dqm,
+    output wire [15:0] sdram_dq_o,
+    output wire        sdram_dq_oe,
+    input  wire [15:0] dq_rise,
+    input  wire [15:0] dq_fall,
+    output wire [4:0]  dly_tap,
+    output wire        dly_ld
+);
+    wire        b_cv, b_cw, b_wv;
+    wire [23:0] b_ca;
+    wire [3:0]  b_cl;
+    wire [15:0] b_wd;
+    wire [1:0]  b_wb;
+    wire [1:0]  c_cr, c_wr, c_rv, c_rl;
+    wire [31:0] c_rd;
+    sdram_dw_bridge #(.NS(NS), .AHEAD(AHEAD)) u_br (
+        .clk(clk), .rst_n(rst_n),
+        .m_req(m_req), .m_we(m_we), .m_addr(m_addr), .m_wdata(m_wdata), .m_be(m_be),
+        .m_ready(m_ready), .m_rdata(m_rdata),
+        .cmd_valid(b_cv), .cmd_ready(c_cr[0]), .cmd_we(b_cw), .cmd_addr(b_ca),
+        .cmd_len(b_cl), .wr_valid(b_wv), .wr_ready(c_wr[0]), .wr_data(b_wd), .wr_be(b_wb),
+        .rd_valid(c_rv[0]), .rd_data(c_rd[15:0])
+    );
+    sdram_burst #(
+        .NPORTS(2), .PRIO(0), .CLK_MHZ(CLK_MHZ), .CAS_LATENCY(CAS_LATENCY),
+        .T_INIT_US(T_INIT_US), .CAL_EN(CAL_EN)
+    ) u_sdram (
+        .clk(clk), .rst_n(rst_n),
+        .cmd_valid({cmd_valid, b_cv}), .cmd_ready(c_cr), .cmd_we({cmd_we, b_cw}),
+        .cmd_addr({cmd_addr, b_ca}), .cmd_len({cmd_len, b_cl}),
+        .wr_valid({wr_valid, b_wv}), .wr_ready(c_wr), .wr_data({wr_data, b_wd}),
+        .wr_be({wr_be, b_wb}), .rd_valid(c_rv), .rd_data(c_rd), .rd_last(c_rl),
+        .init_done(init_done), .cal_req(cal_req), .cal_busy(cal_busy), .cal_ok(cal_ok),
+        .cal_tap(cal_tap), .cal_edge(cal_edge), .cal_lat(cal_lat),
+        .sdram_cke(sdram_cke), .sdram_cs_n(sdram_cs_n), .sdram_ras_n(sdram_ras_n),
+        .sdram_cas_n(sdram_cas_n), .sdram_we_n(sdram_we_n), .sdram_ba(sdram_ba),
+        .sdram_a(sdram_a), .sdram_dqm(sdram_dqm), .sdram_dq_o(sdram_dq_o),
+        .sdram_dq_oe(sdram_dq_oe), .dq_rise(dq_rise), .dq_fall(dq_fall),
+        .dly_tap(dly_tap), .dly_ld(dly_ld), .ref_hold(1'b0)
+    );
+    assign cmd_ready = c_cr[1];
+    assign wr_ready  = c_wr[1];
+    assign rd_valid  = c_rv[1];
+    assign rd_data   = c_rd[31:16];
+    assign rd_last   = c_rl[1];
+endmodule
+";
+
+/// One request of the doubleword master: a doubleword address (the
+/// part's word address over four), and for a write its data and lanes;
+/// or clocks of asking nothing.
+#[derive(Clone, Copy, Debug)]
+enum DwOp {
+    Read(u32),
+    Write(u32, u64, u8),
+    Idle(u32),
+}
+
+/// The doubleword at line `line`, column `col` of the tile that is SDRAM
+/// row `row` of bank `bank`; a column past 3 is the same line of the tile
+/// to its right, which `frame_addr` puts in the next bank.
+fn dw_at(row: u32, bank: u32, line: u32, col: u32) -> u32 {
+    let bank = (bank + col / 4) % 4;
+    (row << 9) | (bank << 7) | (line << 2) | (col % 4)
+}
+
+/// A random write of doubleword `dw`, all its lanes or some.
+fn dw_write(rng: &mut Rng, dw: u32) -> DwOp {
+    let be: u8 = if rng.chance(30) {
+        cast(rng.below(255) + 1)
+    } else {
+        0xFF
+    };
+    DwOp::Write(dw, rng.next(), be)
+}
+
+/// A master's program over rows 40 and 41 of every bank: 2D blocks read
+/// a line at a time, as a decoder's prediction is, with writes into the
+/// lines it is about to read and into what it has just read; single
+/// reads and writes anywhere; and pauses.
+fn dw_program(rng: &mut Rng, blocks: usize) -> Vec<DwOp> {
+    let mut ops = Vec::new();
+    for _ in 0..blocks {
+        let (row, bank) = (40 + rng.below32(2), rng.below32(4));
+        let h = rng.below32(12) + 1;
+        let line0 = rng.below32(33 - h);
+        let col0 = rng.below32(4);
+        let w = rng.below32(4) + 1;
+        for line in line0..line0 + h {
+            if rng.chance(15) {
+                // Into a line this block reads soon: read ahead already,
+                // perhaps, or on its way.
+                let soon = (line + rng.below32(3)).min(31);
+                let dw = dw_at(row, bank, soon, col0 + rng.below32(w));
+                ops.push(dw_write(rng, dw));
+            }
+            for col in col0..col0 + w {
+                let dw = dw_at(row, bank, line, col);
+                ops.push(DwOp::Read(dw));
+                if rng.chance(3) {
+                    ops.push(dw_write(rng, dw));
+                    ops.push(DwOp::Read(dw));
+                }
+                if rng.chance(10) {
+                    ops.push(DwOp::Idle(rng.below32(4)));
+                }
+            }
+            if rng.chance(5) {
+                ops.push(DwOp::Idle(rng.below32(40)));
+            }
+        }
+        for _ in 0..rng.below32(4) {
+            let dw = dw_at(
+                40 + rng.below32(2),
+                rng.below32(4),
+                rng.below32(32),
+                rng.below32(4),
+            );
+            if rng.chance(50) {
+                ops.push(dw_write(rng, dw));
+            } else {
+                ops.push(DwOp::Read(dw));
+            }
+        }
+    }
+    ops
+}
+
+/// What a run of the bridge counted.
+#[derive(Default, Debug)]
+struct DwCounts {
+    reads: u64,
+    writes: u64,
+    /// The bridge's bursts: for a read no group held, and read ahead.
+    misses: u64,
+    ahead: u64,
+    /// From each read's first clock on the port to its answer, summed.
+    read_clocks: u64,
+    cycles: u64,
+}
+
+/// The four words of doubleword `dw` as the bench's copy of the part has
+/// them.
+fn dw_value(b: &Bench<'_>, dw: u32) -> u64 {
+    (0..4).fold(0u64, |v, i| {
+        let a = dw * 4 + i;
+        v | u64::from(*b.shadow.get(&a).unwrap_or(&initial(a))) << (16 * i)
+    })
+}
+
+/// Runs `ops` on the bridge built with `ns` groups reading `ahead` lines
+/// ahead, while port 1 makes `other` reads and writes of rows of its own;
+/// every read of either is held to what was written.
+fn run_dw_bridge(ns: u32, ahead: u32, ops: &[DwOp], other: usize) -> DwCounts {
+    let cfg = Config::new(1);
+    let mut params = cfg.params();
+    params.push(("NS", ns.to_string()));
+    params.push(("AHEAD", ahead.to_string()));
+    let d = design(
+        "dw_bridge_tb",
+        &params,
+        &[("dw_bridge_tb.v".to_owned(), DW_TB.to_owned())],
+    );
+    let mut b = Bench::new(&d, cfg);
+    let net = |b: &Bench<'_>, name: &str| {
+        b.sim
+            .net(&format!("dw_bridge_tb.{name}"))
+            .unwrap_or_else(|| panic!("no net {name}"))
+    };
+    let (m_req, m_we, m_addr) = (net(&b, "m_req"), net(&b, "m_we"), net(&b, "m_addr"));
+    let (m_wdata, m_be) = (net(&b, "m_wdata"), net(&b, "m_be"));
+    let (m_ready, m_rdata) = (net(&b, "m_ready"), net(&b, "m_rdata"));
+    let (do_miss, do_pf) = (net(&b, "u_br.do_miss"), net(&b, "u_br.do_pf"));
+    b.sim.set(m_req, bit(false));
+    b.sim.set(m_we, bit(false));
+    b.sim.set(m_addr, wide(22, &[0]));
+    b.sim.set(m_wdata, wide(64, &[0]));
+    b.sim.set(m_be, wide(8, &[0]));
+    b.init(5_000);
+
+    // Port 1's own traffic, in rows nobody else touches.
+    let mut rng = Rng(0xD0B1E);
+    b.ports[0].stall_cmd = 60;
+    for _ in 0..other {
+        let base = ((7000 + rng.below32(2)) << 11) | (rng.below32(4) << 9);
+        let (addr, len) = random_burst(&mut rng, base);
+        let r = if rng.chance(50) {
+            let partial = rng.chance(30);
+            write_req(&mut rng, addr, len, partial)
+        } else {
+            read_req(addr, len)
+        };
+        b.ports[0].pending.push_back(r);
+    }
+
+    let mut n = DwCounts::default();
+    let start = b.cycle;
+    let mut next = 0usize;
+    let mut cur: Option<DwOp> = None;
+    let mut asked = 0u64;
+    loop {
+        if cur.is_none() {
+            let Some(&op) = ops.get(next) else { break };
+            next += 1;
+            cur = Some(op);
+            asked = b.cycle;
+        }
+        let op = cur.expect("an operation");
+        let (req, we, dw, data, be) = match op {
+            DwOp::Read(dw) => (true, false, dw, 0, 0),
+            DwOp::Write(dw, data, be) => (true, true, dw, data, be),
+            DwOp::Idle(_) => (false, false, 0, 0, 0),
+        };
+        b.sim.set(m_req, bit(req));
+        b.sim.set(m_we, bit(we));
+        b.sim.set(m_addr, wide(22, &[u64::from(dw)]));
+        b.sim.set(m_wdata, wide(64, &[data]));
+        b.sim.set(m_be, wide(8, &[u64::from(be)]));
+        // Settled with this clock's request, before its edge. The answer
+        // is a register: what it says now is what the edge completes.
+        b.sim.run_for(1);
+        let answered = req && get(&b.sim, m_ready) == 1;
+        if answered && !we {
+            let got = get(&b.sim, m_rdata);
+            let want = dw_value(&b, dw);
+            if got != want {
+                let at = b.cycle;
+                b.errors.push(format!(
+                    "cycle {at}: the bridge read {got:#018x} at doubleword {dw:#x}, which holds \
+                     {want:#018x}"
+                ));
+            }
+            n.reads += 1;
+            n.read_clocks += b.cycle - asked + 1;
+        }
+        if answered && we {
+            for i in 0..4u32 {
+                let a = dw * 4 + i;
+                let mut v = *b.shadow.get(&a).unwrap_or(&initial(a));
+                let word: u16 = cast((data >> (16 * i)) & 0xFFFF);
+                for half in 0..2 {
+                    if be >> (2 * i + half) & 1 != 0 {
+                        let mask = 0xFFu16 << (8 * half);
+                        v = (v & !mask) | (word & mask);
+                    }
+                }
+                b.shadow.insert(a, v);
+            }
+            n.writes += 1;
+        }
+        n.misses += get(&b.sim, do_miss);
+        n.ahead += get(&b.sim, do_pf);
+        b.step();
+        match op {
+            DwOp::Idle(k) => {
+                if b.cycle - asked >= u64::from(k) {
+                    cur = None;
+                }
+            }
+            _ if answered => cur = None,
+            _ => assert!(
+                b.cycle - asked < 2_000,
+                "cycle {}: {op:?} not answered in 2000 cycles",
+                b.cycle
+            ),
+        }
+    }
+    b.sim.set(m_req, bit(false));
+    b.drain(400_000);
+    // The bridge's last writes reach the part before the model is asked.
+    for _ in 0..200 {
+        b.step();
+    }
+    n.cycles = b.cycle - start;
+    b.check();
+    n
+}
+
+/// `sdram_dw_bridge` against the part's model, with another port busy:
+/// every doubleword it reads must be what was last written there,
+/// whatever it had read ahead.
+///
+/// The master reads 2D blocks a line at a time (`dw_program`), the
+/// pattern the bridge reads ahead for; between the lines it writes into
+/// the lines just ahead — which the bridge may hold, or have on its way
+/// from the controller — and reads back what it has just written; and it
+/// reads and writes anywhere in two rows of every bank, with partial
+/// lanes and pauses. Three builds: the default (8 groups, 2 lines
+/// ahead), the smallest (2 groups, 1 line), and 4 groups 3 lines ahead,
+/// whose groups are taken back soonest.
+///
+/// Would catch: a read answered with a word the part had before a write
+/// the master made since (a group not marked stale, or marked and still
+/// answered from); a word put in the wrong lane, doubleword or group; a
+/// group taken back while its burst is still coming; a read ahead past a
+/// row's end or a group's (the model fails both); a request never
+/// answered; and a bridge that does not read ahead, by requiring that
+/// fewer than a third of the reads ask for a burst of their own. Would
+/// not catch a writer the bridge does not see, which its header says a
+/// system must not have, nor a change of pace that keeps that third.
+#[test]
+fn the_dw_bridge_reads_ahead_and_keeps_order() {
+    let mut rng = Rng(0xB21D6E);
+    let ops = dw_program(&mut rng, 260);
+    let mut lines = Vec::new();
+    for (ns, ahead) in [(8u32, 2u32), (2, 1), (4, 3)] {
+        let n = run_dw_bridge(ns, ahead, &ops, 150);
+        lines.push(format!(
+            "{ns} groups, {ahead} ahead: {} reads ({} asked a burst, {} bursts read ahead, {:.2} \
+             clocks a read), {} writes, {} cycles",
+            n.reads,
+            n.misses,
+            n.ahead,
+            n.read_clocks as f64 / n.reads as f64,
+            n.writes,
+            n.cycles
+        ));
+        // The default build: its reads mostly find their group read
+        // ahead. (Fewer groups take back what they read ahead before it
+        // is used; they are here for their order, not their pace.)
+        assert!(
+            ns != 8 || n.misses * 3 < n.reads,
+            "{ns} groups, {ahead} ahead: {} of {} reads asked for a burst of their own",
+            n.misses,
+            n.reads
+        );
+    }
+    println!("sdram_dw_bridge: {}", lines.join("; "));
+}

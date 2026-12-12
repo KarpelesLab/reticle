@@ -72,6 +72,7 @@ ip/
                     rtl/sd_extent_reader.v
     sdram_burst/    reticle.ip  README.md  rtl/sdram_burst.v  rtl/frame_addr.v
                     rtl/sdram_phy_xc7.v  rtl/sdram_burst_xc7.v
+                    rtl/sdram_dw_bridge.v
     sdram_ctrl/     reticle.ip  rtl/sdram_ctrl.v
     spiflash_xip/   reticle.ip  rtl/spiflash_xip.v
   net/
@@ -201,7 +202,7 @@ It is distributed as part of the repository instead.
 | `eth_mac_rmii` | `eth_mac_rmii`, `eth_mac_tx`, `eth_mac_rx` | Ethernet MAC over RMII: preamble, frame check sequence, inter-frame gap | — |
 | `spiflash_xip` | `spiflash_xip` | execute-in-place SPI flash reader, read only and cache-less | — |
 | `sdram_ctrl` | `sdram_ctrl` | SDR SDRAM controller for x16 parts: power-up sequence, refresh, open rows per bank, datasheet timings in nanoseconds | — |
-| `sdram_burst` | `sdram_burst`, `sdram_burst_xc7`, `sdram_phy_xc7`, `frame_addr` | burst SDR SDRAM controller for the W9825G6KH: full-page bursts of 1 to 16 words, rows prepared during transfers, arbitrated client ports, calibrated read capture on 7-series pins, and the decoder's tiled frame layout; `ip/memory/sdram_burst/README.md` | — |
+| `sdram_burst` | `sdram_burst`, `sdram_burst_xc7`, `sdram_phy_xc7`, `frame_addr`, `sdram_dw_bridge` | burst SDR SDRAM controller for the W9825G6KH: full-page bursts of 1 to 16 words, rows prepared during transfers, arbitrated client ports, calibrated read capture on 7-series pins, and the decoder's tiled frame layout; and a bridge from a 64-bit request/ready master (the platform blocks' and `gpu2d`'s port) to one client port that posts writes and reads the next lines of a tile ahead, so the controller has the next burst queued instead of starting each from idle; `ip/memory/sdram_burst/README.md` | — |
 | `sd_host` | `sd_host`, `sd_extent_reader` | SD card host on the four-bit SD bus, **read only**: identification at 400 kHz (CMD0, CMD8, ACMD41 with HCS, CMD2, CMD3, CMD7, ACMD6, CMD16), standard and high capacity addressing, default speed and an optional CMD6 switch to high speed, CMD17 and CMD18 + CMD12 as a byte stream whose back-pressure stops the card clock, CRC7 and CRC16 on every line checked, every wait bounded and every failure a code; and a byte-addressed reader with a block cache that is `mp4_demux`'s read port for a file in one piece. Simulated against a card model by the same author; no card tried; `ip/memory/sd_host/README.md` | — |
 | `hyperram_ctrl` | `hyperram_ctrl` | HyperBus controller: command-address, fixed or variable latency, DDR data and RWDS, register access | — |
 | `dvi_tx` | `dvi_tx`, `tmds_encoder`, `video_timing` | DVI output: 640x480, 800x600 and 1280x720 timings, TMDS 8b/10b with DC balance, 10:1 serialisation through DDR outputs | — |

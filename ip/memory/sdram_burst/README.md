@@ -18,6 +18,7 @@ checked and what is only quoted* at the end says which is which, and
 | `sdram_phy_xc7` | its 7-series pins: ODDR outputs, a forwarded clock, IDELAYE2 and IDDR on every DQ bit, the IDELAYCTRL |
 | `sdram_burst_xc7` | the two wired together, with the part's pins |
 | `frame_addr` | where a pixel of a tiled frame lives: the layout below |
+| `sdram_dw_bridge` | a 64-bit request/ready master (one doubleword at a time) on one client port: writes posted, the next lines of a tile read ahead (*A 64-bit master* below) |
 
 `ip/memory/sdram_ctrl` is the simple controller beside it: one sixteen-bit
 access at a time, which tops out near 80 MHz and pays the CAS latency on
@@ -314,6 +315,110 @@ the arbiter, not the queue: what is already queued goes first, and eight
 16-word transfers are most of those 207 cycles. 207 cycles is 1.25 µs,
 in which a 720p display reads some 100 bytes; a line FIFO of a few hundred
 bytes rides it out.
+
+## A 64-bit master: `sdram_dw_bridge`
+
+The platform blocks' master port — `rv64imac`'s, `gpu2d`'s,
+`h264_accel`'s — asks for one doubleword at a time and holds its request
+until `ready`. `sdram_dw_bridge` puts such a master on one client port.
+Its header says what it does; in short:
+
+* **writes are posted**: one four-word burst under the request's lanes,
+  answered the clock after the bridge has it;
+* **reads come from groups**: a burst from the doubleword asked for to the
+  end of its aligned four (up to sixteen words), held in one of `NS`
+  groups (8), each doubleword answered once its four words are in;
+* **the next lines are read ahead**: sixteen words on, at the same
+  offset, is the next line of a tile in *The frame layout*, which is
+  where a block's next row is. A read no group held asks for its own
+  group and the `AHEAD` (2) lines below it; the master's first use of a
+  line read ahead asks for the line `AHEAD` below that, as long as the
+  master used of the line above it. Never past the row's end;
+* **a write marks every group holding its doubleword stale**, so a read
+  after it is asked for again, behind the write in the controller's
+  order. That is the whole of its ordering, and it is why **every write
+  to the part must go through the bridge**: a writer it does not see
+  leaves it holding what the part held a moment ago.
+
+### Why it reads ahead, measured
+
+`gpu2d`'s pace tests (`tests/ip_gpu2d.rs`, the `Controller` memory) run
+its decoders on this controller at 100 MHz, on one client port, against
+the part's model. Before this bridge they went through one that kept a
+single group and asked for the next only once the one before was all
+in, and MPEG-2 and H.264 came out 36 to 75 % slower than `gpu2d`'s
+bandwidth model of the same memory. Counted on MPEG-2's `ipb_64x48` (10
+pictures; measured 12 December 2026):
+
+| | one group | **this bridge** |
+|---|---|---|
+| clocks a doubleword read, from the master's asking to its answer | 17.3 (153 772 for 8 897) | **6.6** (59 146) |
+| of them waiting for a burst already asked for | 120 732 | 49 462 |
+| waiting for the group before to be all in, before asking | 18 092 | 0 |
+| bursts asked for a read no group held / read ahead | 6 051 / 0 | 787 / 6 242 |
+| words read, of the 35 588 the master used | 66 680 | 55 336 |
+| clocks a macroblock | 1 995 | **1 273** |
+
+**Where a fresh read's clocks go**: from the command taken to the first
+word, 14.0 clocks on average and 13 at least (6 051 reads). That is five
+cycles to the queue's head — the port's buffer, the arbiter's three
+steps (*Three arbiter steps*), the queue — two output stages to the pins,
+the CAS latency, 3, and the core's PHY latency, 4: on `sdram_phy_xc7`'s
+pins, whose `PHY_RD_LAT` is 8, four more. **Row misses are not it**: 1 700
+ACTIVE commands in the whole run, at most 4 clocks each at 100 MHz and
+most of them during transfers, so under 3 % of its 239 488 clocks. So
+the explanation read from the code before was right: one read in the
+controller at a time, each paying the whole latency; the latency is
+the controller's price for 166 MHz, and a bridge can only overlap it.
+
+**Reading ahead overlaps it.** The miss bursts fell from 6 051 to 787,
+and what the master still waits for is mostly a line read ahead that is
+on its way, because the line below is used soon after it is asked for.
+Read to the group's end, the lines read ahead cost bus time the master
+then waits behind: 78 616 words read for the same 35 588, 1 404 clocks a
+macroblock; read as long as the line above was used, 55 336 words and
+1 273. *Tried, measured* on the same stream, groups and lines ahead:
+8 and 1, 1 371 clocks a macroblock; **8 and 2, 1 273**; 8 and 3, 1 277;
+4 and 2, 1 320; 16 and 2, 1 258. On H.264's `p_64x48_ref4`: 8 and 1,
+1 943; **8 and 2, 1 921**; 8 and 3, 2 051; 16 and 2, 1 802. 8 and 2 are
+the defaults; sixteen groups buy H.264 6 % for twice the groups'
+comparators and words, a trade for the system that builds it.
+
+Through `gpu2d`, clocks a macroblock or MCU on this controller (its
+README, *Writes, posted*, has the other memories):
+
+| | one group | **`sdram_dw_bridge`** |
+|---|---|---|
+| MPEG-2 `ip` / `ipb` / `pan` | 1 515 / 1 995 / 1 649 | **1 078 / 1 273 / 1 161** |
+| H.264 `parts` / `ref4` / `pan` | 3 016 / 2 727 / 1 569 | **2 146 / 1 921 / 1 043** |
+| JPEG photo / portrait | 914 / 897 | 911 / 896 |
+
+H.264 gains less: `h264_inter` reads through a cache of its own and asks
+only for the words it lacks, so the line below is less often the next
+request. JPEG reads only its stream.
+
+### Checked, and how
+
+`the_dw_bridge_reads_ahead_and_keeps_order` (`tests/ip_sdram_burst.rs`)
+runs the bridge on port 0 of a two-port controller against the part's
+model while port 1 reads and writes rows of its own, at 166 MHz. The
+master reads 2D blocks a line at a time, writes into the lines just
+below — which the bridge may hold or have on their way — reads back what
+it has just written, and reads and writes anywhere in two rows of every
+bank with partial lanes and pauses; every doubleword read is held to
+what was written last. Three builds: 8 groups and 2 lines ahead, 2 and
+1, 4 and 3. It also requires that in the default build fewer than a
+third of the reads ask for a burst of their own (825 of 4 492; 2 564
+with the reading ahead taken out). Each of these faults, planted, fails
+it: no group marked stale by a write; a group replaced while its burst
+is coming; a doubleword answered a word early; a word into the wrong
+lane; a write taken before the one before has given its words; the
+burst's end counted on the wrong group; no reading ahead.
+
+**Not checked**: the bridge is in no routed build, so its size and
+timing are not known (*not measured*); nothing in `examples/` uses it
+yet (`examples/rv64_soc`'s memory is the testbench's); and nothing here
+ran on a part.
 
 ## The 7-series pins
 
