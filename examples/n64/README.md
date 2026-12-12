@@ -721,10 +721,29 @@ to disagree with, and `cic_seed` is only ever compared with `78` and
   (`a_word_written_to_the_cartridge_is_read_back_until_it_decays`): the
   ROM's loop of 10 puts the load about 104 clocks after the store with
   the code cold and 66 with it cached, its loop of 110 about 700.
-* **Not run: the rest of the ROM.** At about 480 tests in 60 million
-  clocks, and the later ones longer, its 3 721 are some hundreds of
-  millions of clocks — days of this simulation. Nothing past
-  `COP1: ADD.S` has run on the RTL.
+* **The whole ROM, every test, on the RTL processor** (2026-12-12). The
+  core harness `the_rtl_runs_n64_systemtest_in_step_with_the_executor`
+  (`tests/n64_rtl_lockstep.rs`) is the RTL `vr4300` — FPU and caches in —
+  against the executor's device models for its bus. Given 320 500 000
+  steps, past the executor's own run of 319 614 436, it reached the ROM's
+  verdict with **every event agreeing and the two consoles' text
+  identical**: the RTL printed **`Failed 0 of 3721 tests (100% success
+  rate)`** and the slowest-tests line that follows it. 5.49 hours at
+  16 214 steps and 29 655 clocks a second, 37 413 995 bus transfers, some
+  586 million clocks. So the processor — the part on the compiled
+  simulator — clears all 3 721 on the RTL; what the executor stands in
+  for over this run is the RCP and the memory, not the CPU.
+* **The whole ROM on the RTL console is the longer run, under way as this
+  is written** (2026-12-12). The console harness
+  `n64_systemtest_boots_in_lockstep` drives the RTL `n64_core` — RTL RSP,
+  RDP, PI, VI, SI — and `sdram_burst`, at about 5 kHz, so its ~586
+  million clocks are some 33 hours, and it stops at the first untimely
+  patch or divergence. *(This bullet had read that the rest of the ROM
+  was "not run" and would be "days of this simulation". The clock
+  estimate — "some hundreds of millions" — held; the "days" were the
+  console harness's, not the processor's, which does it in hours. It went
+  stale on 2026-12-12, when the processor run was made and the console
+  run begun.)*
 
 ## Text
 
