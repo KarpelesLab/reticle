@@ -8566,9 +8566,110 @@ environment.
 
 **What this would not catch.** One build of each design; the 0.5 % in the
 critical paths' mean is no more than the builds' spread, and a run of
-several seeds of a seeded placement would say whether it is a cost. The
-choice of piece is the best-known name, which on this fabric is the
+several seeds of a seeded placement would say whether it is a cost. (That
+run is the next section: it is not a cost. The 0.5 % was the seedless
+placement's draw; over four placements the two changes together are 0.03 %
+earlier.) The choice of piece is the best-known name, which on this fabric is the
 interconnect's; on a fabric whose pieces were all named after their columns
 it would choose among bad figures as before. The Husky Plus, under the
 legacy delay model, runs no refinement and reads the pieces' change only
 in its router.
+
+## The refinement's lookahead, over four placements (2026-12-12)
+
+The section above measured one build per design and found the critical
+paths' geometric mean 0.5 % later, most of it `bram_fifo` (+4 %) and
+`crc32` (+5 %), and could not say whether that was a cost or a draw. It is
+a draw. *Measured* here: four placements per design, every one routed
+under each configuration by one binary, the corpus that section used (the
+13 designs of `testdata/fpga/vivado/qor` and `carry_counter` on the
+`xc7a100t-ftg256`, the Apple II and the NES on the Basys 3's
+`xc7a35t-cpg236`). The placements are the seedless default's and the
+annealed refinement's at seeds 1 to 3 (`--place-refine both --place-seed
+N`); the route of one placement is fixed, so each pair of builds differs
+only in the router. The two changes were switched apart by temporary
+environment reads that are not committed: the refinement's weight
+(`Timing::refine_lookahead` at 0 or `xray::FITTED_REFINE_LOOKAHEAD`), and
+the piece each wire reads the table at (`Lookahead::at`, or each node's
+own name and tile as before `05f0cdb1`). With both off, the seedless
+placement's builds reproduced the section above's *before* column
+exactly; with both on, its *after* column.
+
+Critical path per design, mean of the four builds (least–most), in ns; a
+design with two clocks counts the geometric mean of its two:
+
+| design | neither | pieces only | both (now) | both / neither |
+|---|---|---|---|---|
+| adders | 2.117 (2.07–2.15) | 2.115 (2.07–2.15) | 2.115 (2.07–2.15) | 0.999 |
+| barrel | 2.288 (2.25–2.31) | 2.302 (2.30–2.31) | 2.300 (2.29–2.31) | 1.005 |
+| bram_fifo | 3.917 (3.87–3.99) | 3.947 (3.87–4.16) | 3.950 (3.87–4.16) | 1.008 |
+| carry_counter | 1.895 (1.87–1.96) | 1.895 (1.87–1.96) | 1.895 (1.87–1.96) | 1.000 |
+| counter64 | 3.325 (3.29–3.38) | 3.322 (3.29–3.38) | 3.322 (3.29–3.38) | 0.999 |
+| crc32 | 1.965 (1.95–1.97) | 1.975 (1.95–2.00) | 1.992 (1.96–2.04) | 1.014 |
+| fir8 | 9.170 (9.17–9.17) | 9.170 (9.17–9.17) | 9.170 (9.17–9.17) | 1.000 |
+| fsm | 2.013 (1.98–2.06) | 2.013 (1.98–2.06) | 2.013 (1.98–2.06) | 1.000 |
+| gray_cdc | 1.465 (1.41–1.49) | 1.465 (1.41–1.49) | 1.465 (1.41–1.49) | 1.000 |
+| lutram32 | 1.952 (1.87–2.04) | 1.950 (1.87–2.04) | 1.950 (1.87–2.04) | 0.999 |
+| mul18 | 2.037 (1.94–2.09) | 1.998 (1.95–2.07) | 1.998 (1.95–2.07) | 0.980 |
+| regfile_alu | 5.570 (5.54–5.61) | 5.552 (5.51–5.62) | 5.527 (5.43–5.66) | 0.992 |
+| srl_delay | 1.675 (1.65–1.70) | 1.675 (1.65–1.70) | 1.675 (1.65–1.70) | 1.000 |
+| widemux | 2.570 (2.50–2.65) | 2.567 (2.51–2.62) | 2.575 (2.51–2.62) | 1.002 |
+| apple2 | 18.473 (17.99–18.94) | 18.545 (18.25–18.97) | 18.530 (18.25–18.96) | 1.003 |
+| nes | 23.172 (22.58–23.55) | 23.023 (22.64–23.17) | 23.023 (22.67–23.17) | 0.994 |
+| **geomean** | **3.3563** | **3.3541** | **3.3554** | **0.9997** |
+
+Paired, build against build (64 pairs each):
+
+| comparison | geomean ratio | later / earlier / same | per placement: seedless, seeds 1–3 | std error | route s |
+|---|---|---|---|---|---|
+| refinement's table, on against off | 1.0004 | 7 / 8 / 49 | 1.0016, 1.0009, 1.0005, 0.9984 | 0.06 % | 466 against 494 |
+| pieces read at the best-known name, against own | 0.9993 | 13 / 16 / 35 | 1.0036, 0.9991, 0.9981, 0.9965 | 0.14 % | 494 against 517 |
+| both, against neither | 0.9997 | 14 / 16 / 34 | 1.0052, 1.0001, 0.9986, 0.9949 | 0.16 % | 466 against 517 |
+
+**Verdict: noise.** The seedless placement (the first figure in *per
+placement*) is the one the section above measured, and on it both changes
+together are 0.5 % later, as it found; on the other three placements they
+are 0.0, 0.1 and 0.5 % *earlier*. Over all four the mean moves by less
+than its own standard error. `bram_fifo`'s 4 % is that one placement
+alone (3.99 against 4.16 ns, and that difference is the pieces' change in
+the router, not the refinement); at seed 3 it went the other way (3.92
+against 3.88). Three in four builds of the refinement's change wrote a
+routed estimate the same to the picosecond. The route time, which is wall
+clock on a shared machine, came out 10 % less over the 64 builds.
+
+`crc32` is the one design later on more placements than not (1.95, 1.97,
+1.97, 1.97 against 2.04, 1.96, 2.00, 1.97 ns), 1.4 % on its mean, 0.03 ns;
+`mul18`, `regfile_alu` and the NES moved by as much the other way. Nothing
+here says that is more than the draw of four placements.
+
+Every one of the 320 builds of this section (the two ideas below
+included) decoded with 0 bits unexplained, and its arcs were
+exactly the router's.
+
+### What was tried and dropped
+
+Both measured over the same 64 placements against the committed router
+(both changes on):
+
+- **The table for ordering only, the flat charge for the bound.** The
+  search queued by the larger of the flat charge and the table, as now,
+  but gave a way up only where the flat estimate passed the bound, so an
+  estimate over the rest of the way could no longer lose a way the bound
+  allows. Geometric mean ratio 1.0002 (11 later, 9 earlier, 44 the same,
+  standard error 0.12 %), route time 1 % more. Nothing to recover, and no
+  gain.
+- **A group that kept nothing searched again without the table.** Ratio
+  0.9999 (6 later, 8 earlier, 50 the same), route time 20 % more: it
+  spends what the table saved to find nothing.
+
+A third idea, the table only for groups below a criticality, was built
+but not run: with no cost to recover there is nothing for it to win back,
+and the two above show that the ways the table's bound loses are not the
+ones the critical path is made of.
+
+**What this would not catch.** Four placements per design are enough to
+show that a 0.5 % move is inside the spread (one build's ratio has a
+standard deviation of about 1 %), not to rule out a per-design effect of
+a percent or two: `crc32`'s 1.4 % would need many more to call. Every
+figure is Reticle's own routed estimate; nothing was measured under
+Vivado's timer.

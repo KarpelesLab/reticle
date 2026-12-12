@@ -4478,6 +4478,12 @@ pub const FITTED_REFINE_ABOVE: f64 = 0.7;
 /// 3.202 ns against 3.197 and 3.208. Read at each piece's own name, at one,
 /// they visited 201 M and the NES's latest path was 1.6 ns later
 /// (`docs/fpga-xray.md`, "The refinement's searches, read off the table").
+///
+/// That one build per design put the critical paths 0.5 % later; over four
+/// placements of each, the same binary with the weight at 0 and at 0.8, the
+/// geometric mean ratio was 1.0004 with a standard error of 0.06 %, and 49
+/// of 64 builds the same to the picosecond: a draw, not a cost
+/// (`docs/fpga-xray.md`, "The refinement's lookahead, over four placements").
 pub const FITTED_REFINE_LOOKAHEAD: f64 = 0.8;
 
 /// The criticality, after [`CRITICALITY_EXPONENT`], from which a connection's
