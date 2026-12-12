@@ -733,17 +733,40 @@ to disagree with, and `cic_seed` is only ever compared with `78` and
   586 million clocks. So the processor — the part on the compiled
   simulator — clears all 3 721 on the RTL; what the executor stands in
   for over this run is the RCP and the memory, not the CPU.
-* **The whole ROM on the RTL console is the longer run, under way as this
-  is written** (2026-12-12). The console harness
-  `n64_systemtest_boots_in_lockstep` drives the RTL `n64_core` — RTL RSP,
-  RDP, PI, VI, SI — and `sdram_burst`, at about 5 kHz, so its ~586
-  million clocks are some 33 hours, and it stops at the first untimely
-  patch or divergence. *(This bullet had read that the rest of the ROM
-  was "not run" and would be "days of this simulation". The clock
-  estimate — "some hundreds of millions" — held; the "days" were the
-  console harness's, not the processor's, which does it in hours. It went
-  stale on 2026-12-12, when the processor run was made and the console
-  run begun.)*
+* **The whole RTL console, to the cartridge open-bus latch** (2026-12-12).
+  The console harness `n64_systemtest_boots_in_lockstep` drives the RTL
+  `n64_core` — RTL RSP, RDP, PI, VI, SI — and `sdram_burst`, at about
+  5 kHz. In 36 000 000 clocks (4 710 s) after a stub of 72 693 it retired
+  **9 413 890 events of the ROM's code, every one agreeing with the
+  executor**, through the whole of the CPU opcode suite — StartupTest, the
+  unaligned-access and exception tests, every `ADDI`…`DSRAV` opcode test,
+  `DIV`/`DDIV`, `LL`/`SC`/`LLD`/`SCD`, and `cart: Read32`/`Read16`/`Read8`
+  — and the `cart-writing: Write32, Read32` family, before it stopped at
+  one test. *(This bullet had read that the rest of the ROM was "not run"
+  and would be "days of this simulation". The clock estimate — "some
+  hundreds of millions" — held; the "days" were the console harness's,
+  not the processor's, which does it in hours. It went stale on
+  2026-12-12, when the two runs were made.)*
+* **Where it stops: `cart-writing: Temp value decay`, a step-against-clock
+  boundary.** A word written to cartridge space is held on the open bus
+  "a short while" and then the ROM's own content returns. The executor
+  times that window in **100 retired steps** (`LATCH_STEPS`); the RTL's
+  `n64_pi` times it in **`IO_HOLD` = 256 clocks**, and clears it on the
+  first read, as the executor does. The two agree almost everywhere, but
+  this test reads the written word a chosen few loop iterations after the
+  store, and at that point one currency still holds the latch while the
+  other has let it go — the read is about 66 clocks after the store with
+  the loop's code cached and 104 cold, and a flat clock count and a flat
+  step count cannot both land on the ROM's boundary across cache states.
+  The RTL returned the written `0x01234567`; the executor, in its own
+  run, had let it decay to the ROM (`0x0ffe0000`, `0xbadc0ffe`). The
+  lockstep stops at the first read that is not time, which this is. It is
+  the one cart discrepancy named above, and it is a fit on both sides to a
+  capacitive effect whose only specification is "a short while": there is
+  no clock constant that matches a step constant here, so it is left as a
+  known boundary, not chased. The console test
+  `a_word_written_to_the_cartridge_is_read_back_until_it_decays` pins
+  what the choice rests on.
 
 ## Text
 
