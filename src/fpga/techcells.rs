@@ -1398,6 +1398,79 @@ pub fn flip_reset_polarities(module: &mut Module, device: &Device) -> usize {
     flipped
 }
 
+/// A flip-flop whose clock is the complement of a net takes that net on the
+/// other edge, and returns how many were turned round.
+///
+/// `wire nclk = ~clk; always @(posedge nclk)`, or a module given `.clk(~clk)`,
+/// is a register on `clk`'s falling edge, and Vivado builds it as one: the
+/// inverter goes into the flip-flop's own clock inverter (`IS_C_INVERTED`,
+/// which this flow writes as an `FD*_1`). Left as it was written, the
+/// complement was a lookup table driving a global buffer of its own: a second
+/// clock tree, later than the first by a table and its routes, which no
+/// constraint named, so every register on it was in no clock's domain and
+/// neither started nor ended a timed path. Until 2026-12-12 it was built so,
+/// and a path from such a register to one on `clk` was missing from every
+/// estimate.
+///
+/// Only where the device has the flip-flop on the other edge for every bit,
+/// so that a family with one edge keeps its inverter and its message. The
+/// `not` is left for whatever else reads it, and swept when nothing does.
+pub fn fold_clock_inverters(module: &mut Module, device: &Device) -> usize {
+    let mut inverts: BTreeMap<NetId, ExprId> = BTreeMap::new();
+    for (_, cell) in module.cells.iter() {
+        if matches!(cell.kind, CellKind::Not)
+            && let (Some(a), Some(y)) = (cell.input("a"), cell.output("y"))
+            && module.nets.get(y).and_then(|n| n.ty.width()).unwrap_or(1) == 1
+        {
+            inverts.insert(y, a);
+        }
+    }
+    if inverts.is_empty() {
+        return 0;
+    }
+    let ffs: Vec<CellId> = module
+        .cells
+        .iter()
+        .filter(|(_, c)| matches!(c.kind, CellKind::Dff { .. }))
+        .map(|(id, _)| id)
+        .collect();
+    let can_invert = device.bel(BelRole::Lut).is_some();
+    let mut folded = 0usize;
+    for id in ffs {
+        let cell = &module.cells[id];
+        let (Some(clk), Some(q)) = (cell.input("clk"), cell.output("q")) else {
+            continue;
+        };
+        let Some(source) = module
+            .exprs
+            .get(clk)
+            .and_then(|e| e.as_net())
+            .and_then(|net| inverts.get(&net).copied())
+        else {
+            continue;
+        };
+        let mut kind = cell.kind.clone();
+        if let CellKind::Dff { clk_pos, .. } = &mut kind {
+            *clk_pos = !*clk_pos;
+        }
+        let width = module.nets.get(q).and_then(|n| n.ty.width()).unwrap_or(1);
+        if !(0..width)
+            .all(|bit| resolve_variant(device, variant_of(&kind, bit), can_invert).is_some())
+        {
+            continue;
+        }
+        let cell = &mut module.cells[id];
+        cell.kind = kind;
+        for (port, value) in cell.inputs.iter_mut() {
+            if port.as_str() == "clk" {
+                *value = source;
+            }
+        }
+        folded += 1;
+    }
+    folded
+}
+
 /// Three shapes, each what Vivado's synthesis makes of the same source
 /// (`testdata/fpga/vivado/slice_cells/infer_latch_*`):
 ///

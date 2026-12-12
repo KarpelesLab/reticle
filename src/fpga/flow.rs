@@ -652,6 +652,13 @@ pub fn synthesize_for(
     // 2. What the device does in hard logic, while the shapes that say so
     // are still recognisable.
     super::techcells::shape_latches(&mut design.modules[module], device);
+    // A register clocked by the complement of a net is one on that net's
+    // other edge, before anything reads its clock: see `fold_clock_inverters`.
+    if super::techcells::fold_clock_inverters(&mut design.modules[module], device) > 0 {
+        let mut clean = Diagnostics::new();
+        let _ = Dce.run(&mut design.modules[module], &mut clean);
+        diags.append(&mut clean);
+    }
     let mut map = options.map.clone();
     if options.vivado_synthesis {
         map.min_subtract_carry_width = map
