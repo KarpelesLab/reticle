@@ -220,7 +220,11 @@ instruction after it is the first fetched under the new setting (the
 Privileged spec would let a hart with paging ask for an SFENCE.VMA first;
 this one does not need it). The fetch's and the walker's checks are made
 a clock ahead and registered ("The feature builds again", below), and
-fault on exactly the access the combinational check faulted on. The default `PMP_REGIONS = 0` builds no PMP and
+fault on exactly the access the combinational check faulted on. The
+checks share one matcher whose inputs are registered ("The feature builds,
+a second pass", below): an access untranslated is checked in its first
+clock in M, as the matcher takes its address in X, and one translated in
+its second. The default `PMP_REGIONS = 0` builds no PMP and
 is bit-identical to before.
 
 **Sstc.** When `EXT_SSTC = 1`, `stimecmp` (one 64-bit CSR on RV64) and
@@ -1073,7 +1077,10 @@ flip-flops they add are the 256 valid bits and the small per-cache FSM state
 The critical path stays the walker's `wk_a` register, now 14.16 ns because the
 D-cache's state sits between the data port and it; a real cached part would pipe
 that, which this measurement harness does not. **Neither cached build was loaded
-into a part.**
+into a part.** *Since 2026-12-12 the tag arrays are distributed RAM
+(72 RAM64M) and only the data arrays block RAM, 10 → 6 RAMB36E1: the
+tags are read asynchronously so that the compare is made in the clock a
+request is taken ("The feature builds, a second pass", below).*
 
 **How the clock came down.** Each row is one build of the same harness,
 the same command, on the commit named; every one of them decoded with 0
@@ -1522,7 +1529,12 @@ fetch queue and X's result, the trigger match on `x_addr` next (10.33).
 The caches: 2.5 ns, every late path out of a cache's tag RAM through the
 hit, `cd_ready` and M's decision into the fetch queue; a cache whose hit
 is registered (a clock more on each access) is what that asks for, and it
-was not done.
+was not done. *It was not needed: the tags are compared in the clock the
+request is taken instead, at no clock's cost ("The feature builds, a
+second pass", below). Measured again there on the later flow, these
+figures moved (PMP 11.77, triggers 10.93, caches 12.60 on this RTL), and
+the matcher's selection, the trigger match and the tag compare came off
+the lists.*
 
 **What it costs, in clocks.** `clocks_per_program_with_pmp`
 (`tests/ip_rv64imac_c.rs`, ignored, prints) runs the compiled C on a
@@ -1564,6 +1576,162 @@ walker's check kept across a step (16), and the write not refetching
 the walker's check kept across a PMP write (`pmp_we`, `pw_v` in `wk_pv`),
 and the fetch taking the matcher while the walker has it; each needs a
 walk in flight across the event, which no program arranges.
+
+**The feature builds, a second pass (2026-12-12).** Each build was routed
+first on master as it then was (`b10f63ad`, the RTL of the section above;
+the 7-series placer now seedless, `--place-refine sweep`, and the router
+changed beneath it), then on this branch, the same harness, XC7A100T-FGG484
+grade 2, timing-driven, and the PMP build in `--region 43,26,147,187` as
+before. (The default and PMP builds were routed on `a70b0ff4`, whose RTL
+is the branch's end byte for byte; the triggers build on `b19a3010`,
+which differs from it only inside the D-cache's generate, which that
+build does not elaborate.) Counts are from the structural netlist the
+flow wrote, the estimate, endpoints and bits from its log.
+
+| Build | | LUT6 | Flip-flops | RAMB36E1 | RAM64M | CARRY4 | Routed estimate | Late endpoints | Latest endpoint | Bits set (all decode) |
+|---|---|---|---|---|---|---|---|---|---|---|
+| `PMP_REGIONS=16 EXT_SSTC=1` | before | 16 669 | 7085 | 2 | 0 | 1153 | 11.77 ns | 1727 | `m_pmp_r` (M's PMP check) | 1 184 260 |
+| | **after** | 16 508 | 7147 | 2 | 0 | 1140 | **10.22 ns** | 11 | `q_pc` (the trap vector) | 1 134 808 |
+| `TRIGGERS=2 DEBUG=1` | before | 15 134 | 5969 | 2 | 0 | 771 | 10.93 ns | 108 | `m_result` (X's result) | 1 054 076 |
+| | **after** | 16 257 | 5991 | 2 | 0 | 758 | **10.17 ns** | 3 | `m_result` | 1 117 498 |
+| `ICACHE=1 DCACHE=1` | before | 12 931 | 5680 | 10 | 0 | 719 | 12.60 ns | 3315 | `q_data` (the fetch queue) | 904 042 |
+| | **after** | 13 653 | 5704 | 6 | 72 | 706 | **10.85 ns** | 2 | `m_result` (X's result) | 939 072 |
+| default (every feature off) | before | 11 132 | 5005 | 2 | 0 | 699 | 9.93 ns | 0 | (`dt_sel`, 9.93) | 775 982 |
+| | **after** | 11 824 | 5020 | 2 | 0 | 686 | **9.50 ns** | 0 | (`m_canon_r`, 9.50) | 803 074 |
+
+Every bitstream in the table decodes back through the database with **0
+bits unexplained and 0 tiles with no segbits**, and the arcs its bits
+select are exactly the ones the router chose and the block RAM ties added.
+**The default build meets 10 ns with 0.50 ns to spare; none of the three
+feature builds does**, though each is now within 0.17 to 0.85 ns of it,
+from 0.93 to 2.60 before. **Nothing was loaded into a part**; Vivado's timer was not run.
+
+What changed, each routed and the next latest path read from the endpoint
+report before the next was chosen:
+
+- **The caches compare their tags in the clock a request is taken.** The
+  tag arrays were block RAM read on the request's address, so the compare
+  came after the RAM's clock-to-out in LOOK and went on through `c_ready`
+  into the pipeline: every late path of the cached build. The tags are now
+  distributed RAM read asynchronously on the live address, compared in
+  IDLE, and the hit registered (`r_hit`); the answer comes in the same
+  clock, because nothing the old compare read can change between the two
+  (`rv64imac_cache.v`'s header says why). 12.60 → 10.27 ns in one step.
+  Block RAM 10 → 6, 72 RAM64M. And with the tags read on M's address, M's
+  `m_result[11:3]` fed those RAMs as well as X's forwarding, and the
+  placer put those bits near the RAMs (11.55 ns at worst, X's result
+  crossing the die into its register). *A kept copy of the index for the
+  cache alone (`cd_idx`) was tried and reverted: the copy was pulled to
+  the RAMs the same way and became the latest endpoint itself, 11.72 ns.*
+- **PMP's shared matcher takes its inputs from registers.** Out of
+  `m_valid`, the selection took 5.3 ns (M's physical address out of the
+  data TLB among it) and the matcher 6. The selected address, access and
+  privilege are registered and the matcher answers a clock later; an
+  access that is not translated has its physical address in X already
+  (`x_addr`), and the matcher takes it there, so that access is checked in
+  its first clock in M as before. 11.77 → 10.34 ns, the matcher off the
+  list and two endpoints late, both X's.
+- **The trigger's address match** is made on rs1 and the immediate
+  (`sum_eq`: a + b == c without the carry chain), not on `x_addr`.
+- **X's operand choices are registers** (`x_z1_r`, `x_fm1_r`, `x_fw1_r`
+  and rs2's), loaded on the edge that loads X, M and W from what they are
+  loaded with; M's is ANDed with `m_valid` where it is used, so that
+  whether X moves, which comes late, is not in front of it. *Loaded with
+  `x_go` in its first version, the registers were on the triggers build's
+  list themselves (10.40 ns) and cost 681 generic LUT6 rather than 203.*
+- **A fetch walk's fault** reaches the queue a clock after the walk ends
+  in it (`wk_fq`, `wk_afq`): with the D-cache built, the PTE out of its
+  data RAM went through the walker's checks into the queue.
+- **The data TLB is looked up on rs1 and the offset**, not on their sum:
+  an access's page number is rs1's plus all ones or all zeros plus the
+  carry out of the low twelve bits, and `rv64imac_tlb`'s `SUMVPN` lookup
+  finds whether a tag equals that sum bit by bit, the carry into each
+  field's first bit an AND or OR of rs1's bits below.
+
+Tried and not kept: **the register file in distributed RAM**
+(`ram_style = "distributed"`), so that X's operands start from a
+flip-flop rather than block RAM's 2.26 ns clock-to-out. The default build
+came out at 10.16 ns against 9.93, its latest path then starting at the
+forwarding comparison and the file's own read landing at 9.5 ns; the PMP
+build's route did not converge (three nodes oversubscribed after 100
+passes) and was stopped. **Registering the four interrupt lines**, so
+that a line is not in front of whether M traps (the triggers build's
+11.00 ns path into `q_data` began at `irq_external`): the compiled corpus
+pins the instruction an interrupt raised by a store to the bench's device
+is taken on, and with the lines a clock late it was taken on the next
+(`full_af_1`, record 1863). That is a change of behaviour, not of
+timing, and was backed out.
+
+**What it costs, in clocks.** Nothing but a translated access, a
+walker's PTE read or A/D write, a doubleword in a page a PMP region
+boundary crosses, and a fetch page fault. `clocks_per_program`,
+`clocks_per_program_under_sv39` and `cache_clocks_per_program` print the
+same tables as master's RTL to the clock, and so does
+`clocks_per_program_with_pmp` in M, Bare; in S through Sv39 with one NAPOT
+region:
+
+| Program | S, Sv39 + PMP |
+|---|---|
+| crc | 46 403 → 47 765 (+2.9 %) |
+| sort | 63 246 → 73 881 (+16.8 %) |
+| divide | 159 495 → 162 761 (+2.0 %) |
+| kernels | 66 938 → 79 843 (+19.3 %) |
+
+so a PMP build running translated code pays about a clock per load or
+store, which the clock it buys does not repay at the loads-heavy end.
+**What would**: the physical page's PMP decision kept beside the data TLB
+entry, made when the entry is filled (as `pmp_page` makes it for the
+fetch), so that only a page a region boundary crosses waits for the
+matcher. It was not done.
+
+Checked on the result: every suite of the core (`tests/ip_rv64imac*.rs`,
+`rv64imac_model.rs`, `rv64imac_spike.rs`) and `rv64_soc`. New checks:
+`pmp.S` 23, a translated load through a mapping whose virtual address no
+region matches and whose physical address one allows; `sv39.S` 74 to 76,
+a load whose offset carries into the next page, borrows from the page
+before, and carries across a megapage boundary, each with the page rs1 is
+in already in the TLB and mapped elsewhere (before them no program made a
+lookup whose sum carried into the page number, where a wrong lookup is
+only a walk); `trig.S` 18 to 20, an address trigger reached through
+offsets that carry, and missed by a doubleword. Each new register path
+has a planted fault that its program catches: the cache's registered hit
+never taken (seen only as more memory reads), compared on the address
+before, or without the valid bit; each PMP client's check taken before
+the matcher has its address, the fetch taking the matcher while X has it,
+a translated access's address taken in X; forwarding from M or W missing
+the instruction D moves into X, an instruction waiting in X losing M's
+forward, M's forward taken once M has emptied, x0 decided on the
+instruction before; a fetch walk's page fault dropped and its access
+fault pushed as a page fault; the data TLB dropping the low carry, taking
+a negative offset as positive, carrying into a megapage's index from the
+tag's bits; the D-cache's index copy never loaded; and the trigger's
+`sum_eq` without carries or with them from the wrong bit. Not caught, and
+resting on the argument in `rv64imac.v` alone: X's address taken on an
+edge M held the matcher (M leaves unchecked only by trapping, which
+flushes X), a fetch walk's fault kept across a redirect in the clock the
+walk ends (no program puts a redirect there), and the fetch going on in
+the clock that fault is pushed (it walks the same page again behind the
+fault D traps on, and nothing it does retires).
+
+**What is left**, read from the endpoint reports: the latest paths are
+no longer the features' own but the core's, which the default build
+routes at 9.3 to 9.5 ns, stretched across a die that holds more. PMP, 0.22
+ns, 11 endpoints: the trap vector's adder (`trap_base_m`) into `q_pc`
+through a 2.65 ns net, then whether D moves (out of `mie_ss` through
+WFI's wake, M's decision and `d_go`) into the operand-choice registers,
+10.0 to 10.12. Triggers and debug, 0.17 ns, 3 endpoints: X's result out
+of the register file's block RAM (2.25 ns of clock-to-out before the
+first table) into `m_result`, `m_misp` and `m_npc`. The caches, 0.85 ns, 2
+endpoints: `m_result[5]`, the D-cache's set index, which the placer puts
+beside the 72 tag RAMs it addresses, so that X's result reaches it through
+a 2.16 ns net. *How much of each is placement: the cached build routed at
+10.27, 10.88, 11.55 and 10.85 ns on four versions whose differences lay
+elsewhere, and the same path led each.* What would take them, none of it
+tried: the D-cache's tags read on an index known a clock earlier (the
+page offset is `x_addr`'s, in X), so that no register X writes drives
+them; X's operands read out of the register file a clock earlier, into
+the block RAM's own output register; the trap vector chosen a clock
+ahead, as the masks are.
 
 ## What is not done
 
