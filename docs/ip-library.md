@@ -3453,10 +3453,10 @@ exactly what this table is for.
 | `usb_device_fs_pll` | `usb_device_fs_pll` | VID=16'h1209, PID=16'h0001 | LUT6 | 89 x dff, 719 x lut, 2 x memory 64x8, 2 x memrd, 2 x memwr | 9 |
 | `usb_device_fs_pll` | `usb_device_fs_pll` | VID=16'h1209, PID=16'h0001 | iCE40 HX1K | 64 x SB_CARRY, 1024 x SB_DFFE, 309 x SB_DFFER, 39 x SB_DFFES, 13 x SB_DFFR, 3 x SB_DFFS, 1 x SB_GB, 39 x SB_IO, 2895 x SB_LUT4, 1 x SB_PLL40_CORE | 10 |
 | `usb_device_fs_pll` | `usb_device_fs_pll` | VID=16'h1209, PID=16'h0001 | ECP5 45F | 45 x CCU2C, 1 x DCCA, 1 x EHXPLLL, 801 x LUT4, 16 x TRELLIS_DPR16X4, 364 x TRELLIS_FF, 39 x TRELLIS_IO | 9 |
-| `usb_device_ulpi` | `usb_device_ulpi` | VID=16'h1209, PID=16'h0001 | LUT4 | 83 x dff, 912 x lut, 2 x memory 64x8, 2 x memrd, 2 x memwr | 9 |
-| `usb_device_ulpi` | `usb_device_ulpi` | VID=16'h1209, PID=16'h0001 | LUT6 | 83 x dff, 807 x lut, 2 x memory 64x8, 2 x memrd, 2 x memwr | 9 |
-| `usb_device_ulpi` | `usb_device_ulpi` | VID=16'h1209, PID=16'h0001 | iCE40 HX1K | 97 x SB_CARRY, 1024 x SB_DFFE, 325 x SB_DFFER, 37 x SB_DFFES, 8 x SB_DFFR, 1 x SB_GB, 55 x SB_IO, 2967 x SB_LUT4 | 9 |
-| `usb_device_ulpi` | `usb_device_ulpi` | VID=16'h1209, PID=16'h0001 | ECP5 45F | 66 x CCU2C, 1 x DCCA, 859 x LUT4, 16 x TRELLIS_DPR16X4, 370 x TRELLIS_FF, 55 x TRELLIS_IO | 9 |
+| `usb_device_ulpi` | `usb_device_ulpi` | VID=16'h1209, PID=16'h0001 | LUT4 | 83 x dff, 910 x lut, 2 x memory 64x8, 2 x memrd, 2 x memwr | 9 |
+| `usb_device_ulpi` | `usb_device_ulpi` | VID=16'h1209, PID=16'h0001 | LUT6 | 83 x dff, 813 x lut, 2 x memory 64x8, 2 x memrd, 2 x memwr | 9 |
+| `usb_device_ulpi` | `usb_device_ulpi` | VID=16'h1209, PID=16'h0001 | iCE40 HX1K | 97 x SB_CARRY, 1024 x SB_DFFE, 325 x SB_DFFER, 37 x SB_DFFES, 8 x SB_DFFR, 1 x SB_GB, 55 x SB_IO, 2964 x SB_LUT4 | 9 |
+| `usb_device_ulpi` | `usb_device_ulpi` | VID=16'h1209, PID=16'h0001 | ECP5 45F | 66 x CCU2C, 1 x DCCA, 858 x LUT4, 16 x TRELLIS_DPR16X4, 370 x TRELLIS_FF, 55 x TRELLIS_IO | 9 |
 | `usb_host_ulpi` | `usb_host_ulpi` | (defaults) | LUT4 | 101 x dff, 1415 x lut | 11 |
 | `usb_host_ulpi` | `usb_host_ulpi` | (defaults) | LUT6 | 101 x dff, 1253 x lut | 9 |
 | `usb_host_ulpi` | `usb_host_ulpi` | (defaults) | iCE40 HX1K | 135 x SB_CARRY, 488 x SB_DFFER, 35 x SB_DFFES, 25 x SB_DFFR, 1 x SB_GB, 159 x SB_IO, 1357 x SB_LUT4 | 11 |
@@ -3465,22 +3465,22 @@ exactly what this table is for.
 | `usb_cdc_acm` | `usb_cdc_acm_fs` | VID=16'h1209, PID=16'h0001 | LUT6 | 114 x dff, 919 x lut, 1 x memory 16x8, 2 x memory 64x8, 3 x memrd, 3 x memwr | 11 |
 | `usb_cdc_acm` | `usb_cdc_acm_fs` | VID=16'h1209, PID=16'h0001 | iCE40 HX1K | 84 x SB_CARRY, 1152 x SB_DFFE, 414 x SB_DFFER, 44 x SB_DFFES, 14 x SB_DFFR, 3 x SB_DFFS, 1 x SB_GB, 104 x SB_IO, 3433 x SB_LUT4 | 12 |
 | `usb_cdc_acm` | `usb_cdc_acm_fs` | VID=16'h1209, PID=16'h0001 | ECP5 45F | 60 x CCU2C, 1 x DCCA, 1046 x LUT4, 18 x TRELLIS_DPR16X4, 475 x TRELLIS_FF, 104 x TRELLIS_IO | 9 |
-| `usb_cdc_acm` | `usb_cdc_acm_ulpi` | VID=16'h1209, PID=16'h0001 | LUT4 | 108 x dff, 1171 x lut, 1 x memory 16x8, 2 x memory 64x8, 3 x memrd, 3 x memwr | 11 |
+| `usb_cdc_acm` | `usb_cdc_acm_ulpi` | VID=16'h1209, PID=16'h0001 | LUT4 | 108 x dff, 1174 x lut, 1 x memory 16x8, 2 x memory 64x8, 3 x memrd, 3 x memwr | 11 |
 | `usb_cdc_acm` | `usb_cdc_acm_ulpi` | VID=16'h1209, PID=16'h0001 | LUT6 | 108 x dff, 1026 x lut, 1 x memory 16x8, 2 x memory 64x8, 3 x memrd, 3 x memwr | 11 |
 | `usb_cdc_acm` | `usb_cdc_acm_ulpi` | VID=16'h1209, PID=16'h0001 | iCE40 HX1K | 117 x SB_CARRY, 1152 x SB_DFFE, 430 x SB_DFFER, 42 x SB_DFFES, 9 x SB_DFFR, 1 x SB_GB, 120 x SB_IO, 3481 x SB_LUT4 | 11 |
-| `usb_cdc_acm` | `usb_cdc_acm_ulpi` | VID=16'h1209, PID=16'h0001 | ECP5 45F | 81 x CCU2C, 1 x DCCA, 1101 x LUT4, 18 x TRELLIS_DPR16X4, 481 x TRELLIS_FF, 120 x TRELLIS_IO | 9 |
+| `usb_cdc_acm` | `usb_cdc_acm_ulpi` | VID=16'h1209, PID=16'h0001 | ECP5 45F | 81 x CCU2C, 1 x DCCA, 1104 x LUT4, 18 x TRELLIS_DPR16X4, 481 x TRELLIS_FF, 120 x TRELLIS_IO | 9 |
 | `usb_hub` | `usb_hub_fs` | VID=16'h1209, PID=16'h0001 | LUT4 | 93 x dff, 839 x lut, 1 x memory 2x8, 1 x memrd, 1 x memwr | 11 |
 | `usb_hub` | `usb_hub_fs` | VID=16'h1209, PID=16'h0001 | LUT6 | 93 x dff, 731 x lut, 1 x memory 2x8, 1 x memrd, 1 x memwr | 9 |
 | `usb_hub` | `usb_hub_fs` | VID=16'h1209, PID=16'h0001 | iCE40 HX1K | 41 x SB_CARRY, 16 x SB_DFFE, 262 x SB_DFFER, 39 x SB_DFFES, 14 x SB_DFFR, 3 x SB_DFFS, 1 x SB_GB, 24 x SB_IO, 842 x SB_LUT4 | 10 |
 | `usb_hub` | `usb_hub_fs` | VID=16'h1209, PID=16'h0001 | ECP5 45F | 28 x CCU2C, 1 x DCCA, 776 x LUT4, 2 x TRELLIS_DPR16X4, 318 x TRELLIS_FF, 24 x TRELLIS_IO | 10 |
-| `usb_hub` | `usb_hub_ulpi` | VID=16'h1209, PID=16'h0001 | LUT4 | 87 x dff, 926 x lut, 1 x memory 2x8, 1 x memrd, 1 x memwr | 10 |
-| `usb_hub` | `usb_hub_ulpi` | VID=16'h1209, PID=16'h0001 | LUT6 | 87 x dff, 817 x lut, 1 x memory 2x8, 1 x memrd, 1 x memwr | 9 |
-| `usb_hub` | `usb_hub_ulpi` | VID=16'h1209, PID=16'h0001 | iCE40 HX1K | 74 x SB_CARRY, 16 x SB_DFFE, 278 x SB_DFFER, 37 x SB_DFFES, 9 x SB_DFFR, 1 x SB_GB, 40 x SB_IO, 923 x SB_LUT4 | 10 |
-| `usb_hub` | `usb_hub_ulpi` | VID=16'h1209, PID=16'h0001 | ECP5 45F | 49 x CCU2C, 1 x DCCA, 839 x LUT4, 2 x TRELLIS_DPR16X4, 324 x TRELLIS_FF, 40 x TRELLIS_IO | 10 |
+| `usb_hub` | `usb_hub_ulpi` | VID=16'h1209, PID=16'h0001 | LUT4 | 87 x dff, 924 x lut, 1 x memory 2x8, 1 x memrd, 1 x memwr | 10 |
+| `usb_hub` | `usb_hub_ulpi` | VID=16'h1209, PID=16'h0001 | LUT6 | 87 x dff, 825 x lut, 1 x memory 2x8, 1 x memrd, 1 x memwr | 9 |
+| `usb_hub` | `usb_hub_ulpi` | VID=16'h1209, PID=16'h0001 | iCE40 HX1K | 74 x SB_CARRY, 16 x SB_DFFE, 278 x SB_DFFER, 37 x SB_DFFES, 9 x SB_DFFR, 1 x SB_GB, 40 x SB_IO, 920 x SB_LUT4 | 10 |
+| `usb_hub` | `usb_hub_ulpi` | VID=16'h1209, PID=16'h0001 | ECP5 45F | 49 x CCU2C, 1 x DCCA, 838 x LUT4, 2 x TRELLIS_DPR16X4, 324 x TRELLIS_FF, 40 x TRELLIS_IO | 10 |
 | `usb_proxy` | `usb_hub_proxy_ulpi` | VID=16'h1209, PID=16'h0001 | LUT4 | 212 x dff, 3040 x lut, 1 x memory 2x8, 1 x memory 64x8, 2 x memrd, 2 x memwr | 11 |
-| `usb_proxy` | `usb_hub_proxy_ulpi` | VID=16'h1209, PID=16'h0001 | LUT6 | 212 x dff, 2606 x lut, 1 x memory 2x8, 1 x memory 64x8, 2 x memrd, 2 x memwr | 9 |
-| `usb_proxy` | `usb_hub_proxy_ulpi` | VID=16'h1209, PID=16'h0001 | iCE40 HX1K | 190 x SB_CARRY, 528 x SB_DFFE, 870 x SB_DFFER, 91 x SB_DFFES, 38 x SB_DFFR, 1 x SB_GB, 87 x SB_IO, 4012 x SB_LUT4 | 10 |
-| `usb_proxy` | `usb_hub_proxy_ulpi` | VID=16'h1209, PID=16'h0001 | ECP5 45F | 122 x CCU2C, 1 x DCCA, 2866 x LUT4, 10 x TRELLIS_DPR16X4, 999 x TRELLIS_FF, 87 x TRELLIS_IO | 10 |
+| `usb_proxy` | `usb_hub_proxy_ulpi` | VID=16'h1209, PID=16'h0001 | LUT6 | 212 x dff, 2607 x lut, 1 x memory 2x8, 1 x memory 64x8, 2 x memrd, 2 x memwr | 9 |
+| `usb_proxy` | `usb_hub_proxy_ulpi` | VID=16'h1209, PID=16'h0001 | iCE40 HX1K | 190 x SB_CARRY, 528 x SB_DFFE, 870 x SB_DFFER, 91 x SB_DFFES, 38 x SB_DFFR, 1 x SB_GB, 87 x SB_IO, 4011 x SB_LUT4 | 10 |
+| `usb_proxy` | `usb_hub_proxy_ulpi` | VID=16'h1209, PID=16'h0001 | ECP5 45F | 122 x CCU2C, 1 x DCCA, 2867 x LUT4, 10 x TRELLIS_DPR16X4, 999 x TRELLIS_FF, 87 x TRELLIS_IO | 10 |
 | `usb_hid_host` | `usb_hid_host` | (defaults) | LUT4 | 324 x dff, 4243 x lut | 22 |
 | `usb_hid_host` | `usb_hid_host` | (defaults) | LUT6 | 324 x dff, 3510 x lut | 20 |
 | `usb_hid_host` | `usb_hid_host` | (defaults) | iCE40 HX1K | 404 x SB_CARRY, 1259 x SB_DFFER, 37 x SB_DFFES, 27 x SB_DFFR, 1 x SB_GB, 190 x SB_IO, 4397 x SB_LUT4 | 23 |

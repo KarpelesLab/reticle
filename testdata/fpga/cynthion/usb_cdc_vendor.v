@@ -641,7 +641,7 @@ module usb_cdc_vendor_ulpi #(
         .clk(clk60), .rst_n(rst_n),
         .ulpi_dir(ulpi_dir), .ulpi_nxt(ulpi_nxt),
         .ulpi_data_i(ulpi_data_i), .ulpi_data_o(ulpi_data_o), .ulpi_data_oe(ulpi_data_oe),
-        .ulpi_stp(ulpi_stp), .ulpi_rst_n(ulpi_rst_n),
+        .ulpi_stp(ulpi_stp), .ulpi_rst_n(ulpi_rst_n), .connect(1'b1),
         .rx_data(rx_data), .rx_valid(rx_valid), .rx_eop(rx_eop), .rx_active(rx_active),
         .line_idle(line_idle), .bus_reset(bus_reset),
         .tx_start(tx_start), .tx_pid(tx_pid), .tx_with_data(tx_with_data),

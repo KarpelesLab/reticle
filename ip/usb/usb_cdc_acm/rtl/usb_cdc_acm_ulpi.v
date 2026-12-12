@@ -117,6 +117,8 @@ module usb_cdc_acm_ulpi #(
         .ulpi_data_oe (ulpi_data_oe),
         .ulpi_stp     (ulpi_stp),
         .ulpi_rst_n   (ulpi_rst_n),
+        // Always attached: `SOFT_CONNECT` is left at 0.
+        .connect      (1'b1),
         .rx_data      (rx_data),
         .rx_valid     (rx_valid),
         .rx_eop       (rx_eop),

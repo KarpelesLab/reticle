@@ -49,8 +49,8 @@
 //                               the pair and the first answer is the line
 //                               on its way up
 //
-//   `phy_ready` waits for all of that; a readback that is not 0x45
-//   starts again from the OTG Control write. A transceiver that asserts
+//   `phy_ready` waits for all of that; a readback that is not what was
+//   written starts again from the OTG Control write. A transceiver that asserts
 //   `dir` in the middle of a transaction aborts it, and the Link retries
 //   that transaction when the bus is idle, which is what §3.8.3.1 asks
 //   for.
@@ -86,6 +86,28 @@
 //   `line_idle` is the bus at J with no packet in progress, which is what
 //   `usb_ctrl_ep` times its answer from.
 //
+//   Attaching. With `SOFT_CONNECT` set, `connect` is whether the 1.5 kOhm
+//   pull-up is on, and it may change at any time. High, Function Control holds 0x45 as above. Low, it
+//   holds 0x49 — the same speed with OpMode = 01, "non-driving", and
+//   TermSelect = 0 — which takes the pull-up off and lets go of the pair,
+//   so a host sees nothing in the socket while the transceiver stays
+//   configured and goes on sending receive commands: `vbus_state` and
+//   `linestate` are still news. The start-up writes whichever `connect`
+//   asks for when the reset pin is released (0x69 and 0x49 instead of 0x65
+//   and 0x45, and one LineState read instead of a wait for the pull-up),
+//   and a change after `phy_ready` is one more register write, made from an
+//   idle bus and made again if the transceiver takes the bus in the middle
+//   of it. `SOFT_CONNECT = 0`, the default, is a device that is always
+//   attached: `connect` is not looked at and none of this is built. While the pull-up is off SE0
+//   is not a bus reset: nobody is there to be reset.
+//
+//   `vbus_state` and `linestate` are the two fields of the last receive
+//   command (ULPI 1.1 Table 7): VbusState is 00 below SessEnd, 01 between
+//   SessEnd and SessValid, 10 at SessValid and 11 at VbusValid; LineState
+//   has D+ in bit 0. `vbus_state` is 00 until the receive command a
+//   transceiver sends after its reset, and `linestate` moves with every
+//   packet, the Link's own included.
+//
 // What it does not do
 //   Full speed only. High speed needs the chirp handshake (§3.8.5.1) and
 //   a device that answers inside 1 to 14 interface clocks instead of 7 to
@@ -101,9 +123,10 @@
 //   Sixty-four bytes of payload at most, which is the largest a
 //   full-speed endpoint of any type may declare and is what the seven-bit
 //   `tx_len` holds; `usb_fs_tx`'s header states why seven and not six or
-//   ten. No VBUS or ID handling: a receive command's VbusState and ID bits
-//   are read and dropped, so a bus-powered device is assumed and a session
-//   is never negotiated. No extended register set, no interrupt enable
+//   ten. No ID handling and no session: a receive command's ID bit is read
+//   and dropped, and VbusState is reported and nothing here acts on it, so
+//   whether a device attaches without VBUS is whatever drives `connect`.
+//   No extended register set, no interrupt enable
 //   registers, and no transmit error injection (§3.8.2.3). Nothing asserts
 //   `stp` to abort the transceiver (§3.8.4.2); there is no babbling port to
 //   shut down when every packet this device sends is a length the endpoint
@@ -167,7 +190,11 @@ module usb_ulpi_link #(
     // writes a host can see, so the 1.5 kOhm pull-up is never connected to
     // the wrong pin even for a moment.
     parameter [5:0] VENDOR_ADDR = 6'h00,
-    parameter [7:0] VENDOR_DATA = 8'h00
+    parameter [7:0] VENDOR_DATA = 8'h00,
+    // 1: the pull-up follows `connect`. 0: the device is attached from the
+    // start-up on and `connect` is ignored, which is every device whose
+    // pull-up nothing above it needs to control.
+    parameter       SOFT_CONNECT = 0
 ) (
     input  wire       clk,
     input  wire       rst_n,
@@ -180,6 +207,13 @@ module usb_ulpi_link #(
     output wire       ulpi_data_oe,
     output wire       ulpi_stp,
     output wire       ulpi_rst_n,
+
+    // The pull-up on D+ when `SOFT_CONNECT` is set: high attaches, low
+    // detaches. Ignored otherwise; tie it high.
+    input  wire       connect,
+    // The last receive command's VbusState and LineState.
+    output wire [1:0] vbus_state,
+    output wire [1:0] linestate,
 
     // The bytes of a received packet.
     output wire [7:0] rx_data,
@@ -211,8 +245,13 @@ module usb_ulpi_link #(
     localparam [5:0] REG_FUNC_CTRL   = 6'h04;
     localparam [5:0] REG_OTG_CTRL    = 6'h0A;
     localparam [5:0] REG_DEBUG       = 6'h15;
-    localparam [7:0] FUNC_CTRL_RESET = 8'h65;
     localparam [7:0] FUNC_CTRL_FS    = 8'h45;
+    // Detached: OpMode = 01 (non-driving) and TermSelect = 0, at the same
+    // speed. ULPI 1.1 Table 41 has every termination and the pull-up off
+    // in non-driving mode whatever the other two fields say.
+    localparam [7:0] FUNC_CTRL_OFF   = 8'h49;
+    // Function Control's Reset bit (§3.5), set in the first write.
+    localparam [7:0] FUNC_CTRL_RST   = 8'h20;
     localparam [7:0] OTG_CTRL_DEV    = 8'h00;
 
     // Line states as LineState(1:0) of a receive command: bit 0 is D+.
@@ -253,6 +292,9 @@ module usb_ulpi_link #(
     localparam [3:0] I_CHECK = 4'd6;      // read it back
     localparam [3:0] I_LINE  = 4'd7;      // read Debug for LineState
     localparam [3:0] I_DONE  = 4'd8;
+    // Not a step of the start-up: Function Control written again because
+    // `connect` changed after it.
+    localparam [3:0] I_CONN  = 4'd9;
 
     // Whether there is a vendor register to write at all.
     localparam VENDOR_EN = (VENDOR_ADDR != 6'h00);
@@ -284,6 +326,11 @@ module usb_ulpi_link #(
     // The pair has been seen somewhere other than SE0, so there is a bus
     // for a host to reset. Before that, SE0 is a pair nobody is driving.
     reg        seen_line;
+    // What Function Control was last written for, attached or not, and the
+    // value a write in progress is carrying.
+    reg        conn_q;
+    reg        conn_w;
+    reg [1:0]  vbus_q;
     // Attempts at the start-up's Debug register read, while it says SE0.
     reg [15:0] line_tries;
 
@@ -369,6 +416,15 @@ module usb_ulpi_link #(
                      & (line_state == LINE_J);
     assign bus_reset = (se0_cnt == SE0_CYCLES[7:0]);
 
+    assign vbus_state = vbus_q;
+    assign linestate  = line_state;
+
+    // Function Control as the start-up wants it, and as a later change of
+    // `connect` does.
+    wire       attached   = (SOFT_CONNECT == 0) | conn_q;
+    wire [7:0] func_start = attached ? FUNC_CTRL_FS : FUNC_CTRL_OFF;
+    wire [7:0] func_conn  = conn_w ? FUNC_CTRL_FS : FUNC_CTRL_OFF;
+
     assign tx_index  = idx;
     assign tx_busy   = (state != S_READY) | ~bus_ours;
     assign phy_ready = ready_q;
@@ -380,15 +436,22 @@ module usb_ulpi_link #(
 
     always @(*) begin
         case (step)
-            I_RESET: begin st_write = 1'b1; st_addr = REG_FUNC_CTRL; st_data = FUNC_CTRL_RESET; end
+            I_RESET: begin st_write = 1'b1; st_addr = REG_FUNC_CTRL; st_data = func_start | FUNC_CTRL_RST; end
             I_VEND:  begin st_write = 1'b1; st_addr = VENDOR_ADDR;   st_data = VENDOR_DATA;    end
             I_VCHK:  begin st_write = 1'b0; st_addr = VENDOR_ADDR;   st_data = 8'h00;          end
             I_OTG:   begin st_write = 1'b1; st_addr = REG_OTG_CTRL;  st_data = OTG_CTRL_DEV;   end
-            I_FUNC:  begin st_write = 1'b1; st_addr = REG_FUNC_CTRL; st_data = FUNC_CTRL_FS;   end
+            I_FUNC:  begin st_write = 1'b1; st_addr = REG_FUNC_CTRL; st_data = func_start;     end
             I_CHECK: begin st_write = 1'b0; st_addr = REG_FUNC_CTRL; st_data = 8'h00;          end
             I_LINE:  begin st_write = 1'b0; st_addr = REG_DEBUG;     st_data = 8'h00;          end
             default: begin st_write = 1'b0; st_addr = 6'h00;         st_data = 8'h00;          end
         endcase
+        // Outside the case, so that without `SOFT_CONNECT` nothing at all
+        // is built for a step that is never taken.
+        if (SOFT_CONNECT != 0 && step == I_CONN) begin
+            st_write = 1'b1;
+            st_addr  = REG_FUNC_CTRL;
+            st_data  = func_conn;
+        end
     end
 
     wire [7:0] st_cmd = st_write ? {CMD_REGW, st_addr} : {CMD_REGR, st_addr};
@@ -430,6 +493,9 @@ module usb_ulpi_link #(
             line_state  <= LINE_SE0;
             se0_cnt     <= 8'd0;
             seen_line   <= 1'b0;
+            conn_q      <= 1'b0;
+            conn_w      <= 1'b0;
+            vbus_q      <= 2'b00;
             line_tries  <= 16'd0;
             ready_q     <= 1'b0;
             idx         <= 7'd0;
@@ -535,6 +601,23 @@ module usb_ulpi_link #(
                 end
             end
 
+            // VbusState, from every receive command — and from the start-up's
+            // too, from the transceiver's own reset on. Nothing else of a
+            // receive command is believed that early, but this has to be: a
+            // transceiver reports VBUS when it *changes*, the one command
+            // that says where it stands is the one "sent immediately" after
+            // the reset (ULPI 1.1 §3.5), and a Link that dropped it would
+            // report no VBUS on a powered socket until the cable was pulled.
+            // What the bus carries *during* that reset is anything at all,
+            // and is taken too: the command after it is the last byte before
+            // `dir` falls, so it is what is left standing. A byte with `nxt`
+            // low is a receive command unless a register read is being
+            // answered.
+            if (phy_drives && !ulpi_nxt
+                    && state != S_RD_TURN && state != S_RD_DATA
+                    && (ready_q || (state != S_RESET && step != I_RESET)))
+                vbus_q <= ulpi_data_i[3:2];
+
             // SE0 held long enough is the host resetting the bus — but
             // only once there has been a bus. A device that has just
             // connected its own pull-up reads SE0 because the pair has not
@@ -543,7 +626,12 @@ module usb_ulpi_link #(
             // one leaves `bus_reset` asserted with nothing able to end it,
             // since a transceiver sends a receive command only when
             // LineState *changes*.
-            if (line_state != LINE_SE0) seen_line <= 1'b1;
+            //
+            // And only while this end's pull-up is on: with it off the pair
+            // is the host's pull-downs and nothing else, and what was seen
+            // before the detach says nothing about the next attach.
+            if (!attached)                   seen_line <= 1'b0;
+            else if (line_state != LINE_SE0) seen_line <= 1'b1;
             if (line_state != LINE_SE0 || !ready_q || !seen_line) se0_cnt <= 8'd0;
             else if (se0_cnt != SE0_CYCLES[7:0]) se0_cnt <= se0_cnt + 8'd1;
 
@@ -557,6 +645,9 @@ module usb_ulpi_link #(
                     rst_q    <= 1'b1;
                     wait_cnt <= 16'd0;
                     state    <= S_SETTLE;
+                    // What the start-up writes is what `connect` asks for
+                    // now; a change after this is `I_CONN`'s.
+                    conn_q   <= connect;
                 end else begin
                     wait_cnt <= wait_cnt + 16'd1;
                 end
@@ -621,7 +712,14 @@ module usb_ulpi_link #(
                         end
                     end
                     S_WR_STP: begin
-                        step  <= step + 4'd1;
+                        if (SOFT_CONNECT != 0 && step == I_CONN) begin
+                            // The write `connect` asked for after the
+                            // start-up, and nothing follows it.
+                            conn_q <= conn_w;
+                            step   <= I_DONE;
+                        end else begin
+                            step   <= step + 4'd1;
+                        end
                         state <= S_NEXT;
                     end
                     S_WAIT_RST: begin
@@ -676,7 +774,10 @@ module usb_ulpi_link #(
                                 // guard on `se0_cnt` is what keeps that from
                                 // being read as a bus reset.
                                 line_state <= ulpi_data_i[1:0];
-                                if (ulpi_data_i[1:0] != LINE_SE0
+                                //
+                                // With the pull-up off there is nothing to
+                                // wait for: one read and on.
+                                if (ulpi_data_i[1:0] != LINE_SE0 || !attached
                                         || line_tries == LINE_TRIES[15:0]) begin
                                     step <= I_DONE;
                                 end else begin
@@ -696,7 +797,7 @@ module usb_ulpi_link #(
                                 if (ulpi_data_i == VENDOR_DATA) step <= I_OTG;
                                 else                            step <= I_VEND;
                                 state <= S_NEXT;
-                            end else if (ulpi_data_i == FUNC_CTRL_FS) begin
+                            end else if (ulpi_data_i == func_start) begin
                                 step  <= I_LINE;
                                 state <= S_NEXT;
                             end else begin
@@ -717,6 +818,17 @@ module usb_ulpi_link #(
                             idx         <= 7'd0;
                             crc         <= 16'hFFFF;
                             state       <= S_TX_CMD;
+                        end else if (SOFT_CONNECT != 0 && conn_q != connect) begin
+                            // `connect` changed: Function Control again,
+                            // from an idle bus. A packet to send comes
+                            // first, and a transceiver that takes the bus
+                            // in the middle of the write sends this state
+                            // back here with `conn_q` as it was, so the
+                            // write is made again.
+                            conn_w   <= connect;
+                            step     <= I_CONN;
+                            data_out <= {CMD_REGW, REG_FUNC_CTRL};
+                            state    <= S_WR_CMD;
                         end
                     end
                     S_TX_CMD: begin

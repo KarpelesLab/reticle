@@ -216,6 +216,8 @@ module usb_hub_proxy_ulpi #(
         .ulpi_data_oe (up_data_oe),
         .ulpi_stp     (up_stp),
         .ulpi_rst_n   (up_rst_n),
+        // Always attached: `SOFT_CONNECT` is left at 0.
+        .connect      (1'b1),
         .rx_data      (up_rx_data),
         .rx_valid     (up_rx_valid),
         .rx_eop       (up_rx_eop),

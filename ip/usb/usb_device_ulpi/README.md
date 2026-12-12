@@ -477,6 +477,27 @@ RxError, immediate register reads and writes with retry on abort, the
 reset sequence of §3.5 and §3.12's idle-bus wait, LineState tracking, and
 bus reset detection from SE0 held for 2.5 us.
 
+And, with `usb_ulpi_link`'s `SOFT_CONNECT` set — it is 0 in this block and
+in every other device of the library, which are attached from their
+start-up on, and 1 in [`usb_device_regs`](../usb_device_regs/README.md) —
+**the pull-up under a signal**. `connect` high is Function Control `45h`
+as §7 has it; low is `49h`: the same speed with OpMode `01`, non-driving,
+and TermSelect `0`. Table 41 has the pull-up and every termination off in
+non-driving mode, so a host sees an empty socket while the transceiver
+stays configured and goes on sending receive commands. The start-up
+writes the one `connect` asks for (`69h` then `49h` when it is low, and
+one LineState read where an attached start-up waits for the pair), and a
+change afterwards is one more write from an idle bus, made again if the
+transceiver takes the bus in the middle of it. SE0 with the pull-up off
+is not called a bus reset. `vbus_state` and `linestate` are the last
+receive command's two fields (§5), VbusState from the receive command the
+transceiver sends after its own reset on. MEDIUM that `49h` detaches a
+given part: it is a reading of Table 41 and **no part has been asked**.
+CHECKED against a model, in `tests/ip_usb_ulpi_link.rs`: the three writes
+of each start-up, one write a change, a write the transceiver interrupts
+made again, no bus reset called on an empty pair (and a Link that calls
+one caught), VBUS reported before anything has changed.
+
 Deliberately not implemented, with reasons:
 
 - **High speed.** It needs the chirp handshake of §3.8.5.1 and a device
@@ -495,9 +516,10 @@ Deliberately not implemented, with reasons:
   down a babbling port". An endpoint whose longest packet is 64 bytes, and
   whose length is fixed by the endpoint above it before the first byte goes
   out, cannot babble.
-- **VBUS and ID.** The receive command's VbusState and ID bits are read
-  and dropped: a bus-powered device is assumed, and no session is
-  negotiated.
+- **Acting on VBUS, and ID.** VbusState is reported on `vbus_state` and
+  nothing here acts on it — a block that must not attach without VBUS
+  drives `connect` from it — and the ID bit is read and dropped. No
+  session is negotiated.
 - **Transmit error injection** (§3.8.2.3). This block cannot under-run.
 - **The wait for its own end of packet.** §3.8.2.2 says a Link cannot
   transmit again until the first packet has finished on the wire, which
