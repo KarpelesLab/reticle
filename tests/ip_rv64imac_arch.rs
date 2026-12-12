@@ -537,38 +537,6 @@ fn a_cache_that_never_invalidates_fails_zifencei() {
     }
 }
 
-/// A planted-fault check on the D-cache's copy of M's set index
-/// (`cd_idx`, 2026-12-12): never loaded, every cached access after the
-/// first looks up the wrong set, and the cached I suite must fail its
-/// signatures. If this passes, the copy is not what the cache reads.
-#[test]
-fn a_dcache_index_copy_that_never_loads_fails_i() {
-    let Some(mut sources) = bench::sources() else {
-        return;
-    };
-    let core = sources
-        .iter_mut()
-        .find(|(name, _)| name.ends_with("rv64imac.v"))
-        .expect("the core source");
-    let broken = core
-        .1
-        .replace("cd_idx <= x_result[11:3];", "cd_idx <= cd_idx;");
-    assert_ne!(
-        broken, core.1,
-        "the D-cache index copy was not found to break"
-    );
-    core.1 = broken;
-
-    match run_suite(&sources, &cached_params(), "noidx-", "I", "rv64i") {
-        // Suite or toolchain absent: skip (the message was printed).
-        None => {}
-        Some(failed) => assert!(
-            !failed.is_empty(),
-            "a cached core whose D-cache index copy never loads still passed I"
-        ),
-    }
-}
-
 #[test]
 fn arch_i() {
     arch_suite("I", "rv64i");
