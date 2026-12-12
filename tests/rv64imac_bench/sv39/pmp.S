@@ -8,7 +8,14 @@
 // boundary and faults on the first denied doubleword, run into or jumped
 // to within the page; a translated fetch that jumps to another page is
 // checked against that page, not the one it left; and the instruction
-// after a PMP CSR write is fetched under it.
+// after a PMP CSR write is fetched under it. Then what the PMP decisions
+// kept beside the data TLB's entries rest on: a translated access through
+// a 4 KiB page, a megapage and a gigapage, each checked twice (the second
+// time on the entry's kept decision); a range a region boundary crosses,
+// whose accesses must each go to the matcher; an entry refilled with
+// another page, which must not keep the page's before it; a PMP CSR write,
+// after which no kept decision may be used; and an access in M, which
+// must not use one.
 //
 // A PMP denial is the access fault of the kind: 1 instruction, 5 load, 7
 // store/AMO; `mtval` is the faulting virtual address. Every check is
@@ -17,6 +24,19 @@
 
 #define KBASE   0xFFFFFFC000000000
 #define PAGE(n) (KBASE + (n) * 0x1000)
+// Part E's mappings: 4 KiB pages through l0b, at KBASE + 2 MiB; a megapage
+// onto physical 0 and one onto physical 2 MiB, which no region touches;
+// and a gigapage at 2 GiB onto physical 1 GiB, which no region touches.
+#define VPG(n)  (KBASE + 0x200000 + (n) * 0x1000)
+#define VMEG    (KBASE + 0x400000)
+#define VMEG2   (KBASE + 0x600000)
+#define VGIG    0x80000000
+#define DRW     (PTE_V | PTE_R | PTE_W | PTE_A | PTE_D)
+// Long enough for the scan that finds an entry's PMP decision to end
+// (a region a clock, sixteen at most).
+#define SETTLE  li t0, 24; 95: addi t0, t0, -1; bnez t0, 95b
+// From M back into S, at `label`.
+#define TO_S_AT(label) li t0, MPP_S; csrw mstatus, t0; la t0, label; csrw mepc, t0; mret
 
 // pmpcfg bytes: A = OFF 0, TOR 0x08, NA4 0x10, NAPOT 0x18; R 1, W 2, X 4;
 // L 0x80.
@@ -33,9 +53,12 @@
     la t0, page; srli t0, t0, 2; ori t0, t0, 0x1FF; csrw csr, t0
 
 #define RW_NAPOT 0x1B         // unlocked, read and write, no execute, NAPOT
-// pmpcfg2, r15..r8, with r10's byte `r10`: OFF until check 20 locks it.
-#define PMPCFG2(r10) ((RWX_L<<56)|(R_NAPOT<<48)|(NONE_L<<40)|(RW_NAPOT<<32)  \
-                      |(NONE_L<<24)|((r10)<<16)|(NONE_L<<8)|RWX_L)
+#define NONE_NAPOT 0x18       // unlocked, no permission, NAPOT
+// pmpcfg2, r15..r8, with r10's byte `r10`: OFF until check 20 locks it;
+// and with r14's byte `r14` too (check 31 changes it).
+#define PMPCFG2R(r10, r14) ((RWX_L<<56)|((r14)<<48)|(NONE_L<<40)|(RW_NAPOT<<32) \
+                            |(NONE_L<<24)|((r10)<<16)|(NONE_L<<8)|RWX_L)
+#define PMPCFG2(r10) PMPCFG2R(r10, R_NAPOT)
 
     .section .text.start
     .globl _start
@@ -54,6 +77,19 @@ _start:
     PTE(l0, 1, page_rwx, PTE_V | PTE_R | PTE_W | PTE_A | PTE_D)
     PTE(l1, 1, l0b, PTE_V)
     PTE(l0b, 0, page_rwx, PTE_V | PTE_R | PTE_W | PTE_A | PTE_D)
+    PTE(l0b, 2, page_ro, DRW)
+    PTE(l0b, 3, page_byp, DRW)
+    PTE(l0b, 4, page_tor, DRW)
+    PTE(l0b, 5, page_tor2, DRW)
+    PTE(l0b, 6, page_split, DRW)
+    PTE(l0b, 7, page_none, DRW)
+    PTE(l0b, 8, page_nox, DRW)
+    PTE(l0b, 9, root, DRW)
+    PTE(l0b, 10, l1, DRW)
+    PTE(l0b, 11, page_low, DRW)
+    PTE_RAW(l1, 2, DRW)                          // megapage onto physical 0
+    PTE_RAW(l1, 3, (0x200 << 10) | DRW)          // megapage onto physical 2 MiB
+    PTE_RAW(root, 2, (0x40000 << 10) | DRW)      // gigapage onto physical 1 GiB
 
     // ---- the PMP regions, then lock-down -------------------------------
     PMPNAPOT(0x3B0, page_rwx)                    // r0  NAPOT page_rwx
@@ -208,7 +244,213 @@ s_c:
 98:
     NOTRAP(23)
     CHECKI(a4, 0x55, 23)        // what check 1 stored
+
+    // ---- Part E: PMP decisions kept beside the data TLB's entries ------
+    // Each entry's decision is found after a walk fills it, so an access
+    // checked twice here is checked first by the matcher and then on the
+    // entry (the trap between them gives the scan time to end).
+    // 24: page_ro (r1, R) through a 4 KiB page: a store is a store access
+    //     fault (7), twice, and a load passes, twice.
+    li a3, 0x55
+    li a2, VPG(2)
+    TRAP(1, 7, 24, sd a3, 0(a2))
+    li a2, VPG(2)
+    TRAP(1, 7, 24, sd a3, 0(a2))
+    li a2, VPG(2)
+    li s9, -1
+    ld a4, 0(a2)
+    SETTLE
+    ld a5, 0(a2)
+    NOTRAP(24)
+    CHECKI(a4, 0x2222, 24)
+    CHECKI(a5, 0x2222, 24)
+    // 25: page_none (r2) through a 4 KiB page: a load faults (5), twice,
+    //     and a store (7).
+    li a2, VPG(7)
+    TRAP(1, 5, 25, ld a4, 0(a2))
+    li a2, VPG(7)
+    TRAP(1, 5, 25, ld a4, 0(a2))
+    li a2, VPG(7)
+    TRAP(1, 7, 25, sd a3, 0(a2))
+    // 26: page_tor (r5, TOR, R over exactly that page): a load passes and
+    //     a store faults (7), twice each. The page after it, which r5's
+    //     top only reaches, is r15's (RWX): stores to it pass, twice.
+    li a2, VPG(4)
+    li s9, -1
+    ld a4, 0(a2)
+    SETTLE
+    ld a5, 0(a2)
+    NOTRAP(26)
+    CHECKI(a4, 0x5555, 26)
+    CHECKI(a5, 0x5555, 26)
+    li a2, VPG(4)
+    TRAP(1, 7, 26, sd a3, 0(a2))
+    li a2, VPG(4)
+    TRAP(1, 7, 26, sd a3, 0(a2))
+    li a2, VPG(5)
+    li s9, -1
+    sd a3, 0(a2)
+    SETTLE
+    sd a3, 8(a2)
+    ld a4, 8(a2)
+    NOTRAP(26)
+    CHECKI(a4, 0x55, 26)
+    // 27: page_split through a 4 KiB page: r11 (no permission, 2 KiB)
+    //     covers its second half and r15 (RWX) the rest, so neither can
+    //     decide for the page: a load from the second half faults (5) and
+    //     one from the first passes, twice each.
+    li a2, VPG(6) + 0x800
+    TRAP(1, 5, 27, ld a4, 0(a2))
+    li a2, VPG(6)
+    li s9, -1
+    ld a4, 0(a2)
+    NOTRAP(27)
+    li a2, VPG(6) + 0x800
+    TRAP(1, 5, 27, ld a4, 0(a2))
+    li a2, VPG(6)
+    li s9, -1
+    ld a4, 0(a2)
+    NOTRAP(27)
+    // 28: the same through the megapage onto physical 0 and through the
+    //     identity gigapage, each of which several regions cross: a load
+    //     from page_rwx passes and one from page_none faults (5), twice
+    //     each. (Taken as one page, the megapage's first, r15 would decide
+    //     for all of it.)
+    li t0, VMEG
+    la a2, page_rwx
+    add a2, a2, t0
+    li s9, -1
+    ld a4, 0(a2)
+    NOTRAP(28)
+    CHECKI(a4, 0x55, 28)
+    li t0, VMEG
+    la a2, page_none
+    add a2, a2, t0
+    TRAP(1, 5, 28, ld a4, 0(a2))
+    li t0, VMEG
+    la a2, page_rwx
+    add a2, a2, t0
+    li s9, -1
+    ld a4, 0(a2)
+    NOTRAP(28)
+    li t0, VMEG
+    la a2, page_none
+    add a2, a2, t0
+    TRAP(1, 5, 28, ld a4, 0(a2))
+    la a2, page_rwx
+    li s9, -1
+    ld a4, 0(a2)
+    NOTRAP(28)
+    la a2, page_none
+    TRAP(1, 5, 28, ld a4, 0(a2))
+    la a2, page_rwx
+    li s9, -1
+    ld a4, 0(a2)
+    NOTRAP(28)
+    la a2, page_none
+    TRAP(1, 5, 28, ld a4, 0(a2))
+    // 29: the megapage onto physical 2 MiB and the gigapage onto 1 GiB,
+    //     which no region touches, so S may touch nothing in them: loads
+    //     fault (5), twice, and a store (7).
+    li a2, VMEG2
+    TRAP(1, 5, 29, ld a4, 0(a2))
+    li a2, VMEG2
+    TRAP(1, 5, 29, ld a4, 0(a2))
+    li a2, VMEG2
+    TRAP(1, 7, 29, sd a3, 0(a2))
+    li a2, VGIG
+    TRAP(1, 5, 29, ld a4, 0(a2))
+    li a2, VGIG
+    TRAP(1, 5, 29, ld a4, 0(a2))
+    li a2, VGIG
+    TRAP(1, 7, 29, sd a3, 0(a2))
+    // 30: an entry refilled with another page does not keep the page's
+    //     before it. Four pages whose decisions allow a store (page_rwx r0,
+    //     page_nox r3, root and l1 r15) fill all four entries, then a
+    //     store to page_byp (r14, R) walks into the oldest: it faults (7).
+    //     Again with a load from page_byp first and the store right
+    //     behind it, which enters M before the scan of page_byp has
+    //     passed r14. And four pages whose decisions deny a store
+    //     (page_ro, page_tor, page_none, page_low), then a store to
+    //     page_rwx, which passes.
+    sfence.vma
+    li a2, VPG(0); ld a4, 0(a2); SETTLE
+    li a2, VPG(8); ld a4, 0(a2); SETTLE
+    li a2, VPG(9); ld a4, 0(a2); SETTLE
+    li a2, VPG(10); ld a4, 0(a2); SETTLE
+    li a2, VPG(3)
+    TRAP(1, 7, 30, sd a3, 0(a2))
+    sfence.vma
+    li a2, VPG(0); ld a4, 0(a2); SETTLE
+    li a2, VPG(8); ld a4, 0(a2); SETTLE
+    li a2, VPG(9); ld a4, 0(a2); SETTLE
+    li a2, VPG(10); ld a4, 0(a2); SETTLE
+    li a2, VPG(3)
+    TRAP(1, 7, 30, ld a4, 0(a2); sd a3, 0(a2))
+    CHECK(s11, a2, 30)
+    sfence.vma
+    li a2, VPG(2); ld a4, 0(a2); SETTLE
+    li a2, VPG(4); ld a4, 0(a2); SETTLE
+    li a2, VPG(7)
+    TRAP(1, 5, 30, ld a4, 0(a2))
+    SETTLE
+    li a2, VPG(11)
+    TRAP(1, 5, 30, ld a4, 0(a2))
+    SETTLE
+    li a2, VPG(0)
+    li s9, -1
+    sd a3, 0(a2)
+    NOTRAP(30)
+    // 31: a PMP CSR write leaves no kept decision, with no SFENCE.VMA:
+    //     page_byp (r14, unlocked, R) takes loads and not stores, twice
+    //     each; with r14 made RW in M, a store to it passes and reads back;
+    //     with r14 made no permission, a load from it faults (5).
+    li a2, VPG(3)
+    li s9, -1
+    ld a4, 0(a2)
+    SETTLE
+    ld a4, 0(a2)
+    NOTRAP(31)
+    li a2, VPG(3)
+    TRAP(1, 7, 31, sd a3, 0(a2))
+    li a2, VPG(3)
+    TRAP(1, 7, 31, sd a3, 0(a2))
     TO_M
+    li t0, PMPCFG2R(0, RW_NAPOT)
+    csrw 0x3A2, t0
+    TO_S_AT(s_f)
+s_f:
+    li a2, VPG(3)
+    li a3, 0x31
+    li s9, -1
+    sd a3, 0(a2)
+    ld a4, 0(a2)
+    NOTRAP(31)
+    CHECKI(a4, 0x31, 31)
+    TO_M
+    li t0, PMPCFG2R(0, NONE_NAPOT)
+    csrw 0x3A2, t0
+    TO_S_AT(s_g)
+s_g:
+    li a2, VPG(3)
+    TRAP(1, 5, 31, ld a4, 0(a2))
+    TO_M
+    li t0, PMPCFG2(0)
+    csrw 0x3A2, t0
+    // 32: and an access in M uses no kept decision: S's loads from the
+    //     gigapage at 2 GiB left an entry for 2 GiB denying everything,
+    //     and M (untranslated, still under that satp) loads from 2 GiB,
+    //     which no region matches and M may: it passes.
+    TO_S_AT(s_h)
+s_h:
+    li a2, VGIG
+    TRAP(1, 5, 32, ld a4, 0(a2))
+    SETTLE
+    TO_M
+    li a2, VGIG
+    li s9, -1
+    ld a4, 0(a2)
+    NOTRAP(32)
 
     // ---- Part D: the fetch's registered check --------------------------
     // 17: under Sv39 (the identity gigapage), S jumps from code that may
@@ -377,7 +619,9 @@ page_nox:
     .zero 4088
 page_tor:
     .dword 0x5555
-    .zero 8184            // this page and the next (outside the TOR range)
+    .zero 4088
+page_tor2:                // the next page, outside the TOR range
+    .zero 4096
 page_low:
     .dword 0x6666
     .zero 4088

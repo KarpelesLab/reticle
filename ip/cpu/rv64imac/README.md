@@ -224,8 +224,13 @@ fault on exactly the access the combinational check faulted on. The
 checks share one matcher whose inputs are registered ("The feature builds,
 a second pass", below): an access untranslated is checked in its first
 clock in M, as the matcher takes its address in X, and one translated in
-its second. The default `PMP_REGIONS = 0` builds no PMP and
-is bit-identical to before.
+its second, or in its first when its data TLB entry keeps a decision:
+each entry keeps PMP's decision for the whole physical range it maps,
+found by a scan of the regions after a walk fills it, when one region
+decides for all of the range ("The feature builds, a third pass",
+below). A PMP CSR write forgets every kept decision, with or without the
+SFENCE.VMA the spec asks software for after one. The default
+`PMP_REGIONS = 0` builds no PMP and is bit-identical to before.
 
 **Sstc.** When `EXT_SSTC = 1`, `stimecmp` (one 64-bit CSR on RV64) and
 `menvcfg.STCE` (bit 63) exist. With STCE set, STIP in `mip` is read-only and
@@ -629,7 +634,7 @@ check that failed, or 0. `tests/ip_rv64imac_sv39.rs`.
 | `asid.S` | 6 + 3 | **full (four-entry) build** (`asid_program_passes`): `satp.ASID` keeping all sixteen bits; an ASID-specific SFENCE.VMA not dropping another ASID's entry (3) and dropping the named one (4); a satp write that changes only the ASID keeping the TLB (5); and `SFENCE.VMA x0, x0` flushing all (6). It relies on stale entries surviving, so it is the full build only |
 | `svadu.S` | 12 + 3 | **built with `SVADU=1`** (`svadu_program_passes`): `menvcfg.ADUE` writable; a load setting A only, a store setting A and D, a store to an A=1 leaf setting D, LR setting A only (a load), an AMO setting A and D; a fetch from an A=0 executable page running and setting A, not D (until 2026-12-11 it checked the opposite, a fault); and, with ADUE cleared, an A=0 leaf faulting again (Svade), for a load and for a fetch |
 | `accessfault.S` | 12 + 3 | **uncached builds** (`accessfault_program_passes`): the bench's FAULT register armed on a physical doubleword; a load (5), store (7), AMO (7), LR (5) and SC (7) bus-erroring with the address in `mtval`; a fetch bus-erroring (1, `mepc` and `mtval` the address); the same doubleword reading normally once disarmed; a walker PTE read bus-erroring as a load (5) and a store (7) access fault under MPRV MPP = S; a fetch walk's PTE read bus-erroring in S (1); a page fault winning over an armed physical page (a store to a read-only page is cause 15, not the armed 7). Runs uncached only, because the caches have no bus-error path |
-| `pmp.S` | 16 + 3 | **built with `PMP_REGIONS=16`** (`pmp_program_passes`, all three builds including caches): locked NAPOT regions checked in M (RWX, R-only store faulting 7, no-permission load 5 / store 7, no-execute fetch 1 with `mepc` / `mtval`); a TOR region's bound, an NA4 region with a word; the lowest-numbered of two overlapping regions winning; M bypassing an unlocked region; an unmatched access allowed in M and a load access fault (5) in S; a walker PTE read whose page a region denies (5); and a locked region's `pmpaddr` / `pmpcfg` ignoring writes |
+| `pmp.S` | 32 + 3 | **built with `PMP_REGIONS=16`** (`pmp_program_passes`, all three builds including caches): locked NAPOT regions checked in M (RWX, R-only store faulting 7, no-permission load 5 / store 7, no-execute fetch 1 with `mepc` / `mtval`); a TOR region's bound, an NA4 region with a word; the lowest-numbered of two overlapping regions winning; M bypassing an unlocked region; an unmatched access allowed in M and a load access fault (5) in S; a walker PTE read whose page a region denies (5); and a locked region's `pmpaddr` / `pmpcfg` ignoring writes. Then the registered fetch checks (17–22), a translated load checked on its physical address (23), and the decisions the data TLB's entries keep (24–32): through 4 KiB pages a region decides for (R only, none, TOR) and one a region boundary crosses, through a megapage and the identity gigapage several regions cross, and through a megapage and a gigapage no region touches, each access twice; an entry refilled with another page, for a store walking into it and a store right behind the load that walked; a PMP CSR write with no SFENCE.VMA, both ways; and an access in M on an address a kept decision denies |
 | `sstc.S` | 12 + 3 | **built with `EXT_SSTC=1`** (`sstc_program_passes`, all three builds): `menvcfg.STCE` and `stimecmp` writable; STIP in `mip` hardware-driven from (`time` >= `stimecmp`), clear when `stimecmp` is far ahead and set at 0; a software STIP write ignored under Sstc; STIP software again with STCE clear; `stimecmp` in S illegal without STCE or `mcounteren.TM` and legal with both; a delegated supervisor timer interrupt taken in S; and `stimecmp` illegal in U |
 | `trig.S` | 17 + 3 | **built with `TRIGGERS=2`** (`trigger_program_passes`, all three builds including caches): `tinfo` reads type 2; `tselect` WARL; an untouched `tdata1` reads a disabled type-2; `action` cannot become 1 without debug mode; a type-2 `mcontrol` fires a breakpoint (cause 3) on an execute-address, load-address, store-address and 64-bit store-data match, each with the right `xtval`; a non-matching load and a non-matching store value do not fire; an unselected trigger is independent. `trigger_planted_faults_are_caught` plants six RTL faults, each caught |
 
@@ -724,8 +729,9 @@ access fault using the page-fault cause (check 6), a bus-errored PTE read
 that is not an access fault (hang at check 8), and a bus-errored data
 access that still completes (check 1).
 
-`pmp_planted_faults_are_caught` does the same for seven faults against
-`pmp.S` (`PMP_REGIONS=16`): PMP never denying (check 2), M not bypassing an
+`pmp_planted_faults_are_caught` does the same against `pmp.S`
+(`PMP_REGIONS=16`; thirty-five faults now, the later ones described with
+the timing work below that added them), first these seven: PMP never denying (check 2), M not bypassing an
 unlocked match (check 12), a locked region bypassed in M (check 2), the
 highest match winning instead of the lowest (check 2), an unmatched access
 denied in M (hang before the first instruction), a PTE read not checked
@@ -1682,7 +1688,9 @@ store, which the clock it buys does not repay at the loads-heavy end.
 **What would**: the physical page's PMP decision kept beside the data TLB
 entry, made when the entry is filled (as `pmp_page` makes it for the
 fetch), so that only a page a region boundary crosses waits for the
-matcher. It was not done.
+matcher. It was not done. *Done in the third pass, below, where a
+translated access through an entry that keeps its decision waits for no
+check at all.*
 
 Checked on the result: every suite of the core (`tests/ip_rv64imac*.rs`,
 `rv64imac_model.rs`, `rv64imac_spike.rs`) and `rv64_soc`. New checks:
@@ -1732,6 +1740,84 @@ page offset is `x_addr`'s, in X), so that no register X writes drives
 them; X's operands read out of the register file a clock earlier, into
 the block RAM's own output register; the trap vector chosen a clock
 ahead, as the masks are.
+
+**The feature builds, a third pass (2026-12-12).** First the clocks the
+second pass cost a PMP build's translated accesses, then the clock.
+
+**Each data TLB entry keeps its PMP decision.** A translated access
+waited two clocks in M for the shared matcher (its physical page is known
+only there). Now each entry of the data TLB keeps PMP's decision for the
+whole physical range it maps (`dp_v`, `dp_r`, `dp_w` in `rv64imac.v`):
+whether one decision holds for every byte of the range, and whether it
+allows a load and a store. A translated access is below M, where PMP's
+decision does not depend on whether it is S or U, so the entry's decision
+is the access's. The decisions are taken in X for every entry and
+registered, as the permissions are (`dt_pmv`, `dt_pmd`), and M selects
+the entry's with `dt_sel`: such an access is checked in its first clock
+in M. An entry with no decision, or one a region boundary crosses, goes to
+the matcher as before.
+
+The decision is found after a walk fills the entry, by a scanner that
+reads one region a clock, lowest first, until the first that touches the
+range: `pmp_page`'s rule, for a range of 1, 16, 512 or 262 144 pages (a
+page, a Svnapot leaf, a megapage, a gigapage), where "touches" may say
+yes for a region that does not, which only leaves the entry without a
+decision. A region a clock rather than all sixteen at once, because a
+walk is rare and a third set of sixteen comparators is not (*a third
+matcher, the second pass found, congested the route for hours*); until the
+scan ends, at most sixteen clocks, the entry has no decision. A new fill
+restarts the scan on its own entry and clears that entry's decision; M,
+whose walk filled an entry, takes no decision for it; and **a PMP CSR
+write forgets every decision**, on the edge it lands on the registers, and
+abandons a scan. The Privileged spec ("Physical Memory Protection
+and Paging") lets a hart cache PMP decisions with its translations and
+asks software for an SFENCE.VMA after a PMP write; this one needs none,
+so a program that leaves it out sees the write at once, as the
+combinational check made it. What it does not do: find decisions again
+after a PMP write (the entries stay without one until they are filled
+again, as the SFENCE.VMA software sends flushes them anyway), and the
+same for the fetch's TLB, whose page check (`pmp_page`, registered a clock
+ahead) already costs a clock only when the fetch changes page.
+
+`clocks_per_program_with_pmp`, in S through Sv39 with one NAPOT region,
+master's RTL before the second pass, after it, and now:
+
+| Program | before the second pass | after it | **now** |
+|---|---|---|---|
+| crc | 46 403 | 47 765 | **45 060** (−2.9 % on the first) |
+| sort | 63 246 | 73 881 | **53 188** (−15.9 %) |
+| divide | 159 495 | 162 761 | **156 353** (−2.0 %) |
+| kernels | 66 938 | 79 843 | **54 315** (−18.9 %) |
+
+Below even the first column, which paid a clock per access: a
+translated access through an entry with a decision now pays none, where
+an untranslated one still pays the one the matcher takes (so in this
+build the translated programs run in fewer clocks than the same programs
+in M, Bare: 46 858, 62 046, 163 365 and 66 623, unchanged).
+`clocks_per_program`, `clocks_per_program_under_sv39` and
+`cache_clocks_per_program` print what they printed before, to the clock:
+nothing here is built with `PMP_REGIONS = 0`.
+
+`pmp.S` gained checks 24 to 32 (above, in its table), and each new
+register path a planted fault, all caught: a kept decision that never
+denies (check 24), a store taking the load's answer (24), an access in M
+using one (32, a load at 2 GiB in M after S's loads left an entry there
+denying everything; a hang), a PMP write leaving the decisions (31; a
+hang), an entry a
+fill writes keeping the page before's (30), M taking the entry its walk
+filled as keeping a decision that allows (27) or one that denies (29), and
+the scan taking a NAPOT region as covering a range it is inside (28) or a
+page it is smaller than (a hang), a superpage as its first page (28), a
+TOR region whose top is the range's start as covering it (a hang), or a
+range no region touches as allowed (29). A hang is an access that should
+pass faulting and its handler returning into a loop, which the bench
+reports by where it stopped. Not planted, because no program
+arranges them: a scan carried across a PMP write, which needs a walk to
+fill the data TLB within sixteen clocks before the write commits, and the
+`~pw_v` in `dt_pmv_x`, which only matters to an access in X on the edge a
+write lands, and the write's refetch has emptied X by then. Writing check
+32 found a fault in the first version of this: the denial vector was not
+gated by whether the access is translated, and M's load at 2 GiB faulted.
 
 ## What is not done
 

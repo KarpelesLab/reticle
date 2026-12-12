@@ -2101,6 +2101,8 @@ module rv64imac #(
     wire [TLB_N-1:0]   dt_ok_x;
     reg  [TLB_N-1:0]   dt_okv;
     wire [1:0]  x_acc = (x_store | (x_amo & ~x_amo_lr)) ? ACC_W : ACC_R;
+    // Whether the access in X will be translated, as `m_tr_r` takes it.
+    wire        x_tr  = satp_sv39 & (eff_prv != PRV_M) & ~dbg_exec;
     genvar ok_i;
     generate
         for (ok_i = 0; ok_i < TLB_N; ok_i = ok_i + 1) begin : g_dt_ok
@@ -2119,13 +2121,34 @@ module rv64imac #(
     // not translated, and in its first clock in M when it is (below); it
     // is checked in the next clock (`m_pmp_r`, valid with `m_pmp_v`) and
     // used from the one after. So with PMP built an access spends one clock
-    // more in M untranslated and two translated, and neither the check nor
+    // more in M untranslated and two translated (none, translated through
+    // an entry that keeps its decision: below), and neither the check nor
     // the choice of what it checks is in front of the decision that M is
     // done. With PMP_REGIONS = 0 none of it is
     // built and an access is as before.
     reg         m_pmp_v;
     reg         m_pmp_r;
     reg         m_ps;      // the matcher took M's address on the last edge
+    // A translated access needs none of that when its TLB entry keeps a
+    // decision. Each data TLB entry keeps PMP's decision for the whole
+    // physical range it maps (`dp_v`: one decision holds for every byte of
+    // it; `dp_r`, `dp_w`: it allows a load, a store), found after the entry
+    // is filled (`ps_busy`, below, at the scanner). Translated means below
+    // M, where PMP's decision does not depend on whether it is S or U, so
+    // the entry's decision is the access's. Like the permissions, each
+    // entry's decision is taken in X for every entry at once and registered
+    // (`dt_pmv`: the decision applies; `dt_pmd`: it denies), and M selects
+    // the entry's with `dt_sel`: such an access is checked in its first
+    // clock in M and waits for no matcher. An entry with no decision kept,
+    // or one a region boundary crosses, goes to the matcher as above. A
+    // PMP CSR write forgets every decision (`pw_v`), with or without the
+    // SFENCE.VMA the Privileged spec asks software for after one.
+    reg  [TLB_N-1:0] dp_v, dp_r, dp_w;
+    reg  [TLB_N-1:0] dt_pmv, dt_pmd;
+    wire [TLB_N-1:0] dt_pmv_x = dp_v & {TLB_N{x_tr & ~pw_v}};
+    wire [TLB_N-1:0] dt_pmd_x = dt_pmv_x & ~((x_acc == ACC_W) ? dp_w : dp_r);
+    wire        m_pk     = (PMP_REGIONS != 0) & ((dt_sel & dt_pmv) != {TLB_N{1'b0}});
+    wire        m_pkd    = (PMP_REGIONS != 0) & ((dt_sel & dt_pmd) != {TLB_N{1'b0}});
     // One matcher serves the walker, M, X and the fetch's per-doubleword
     // check, in that order: the walker whenever it is busy, then M while
     // its access still wants a check, then X when it holds an access that
@@ -2150,7 +2173,7 @@ module rv64imac #(
     // `mstatus`, and the PMP registers only by a CSR write, all of which
     // refetch X; whether the access is translated is what `m_tr_r` is
     // loaded with on that edge.
-    wire        m_psel   = m_valid & m_mem & ~m_pmp_v & ~m_ps;
+    wire        m_psel   = m_valid & m_mem & ~m_pmp_v & ~m_ps & ~m_pk;
     wire        x_pmem   = x_valid & (x_load | x_store | x_amo)
                          & ~(satp_sv39 & (eff_prv != PRV_M) & ~dbg_exec);
     wire        x_psel   = ~wk_busy & ~m_psel & x_pmem;
@@ -2175,9 +2198,9 @@ module rv64imac #(
         end
     end
     assign      s_ok     = pmp_ok(s_a_r, s_acc_r, s_prv_r);
-    wire        m_pmp_wait = (PMP_REGIONS != 0) & m_mem & ~m_pmp_v;
+    wire        m_pmp_wait = (PMP_REGIONS != 0) & m_mem & ~m_pmp_v & ~m_pk;
     wire        m_pmp_bad  = (PMP_REGIONS != 0) & m_valid & ~m_exc & m_mem & m_xok
-                           & m_pmp_v & ~m_pmp_r;
+                           & ((m_pmp_v & ~m_pmp_r) | m_pkd);
 
     // ---- data memory ----------------------------------------------------
     // SC compares its physical address with the reservation, and spends
@@ -2702,6 +2725,108 @@ module rv64imac #(
             pw_d <= csr_wdata;
         end
     end
+
+    // The scanner that finds a data TLB entry's PMP decision (`dp_v`,
+    // `dp_r`, `dp_w`, above, at `m_pk`) once a walk has filled it: one
+    // region a clock, lowest first, until the first region that touches
+    // the entry's physical range, which decides for all of it when it
+    // covers all of it; none touching is the no-match decision, which
+    // below M denies. It is `pmp_page`'s rule, for a range of 1, 16, 512
+    // or 262 144 pages (a page, a Svnapot leaf, a megapage, a gigapage),
+    // and like it "touches" may say yes where a region does not, which
+    // only leaves the entry with no decision, never a wrong one. A region
+    // a clock and not all at once, because a walk is rare and a third set
+    // of sixteen comparators is not: until the scan ends the entry has no
+    // decision and its accesses go to the shared matcher. Each `pmpaddr`
+    // is compared with the range once, as region k's top, and that
+    // comparison is kept (`ps_lt`, `ps_eq`, `ps_lz`) as region k+1's
+    // bottom (region 0's is 0). A new data fill restarts the scan on the
+    // entry it fills, and a PMP CSR write abandons it: whatever it had
+    // found was found on the registers before the write.
+    reg              ps_busy;
+    reg  [3:0]       ps_k;
+    reg  [43:0]      ps_pg;     // the range's first page
+    reg  [17:0]      ps_gm;     // the page-number bits the range leaves free
+    reg  [TLB_N-1:0] ps_slot;
+    reg              ps_lt, ps_eq, ps_lz;
+    wire             dt_fill = wk_fill & ~wk_src_i;
+    wire [17:0]      fill_gm = (wk_lvl == 2'd2) ? 18'h3FFFF
+                             : (wk_lvl == 2'd1) ? 18'h001FF
+                             : fill_napot       ? 18'h0000F : 18'h00000;
+    wire [53:0]      ps_ai   = pmpaddr_r[(PMP_REGIONS != 0) ? ps_k : 4'd0];
+    wire [53:0]      ps_mk   = pmpmask_r[(PMP_REGIONS != 0) ? ps_k : 4'd0];
+    wire [7:0]       ps_cfg  = pmpcfg_r[(PMP_REGIONS != 0) ? ps_k : 4'd0];
+    wire [43:0]      ps_gm44 = {26'd0, ps_gm};
+    wire [43:0]      ps_hi   = ps_ai[53:10] & ~ps_gm44;
+    wire             ps_lt_n = (ps_hi < ps_pg);
+    wire             ps_eq_n = (ps_hi == ps_pg);
+    wire             ps_lz_n = (ps_ai[9:0] == 10'd0) & ((ps_ai[27:10] & ps_gm) == 18'd0);
+    reg              ps_touch, ps_whole;
+    always @(*) begin
+        case (ps_cfg[4:3])
+            2'd0: begin                                         // OFF
+                ps_touch = 1'b0;
+                ps_whole = 1'b0;
+            end
+            2'd1: begin                                         // TOR
+                ps_touch = (ps_lt | ps_eq) & ~ps_lt_n;
+                ps_whole = (ps_lt | (ps_eq & ps_lz)) & ~ps_lt_n & ~ps_eq_n;
+            end
+            2'd2: begin                                         // NA4
+                ps_touch = ps_eq_n;
+                ps_whole = 1'b0;
+            end
+            default: begin                                      // NAPOT
+                ps_touch = (((ps_ai[53:10] ^ ps_pg) & ~ps_mk[53:10] & ~ps_gm44) == 44'd0);
+                ps_whole = ps_touch & (&ps_mk[9:0]) & ((ps_mk[27:10] & ps_gm) == ps_gm);
+            end
+        endcase
+    end
+    wire             ps_last = (ps_k == PMP_REGIONS - 1);
+    wire             ps_done = ps_busy & (ps_touch | ps_last);
+    wire [TLB_N-1:0] ps_wr   = ps_done ? ps_slot : {TLB_N{1'b0}};
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            ps_busy <= 1'b0;
+            ps_k    <= 4'd0;
+            ps_pg   <= 44'd0;
+            ps_gm   <= 18'd0;
+            ps_slot <= {TLB_N{1'b0}};
+            ps_lt   <= 1'b0;
+            ps_eq   <= 1'b0;
+            ps_lz   <= 1'b0;
+            dp_v    <= {TLB_N{1'b0}};
+            dp_r    <= {TLB_N{1'b0}};
+            dp_w    <= {TLB_N{1'b0}};
+        end else if (PMP_REGIONS != 0) begin
+            if (dt_fill) begin
+                ps_busy <= 1'b1;
+                ps_k    <= 4'd0;
+                ps_pg   <= fill_wppn & ~{26'd0, fill_gm};
+                ps_gm   <= fill_gm;
+                ps_slot <= dt_wslot;
+                ps_lt   <= 1'b1;
+                ps_eq   <= 1'b0;
+                ps_lz   <= 1'b1;
+            end else if (pmp_we | pw_v) begin
+                ps_busy <= 1'b0;
+            end else if (ps_busy) begin
+                if (ps_touch | ps_last) ps_busy <= 1'b0;
+                ps_k  <= ps_k + 4'd1;
+                ps_lt <= ps_lt_n;
+                ps_eq <= ps_eq_n;
+                ps_lz <= ps_lz_n;
+            end
+            // The decision found, for the entry scanned (on the edge a
+            // fill or a PMP write ends the scan too: it was found on the
+            // registers as they were until this edge); but the entry a
+            // fill writes has none, and after a PMP write no entry has.
+            dp_v <= ((dp_v & ~ps_wr) | (ps_wr & {TLB_N{~ps_touch | ps_whole}}))
+                  & ~(dt_fill ? dt_wslot : {TLB_N{1'b0}}) & {TLB_N{~pw_v}};
+            dp_r <= (dp_r & ~ps_wr) | (ps_wr & {TLB_N{ps_touch & ps_cfg[0]}});
+            dp_w <= (dp_w & ~ps_wr) | (ps_wr & {TLB_N{ps_touch & ps_cfg[1]}});
+        end
+    end
     // Zkr: the access to `seed` that retires — and only that one — consumes
     // the value it read. `csr_we` is M's commit of a CSR write: `m_done`
     // has no trap in it (an illegal access, an interrupt taken on the
@@ -2764,6 +2889,8 @@ module rv64imac #(
             sc_hit   <= 1'b0;
             dt_sel   <= {TLB_N{1'b0}};
             dt_okv   <= {TLB_N{1'b0}};
+            dt_pmv   <= {TLB_N{1'b0}};
+            dt_pmd   <= {TLB_N{1'b0}};
             m_tr_r   <= 1'b0;
             m_busy   <= 1'b0;
             m_pf     <= 1'b0;
@@ -2884,7 +3011,9 @@ module rv64imac #(
                     m_canon_r   <= x_canon;
                     dt_sel   <= xt_sel;
                     dt_okv   <= dt_ok_x;
-                    m_tr_r   <= satp_sv39 & (eff_prv != PRV_M) & ~dbg_exec;
+                    dt_pmv   <= dt_pmv_x;
+                    dt_pmd   <= dt_pmd_x;
+                    m_tr_r   <= x_tr;
                 end
             end else begin
                 m_busy <= 1'b1;
@@ -2910,6 +3039,9 @@ module rv64imac #(
                 if (wk_fill & ~wk_src_i) begin
                     dt_sel <= dt_wslot;
                     dt_okv <= {TLB_N{pte_ok(fill_wperm, m_acc, eff_prv, mstatus_sum, mstatus_mxr)}};
+                    // ... and it has no PMP decision kept yet.
+                    dt_pmv <= {TLB_N{1'b0}};
+                    dt_pmd <= {TLB_N{1'b0}};
                 end
                 if (m_req & cd_ready & ~cd_err & m_rmw & ~amo_ph) begin
                     amo_ph <= 1'b1;

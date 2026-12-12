@@ -954,6 +954,86 @@ const PMP_FAULTS: &[Fault] = &[
         find: "| ((PMP_REGIONS != 0) & (x_csra[11:5] == 7'b0011101));",
         replace: ";",
     },
+    // The PMP decisions kept beside the data TLB's entries (2026-12-12),
+    // found by a scan after each fill (checks 24 to 32).
+    Fault {
+        name: "a kept PMP decision never denies",
+        file: "rv64imac.v",
+        find: "& ((m_pmp_v & ~m_pmp_r) | m_pkd);",
+        replace: "& (m_pmp_v & ~m_pmp_r);",
+    },
+    Fault {
+        name: "a store takes a kept decision's answer for a load",
+        file: "rv64imac.v",
+        find: "dt_pmv_x & ~((x_acc == ACC_W) ? dp_w : dp_r);",
+        replace: "dt_pmv_x & ~dp_r;",
+    },
+    Fault {
+        name: "an access in M uses a kept decision",
+        file: "rv64imac.v",
+        find: "wire [TLB_N-1:0] dt_pmv_x = dp_v & {TLB_N{x_tr & ~pw_v}};",
+        replace: "wire [TLB_N-1:0] dt_pmv_x = dp_v & {TLB_N{~pw_v}};",
+    },
+    Fault {
+        name: "a PMP CSR write leaves the kept decisions",
+        file: "rv64imac.v",
+        find: "& ~(dt_fill ? dt_wslot : {TLB_N{1'b0}}) & {TLB_N{~pw_v}};",
+        replace: "& ~(dt_fill ? dt_wslot : {TLB_N{1'b0}});",
+    },
+    Fault {
+        name: "an entry a fill writes keeps the decision of the page before",
+        file: "rv64imac.v",
+        find: "& ~(dt_fill ? dt_wslot : {TLB_N{1'b0}}) & {TLB_N{~pw_v}};",
+        replace: "& {TLB_N{~pw_v}};",
+    },
+    Fault {
+        name: "M takes the entry its walk filled as keeping a decision that allows",
+        file: "rv64imac.v",
+        find: "dt_pmv <= {TLB_N{1'b0}};",
+        replace: ";",
+    },
+    Fault {
+        name: "M takes the entry its walk filled as keeping a decision that denies",
+        file: "rv64imac.v",
+        find: "dt_pmd <= {TLB_N{1'b0}};",
+        replace: ";",
+    },
+    Fault {
+        name: "the scan takes a NAPOT region as covering a range it is inside",
+        file: "rv64imac.v",
+        find: "ps_whole = ps_touch & (&ps_mk[9:0]) & ((ps_mk[27:10] & ps_gm) == ps_gm);",
+        replace: "ps_whole = ps_touch & (&ps_mk[9:0]);",
+    },
+    Fault {
+        name: "the scan takes a NAPOT region smaller than a page as covering it",
+        file: "rv64imac.v",
+        find: "ps_whole = ps_touch & (&ps_mk[9:0]) & ((ps_mk[27:10] & ps_gm) == ps_gm);",
+        replace: "ps_whole = ps_touch;",
+    },
+    Fault {
+        name: "the scan takes a superpage as its first page",
+        file: "rv64imac.v",
+        find: "ps_gm   <= fill_gm;",
+        replace: "ps_gm   <= 18'd0;",
+    },
+    Fault {
+        name: "the scan takes a TOR region whose top is the range's start as covering it",
+        file: "rv64imac.v",
+        find: "ps_whole = (ps_lt | (ps_eq & ps_lz)) & ~ps_lt_n & ~ps_eq_n;",
+        replace: "ps_whole = (ps_lt | (ps_eq & ps_lz)) & ~ps_lt_n;",
+    },
+    Fault {
+        name: "the scan takes a range no region touches as allowed",
+        file: "rv64imac.v",
+        find: "(ps_wr & {TLB_N{ps_touch & ps_cfg[0]}})",
+        replace: "(ps_wr & {TLB_N{~ps_touch | ps_cfg[0]}})",
+    },
+    // Not planted, because nothing here can arrange it: a scan carried on
+    // across a PMP CSR write (`ps_busy` kept on `pmp_we | pw_v`), which
+    // would need a walk to fill the data TLB within sixteen clocks before
+    // the write commits; and `~pw_v` in `dt_pmv_x`, which only matters to
+    // an access in X on the edge a write lands, and the write's refetch
+    // has emptied X by then.
 ];
 
 /// The first of pmp.S's runs that notices the fault, with no wait states
