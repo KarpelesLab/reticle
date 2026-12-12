@@ -29,10 +29,18 @@
 //   `log2(LINE_WORDS)` word-in-line bits, `log2(SETS)` index bits, and the
 //   rest is the tag.
 //
-//   Per way the tag array and the data array are inferred single-write-port
-//   synchronous RAMs (one clocked read into a register, one clocked write),
-//   the `ram_sdp` / register-file idiom, so they map to block or
-//   distributed RAM rather than walls of flip-flops. The valid bits are a
+//   Per way the data array is an inferred single-write-port synchronous RAM
+//   (one clocked read into a register, one clocked write), the `ram_sdp` /
+//   register-file idiom, so it maps to block RAM rather than a wall of
+//   flip-flops. The tag array is read asynchronously (distributed RAM) on
+//   the request's own address in the clock the request is taken, compared
+//   there, and the hit registered (`r_hit`): with the tags in block RAM the
+//   compare came after the RAM's clock-to-out in LOOK, and went on through
+//   `c_ready` into the pipeline, which was the cached build's longest path.
+//   The answer comes in the same clock as before, because nothing a compare
+//   in LOOK would read changes between the two clocks: a tag is written
+//   only in FILL, and the valid bits only in FILL or by an invalidation in
+//   an IDLE clock, which takes no request. The valid bits are a
 //   packed `SETS`-wide vector of flip-flops per way, because a line must be
 //   invalidated in one cycle and a RAM cannot be bulk-cleared; they are the
 //   only per-line flip-flops. Replacement is a global round-robin victim,
@@ -163,12 +171,15 @@ module rv64imac_cache #(
     wire [TAG-1:0]  r_tag      = r_addr[3+WOFF+IDX +: TAG];
     wire [IDX-1:0]  live_index = c_addr[3+WOFF +: IDX];
     wire [WOFF-1:0] live_word  = c_addr[3 +: WOFF];
+    wire [TAG-1:0]  live_tag   = c_addr[3+WOFF+IDX +: TAG];
 
     // Lanes of `r_be` spread to the 64 data bits they cover.
     wire [63:0] be_mask = {{8{r_be[7]}}, {8{r_be[6]}}, {8{r_be[5]}}, {8{r_be[4]}},
                            {8{r_be[3]}}, {8{r_be[2]}}, {8{r_be[1]}}, {8{r_be[0]}}};
 
     wire [WAYS-1:0]    way_hit;
+    wire [WAYS-1:0]    way_hit_live;   // on `c_addr`, in the clock it is taken
+    reg  [WAYS-1:0]    r_hit;          // ... registered: `way_hit` in LOOK
     wire [WAYS-1:0]    way_valid;
     wire [WAYS*64-1:0] way_data;
 
@@ -233,7 +244,6 @@ module rv64imac_cache #(
             reg [SETS-1:0] vld;
             reg [TAG-1:0]  tag_mem [0:SETS-1];
             reg [63:0]     data_mem [0:(SETS*LINE_WORDS)-1];
-            reg [TAG-1:0]  tag_q;
             reg [63:0]     data_q;
 
             wire sel      = (r_way == gw[WB-1:0]);
@@ -251,7 +261,6 @@ module rv64imac_cache #(
 
             always @(posedge clk) begin
                 if (wr_fill & fill_last) tag_mem[index] <= r_tag;
-                tag_q <= tag_mem[live_index];
             end
 
             always @(posedge clk or negedge rst_n) begin
@@ -264,7 +273,9 @@ module rv64imac_cache #(
                 end
             end
 
-            assign way_hit[gw]            = vld[index] & (tag_q == r_tag);
+            assign way_hit_live[gw]       = vld[live_index]
+                                          & (tag_mem[live_index] == live_tag);
+            assign way_hit[gw]            = r_hit[gw];
             assign way_valid[gw]          = vld[index];
             assign way_data[gw*64 +: 64]  = data_q;
         end
@@ -283,6 +294,7 @@ module rv64imac_cache #(
             r_way    <= {WB{1'b0}};
             victim   <= {WB{1'b0}};
             inval_pend <= 1'b0;
+            r_hit    <= {WAYS{1'b0}};
         end else begin
             // Latch an invalidation request until the cache is idle and it is
             // applied (`do_inval`, in the per-way blocks).
@@ -300,6 +312,7 @@ module rv64imac_cache #(
                         r_be    <= c_be;
                         r_wdata <= c_wdata;
                         r_cache <= c_cacheable;
+                        r_hit   <= way_hit_live;
                         state   <= S_LOOK;
                     end
                 end

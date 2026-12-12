@@ -19,6 +19,7 @@
 //! | `invalidate_drops_every_line` | after `inval` a read re-fills from memory, so a value changed behind the cache (self-modified code for the I-cache, a remap for the D-cache) is seen — the FENCE.I / SFENCE.VMA contract |
 //! | `bypass_forwards_with_its_lanes` | an uncacheable access is forwarded to memory with its byte lanes unchanged and is never cached, so device read side effects and a reservation on a device doubleword behave as without the cache |
 //! | `the_hart_side_handshake_is_the_cores` | the cache tolerates a request held for any number of cycles and answers only while one is up; the cache, as a requester to memory, never changes or withdraws a request before it is answered — both the core's own bus contract |
+//! | `a_wrong_registered_hit_is_seen` | planted faults in the registered tag compare (`r_hit`): the hit never taken (seen as extra memory reads), the compare made on the address before, or without the valid bit, each seen |
 //! | `the_arrays_infer_as_ram` | the tag and data arrays appear to the simulator as memories, not flattened flip-flops |
 //!
 //! What this would catch: a wrong tag compare, a stale line served after a
@@ -400,6 +401,66 @@ const DGEOMS: [Geom; 3] = [
     }, // four ways, long line
 ];
 
+/// One random read/write stream through a D-cache built from `design`:
+/// the memory reads it made if every read was what an uncached memory
+/// returns and every write landed, otherwise the first disagreement.
+fn dcache_stream(design: &Design, geom: Geom, stalls: u64, accesses: u32) -> Result<u64, String> {
+    let seed = 0xD00D_0000 ^ (u64::from(geom.sets) << 8) ^ (stalls << 1);
+    let at = format!(
+        "geom {}/{}/{}, stalls {stalls}, seed {seed:#x}",
+        geom.sets, geom.ways, geom.line
+    );
+    let mem = seeded_mem(seed);
+    // The reference: an ideal uncached memory, kept beside the cache's.
+    let mut reference = mem.clone();
+    let mut c = Cache::new(design, "dmem", mem, stalls, seed);
+    let mut rng = Rng(seed);
+    // Draw addresses from a small set so conflicts and evictions bite.
+    for _ in 0..accesses {
+        let addr = (rng.below(96) << 3) & !7;
+        let cacheable = rng.below(4) != 0; // a quarter are bypassed
+        if rng.below(3) == 0 {
+            // A naturally aligned write of 1, 2, 4 or 8 bytes.
+            let be = match rng.below(4) {
+                0 => 0x01u64 << rng.below(8),
+                1 => 0x03u64 << (2 * rng.below(4)),
+                2 => {
+                    if rng.below(2) == 0 {
+                        0x0F
+                    } else {
+                        0xF0
+                    }
+                }
+                _ => 0xFF,
+            };
+            let wdata = rng.next();
+            c.write(addr, wdata, be);
+            // The store lands in the reference whether cached or not.
+            let m = mask_of(be);
+            reference[(addr >> 3) as usize] = (reference[(addr >> 3) as usize] & !m) | (wdata & m);
+            // And in the cache's own memory, always (write-through).
+            if c.rd_mem(addr) != reference[(addr >> 3) as usize] {
+                return Err(format!("write-through diverged at {addr:#x} ({at})"));
+            }
+        } else {
+            let got = c.access(false, 0xFF, addr, 0, cacheable);
+            if got != reference[(addr >> 3) as usize] {
+                return Err(format!("read at {addr:#x} not transparent ({at})"));
+            }
+        }
+        if rng.below(5) == 0 {
+            c.idle();
+        }
+    }
+    // Everything the hart wrote is in memory.
+    if c.mem != reference {
+        return Err(format!(
+            "memory not equal to the reference at the end ({at})"
+        ));
+    }
+    Ok(c.reads)
+}
+
 #[test]
 fn the_dcache_is_transparent() {
     let Some(srcs) = sources("rv64imac_dcache") else {
@@ -408,61 +469,67 @@ fn the_dcache_is_transparent() {
     for geom in DGEOMS {
         let design = build("rv64imac_dcache", &srcs, &geom);
         for stalls in [0u64, 1, 3] {
-            let seed = 0xD00D_0000 ^ (u64::from(geom.sets) << 8) ^ (stalls << 1);
-            let mem = seeded_mem(seed);
-            // The reference: an ideal uncached memory, kept beside the cache's.
-            let mut reference = mem.clone();
-            let mut c = Cache::new(&design, "dmem", mem, stalls, seed);
-            let mut rng = Rng(seed);
-            // Draw addresses from a small set so conflicts and evictions bite.
-            for _ in 0..4000 {
-                let addr = (rng.below(96) << 3) & !7;
-                let cacheable = rng.below(4) != 0; // a quarter are bypassed
-                if rng.below(3) == 0 {
-                    // A naturally aligned write of 1, 2, 4 or 8 bytes.
-                    let (be, size) = match rng.below(4) {
-                        0 => (0x01u64 << rng.below(8), 1u64),
-                        1 => (0x03u64 << (2 * rng.below(4)), 2),
-                        2 => (if rng.below(2) == 0 { 0x0F } else { 0xF0 }, 4),
-                        _ => (0xFF, 8),
-                    };
-                    let _ = size;
-                    let wdata = rng.next();
-                    c.write(addr, wdata, be);
-                    // The store lands in the reference whether cached or not.
-                    let m = mask_of(be);
-                    reference[(addr >> 3) as usize] =
-                        (reference[(addr >> 3) as usize] & !m) | (wdata & m);
-                    // And in the cache's own memory, always (write-through).
-                    assert_eq!(
-                        c.rd_mem(addr),
-                        reference[(addr >> 3) as usize],
-                        "write-through diverged at {addr:#x} (geom {}/{}/{}, stalls {stalls}, seed {seed:#x})",
-                        geom.sets,
-                        geom.ways,
-                        geom.line
-                    );
-                } else {
-                    let got = c.access(false, 0xFF, addr, 0, cacheable);
-                    assert_eq!(
-                        got,
-                        reference[(addr >> 3) as usize],
-                        "read at {addr:#x} not transparent (geom {}/{}/{}, stalls {stalls}, seed {seed:#x})",
-                        geom.sets,
-                        geom.ways,
-                        geom.line
-                    );
-                }
-                if rng.below(5) == 0 {
-                    c.idle();
-                }
+            if let Err(why) = dcache_stream(&design, geom, stalls, 4000) {
+                panic!("{why}");
             }
-            // Everything the hart wrote is in memory.
-            assert_eq!(
-                c.mem, reference,
-                "memory not equal to the reference at the end"
-            );
         }
+    }
+}
+
+/// Planted faults in the registered hit (`r_hit`): the tags are compared on
+/// the request's address in the clock it is taken, and the answer kept for
+/// LOOK. Each fault below is a way that register could be wrong, and the
+/// random stream must see each one, as a read or write that is not
+/// transparent or, for a fault that only loses hits, as more memory reads
+/// than the cache as written makes: the hit not taken at all, the compare
+/// made on the address of the request before (`r_addr`) rather than the one
+/// being taken, and the valid bit left out of it.
+#[test]
+fn a_wrong_registered_hit_is_seen() {
+    let Some(srcs) = sources("rv64imac_dcache") else {
+        return;
+    };
+    // Every geometry: in the default one the stream's addresses share one
+    // tag, so only the smaller ones compare tags that differ.
+    let mut reads = Vec::new();
+    for geom in DGEOMS {
+        let good = build("rv64imac_dcache", &srcs, &geom);
+        for stalls in [0u64, 1] {
+            let n = dcache_stream(&good, geom, stalls, 4000).expect("the cache as written");
+            reads.push((geom, stalls, n));
+        }
+    }
+    let faults = [
+        (
+            "the hit never taken",
+            "                        r_hit   <= way_hit_live;\n",
+            "",
+        ),
+        (
+            "the tags compared on the request before's address",
+            "& (tag_mem[live_index] == live_tag);",
+            "& (tag_mem[index] == r_tag);",
+        ),
+        (
+            "the valid bit left out of the compare",
+            "= vld[live_index]\n",
+            "= 1'b1\n",
+        ),
+    ];
+    for (what, from, to) in faults {
+        let mut broken = srcs.clone();
+        let engine = broken
+            .iter_mut()
+            .find(|(name, _)| name.ends_with("rv64imac_cache.v"))
+            .expect("the engine source");
+        let text = engine.1.replace(from, to);
+        assert_ne!(text, engine.1, "{what}: the text to break was not found");
+        engine.1 = text;
+        let seen = reads.iter().any(|&(geom, stalls, good_reads)| {
+            let design = build("rv64imac_dcache", &broken, &geom);
+            dcache_stream(&design, geom, stalls, 4000) != Ok(good_reads)
+        });
+        assert!(seen, "{what}: the D-cache behaved as written");
     }
 }
 
