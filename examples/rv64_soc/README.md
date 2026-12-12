@@ -47,6 +47,12 @@ examples/rv64_soc/
                        an MD5 a frame on the console
   sw/bare.S            the bare-metal programs' entry
   sw/bare.ld           and their link script
+  sw/usbdev.h          the registers of ip/usb/usb_device_regs, a packet in
+                       and a packet out
+  sw/usbdev_stack.h    on that: endpoint 0 and the standard requests, from
+                       descriptors the program hands over
+  sw/usb_cdc_acm.h     on that: a serial port's class requests and bytes
+  sw/usb_serial.c      a bare-metal program: a USB serial port
 ```
 
 and, outside it, `tools/rv64_soc_fetch.sh` and `tools/rv64_soc_build.sh`,
@@ -1393,10 +1399,39 @@ which is all that is known about whether it is random**.
   bytes (27.25 million clocks, an hour). Run again on 11 December 2026
   with the Zkr checks above: passed, 28.7 million clocks.
 
+## A USB device in software
+
+The SoC has no USB controller: the four `sw/usb*` files are the software
+of [`ip/usb/usb_device_regs`](../../ip/usb/usb_device_regs/README.md), a
+device controller that does packets in hardware and leaves everything
+above them to a processor, and they are here because this is where the
+library's bare-metal C is built and run. Three layers, each a header
+that uses only the one below — the registers (`usbdev.h`), endpoint 0's
+standard requests answered from descriptors the program hands over
+(`usbdev_stack.h`), and one class, CDC ACM (`usb_cdc_acm.h`) — and a
+program on top, `usb_serial.c`, which is a serial port that sends back
+what it is sent with the case of its letters exchanged, from the
+controller's two interrupts through the PLIC.
+
+It runs on
+[`testdata/ip/usb_device_regs/soc/rv64_soc_usb.v`](../../testdata/ip/usb_device_regs/soc/rv64_soc_usb.v),
+which is `rv64_soc_base` with the controller in its first device window
+(`0x1001_0000`, sources 11 and 12) and nothing in the others, the
+processor and the transceiver each on a clock of its own.
+`tests/rv64_soc_usb.rs` builds the program, plays the host through a
+model of a ULPI transceiver, and reads the console off `uart_tx`: an
+enumeration as Linux orders one, the class's requests, three packets of
+bytes out and back, 127 thousand processor clocks, 22 s. The
+controller's README §9 says what that shows and what only a part can.
+A system that wants the controller gives it a window, two interrupt
+sources and a node in its device tree; none of the three is in
+`rtl/rv64_soc.v`.
+
 ## Testing
 
 ```sh
 cargo test --features ip,verilog,sim --test rv64_soc
+cargo test --features ip,verilog,sim --test rv64_soc_usb   # the section above
 ```
 
 | Test | Needs | What it shows |
