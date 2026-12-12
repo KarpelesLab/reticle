@@ -8423,3 +8423,152 @@ are a thousand seconds, was not built. The table's samples sit near the
 die's centre and a design placed in one corner reads offsets from them
 through other columns; the hole filling covers the columns it has seen, and
 the flat charge the rest.
+
+## The refinement's searches, read off the table (2026-12-12)
+
+The section above left two things open: the refinement (`route::refine`)
+still estimated the rest of a search's way at a flat 25 ps a tile, and the
+router's first pass took its criticalities from the placer's straight-line
+estimate, where the placer now has a curve ("An estimate that bends",
+`docs/fpga-placement.md`). Both were measured on that section's corpus, one
+build per design on the seedless placer of `603335a4`, every build compared
+with one of the same master. A temporary line printed the refinement's
+visits and seconds; *visits* below are the PathFinder passes' unless they
+say refinement.
+
+**Where the refinement's time went.** On master the refinement took 40.3 s
+of 110.5 s of route over the corpus, 18.4 s of the NES's 38.5, and its
+searches visited 304 M nodes: as many as all of PathFinder's passes (324
+M). A table's input is a dozen ways from many wires, and a search for six
+pins settles every node nearer than the slowest of them.
+
+### The table read at each piece's own name: worse
+
+The first version took the larger of the flat charge and the table's delay,
+in picoseconds (the table is in cost units, at the scale `Geometry::of`
+gave every node's), at a weight of one. The refinement visited 201 M nodes
+against 304 M, but the critical paths moved the wrong way: the NES 24.78 ns
+against 23.18, `adders` 2.22 against 2.07, `lutram32` 2.22 against 2.01, the
+geometric mean 3.2375 against 3.1860. The NES is routed once, so its
+difference is the refinement's alone.
+
+Running each search twice, with and without the table, and printing the
+ways the flat search found under its bound that the table's did not, found
+22 on `adders`, all of one shape:
+
+```text
+X98Y86/CLBLM_L_B4 flat 425 la None bound 539:
+  X92Y86/EE2BEG1@(92, 86)                rem 260 la 58
+  X93Y86/CLBLM_EE2BEG1@(93, 86)          rem 260 la 319
+  X94Y88/BRAM_EE2BEG1_2@(94, 88)         rem 260 la None
+  X95Y86/INT_INTERFACE_EE2BEG1@(95, 86)  rem 260 la 1174
+  X96Y86/EE2A1@(96, 86)                  rem 260 la 58
+```
+
+One hex is one piece of metal named anew in every tile it crosses
+(`physical_nodes`), and the pieces are joined by free pips both ways, so
+the rest of the way is the same from each. But the table files a piece
+named after a column the wire passes, `CLBLM_EE2BEG1` or
+`INT_INTERFACE_EE2BEG1`, at the offsets the sample's own columns put it;
+elsewhere on the die that name at that offset is another column's figure,
+here 1,174 ps for a way whose rest was 260. The search reached the piece,
+its estimate went over the bound, and the way was given up. The router's
+own searches read the same figures, but take them weighed against
+congestion and with no bound to give up at.
+
+**Kept: every piece of a wire reads the table at the piece whose name the
+backward searches found most often** (`Lookahead::at`,
+`Geometry::ahead_at`), the least node of those; for the interconnect's
+wires that is the interconnect tile's own piece, which is in every column.
+The unit test `every_piece_of_a_wire_reads_the_table_at_the_piece_it_knows_best`
+joins a track and an input of a line into one node and reads the input at
+the track. Rerun with it, the comparison above found 1 such way on
+`adders` and 7 on `lutram32`, each within a few picoseconds of its bound.
+It changes the router's searches as well; alone, with the refinement as on
+master: 428 passes against 449, 313 M visits against 324 M, the
+refinement's 326 M against 304 M, and critical paths at 3.1969 against
+3.1860 (`bram_fifo` 4.16 against 3.99, the NES 23.17 against 23.18).
+
+**Kept: the refinement's searches take the larger of the flat charge and
+0.8 of the table's delay** (`Timing::refine_lookahead`,
+`xray::FITTED_REFINE_LOOKAHEAD`). On the router with the pieces read as
+above, the refinement's visits and the critical paths at three weights:
+
+| weight | refinement visits | refinement s | critical ns, geomean | the NES | `crc32` |
+|---|---|---|---|---|---|
+| none | 326 M | 52.1 | 3.1969 | 23.17 | 1.98 |
+| 0.8 | 205 M | 38.4 | 3.2017 | 23.12 | 2.04 |
+| 1.0 | 160 M | 30.7 | 3.2076 | 23.31 | 2.06 |
+
+The table at one is still over the rest of the way here and there (it is
+built round sixteen samples, and filled from neighbouring offsets where
+a sample had another column), and the refinement's bound turns an estimate
+over into a way not found. 0.8 kept most of the saving for half the cost
+in critical path.
+
+Both together, against master: master's binary and this one, the corpus
+built with one and then the other (the refinement's visits from the runs
+with the temporary line, which wrote the same bitstreams):
+
+| design | passes before | after | visits before | after | refinement visits before | after | route s before | after | critical ns before | after |
+|---|---|---|---|---|---|---|---|---|---|---|
+| adders | 26 | 20 | 1.5 M | 0.9 M | 2.1 M | 0.8 M | 2.2 | 2.0 | 2.070 | 2.070 |
+| barrel | 41 | 43 | 31.1 M | 27.9 M | 12.8 M | 7.2 M | 7.3 | 7.1 | 2.290 | 2.310 |
+| bram_fifo | 21 | 18 | 7.2 M | 6.8 M | 0.9 M | 0.5 M | 2.4 | 2.3 | 3.990 | 4.160 |
+| carry_counter | 16 | 16 | 0.3 M | 0.3 M | 0.5 M | 0.3 M | 0.6 | 0.6 | 1.870 | 1.870 |
+| counter64 | 39 | 38 | 5.5 M | 5.3 M | 3.8 M | 2.8 M | 2.7 | 2.7 | 3.330 | 3.330 |
+| crc32 | 34 | 36 | 11.2 M | 13.6 M | 20.6 M | 9.8 M | 5.2 | 5.1 | 1.950 | 2.040 |
+| fir8 | 7 | 7 | 0.8 M | 0.8 M | 0.0 M | 0.0 M | 1.1 | 1.1 | 9.170 | 9.170 |
+| fsm | 36 | 36 | 18.2 M | 18.2 M | 3.4 M | 1.9 M | 5.1 | 4.5 | 2.030 | 2.030 |
+| gray_cdc | 18 | 13 | 0.5 M | 0.5 M | 0.1 M | 0.1 M | 1.7 | 1.7 | 1.370, 1.450 | 1.370, 1.450 |
+| lutram32 | 35 | 31 | 2.9 M | 1.6 M | 1.4 M | 0.8 M | 2.2 | 2.0 | 2.010 | 2.000 |
+| mul18 | 22 | 22 | 5.5 M | 5.7 M | 1.0 M | 0.6 M | 1.8 | 1.8 | 2.070 | 2.070 |
+| regfile_alu | 38 | 33 | 39.7 M | 37.2 M | 34.4 M | 23.2 M | 13.1 | 11.0 | 5.540 | 5.500 |
+| srl_delay | 34 | 34 | 7.5 M | 7.5 M | 0.8 M | 0.4 M | 3.1 | 2.9 | 1.660 | 1.660 |
+| widemux | 33 | 33 | 22.1 M | 19.5 M | 21.4 M | 35.2 M | 8.6 | 11.5 | 2.650 | 2.620 |
+| apple2 | 26 | 21 | 45.3 M | 41.8 M | 70.0 M | 31.9 M | 23.5 | 16.5 | 17.990 | 18.250 |
+| nes | 23 | 26 | 124.6 M | 102.6 M | 131.2 M | 89.8 M | 51.8 | 41.0 | 23.180 | 23.120 |
+| **all** | **449** | **427** | **324 M** | **290 M** | **304 M** | **205 M** | **132.5** | **113.8** | geomean 3.1860 | 3.2017 |
+
+The route took 14 % less time, the NES's 21 % and the Apple II's 30 %; the
+refinement visited a third fewer nodes and PathFinder a tenth fewer. The
+critical paths' geometric mean is 0.5 % later, most of it `bram_fifo`
+(4 %) and `crc32` (5 %), both of which route twice, and whose second route
+starts from a placement the first route's refinement moved cells for; the
+NES, routed once, is 0.06 ns earlier. That is within what one build moves
+it by, as the sections above found, but it is later and not earlier, and
+nothing here was measured under Vivado's timer. `widemux` visited more in
+its refinement because it kept 333 groups where master kept none: a
+different route. Every build routed at its first placement, and in every
+one each set bit decoded (0 unexplained) and the arcs were exactly the
+router's. The binary from the committed source wrote the same bitstreams,
+byte for byte, as the measured one with the weight read from the
+environment.
+
+### What was tried and dropped
+
+- **The router's first criticalities by the placer's curve.** With
+  `Timing::seed_from_placement` reading `place::curved_wire` under
+  `xray::place_wire_curve` in place of the line, the refinement as on
+  master: 444 passes against 449, 328 M visits against 324 M, 118.3 s of
+  route against 110.5, critical paths 3.1925 against 3.1860; the NES took
+  31 passes against 23 and 141 M visits against 125 M, and the Apple II
+  routed 2 % later. The curve calls a long critical connection faster than
+  the line does, so fewer connections start critical, and the first pass
+  puts more of them on wires the later passes have to take back. Not kept.
+- **Every pin of a used table's class among the table's samples**, so that
+  an input no sink of the design names, often a table's `A6`, is a kind of
+  its own. On four designs, with the table read at each piece's own name,
+  `crc32` routed the same bitstream and `adders`, `lutram32` and
+  `regfile_alu` moved by what any change moves them: the pins were kinds
+  already, or the fast pin was not what the table had wrong.
+- **A weight of one** on the table in the refinement: in the table above.
+
+**What this would not catch.** One build of each design; the 0.5 % in the
+critical paths' mean is no more than the builds' spread, and a run of
+several seeds of a seeded placement would say whether it is a cost. The
+choice of piece is the best-known name, which on this fabric is the
+interconnect's; on a fabric whose pieces were all named after their columns
+it would choose among bad figures as before. The Husky Plus, under the
+legacy delay model, runs no refinement and reads the pieces' change only
+in its router.
