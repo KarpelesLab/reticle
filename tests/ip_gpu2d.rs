@@ -54,7 +54,7 @@
 //! | `blends_mix_every_byte_right` | COPY, SCALE and BLEND with alphas at both ends and between, keyed, in place, clipped, every byte |
 //! | `a_crossfade_between_two_jpegs_plays` | two decoded JPEG pictures crossfaded with BLEND and FLIP: every frame shown checked |
 //! | `full_size_frames_measured` (ignored) | clocks a 720 x 1280 frame for each command, the display running, the SDRAM model at 100 and 166.7 MHz |
-//! | `mpeg2_pace_measured`, `jpeg_pace_measured`, `h264_pace_measured` (ignored) | each decoder's clocks a macroblock or MCU through its bridge, with a memory that answers at once, the SDRAM model, and the SDRAM model beside the display at 100 and 166.7 MHz; every picture against ffmpeg's |
+//! | `mpeg2_pace_measured`, `jpeg_pace_measured`, `h264_pace_measured` (ignored) | each decoder's clocks a macroblock or MCU through its bridge, with a memory that answers at once, the SDRAM model, the SDRAM model beside the display at 100 and 166.7 MHz, and `sdram_burst` itself on its tests' model of the part, every doubleword it reads back held to what was written; every picture against ffmpeg's |
 //! | `layers_show_every_pixel_frame_by_frame` | the display's two layers: pans and zooms by sub-pixel steps, both filters, alphas, edges and background, every frame against the reference, each configuration committed shown in order and nothing else, 1:1 equal to the old scanout |
 //! | `scales_from_sub_pixel_origins_and_steps` | SCALE with FX's origin and steps, and its integer form equal to SCALE without it |
 //! | `a_photo_album_pans_zooms_and_crossfades` | two JPEGs decoded at half size through DEC_START's scale, a sub-pixel YUV_BLIT, then panned, zoomed and crossfaded on the layers, every frame checked |
@@ -66,6 +66,7 @@
 #![cfg(all(feature = "verilog", feature = "sim"))]
 
 mod jobs;
+mod sdram_model;
 
 use std::collections::VecDeque;
 use std::fs;
@@ -77,6 +78,7 @@ use reticle::logic::Logic;
 use reticle::sim::{NetHandle, SimOptions, Simulator};
 use reticle::source::SourceMap;
 use reticle::verilog::{Dialect, ElabOptions, NoIncludes, elaborate, parse_source};
+use sdram_model::{Pins as SdPins, Sdram, Timing};
 
 // ---------------------------------------------------------------------------
 // Elaboration
@@ -1102,6 +1104,9 @@ struct Memory {
     /// (and cleared) by a probe that counts them.
     class: Option<u8>,
     error: Option<String>,
+    /// `sdram_burst` itself answering instead of the pace, with RAM kept
+    /// as the bench's copy (`RealMem`).
+    real: Option<Box<RealMem>>,
 }
 
 impl Memory {
@@ -1127,6 +1132,7 @@ impl Memory {
             writes: 0,
             class: None,
             error: None,
+            real: None,
         }
     }
 
@@ -1177,6 +1183,9 @@ impl Memory {
     /// The memory's clock: the request the GPU presents (if any) and
     /// whether it is answered at this edge, and with what.
     fn cycle(&mut self, now: u64, req: Option<Req>) -> Result<Option<u64>, String> {
+        if self.real.is_some() {
+            return self.real_cycle(now, req);
+        }
         // The SDRAM model's time, in ticks.
         let tk = now * TICKS;
         if let Pace::Sdram { other } = self.pace {
@@ -1270,6 +1279,97 @@ impl Memory {
             let mut b = [0u8; 8];
             b.copy_from_slice(&self.ram[base..base + 8]);
             Ok(Some(u64::from_le_bytes(b)))
+        }
+    }
+}
+
+impl Memory {
+    /// `cycle` with `sdram_burst` answering: the same rules held of the
+    /// GPU's requests, and every doubleword the controller reads back held
+    /// to what the GPU wrote there.
+    fn real_cycle(&mut self, now: u64, req: Option<Req>) -> Result<Option<u64>, String> {
+        match (req, self.pending) {
+            (None, Some(_)) => {
+                return Err(format!("clock {now}: a request was withdrawn before ready"));
+            }
+            (Some(r), Some(p)) if p != r => {
+                return Err(format!(
+                    "clock {now}: a request changed before ready: {p:x?} became {r:x?}"
+                ));
+            }
+            (Some(r), None) => {
+                let off = r
+                    .addr
+                    .checked_sub(RAM_BASE)
+                    .filter(|o| *o + 8 <= self.ram.len() as u64);
+                let Some(off) = off else {
+                    return Err(format!("clock {now}: {:#x} is not RAM", r.addr));
+                };
+                if r.addr % 8 != 0 {
+                    return Err(format!("clock {now}: {:#x} is not aligned", r.addr));
+                }
+                if !r.we && !self.readable[us(off / 8)] {
+                    return Err(format!(
+                        "clock {now}: a read of {:#x}, which the GPU had no business reading",
+                        r.addr
+                    ));
+                }
+                self.pending = Some(r);
+                // The part learns from the bench's RAM what the GPU has not
+                // written and this request may bring: a read's group of four
+                // doublewords (the bridge reads ahead), a write's own.
+                let real = self.real.as_mut().expect("the controller");
+                let dw = us(off / 8);
+                let last = if r.we {
+                    dw
+                } else {
+                    (dw | 3).min(real.written.len() - 1)
+                };
+                for d in dw..=last {
+                    if real.written[d] {
+                        continue;
+                    }
+                    for i in 0..4 {
+                        let a = 8 * d + 2 * i;
+                        let word = u32::try_from(a / 2).expect("a word of the part");
+                        real.model
+                            .mem
+                            .insert(word, u16::from_le_bytes([self.ram[a], self.ram[a + 1]]));
+                    }
+                }
+            }
+            _ => {}
+        }
+        let real = self.real.as_mut().expect("the controller");
+        let Some(v) = real.step(req)? else {
+            return Ok(None);
+        };
+        let Some(r) = req else {
+            return Err(format!("clock {now}: the bridge answered no request"));
+        };
+        self.pending = None;
+        let base = us(r.addr - RAM_BASE);
+        if r.we {
+            for lane in 0..8 {
+                if r.be >> lane & 1 != 0 {
+                    self.ram[base + lane] = r.wdata.to_le_bytes()[lane];
+                }
+            }
+            real.written[base / 8] = true;
+            self.writes += 1;
+            Ok(Some(0))
+        } else {
+            let mut b = [0u8; 8];
+            b.copy_from_slice(&self.ram[base..base + 8]);
+            let want = u64::from_le_bytes(b);
+            if v != want {
+                return Err(format!(
+                    "clock {now}: sdram_burst gave {v:#018x} at {:#x}, which holds {want:#018x}",
+                    r.addr
+                ));
+            }
+            self.reads += 1;
+            Ok(Some(v))
         }
     }
 }
@@ -5116,14 +5216,19 @@ enum PaceMem {
     /// at 62.4 MHz and another master holding a tenth of the memory; the
     /// memory's clock `mt` ticks (`TICKS` 100 MHz, 3 166.7 MHz).
     Shared { mt: u64 },
+    /// `sdram_burst` itself at 100 MHz behind `SDR_BRIDGE`, the part its
+    /// tests' model, nothing else asking: `Sdram`'s case on the real
+    /// controller.
+    Controller,
 }
 
 /// Every memory a pace test runs each stream against.
-const PACE_MEMS: [PaceMem; 4] = [
+const PACE_MEMS: [PaceMem; 5] = [
     PaceMem::Ideal,
     PaceMem::Sdram,
     PaceMem::Shared { mt: TICKS },
     PaceMem::Shared { mt: 3 },
+    PaceMem::Controller,
 ];
 
 /// JPEG alone, at a layout of 192 x 256 (6 x 8 tiles): the photographs.
@@ -5176,6 +5281,11 @@ fn pace_run(
             (SYS_PERIOD, PIX_PERIOD),
         ),
         PaceMem::Sdram => (small, Pace::Sdram { other: 0 }, (SYS_PERIOD, PIX_PERIOD)),
+        PaceMem::Controller => (
+            small,
+            Pace::Random { min: 0, stall: 0 },
+            (SYS_PERIOD, PIX_PERIOD),
+        ),
         PaceMem::Shared { .. } => (
             pace_panel_of(small),
             Pace::Sdram { other: 10 },
@@ -5185,6 +5295,9 @@ fn pace_run(
     let mut b = Bench::with_periods(design, cfg, pace, 91, periods);
     if let PaceMem::Shared { mt } = mem {
         b.mem.mt = mt;
+    }
+    if let PaceMem::Controller = mem {
+        b.mem.real = Some(Box::new(RealMem::new(sdr_design(), cfg.ram)));
     }
     b.vid = Some(VidProbe {
         layouts: Layout::each(&cfg),
@@ -5327,7 +5440,8 @@ fn pace_cases(var: &str, default: &str) -> Vec<(PaceMem, String)> {
 }
 
 /// MPEG-2's clocks a picture and a macroblock through the GPU's bridge,
-/// for three memories (`PaceMem`), with where the bridge's clocks went:
+/// for each memory of `PACE_MEMS` — `sdram_burst` itself among them,
+/// behind `SDR_BRIDGE` — with where the bridge's clocks went:
 /// printed, never asserted (a count of clocks, not a time). The same
 /// streams as `mpeg2_dec`'s own `mpeg2_dec_cycles_a_macroblock`, which
 /// counts the decoder against a memory that never waits.
@@ -5454,6 +5568,350 @@ fn h264_pace_measured() {
         let (w, h) = size_in_name(name);
         let mbs = u64::from(w.div_ceil(16) * h.div_ceil(16));
         print_pace(name, *mem, &p, mbs, "macroblock");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The real controller: `sdram_burst` behind a bridge, on the part's model
+// ---------------------------------------------------------------------------
+
+/// A bridge from the GPU's master port to one `sdram_burst` client port,
+/// for `mpeg2_on_sdram_burst_measured` only: no package has one yet, and
+/// this one is the simplest that reads ahead and posts writes, both in
+/// the GPU's clock.
+///
+/// * a doubleword read asks for the words from it to the end of its
+///   aligned group of four doublewords (at most 16 words, never across
+///   an SDRAM row), and every doubleword of that group is answered from
+///   the burst once its fourth word is in;
+/// * a write is one four-word burst under its lanes, answered when the
+///   bridge has it, its beats given after; any write forgets the group
+///   read;
+/// * one thing at a time: a request that needs the controller waits for
+///   the write before it to be given and the read before it to be in.
+const SDR_BRIDGE: &str = "
+module sdr_bridge (
+    input  wire        clk,
+    input  wire        rst_n,
+    input  wire        m_req,
+    input  wire        m_we,
+    input  wire [31:3] m_addr,
+    input  wire [63:0] m_wdata,
+    input  wire [7:0]  m_be,
+    output reg         m_ready,
+    output reg  [63:0] m_rdata,
+    output reg         cmd_valid,
+    input  wire        cmd_ready,
+    output reg         cmd_we,
+    output reg  [23:0] cmd_addr,
+    output reg  [3:0]  cmd_len,
+    output wire        wr_valid,
+    input  wire        wr_ready,
+    output wire [15:0] wr_data,
+    output wire [1:0]  wr_be,
+    input  wire        rd_valid,
+    input  wire [15:0] rd_data
+);
+    wire [21:0] dw = m_addr[24:3];
+    reg         g_v;
+    reg  [21:0] g_base;
+    reg  [2:0]  g_n;
+    reg  [4:0]  g_got;
+    reg  [63:0] g_d0, g_d1, g_d2, g_d3;
+    wire        g_busy = g_v && g_got != {g_n, 2'b00};
+    wire [21:0] g_off  = dw - g_base;
+    wire        g_hit  = g_v && g_off < {19'd0, g_n};
+    wire [4:0]  g_need = {g_off[2:0] + 3'd1, 2'b00};
+    wire [63:0] g_pick = (g_off[1:0] == 2'd0) ? g_d0 : (g_off[1:0] == 2'd1) ? g_d1 :
+                         (g_off[1:0] == 2'd2) ? g_d2 : g_d3;
+    reg  [63:0] w_d;
+    reg  [7:0]  w_b;
+    reg  [2:0]  w_left;
+    reg  [1:0]  w_i;
+    assign wr_valid = w_left != 3'd0 && !cmd_valid;
+    assign wr_data  = w_d[{w_i, 4'b0000} +: 16];
+    assign wr_be    = w_b[{w_i, 1'b0} +: 2];
+    wire        idle = !cmd_valid && w_left == 3'd0 && !g_busy;
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            m_ready <= 1'b0;  m_rdata <= 64'd0;
+            cmd_valid <= 1'b0; cmd_we <= 1'b0; cmd_addr <= 24'd0; cmd_len <= 4'd0;
+            g_v <= 1'b0; g_base <= 22'd0; g_n <= 3'd0; g_got <= 5'd0;
+            g_d0 <= 64'd0; g_d1 <= 64'd0; g_d2 <= 64'd0; g_d3 <= 64'd0;
+            w_d <= 64'd0; w_b <= 8'd0; w_left <= 3'd0; w_i <= 2'd0;
+        end else begin
+            m_ready <= 1'b0;
+            if (cmd_valid && cmd_ready) cmd_valid <= 1'b0;
+            if (wr_valid && wr_ready) begin
+                w_left <= w_left - 3'd1;
+                w_i    <= w_i + 2'd1;
+            end
+            if (rd_valid) begin
+                case (g_got[4:2])
+                    3'd0:    g_d0[{g_got[1:0], 4'b0000} +: 16] <= rd_data;
+                    3'd1:    g_d1[{g_got[1:0], 4'b0000} +: 16] <= rd_data;
+                    3'd2:    g_d2[{g_got[1:0], 4'b0000} +: 16] <= rd_data;
+                    default: g_d3[{g_got[1:0], 4'b0000} +: 16] <= rd_data;
+                endcase
+                g_got <= g_got + 5'd1;
+            end
+            if (m_req && !m_ready) begin
+                if (m_we) begin
+                    if (idle) begin
+                        cmd_valid <= 1'b1;
+                        cmd_we    <= 1'b1;
+                        cmd_addr  <= {dw, 2'b00};
+                        cmd_len   <= 4'd3;
+                        w_d       <= m_wdata;
+                        w_b       <= m_be;
+                        w_left    <= 3'd4;
+                        w_i       <= 2'd0;
+                        g_v       <= 1'b0;
+                        m_ready   <= 1'b1;
+                    end
+                end else if (g_hit) begin
+                    if (g_got >= g_need) begin
+                        m_rdata <= g_pick;
+                        m_ready <= 1'b1;
+                    end
+                end else if (idle) begin
+                    cmd_valid <= 1'b1;
+                    cmd_we    <= 1'b0;
+                    cmd_addr  <= {dw, 2'b00};
+                    cmd_len   <= {~dw[1:0], 2'b11};
+                    g_v       <= 1'b1;
+                    g_base    <= dw;
+                    g_n       <= 3'd4 - {1'b0, dw[1:0]};
+                    g_got     <= 5'd0;
+                end
+            end
+        end
+    end
+endmodule
+
+module sdr_mem (
+    input  wire        clk,
+    input  wire        rst_n,
+    input  wire        m_req,
+    input  wire        m_we,
+    input  wire [31:3] m_addr,
+    input  wire [63:0] m_wdata,
+    input  wire [7:0]  m_be,
+    output wire        m_ready,
+    output wire [63:0] m_rdata,
+    output wire        init_done,
+    output wire        sdram_cke,
+    output wire        sdram_cs_n,
+    output wire        sdram_ras_n,
+    output wire        sdram_cas_n,
+    output wire        sdram_we_n,
+    output wire [1:0]  sdram_ba,
+    output wire [12:0] sdram_a,
+    output wire [1:0]  sdram_dqm,
+    output wire [15:0] sdram_dq_o,
+    output wire        sdram_dq_oe,
+    input  wire [15:0] dq_rise,
+    input  wire [15:0] dq_fall
+);
+    wire        cv, cr, cw, wv, wr, rv, rl;
+    wire [23:0] ca;
+    wire [3:0]  cl;
+    wire [15:0] wd, rd;
+    wire [1:0]  wb;
+    sdr_bridge u_br (
+        .clk(clk), .rst_n(rst_n),
+        .m_req(m_req), .m_we(m_we), .m_addr(m_addr), .m_wdata(m_wdata), .m_be(m_be),
+        .m_ready(m_ready), .m_rdata(m_rdata),
+        .cmd_valid(cv), .cmd_ready(cr), .cmd_we(cw), .cmd_addr(ca), .cmd_len(cl),
+        .wr_valid(wv), .wr_ready(wr), .wr_data(wd), .wr_be(wb),
+        .rd_valid(rv), .rd_data(rd)
+    );
+    wire        cal_busy, cal_ok, cal_edge, dly_ld;
+    wire [4:0]  cal_tap, dly_tap;
+    wire [1:0]  cal_lat;
+    sdram_burst #(
+        .NPORTS(1), .PRIO(32'h1), .CLK_MHZ(100), .CAS_LATENCY(3),
+        .T_INIT_US(2), .CAL_EN(0)
+    ) u_ctl (
+        .clk(clk), .rst_n(rst_n),
+        .cmd_valid(cv), .cmd_ready(cr), .cmd_we(cw), .cmd_addr(ca), .cmd_len(cl),
+        .wr_valid(wv), .wr_ready(wr), .wr_data(wd), .wr_be(wb),
+        .rd_valid(rv), .rd_data(rd), .rd_last(rl),
+        .init_done(init_done), .cal_req(1'b0), .cal_busy(cal_busy), .cal_ok(cal_ok),
+        .cal_tap(cal_tap), .cal_edge(cal_edge), .cal_lat(cal_lat),
+        .sdram_cke(sdram_cke), .sdram_cs_n(sdram_cs_n), .sdram_ras_n(sdram_ras_n),
+        .sdram_cas_n(sdram_cas_n), .sdram_we_n(sdram_we_n), .sdram_ba(sdram_ba),
+        .sdram_a(sdram_a), .sdram_dqm(sdram_dqm), .sdram_dq_o(sdram_dq_o),
+        .sdram_dq_oe(sdram_dq_oe), .dq_rise(dq_rise), .dq_fall(dq_fall),
+        .dly_tap(dly_tap), .dly_ld(dly_ld), .ref_hold(1'b0)
+    );
+endmodule
+";
+
+/// `SDR_BRIDGE` and `sdram_burst` elaborated, once a run: leaked, as a
+/// simulator of it must outlive the bench that holds it.
+fn sdr_design() -> &'static Design {
+    let mut all = vec![
+        read("ip/memory/sdram_burst/rtl/sdram_burst.v"),
+        ("sdr_bridge.v".to_owned(), SDR_BRIDGE.to_owned()),
+    ];
+    let mut map = SourceMap::new();
+    let mut diags = Diagnostics::new();
+    let mut files = Vec::new();
+    for (path, text) in all.drain(..) {
+        let id = map.add(path, &text).expect("the source fits");
+        files.push(parse_source(
+            &mut map,
+            id,
+            Dialect::Verilog2005,
+            &mut NoIncludes,
+            &mut diags,
+        ));
+    }
+    assert!(!diags.has_errors(), "{}", diags.render(&map));
+    let options = ElabOptions::new(Dialect::Verilog2005).with_top("sdr_mem");
+    let refs: Vec<_> = files.iter().collect();
+    let design = elaborate(&refs, &options, &mut diags);
+    assert!(!diags.has_errors(), "{}", diags.render(&map));
+    Box::leak(Box::new(design.expect("a design")))
+}
+
+/// The real controller in step with the GPU's clock: `sdr_mem`'s
+/// simulator and the part's model (`tests/sdram_model`), whose words are
+/// `sdram_burst`'s addresses, a byte offset in RAM halved.
+struct RealMem {
+    sim: Simulator<'static>,
+    model: Sdram,
+    /// `clk`, `rst_n`, the master port's seven, `init_done`, the pins'
+    /// ten, `dq_rise`, `dq_fall`.
+    n: Vec<NetHandle>,
+    cycle: u64,
+    /// One bit a doubleword: the GPU has written it, so the part's copy
+    /// is the only one. Any other is copied from the bench's RAM into the
+    /// part as the GPU first asks for it (the driver writes the ring and
+    /// the streams into that RAM, not through the controller).
+    written: Vec<bool>,
+}
+
+impl RealMem {
+    fn new(design: &'static Design, bytes: usize) -> RealMem {
+        let sim = Simulator::new(design, SimOptions::default())
+            .unwrap_or_else(|d| panic!("cannot simulate: {} problem(s)", d.len()));
+        let top = sim.top_name().to_owned();
+        let n = [
+            "clk",
+            "rst_n",
+            "m_req",
+            "m_we",
+            "m_addr",
+            "m_wdata",
+            "m_be",
+            "m_ready",
+            "m_rdata",
+            "init_done",
+            "sdram_cke",
+            "sdram_cs_n",
+            "sdram_ras_n",
+            "sdram_cas_n",
+            "sdram_we_n",
+            "sdram_ba",
+            "sdram_a",
+            "sdram_dqm",
+            "sdram_dq_o",
+            "sdram_dq_oe",
+            "dq_rise",
+            "dq_fall",
+        ]
+        .iter()
+        .map(|name| {
+            sim.net(&format!("{top}.{name}"))
+                .unwrap_or_else(|| panic!("no net {name}"))
+        })
+        .collect();
+        let mut t = Timing::w9825g6kh6(100, 3);
+        t.init_ps = 2_000_000;
+        let mut r = RealMem {
+            sim,
+            model: Sdram::new(t),
+            n,
+            cycle: 0,
+            written: vec![false; bytes / 8],
+        };
+        for (k, w) in [
+            (1, 1),
+            (2, 1),
+            (3, 1),
+            (4, 29),
+            (5, 64),
+            (6, 8),
+            (20, 16),
+            (21, 16),
+        ] {
+            r.sim.set(r.n[k], Logic::from_u64(0, w));
+        }
+        r.sim.set(r.n[0], Logic::from_bool(false));
+        for _ in 0..2 {
+            r.clock();
+        }
+        r.sim.set(r.n[1], Logic::from_bool(true));
+        r
+    }
+
+    fn clock(&mut self) {
+        self.sim.run_for(1);
+        self.sim.set(self.n[0], Logic::from_bool(true));
+        self.sim.run_for(1);
+        self.sim.set(self.n[0], Logic::from_bool(false));
+    }
+
+    fn g(&self, k: usize) -> u64 {
+        get(&self.sim, self.n[k], "a net of sdram_burst's")
+    }
+
+    /// One clock with `req` on the port: the answer the bridge gives in
+    /// it, if any.
+    fn step(&mut self, req: Option<Req>) -> Result<Option<u64>, String> {
+        let m = self.cycle;
+        let r = req.unwrap_or(Req {
+            addr: 0,
+            we: false,
+            wdata: 0,
+            be: 0,
+        });
+        let dq = match self.model.output(m) {
+            Some(o) if o.masked == 0 => o.value,
+            _ => 0,
+        };
+        let s = &mut self.sim;
+        s.set(self.n[2], Logic::from_u64(u64::from(req.is_some()), 1));
+        s.set(self.n[3], Logic::from_u64(u64::from(r.we), 1));
+        s.set(self.n[4], Logic::from_u64(r.addr >> 3, 29));
+        s.set(self.n[5], Logic::from_u64(r.wdata, 64));
+        s.set(self.n[6], Logic::from_u64(r.be, 8));
+        s.set(self.n[20], Logic::from_u64(u64::from(dq), 16));
+        s.run_for(1);
+        let answer = (self.g(7) != 0).then(|| self.g(8));
+        self.clock();
+        let pins = SdPins {
+            cke: self.g(10) == 1,
+            cs_n: self.g(11) == 1,
+            ras_n: self.g(12) == 1,
+            cas_n: self.g(13) == 1,
+            we_n: self.g(14) == 1,
+            ba: us(self.g(15)),
+            a: u16::try_from(self.g(16)).expect("13 bits"),
+            dqm: u8::try_from(self.g(17)).expect("2 bits"),
+            dq: u16::try_from(self.g(18)).expect("16 bits"),
+            oe: self.g(19) == 1,
+        };
+        self.model.step(m + 1, pins);
+        self.model.settle_output(m + 1);
+        self.cycle += 1;
+        if let Some(e) = self.model.errors.first() {
+            return Err(format!("the SDRAM model: {e}"));
+        }
+        Ok(answer)
     }
 }
 
