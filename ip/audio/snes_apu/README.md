@@ -163,6 +163,14 @@ the estimate's word for it. Likewise, a synthesis that folds the enable
 into the data input's logic instead of using the flip-flop's enable pin
 leaves no pin the exception can be put on.
 
+**With `SS_ENABLE = 1` the save-state load is another.** The paths from
+`ss_i` and `ss_we` into `u_cpu` end at the same registers and are given
+the four periods with the rest, so a load of one clock — which is all a
+simulation needs — is not one a part is bound to make: `ss_we` and
+`ss_i` are held for more than four clocks, with `aclk_en` low. The
+console does that itself (`examples/snes/rtl/snes_console.v`,
+`SS_LOAD`).
+
 What is **not** multicycle and must not be made so: everything in
 `sdsp`, which works every clock; `from_cpu`, which the main processor
 writes in a single clock; `port_dout`; `phase`; `ram_q`; and the three

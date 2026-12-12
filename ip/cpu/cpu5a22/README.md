@@ -79,6 +79,15 @@ and the form Vivado wants. Without it the core's own longest path —
 its opcode register through the arithmetic to the Z flag — is what
 limits a console.
 
+**With `SS_ENABLE = 1` the exception also covers the save-state load.**
+The paths from `ss_i` and `ss_we` into the core end at the same
+registers, so they are given two periods with the rest, and a load of
+one clock — which is all a simulation needs — is not one a part is
+bound to make. Whoever drives `ss_we` holds it, and `ss_i`, for more
+clocks than the exception gives, with the core not enabled. The
+console does that itself (`examples/snes/rtl/snes_console.v`,
+`SS_LOAD`), so that a board need not know.
+
 ## What is checked and what is quoted
 
 ### Checked: the RTL against a model of the documents

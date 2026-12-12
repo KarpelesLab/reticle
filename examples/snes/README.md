@@ -296,6 +296,97 @@ out while holding, puts another in, lets go, and the program finds it;
 a write through the port while the console runs is seen to do nothing.
 It does not try a size other than 32 KiB, or HiROM.
 
+## Stopping the console and putting it back: the save-state port
+
+`SS_ENABLE = 1` builds a port through which a board stops the console
+without resetting it, reads the whole machine out, writes it back and
+runs on from there: `pause`, the vector `ss_o` / `ss_i` (4692 bits:
+every flip-flop that is not a memory's), `ss_we`, and an addressed
+stream for each memory that can be written. At the default 0 none of it
+is built. [`rtl/snes_console.v`](rtl/snes_console.v) has the port's
+whole account; this is what a board does and what it need not.
+
+- **To save:** raise `pause`; wait 2048 clocks; read `ss_o` and read
+  each memory out through its stream; lower `pause`.
+- **To restore:** raise `pause`; wait 2048 clocks; write each memory
+  through its stream; put the vector on `ss_i` with `ss_we` high **for
+  one clock**; lower `pause`, in the very next clock if the board likes.
+- The 2048 clocks are the sound DSP's, which finishes the sample it is
+  in and until then uses the sound RAM. They are the one thing a board
+  counts.
+
+Everything else the console sees to, because each of these was once
+the board's to get right and a board had no way to know it had:
+
+- **The vector is taken into a register in the clock of `ss_we` and
+  loaded from there for eight clocks** (`SS_LOAD`), after the console
+  has stood still for twelve (`SS_SETTLE`). A load of one clock is not
+  safe on a part. The two multicycle exceptions under "Timing" end at
+  the registers of the two processors; the paths from `ss_i` and
+  `ss_we` to those registers end there too and are relaxed with them,
+  to two periods and to four, so a tool is free to route them slower
+  than one clock, and a one-clock strobe may then load some of a
+  register and not the rest. Held for more clocks than the largest
+  exception, with every enable low and every other register loading
+  the same vector meanwhile, the load is right by its last clock
+  whatever it caught in its first. **No simulation can show the
+  difference**, and none here tries: the tests hold that a vector taken
+  in one clock, with `ss_i` changed under it in the next, restores the
+  console bit for bit. `SS_LOAD` must stay above the largest exception
+  a board gives, and what "Timing" says of each exception's
+  clock-enable pin it says of this load too: the load reaches those
+  registers' enables the way `ce_core` does.
+- **The console runs twelve clocks after `pause` falls, not at once**,
+  so that each block RAM's read register, which a stream leaves holding
+  the stream's last word, reads again at the address the console had.
+  (The tests used to step four clocks of "prime" with `pause` high for
+  this, and a board had to know to.)
+- **With the ROM outside, it waits for the ROM.** The ROM port's
+  registers are not in the vector and do not stop. After a restore the
+  port asks the memory for the byte at the restored address, and the
+  console does not run until it has it. Before, the console ran when
+  `pause` fell: with a memory sixteen clocks slow and the four clocks
+  of prime, the processor was given the byte the port had before, and
+  `rom_late` rose five clocks after `pause` fell. While the console
+  stands still `rom_quiet` is high, so an SDRAM refreshes then and not
+  into the first read after; the twelve clocks are what keep
+  `rom_quiet`'s promise on both sides of a stop.
+- **A master clock is finished before anything stops.** `pause` used to
+  pause the picture unit in the clock it rose, and when that clock was
+  a master clock the processor chip had acted on it and the picture
+  unit had not: one stop in sixteen lost a dot, and a register write to
+  the picture unit in that clock would have been lost with it. The stop
+  now begins a clock later when it must.
+- `ss_busy` is high while the console is stopped by any of this. A
+  board need not look at it.
+
+**What it costs**, the console alone with the ROM outside through
+`reticle fpga --report` for the XC7A100T (*run*, 12 December 2026):
+
+| | `SS_ENABLE = 0` | `SS_ENABLE = 1` |
+|-|-----------------|-----------------|
+| `LUT6` | 12 095 | 14 845 |
+| flip-flops | 3352 | 6760 |
+| `RAMB36E1`, `RAMB18E1` | 72, 4 | 72, 3 |
+| distributed RAM cells | 254 | 152 |
+
+The flip-flops are the vector's register. The large memories are the
+blocks they are without the port; the DSP's 128 registers move from a
+`RAMB18E1` to distributed RAM, since the port reads them on no clock,
+and the processor chip's channel files change shape for the same
+reason. `the_console_with_the_port_keeps_its_memories_in_block_ram`
+holds the memories to it. *It did not fit at first*: the picture
+unit's VRAM was read into two registers and became 6144 `RAM64M`, and
+the console with the port wanted 6248 of them where the part has 4750
+sites ([`ip/video/ppu5c77/README.md`](../../ip/video/ppu5c77/README.md),
+"Footprint").
+
+[`tests/snes_savestate.rs`](../../tests/snes_savestate.rs) holds the
+round trip with the ROM inside and outside, the wait for the ROM, the
+promise of quiet, and that a console stopped two thousand times draws
+and plays what one left alone does; its header says what each test
+would not catch.
+
 ## The map
 
 | Address | What |
@@ -459,6 +550,35 @@ reticle fpga testdata/snes/timing_harness.v \
     --constraints testdata/snes/timing_xc7a100t_fgg484_tight.rcf \
     --timing-driven --place-seed 2 --bitstream /tmp/harness.bit
 ```
+
+**With the save-state port built: 11.28 ns of the 11.0 ns asked, 0.72 ns
+in hand against 12.0.** *Run*, 12 December 2026, the same command, seed
+and constraints with
+[`testdata/snes/timing_harness_ss.v`](../../testdata/snes/timing_harness_ss.v)
+as the top, which is the harness with `SS_ENABLE = 1` and the port
+driven from registers (less `ss_busy` for the two consoles that had
+none). One seed each, by the flow's model, all six with the flow of
+commit `d8f4fc7f`; every bit decoded and the arcs were the router's.
+
+| Console | Port | Routed estimate | LUT6 | Bits set |
+|---------|------|-----------------|------|----------|
+| before any of this | off | 9.74 ns | 13 230 | 808 826 |
+| before any of this | on | does not place: "the design needs 6248 `lutram_m64` site(s) and the part has 4750" | 21 241 | — |
+| the picture unit's memories in block RAM | off | 9.74 ns | 13 230 | 808 826 |
+| the same | on | 11.30 ns, 2 endpoints late of 11.0 | 16 793 | 1 215 040 |
+| and the console's own sequencer for the port | off | 9.74 ns | 13 230 | 808 826 |
+| the same | on | **11.28 ns**, 3 endpoints late of 11.0 | 17 020 | 1 286 990 |
+
+Without the port the console is the same netlist it was, bit for bit
+of the bitstream. With it the console is a nanosecond and a half
+slower than without, and that is the port and not the sequencer: every
+register gains a second source, and the latest path is the sound
+processor's own, inside its four periods. The sequencer and the
+vector's register add 227 lookup tables to the harness and move the
+estimate by 0.02 ns, which between two placements is nothing. **One
+placement each**: `--place-seed` seeds the anneal, which is not the 7
+series' default refinement, and seed 3 gave the build with the port
+the bitstream of seed 2, byte for byte.
 
 **Why the constraints file asks for 11.0 ns.** The console runs at
 83.333 MHz, 12.0 ns. The flow works for the period it is given and
