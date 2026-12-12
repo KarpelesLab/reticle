@@ -3816,6 +3816,18 @@ module rv64imac #(
             // always cacheable (it addresses RAM).
             wire cd_in_dev    = ((cd_addr & DEV_MASK) == (DEV_BASE & DEV_MASK));
             wire cd_cacheable = wk_busy | ~cd_in_dev;
+            // The set index of M's address from a register of its own, a
+            // copy of `m_result[11:3]` loaded with it (`keep`, so that it is
+            // not merged back): the cache reads its tags asynchronously on
+            // the index, and as `m_result`'s own bits, pulled towards those
+            // RAMs and towards X's forwarding, they put a die's width
+            // between X's result and its register.
+            (* keep *) reg [8:0] cd_idx;
+            always @(posedge clk or negedge rst_n) begin
+                if (!rst_n)              cd_idx <= 9'd0;
+                else if (m_free & x_go)  cd_idx <= x_result[11:3];
+            end
+            wire [63:0] cd_addr_c = wk_busy ? cd_addr : {m_pa[63:12], cd_idx, 3'b000};
             rv64imac_dcache #(
                 .SETS       (DCACHE_SETS),
                 .WAYS       (DCACHE_WAYS),
@@ -3828,7 +3840,7 @@ module rv64imac #(
                 .dmem_req   (cd_req),
                 .dmem_we    (cd_we),
                 .dmem_be    (cd_be),
-                .dmem_addr  (cd_addr),
+                .dmem_addr  (cd_addr_c),
                 .dmem_wdata (cd_wdata),
                 .dmem_ready (cd_ready),
                 .dmem_rdata (cd_rdata),
