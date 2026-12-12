@@ -395,6 +395,12 @@ Options:
                      `--place-seed`.
   --place-reach <n>  The window, in tiles each way, the descent offers a
                      cell (default 6).
+  --place-displace <on|off>
+                     Whether, before the timing rounds, a macro (a carry
+                     chain, a table and the flip-flop it feeds) may move
+                     onto sites single cells hold, moving them onto the
+                     sites it leaves, as a single cell swaps with the one in
+                     its way. Off by default.
   --place-walks <n>  How many placements to refine from the legalised one,
                      keeping the one whose timing estimate is the earliest
                      (or, untimed, whose wirelength is the least): each
@@ -992,6 +998,7 @@ fn spec_for(usage: &str) -> Spec {
                 "place-refine",
                 "place-reach",
                 "place-walks",
+                "place-displace",
                 "timing-endpoints",
                 "routed-netlist",
                 "vivado-placement",
@@ -3729,6 +3736,15 @@ fn place_options(args: &Args) -> Result<reticle::fpga::place::PlaceOptions, Stri
             format!("`--place-walks` wants a whole number of one or more, not `{text}`")
         })?;
     }
+    place_options.displace = match args.option("place-displace") {
+        None | Some("off") => false,
+        Some("on") => true,
+        Some(other) => {
+            return Err(format!(
+                "`--place-displace` takes `on` or `off`, not `{other}`"
+            ));
+        }
+    };
     Ok(place_options)
 }
 

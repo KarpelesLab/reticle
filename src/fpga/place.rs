@@ -1732,6 +1732,23 @@ pub struct PlaceOptions {
     /// constant (`Ordered`), so a sweep of several walks still reads no
     /// seed.
     pub walks: u32,
+    /// Whether, in the wirelength stage, a macro may move onto sites single
+    /// cells hold, those cells moving onto the sites it leaves, as a single
+    /// cell swaps with the one in its way (`displaced`); without it a macro
+    /// moves only to sites that are all free. The anneal and the descent
+    /// both make such moves; the timing rounds do not. Off by default, and
+    /// on under the 7-series flow's default refinement.
+    ///
+    /// A carry chain or a table and the flip-flop it feeds is wanted where
+    /// single cells usually are, and with only free sites to go to it is
+    /// left where legalisation put it more often than its own cost would
+    /// say. Measured over three walks of each of sixteen designs, the
+    /// wirelength stage displacing routed 0.6 % earlier on average than it
+    /// not (and 0.5 % earlier than two walks without, in about half their
+    /// placement time); the timing rounds displacing too routed 0.3 % later
+    /// than that and took a quarter longer. See `docs/fpga-placement.md`, "A
+    /// macro that displaces".
+    pub displace: bool,
 }
 
 /// What improves a legalised placement: [`PlaceOptions::refine`].
@@ -1831,6 +1848,7 @@ impl Default for PlaceOptions {
             refine: Refine::Anneal,
             reach: 6,
             walks: 1,
+            displace: false,
         }
     }
 }
@@ -4521,6 +4539,10 @@ fn refine_walk(
         // where the wirelength placement put it.
         let refine = PlaceOptions {
             start_window: Some(TIMING_WINDOW),
+            // Only the wirelength stage displaces: a macro that displaces
+            // single cells in a timing round is a larger step than the round
+            // is for, and measured so it routed later (`PlaceOptions::displace`).
+            displace: false,
             start_acceptance: Some(TIMING_ACCEPTANCE),
             timing: None,
             ..options.clone()
@@ -6307,13 +6329,19 @@ fn exact_sites(
     placement: &mut Placement,
     ax: u32,
     ay: u32,
+    displace: bool,
     scratch: &mut MoveScratch,
 ) -> Option<Vec<(usize, usize)>> {
     let candidates = exact.anchor_sites.at(ax, ay)?;
+    // With `displace`, the first anchor whose sites are all free or held by
+    // single cells, kept for when no anchor's are all free.
+    let mut fallback: Option<Move> = None;
     // Each member's site, by its place in `m.members`, which is ascending:
     // what was an ordered map from member to site, in the same order.
     let mut out = scratch.fresh();
-    let MoveScratch { at, taken, .. } = scratch;
+    let MoveScratch {
+        at, taken, spare, ..
+    } = scratch;
     at.clear();
     at.resize(m.members.len(), None);
     'anchor: for start in candidates {
@@ -6345,10 +6373,16 @@ fn exact_sites(
             .iter()
             .enumerate()
             .filter_map(|(index, site)| site.map(|site| (m.members[index].0, site)));
+        let mut occupied = false;
         for (member, site) in placed {
             let (x, y) = shared.tiles[site];
-            if placement.instance_at(site).is_some()
-                || !info[member].may_take(site)
+            if let Some(other) = placement.instance_at(site) {
+                if !displace || fallback.is_some() || !displaceable(info, other) {
+                    continue 'anchor;
+                }
+                occupied = true;
+            }
+            if !info[member].may_take(site)
                 || info[member]
                     .region
                     .as_ref()
@@ -6365,12 +6399,72 @@ fn exact_sites(
         if taken.windows(2).any(|pair| pair[0] == pair[1]) {
             continue 'anchor;
         }
+        if occupied {
+            // Judged whole by `displaced`, once the cells in the way have
+            // somewhere to go.
+            let mut kept = spare.pop().unwrap_or_default();
+            kept.extend_from_slice(&out);
+            fallback = Some(kept);
+            continue 'anchor;
+        }
         if shared.allows_lifted(placement, &out) {
+            if let Some(mut unused) = fallback {
+                unused.clear();
+                spare.push(unused);
+            }
             return Some(out);
         }
     }
     scratch.recycle(out);
-    None
+    fallback
+}
+
+/// Whether a cell may be moved out of a macro's way ([`displaced`]): one
+/// that is not fixed, not itself in a macro and not confined to a region.
+fn displaceable(info: &[Placeable], instance: usize) -> bool {
+    info[instance].fixed.is_none()
+        && info[instance].macro_index.is_none()
+        && info[instance].region.is_none()
+}
+
+/// A macro's move `candidate`, its members on their new sites, completed with
+/// the single cells on those sites moved onto the sites the members leave,
+/// each onto one of its own kind; or `None` when one finds none, or the whole
+/// is not legal. `candidate` comes from [`macro_sites`] asked to displace, and
+/// `placement` holds the members where they were.
+///
+/// A macro otherwise moves only to sites that are all free, where a single
+/// cell swaps with the one in its way: this lets a macro do as much.
+fn displaced(
+    netlist: &Netlist,
+    graph: &RoutingGraph,
+    info: &[Placeable],
+    shared: &SiteRules,
+    placement: &Placement,
+    mut candidate: Move,
+) -> Option<Move> {
+    let members = candidate.len();
+    // The sites the members leave and none of them takes, in their order.
+    let mut left: Vec<usize> = candidate
+        .iter()
+        .filter_map(|(member, _)| placement.site_of(*member))
+        .filter(|site| !candidate.iter().any(|(_, s)| s == site))
+        .collect();
+    for index in 0..members {
+        let (_, site) = candidate[index];
+        let Some(other) = placement.instance_at(site) else {
+            continue;
+        };
+        if candidate[..members].iter().any(|(i, _)| *i == other) {
+            continue;
+        }
+        let kind = &netlist.instances[other].kind;
+        let at = left
+            .iter()
+            .position(|to| graph.sites[*to].kind == *kind && info[other].may_take(*to))?;
+        candidate.push((other, left.remove(at)));
+    }
+    shared.allows(placement, &candidate).then_some(candidate)
 }
 
 // ---------------------------------------------------------------------------
@@ -8355,6 +8449,7 @@ fn legalise_macro(
             placement,
             ax,
             ay,
+            false,
             &mut MoveScratch::default(),
         ) {
             let opens = sites
@@ -8420,13 +8515,15 @@ fn macro_sites(
     placement: &mut Placement,
     ax: u32,
     ay: u32,
+    displace: bool,
     scratch: &mut MoveScratch,
 ) -> Option<Vec<(usize, usize)>> {
     if let Some(exact) = &m.exact {
-        return exact_sites(info, m, exact, shared, placement, ax, ay, scratch);
+        return exact_sites(info, m, exact, shared, placement, ax, ay, displace, scratch);
     }
     let mut taken: Vec<usize> = Vec::new();
     let mut out = Vec::new();
+    let mut occupied = false;
     for (member, dx, dy) in &m.members {
         let x = u32::try_from(i64::from(ax) + i64::from(*dx)).ok()?;
         let y = u32::try_from(i64::from(ay) + i64::from(*dy)).ok()?;
@@ -8440,15 +8537,36 @@ fn macro_sites(
         }
         let kind = &netlist.instances[*member].kind;
         let sites = sites_by_kind.get(kind)?;
-        let site = sites.iter().find(|s| {
+        let fits = |s: &&usize, free: bool| {
             shared.tiles[**s] == (x, y)
-                && placement.instance_at(**s).is_none()
+                && (if free {
+                    placement.instance_at(**s).is_none()
+                } else {
+                    placement
+                        .instance_at(**s)
+                        .is_some_and(|other| displaceable(info, other))
+                })
                 && !taken.contains(*s)
                 && info[*member].may_take(**s)
                 && shared.allows(placement, &[(*member, **s)])
-        })?;
+        };
+        // A free site first; one a single cell holds only when asked to
+        // displace it, and then only when no free one fits.
+        let site = match sites.iter().find(|s| fits(s, true)) {
+            Some(site) => site,
+            None if displace => {
+                occupied = true;
+                sites.iter().find(|s| fits(s, false))?
+            }
+            None => return None,
+        };
         taken.push(*site);
         out.push((*member, *site));
+    }
+    // The cells in the way are not moved yet, so the whole move is judged
+    // by `displaced`, once they have somewhere to go.
+    if occupied {
+        return Some(out);
     }
     // A macro's members can share a pin with each other as well as with
     // whatever is placed already, and `placement` does not hold them yet,
@@ -9517,6 +9635,7 @@ fn anneal(
             rng,
             placement,
             probe_reach,
+            options.displace,
             &mut scratch,
         ) {
             samples.push(apply(&mut churn, placement, &candidate));
@@ -9566,6 +9685,7 @@ fn anneal(
                 options
                     .median_moves
                     .then_some((&churn.spans, churn.carried.as_slice())),
+                options.displace,
                 &mut scratch,
             ) else {
                 continue;
@@ -10016,6 +10136,7 @@ fn draw_move(
     placement: &mut Placement,
     reach: u32,
     aim: Option<Aim<'_>>,
+    displace: bool,
     scratch: &mut MoveScratch,
 ) -> Option<Move> {
     let instance = rng.instance(movable);
@@ -10067,13 +10188,24 @@ fn draw_move(
             placement,
             ax,
             ay,
+            displace,
             scratch,
         );
         for (member, site) in &lifted {
             placement.place(*member, *site);
         }
         scratch.lifted = lifted;
-        return found;
+        let found = found?;
+        if displace
+            && found.iter().any(|(_, site)| {
+                placement
+                    .instance_at(*site)
+                    .is_some_and(|other| info[other].macro_index != Some(index))
+            })
+        {
+            return displaced(netlist, graph, info, shared, placement, found);
+        }
+        return Some(found);
     }
     let region = info[instance].region.as_ref().map(|(rect, _)| rect);
     let toward = directed
@@ -10145,6 +10277,7 @@ fn propose(
     rng: &mut impl Draw,
     placement: &mut Placement,
     reach: u32,
+    displace: bool,
     scratch: &mut MoveScratch,
 ) -> Option<Move> {
     let candidate = draw_move(
@@ -10160,6 +10293,7 @@ fn propose(
         placement,
         reach,
         None,
+        displace,
         scratch,
     )?;
     if info[candidate[0].0].macro_index.is_some() || shared.allows(placement, &candidate) {
@@ -14602,6 +14736,125 @@ mod tests {
         )
         .unwrap();
         assert_eq!(report.dedicated, 0);
+    }
+
+    /// **A macro displaces the single cells in its way, which take the sites
+    /// it leaves.** A chain of four on [`chained`]'s first column, and four
+    /// single lookup tables on the second's `lut` bels, which are the ones
+    /// a chain's tables must take: without `displace` the chain has nowhere
+    /// to go in the second column, and with it the move is the chain's
+    /// eight members there and the four tables on the four `lut` sites the
+    /// chain leaves, legal and made without a clash.
+    ///
+    /// Would catch: a displaced cell left on a member's site (a clash when
+    /// the move is made), one sent to a site of another kind or to a site a
+    /// member takes, a fixed cell or another macro's displaced, and the
+    /// option changing a move it does not ask for. Would not catch a
+    /// displacement the rules of a real slice refuse: [`SiteRules`] judges
+    /// that, as it judges every other move.
+    #[test]
+    fn a_macro_displaces_the_single_cells_in_its_way() {
+        let (_, graph) = chained(2, 4);
+        let mut netlist = carry_chain(4);
+        for k in 0..4 {
+            netlist.instances.push(Instance {
+                cell: CellId::from_index(netlist.instances.len()),
+                name: format!("single{k}"),
+                primitive: "lut".to_owned(),
+                kind: "lut".to_owned(),
+                pins: Vec::new(),
+                pin: None,
+            });
+        }
+        let sites_by_kind = kinds_of(&graph);
+        let mut info: Vec<Placeable> = (0..netlist.instances.len())
+            .map(|_| Placeable {
+                fixed: None,
+                region: None,
+                macro_index: None,
+                allowed: None,
+                soft: false,
+            })
+            .collect();
+        let macros = build_clusters(
+            &netlist,
+            &graph,
+            &sites_by_kind,
+            &mut info,
+            0,
+            false,
+            &mut Vec::new(),
+        );
+        assert_eq!(macros.len(), 1, "the chain is one macro");
+        let mut shared = SiteRules::find(&netlist, &graph);
+        shared.contain(&netlist, &info, &macros);
+        let site = |x: u32, y: u32, bel: &str| {
+            graph
+                .sites
+                .iter()
+                .position(|s| s.tile == (x, y) && s.bel == bel)
+                .unwrap()
+        };
+        // The chain bottom-up in column 0, cy0 on the top row as
+        // `dedicated_wiring_holds_a_chain_together` finds it stacked.
+        let mut placement = Placement::new(netlist.instances.len(), graph.sites.len());
+        for k in 0..4u32 {
+            let y = 3 - k;
+            placement.place(2 * k as usize, site(0, y, "lut"));
+            placement.place(2 * k as usize + 1, site(0, y, "cy"));
+            placement.place(8 + k as usize, site(1, y, "lut"));
+        }
+        let m = &macros[0];
+        let anchor = graph.sites[placement.site_of(m.anchor).unwrap()].tile;
+        let mut scratch = MoveScratch::default();
+        let mut find = |displace: bool, placement: &mut Placement| {
+            let lifted: Vec<(usize, usize)> = m
+                .members
+                .iter()
+                .map(|(i, _, _)| (*i, placement.site_of(*i).unwrap()))
+                .collect();
+            for (i, _) in &lifted {
+                placement.unplace(*i);
+            }
+            let found = macro_sites(
+                &netlist,
+                &graph,
+                &info,
+                m,
+                &sites_by_kind,
+                &shared,
+                placement,
+                1,
+                anchor.1,
+                displace,
+                &mut scratch,
+            );
+            for (i, s) in &lifted {
+                placement.place(*i, *s);
+            }
+            found
+        };
+        assert_eq!(find(false, &mut placement), None, "nowhere free to go");
+        let found = find(true, &mut placement).expect("the chain's sites, held");
+        let whole = displaced(&netlist, &graph, &info, &shared, &placement, found)
+            .expect("the tables have the chain's sites to go to");
+        assert_eq!(whole.len(), 12, "eight members and four tables");
+        for (instance, to) in &whole {
+            let tile = graph.sites[*to].tile;
+            if *instance < 8 {
+                assert_eq!(tile.0, 1, "a member goes to the second column");
+            } else {
+                assert_eq!(
+                    (tile.0, graph.sites[*to].bel.as_str()),
+                    (0, "lut"),
+                    "a table goes where a member's table was"
+                );
+            }
+        }
+        let mut churn = Churn::new(&netlist, &graph, &placement);
+        apply(&mut churn, &mut placement, &whole);
+        assert_eq!(placement.clash(), None);
+        assert_eq!(placement.placed(), 12);
     }
 
     /// **A connection a dedicated group makes on its own wiring is marked

@@ -39,8 +39,8 @@ use std::collections::BTreeMap;
 
 use super::{
     Churn, ClockLoad, Macro, MoveScratch, Netlist, PlaceOptions, Placeable, Placement,
-    PlacementReport, Pull, Rect, RoutingGraph, SiteRules, Weights, Windows, apply, evict_blockers,
-    macro_sites, median_region, undo, window_of,
+    PlacementReport, Pull, Rect, RoutingGraph, SiteRules, Weights, Windows, apply, displaced,
+    evict_blockers, macro_sites, median_region, undo, window_of,
 };
 use crate::fpga::device::BelRole;
 
@@ -114,6 +114,7 @@ pub(super) fn descend(
                     placement,
                     reach,
                     pick,
+                    options.displace,
                     &mut scratch,
                     report,
                 ),
@@ -313,9 +314,11 @@ fn best_macro_move(
     placement: &mut Placement,
     reach: u32,
     pick: Pick,
+    displace: bool,
     scratch: &mut MoveScratch,
     report: &mut PlacementReport,
 ) -> Option<Vec<(usize, usize)>> {
+    let index = info[m.anchor].macro_index;
     let anchor = shared.tiles[placement.site_of(m.anchor)?];
     let members: Vec<(usize, (u32, u32))> = m
         .members
@@ -367,14 +370,27 @@ fn best_macro_move(
             placement,
             ax,
             ay,
+            displace,
             scratch,
         );
         for (member, site) in &lifted {
             placement.place(*member, *site);
         }
-        let Some(candidate) = found else {
+        let Some(mut candidate) = found else {
             continue;
         };
+        if displace
+            && candidate.iter().any(|(_, site)| {
+                placement
+                    .instance_at(*site)
+                    .is_some_and(|other| info[other].macro_index != index)
+            })
+        {
+            let Some(whole) = displaced(netlist, graph, info, shared, placement, candidate) else {
+                continue;
+            };
+            candidate = whole;
+        }
         report.moves.0 += 1;
         let delta = apply(churn, placement, &candidate);
         undo(churn, placement);
