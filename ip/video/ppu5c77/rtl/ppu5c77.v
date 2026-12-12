@@ -406,13 +406,20 @@ module ppu5c77 #(
     // through an addressed port that borrows its one write port and its one
     // registered read port while the block is paused (`ss_en` high, the way
     // ppu2c02's `ss_oam_*` port does): set the address, step, and the word
-    // is at `ss_*_rdata`; raise `ss_*_we` to write `ss_*_wdata`. The
-    // functional read registers are held across the stream, so streaming
-    // out does not disturb the running state. `ss_oam_addr` bit 8 selects
-    // the 32-byte high table (indexed by bits 4-0) over the 256-word low
-    // table. With `SS_ENABLE` 0 every path below folds to a constant, the
-    // block RAMs keep inferring and a consumer that leaves these ports
-    // unconnected pays nothing.
+    // is at `ss_*_rdata`; raise `ss_*_we` to write `ss_*_wdata`. What
+    // the unit last read of each memory is kept across the stream, so
+    // streaming out does not disturb the running state. `ss_oam_addr`
+    // bit 8 selects the 32-byte high table (indexed by bits 4-0) over the
+    // 256-word low table. With `SS_ENABLE` 0 every path below folds to a
+    // constant and a consumer that leaves these ports unconnected pays
+    // nothing.
+    //
+    // **The memories are block RAM with the port as without it**: the
+    // port costs lookup tables and flip-flops, and no memory. Each of
+    // VRAM's planes, OAM's words, CGRAM and the line buffer has one read
+    // register, which the stream borrows with the address; see VRAM for
+    // how the unit keeps what it had read. `tests/ip_ppu5c77_footprint.rs`
+    // holds both builds to it on an XC7A100T.
     output wire [1360:0]   ss_o,
     input  wire [1360:0]   ss_i,
     input  wire            ss_we,
@@ -452,6 +459,8 @@ module ppu5c77 #(
     // ------------------------------------------------------------------
     localparam SS_SCALAR   = 0;     localparam SS_SCALAR_W = 1245;
     localparam SS_RASTER   = 1245;  // h_q, v_q, field_q, hblank_q, vblank_q (21)
+    // What the unit last read of each memory: the layout is the one the
+    // port had when each of these was a register of its own.
     localparam SS_VQLO     = 1266;  // vq_lo    [7:0]
     localparam SS_VQHI     = 1274;  // vq_hi    [7:0]
     localparam SS_OAMLO    = 1282;  // oam_lo_q [15:0]
@@ -466,6 +475,13 @@ module ppu5c77 #(
     // Both fold to a constant zero unless the build sets `SS_ENABLE`.
     wire ss_mem  = (SS_ENABLE != 0) & ss_en;
     wire ss_load = (SS_ENABLE != 0) & ss_we;
+    // High when a memory's read register holds the unit's own read, which
+    // is a clock after the save port let go of it and not in the clock
+    // after a restore. Never low without the port.
+    reg  ss_own_q;
+    initial ss_own_q = 1'b1;
+    always @(posedge clk)
+        ss_own_q <= ~ss_mem & ~ss_load;
     // ------------------------------------------------------------------
     // Registers a program writes.
     // ------------------------------------------------------------------
@@ -874,37 +890,61 @@ module ppu5c77 #(
     reg [7:0]  vwdata_q;
     reg        vwe_lo_q;
     reg        vwe_hi_q;
-    reg [7:0]  vq_lo;
-    reg [7:0]  vq_hi;
+    wire [7:0] vq_lo;                   // what the unit reads: see below
+    wire [7:0] vq_hi;
     reg [1:0]  vpf_q;                   // a prefetch on its way
 
     // The save port borrows the one address, one write enable and the
     // registered read of each plane. Paused, both planes share
     // `ss_vram_addr` and are written together from `ss_vram_wdata`.
-    reg [7:0] ss_vram_rd_lo_q;
-    reg [7:0] ss_vram_rd_hi_q;
+    //
+    // **Each plane has one read register, the array's own, loaded every
+    // clock and from nothing but the array**: that is what a block RAM's
+    // output is, and anything else — a second register behind the same
+    // read with its own enable, or a register a restore can load — is an
+    // asynchronous read to a mapper, and 64 KiB of lookup-table RAM.
+    // What the unit reads, `vq_*`, is that register while the unit runs.
+    // Paused, the register is the save port's, and `vq_*` is a copy kept
+    // from the clock the pause began (`vq_keep_*`), which is also what
+    // `ss_o` shows and what a restore loads. The clock after the pause
+    // ends the register holds the word at the unit's own address again,
+    // as if it had never been borrowed. `ss_own_q` says whose it is.
+    reg [7:0] vram_q_lo;
+    reg [7:0] vram_q_hi;
     wire [14:0] vram_a    = ss_mem ? ss_vram_addr       : vaddr_q;
     wire        vram_we_l = ss_mem ? ss_vram_we         : vwe_lo_q;
     wire        vram_we_h = ss_mem ? ss_vram_we         : vwe_hi_q;
     wire [7:0]  vram_d_l  = ss_mem ? ss_vram_wdata[7:0] : vwdata_q;
     wire [7:0]  vram_d_h  = ss_mem ? ss_vram_wdata[15:8]: vwdata_q;
-    assign ss_vram_rdata  = {ss_vram_rd_hi_q, ss_vram_rd_lo_q};
+    assign ss_vram_rdata  = {vram_q_hi, vram_q_lo};
 
     always @(posedge clk) begin
         if (vram_we_l)
             vram_lo[vram_a] <= vram_d_l;
-        if (ss_mem) ss_vram_rd_lo_q <= vram_lo[vram_a];
-        else        vq_lo           <= vram_lo[vram_a];
-        if (ss_load) vq_lo <= ss_i[SS_VQLO +: 8];
+        vram_q_lo <= vram_lo[vram_a];
     end
 
     always @(posedge clk) begin
         if (vram_we_h)
             vram_hi[vram_a] <= vram_d_h;
-        if (ss_mem) ss_vram_rd_hi_q <= vram_hi[vram_a];
-        else        vq_hi           <= vram_hi[vram_a];
-        if (ss_load) vq_hi <= ss_i[SS_VQHI +: 8];
+        vram_q_hi <= vram_hi[vram_a];
     end
+
+    generate
+        if (SS_ENABLE != 0) begin : g_vq_ss
+            reg [7:0] vq_keep_lo;
+            reg [7:0] vq_keep_hi;
+            always @(posedge clk) begin
+                vq_keep_lo <= ss_load ? ss_i[SS_VQLO +: 8] : vq_lo;
+                vq_keep_hi <= ss_load ? ss_i[SS_VQHI +: 8] : vq_hi;
+            end
+            assign vq_lo = ss_own_q ? vram_q_lo : vq_keep_lo;
+            assign vq_hi = ss_own_q ? vram_q_hi : vq_keep_hi;
+        end else begin : g_vq_plain
+            assign vq_lo = vram_q_lo;
+            assign vq_hi = vram_q_hi;
+        end
+    endgenerate
 
     // $2115's translation: the low 8, 9 or 10 bits turned left by three.
     function [14:0] xlate;
@@ -999,7 +1039,7 @@ module ppu5c77 #(
     // ------------------------------------------------------------------
     reg [15:0] oam_lo [0:255];
     reg [7:0]  oam_hi [0:31];
-    reg [15:0] oam_lo_q;
+    wire [15:0] oam_lo_q;               // as `vq_*`: the array's register, or a kept copy
     reg [7:0]  oam_hi_q;
 
     wire wr_oam    = b_wr && (b_addr == 6'h04);
@@ -1018,8 +1058,11 @@ module ppu5c77 #(
     // The save port muxes each table's one read and one write port. A
     // registered copy of `ss_oam_addr` bit 8 selects which table's word
     // the merged `ss_oam_rdata` shows, aligned to the read's one-clock
-    // latency.
-    reg [15:0] ss_oam_rd_lo_q;
+    // latency. The low table is a block RAM and has the one read register
+    // (`oam_lo_rq`), as VRAM; the 32 bytes of the high table are lookup
+    // tables with the port or without, where a second register behind
+    // the read costs nothing, and keep theirs.
+    reg [15:0] oam_lo_rq;               // the low table's one read register
     reg [7:0]  ss_oam_rd_hi_q;
     reg        ss_oam_sel_q;
     wire [7:0]  oam_lo_a  = ss_mem ? ss_oam_addr[7:0] : oam_ra;
@@ -1028,15 +1071,24 @@ module ppu5c77 #(
     wire        oam_hi_we = ss_mem ? (ss_oam_we &&  ss_oam_addr[8]) : oam_we_hi;
     wire [15:0] oam_lo_d  = ss_mem ? ss_oam_wdata      : {b_din, oamlsb_q};
     wire [7:0]  oam_hi_d  = ss_mem ? ss_oam_wdata[7:0] : b_din;
-    assign ss_oam_rdata   = ss_oam_sel_q ? {8'd0, ss_oam_rd_hi_q} : ss_oam_rd_lo_q;
+    assign ss_oam_rdata   = ss_oam_sel_q ? {8'd0, ss_oam_rd_hi_q} : oam_lo_rq;
 
     always @(posedge clk) begin
         if (oam_lo_we)
             oam_lo[oam_lo_a] <= oam_lo_d;
-        if (ss_mem) ss_oam_rd_lo_q <= oam_lo[oam_lo_a];
-        else        oam_lo_q       <= oam_lo[oam_lo_a];
-        if (ss_load) oam_lo_q <= ss_i[SS_OAMLO +: 16];
+        oam_lo_rq <= oam_lo[oam_lo_a];
     end
+
+    generate
+        if (SS_ENABLE != 0) begin : g_oam_ss
+            reg [15:0] oam_lo_keep;
+            always @(posedge clk)
+                oam_lo_keep <= ss_load ? ss_i[SS_OAMLO +: 16] : oam_lo_q;
+            assign oam_lo_q = ss_own_q ? oam_lo_rq : oam_lo_keep;
+        end else begin : g_oam_plain
+            assign oam_lo_q = oam_lo_rq;
+        end
+    endgenerate
 
     always @(posedge clk) begin
         if (oam_hi_we)
@@ -1110,7 +1162,7 @@ module ppu5c77 #(
     // The line buffer: priority, palette, colour. A pixel that reads an
     // entry clears it, so a line starts empty.
     reg [8:0] objbuf [0:255];
-    reg [8:0] obj_q;
+    wire [8:0] obj_q;                   // as `vq_*`
 
     wire       ob_clear = (st_q == 4'd14);
     wire       ob_we    = ob_clear
@@ -1118,26 +1170,35 @@ module ppu5c77 #(
     wire [7:0] ob_wa    = ob_clear ? x_q : f_dot[7:0];
     wire [8:0] ob_wd    = ob_clear ? 9'd0 : {f_attr_q[5:4], f_attr_q[3:1], f_col};
 
-    reg [8:0] ss_objbuf_rd_q;
+    reg [8:0] objbuf_rq;                // the line buffer's one read register
     wire [7:0] ob_wr_a = ss_mem ? ss_objbuf_addr  : ob_wa;
     wire [7:0] ob_rd_a = ss_mem ? ss_objbuf_addr  : x_q;
     wire [8:0] ob_wr_d = ss_mem ? ss_objbuf_wdata : ob_wd;
     wire       ob_wr_e = ss_mem ? ss_objbuf_we    : ob_we;
-    assign ss_objbuf_rdata = ss_objbuf_rd_q;
+    assign ss_objbuf_rdata = objbuf_rq;
 
     always @(posedge clk) begin
         if (ob_wr_e)
             objbuf[ob_wr_a] <= ob_wr_d;
-        if (ss_mem) ss_objbuf_rd_q <= objbuf[ob_rd_a];
-        else        obj_q          <= objbuf[ob_rd_a];
-        if (ss_load) obj_q <= ss_i[SS_OBJ +: 9];
+        objbuf_rq <= objbuf[ob_rd_a];
     end
+
+    generate
+        if (SS_ENABLE != 0) begin : g_obj_ss
+            reg [8:0] obj_keep;
+            always @(posedge clk)
+                obj_keep <= ss_load ? ss_i[SS_OBJ +: 9] : obj_q;
+            assign obj_q = ss_own_q ? objbuf_rq : obj_keep;
+        end else begin : g_obj_plain
+            assign obj_q = objbuf_rq;
+        end
+    endgenerate
 
     // ------------------------------------------------------------------
     // CGRAM.
     // ------------------------------------------------------------------
     reg [14:0] cgram [0:255];
-    reg [14:0] cg_q;
+    wire [14:0] cg_q;                   // as `vq_*`
     reg [7:0]  cgidx_q;                 // the main screen's colour number
     reg [7:0]  subidx_q;                // the sub screen's
 
@@ -1147,7 +1208,7 @@ module ppu5c77 #(
                         : (tl_q == 3'd2) ? subidx_q
                         :                  cgaddr_q[8:1];
 
-    reg [14:0] ss_cgram_rd_q;
+    reg [14:0] cgram_rq;                // CGRAM's one read register
     wire [7:0]  cg_a    = ss_mem ? ss_cgram_addr        : cg_raddr;
     // A register write always lands at the address pointer `cgaddr_q`, not
     // at `cg_a`: the read mux puts the dot's colour number on `cg_a` while
@@ -1157,15 +1218,24 @@ module ppu5c77 #(
     wire [7:0]  cg_wa   = ss_mem ? ss_cgram_addr        : cgaddr_q[8:1];
     wire        cg_we_e = ss_mem ? ss_cgram_we          : cg_we;
     wire [14:0] cg_d    = ss_mem ? ss_cgram_wdata       : {b_din[6:0], cglsb_q};
-    assign ss_cgram_rdata = ss_cgram_rd_q;
+    assign ss_cgram_rdata = cgram_rq;
 
     always @(posedge clk) begin
         if (cg_we_e)
             cgram[cg_wa] <= cg_d;
-        if (ss_mem) ss_cgram_rd_q <= cgram[cg_a];
-        else        cg_q          <= cgram[cg_a];
-        if (ss_load) cg_q <= ss_i[SS_CG +: 15];
+        cgram_rq <= cgram[cg_a];
     end
+
+    generate
+        if (SS_ENABLE != 0) begin : g_cg_ss
+            reg [14:0] cg_keep;
+            always @(posedge clk)
+                cg_keep <= ss_load ? ss_i[SS_CG +: 15] : cg_q;
+            assign cg_q = ss_own_q ? cgram_rq : cg_keep;
+        end else begin : g_cg_plain
+            assign cg_q = cgram_rq;
+        end
+    endgenerate
 
     // ------------------------------------------------------------------
     // The multiplier, the counter latches, open bus.

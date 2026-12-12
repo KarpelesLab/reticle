@@ -5467,6 +5467,22 @@ is distributed RAM here however large, up to the flow's limit for building one f
 logic. A read with no register at all is distributed RAM in both (`c_`), but for
 Vivado taking the output register a one-bit read leaves (`c_4096x1`).
 
+**Nor is a read into two registers, or into one that something else loads.** A
+block's read is one register, loaded on the clock from the array and from nothing
+else (with an enable, a reset or the write's data chosen into it, as "Memories as
+Vivado arranges them" lists). Two registers behind one read, each on its own enable —
+`if (s) a <= mem[x]; else b <= mem[x];` — or a register that a second statement can
+load (`if (load) b <= v;`), reach the mapper as a read on no clock, and the memory is
+distributed RAM whatever its size: 64 KiB of a picture unit's VRAM became 6144
+`RAM64M` that way, more than an XC7A100T has. The registers could be made one read
+and a kept copy behind a multiplexer, and for complementary enables that is sound;
+the mapper does not do it, because it would put a multiplexer after the block that
+the source does not have, on a path the designer may have counted, and a register
+that is not the source's either. The source says it instead: one read register,
+every clock, and what must be held or loaded kept beside it
+(`ip/video/ppu5c77/rtl/ppu5c77.v`, VRAM). **Vivado was not asked** what it makes of
+either shape; this is this flow's rule and not a measured parity.
+
 **And not the whole rule:** the sweep asked at a relaxed clock. At a tight one Vivado's
 synthesis moves memories it would put in block RAM to distributed RAM, saying the
 timing constraints suggest it (`Synth 8-5584`): `sdp_512x36`, 18 kbit, among them

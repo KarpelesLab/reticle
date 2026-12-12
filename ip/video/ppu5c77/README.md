@@ -229,6 +229,28 @@ machine, and none is in hand.
 | `RAM32M`, `RAM32X1D` | 2, 3 | OAM's 32 high-table bytes and the list of 32 sprites on a line, as distributed RAM: each is under the flow's block RAM threshold |
 | `DSP48E1` | 4 | the `$2134` multiplier, which the flow sees as 24 × 24, and mode 7's two of 16 × 11 |
 
+**With the save-state port (`SS_ENABLE = 1`) the memories are the same
+blocks**: sixteen `RAMB36E1`, three `RAMB18E1` and the two small
+distributed RAMs, and the port costs about 1100 lookup tables beside
+them (2687 → 3789 as
+[`tests/ip_ppu5c77_footprint.rs`](../../../tests/ip_ppu5c77_footprint.rs)
+maps the unit, which holds both builds to the table's memories).
+*It was not so at first.* The port as first written read each memory
+into two registers, the unit's and the stream's, each on its own enable,
+and let a restore load the unit's: to the mapper that is a memory read
+on no clock, and VRAM became 6144 `RAM64M` where the part has 4750 such
+sites — a console for a board with an XC7A100T, built with the port, did
+not fit. The same shape cost the build *without* the port a second copy
+of CGRAM and of the line buffer, five `RAMB18E1` where this table says
+three. Each memory now has one read register, loaded every clock from
+the array and from nothing else, which is what a block RAM's output is;
+the unit reads it directly while it runs, and through a kept copy while
+the stream has the register. The copy is what the save vector carries
+at the offsets the registers had, so **the vector's layout and its 1361
+bits did not change**, and a state saved before restores after. With
+the port that is a two-way multiplexer behind each of those memories'
+outputs, which the build without it does not have.
+
 **Timing: 9.36 ns routed, of the 11.64 ns the console's clock asks for**
 — by the flow's own timing model, one seed, not by Vivado and not on a
 part. The history is the useful part:
