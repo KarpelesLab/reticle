@@ -1310,16 +1310,31 @@ module rv64imac #(
     wire x_fw1_w = x_fw1_r;
     wire x_fw2_w = x_fw2_r;
 
-    wire [63:0] x_r1 = x_z1_r ? 64'd0
+    // The register file's read comes last. Every other source of an
+    // operand is a flip-flop, and the choices between them are made from
+    // flip-flops, so they are made while the block RAM's clock-to-out
+    // (2.2 ns) runs: `x_o1` is the operand if it is not the file's, and
+    // `x_rf1` says it is the file's. One table of three inputs then stands
+    // between the RAM and each reader, where the choice written as one
+    // chain was mapped as two, the RAM's bit entering the first (the
+    // triggers build's paths, every one out of the RAM). `keep`, so that
+    // the cover does not fold them back into one chain.
+    (* keep *)
+    wire [63:0] x_o1 = x_z1_r  ? 64'd0
                      : x_fw1_m ? m_result
                      : x_fw1_w ? w_result
-                     : byp1_v  ? byp1
-                     :           rf_q1;
-    wire [63:0] x_r2 = x_z2_r ? 64'd0
+                     :           byp1;
+    (* keep *)
+    wire        x_rf1 = ~x_z1_r & ~x_fw1_m & ~x_fw1_w & ~byp1_v;
+    (* keep *)
+    wire [63:0] x_o2 = x_z2_r  ? 64'd0
                      : x_fw2_m ? m_result
                      : x_fw2_w ? w_result
-                     : byp2_v  ? byp2
-                     :           rf_q2;
+                     :           byp2;
+    (* keep *)
+    wire        x_rf2 = ~x_z2_r & ~x_fw2_m & ~x_fw2_w & ~byp2_v;
+    wire [63:0] x_r1 = x_rf1 ? rf_q1 : x_o1;
+    wire [63:0] x_r2 = x_rf2 ? rf_q2 : x_o2;
     wire x_ready = ~((x_fw1_m | x_fw2_m) & m_late);
 
     wire [2:0] x_f3 = x_ir[14:12];

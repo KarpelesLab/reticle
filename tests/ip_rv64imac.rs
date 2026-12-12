@@ -645,6 +645,13 @@ const FAULTS: &[Fault] = &[
         find: "wire [5:0]  x_sh_b     = x_ir[5] ? x_r2[5:0] : x_imm[5:0];",
         replace: "wire [5:0]  x_sh_b     = x_r2[5:0];",
     },
+    // The register file's read is chosen last (`x_rf1`, 2026-12-12).
+    Fault {
+        name: "an operand is read from the register file over the bypass",
+        file: CORE,
+        find: "wire        x_rf1 = ~x_z1_r & ~x_fw1_m & ~x_fw1_w & ~byp1_v;",
+        replace: "wire        x_rf1 = ~x_z1_r & ~x_fw1_m & ~x_fw1_w;",
+    },
     Fault {
         name: "WFI never sleeps",
         file: CORE,
