@@ -1129,9 +1129,278 @@ default's do.
   independent-set matching), and a timing weight in the wirelength stage's
   last steps, were not tried.
 
+## An estimate that bends
+
+*Measured 2026-12-12, after the section above, on its base (`61bddeb4`, the
+router of `37bec54f`), same harness, flags and sixteen designs. The default
+of the section above was measured again here and gave its table to the
+hundredth on every design; its walks 1 to 4 are the section above's own
+builds. Each build also wrote `--timing-endpoints`, whose `estimate` lines
+give each connection's estimate beside its routed delay. The seconds are
+wall-clock on a shared machine, two builds at a time, and for some of the
+builds below four. While this was measured the router gained its lookahead
+(`b20b3488`); everything up to "On the router with the lookahead" is on the
+router before it, both sides of each comparison, and that subsection is the
+default and the curve measured again on the new one.*
+
+The section above left three things: the NES routing later with displacing
+than without, which might be congestion the cost cannot see; the estimate
+the walks are chosen by, about 31 ns on the NES for a route of 22 to 24; and
+the timing rounds, three quarters of the placement's time. Each was taken in
+turn.
+
+### What the estimate gets wrong
+
+Every connection of the default's build of the Apple II, its estimate by
+`PlaceTiming::wire`'s line against what the router made of it (grade 1, the
+line `0.594 + 0.0485 t` and `0.0323 t` more on a signal of more than four
+sinks; carry and other dedicated connections and the global buffers' left
+out), mean ns by tile distance `t`:
+
+| `t` | connections | line | routed | of them, routed > 0.8 critical | line | routed |
+|---|---|---|---|---|---|---|
+| 0 | 1115 | 0.59 | 0.58 | 441 | 0.59 | 0.63 |
+| 1 | 1191 | 0.67 | 0.70 | 537 | 0.67 | 0.73 |
+| 2 | 779 | 0.74 | 0.77 | 350 | 0.74 | 0.76 |
+| 3 | 643 | 0.81 | 0.84 | 265 | 0.82 | 0.80 |
+| 4–5 | 1055 | 0.93 | 0.95 | 330 | 0.92 | 0.84 |
+| 6–8 | 1064 | 1.10 | 1.04 | 269 | 1.08 | 0.86 |
+| 9–12 | 686 | 1.39 | 1.25 | 90 | 1.32 | 0.96 |
+| 13–20 | 762 | 1.86 | 1.48 | 136 | 1.85 | 0.89 |
+| 21–30 | 1114 | 2.53 | 1.71 | 153 | 2.20 | 1.00 |
+| 31–50 | 724 | 3.55 | 2.56 | 34 | 2.96 | 1.28 |
+| 51–80 | 448 | 5.71 | 4.03 | 18 | 4.34 | 1.82 |
+
+The line is right to five tiles and then is the mean connection's, not the
+critical one's. **A critical connection is routed on the long wires, and
+past three tiles it costs little more than a short one**: 13 to 20 tiles,
+0.89 ns, where the line says 1.85. The NES's critical connections are the
+same (0.93 ns at 6–8 tiles, 0.96 at 13–20). So the placement's estimate is
+the sum of a path's connections as if each were routed as the mean one, and
+on a path of long connections that is nanoseconds over: the Apple II's
+latest endpoint was 28.1 ns in the estimate and 18.1 routed, and its
+cells' figures as the route times them (by their sites) put it at 28.3 by
+the line, so the difference is in the connections.
+
+### The curve
+
+`PlaceOptions::wire_curve` (`place::WireCurve`) estimates a connection as
+`base + near·min(t, knee) + far·max(t − knee, 0)`, and `wide·t` more on a
+wide signal. `xray::PLACE_WIRE_CURVE` gives the 7-series one in terms of the
+grade's line, so one fit serves every grade: the line's base, then 1.6 of
+its slope a tile for three tiles, 0.11 past them, and 0.23 on a wide signal.
+That is a least-squares fit, the knee at 3 (from 2 to 6 the error moved by
+less than a hundredth of a nanosecond), over the 8,449 connections of the
+sixteen builds that the route left more than 0.8 critical, each design in
+its own grade's terms (*checked*: the connections the line's own estimate
+called critical, 7,300, fit to 1.49, 0.16 and 0.18, nearly the same
+curve). On those connections the line's mean
+error was 0.28 ns at grade 1 (0.12 over) and 0.18 at grade 3 (0.05 over);
+the curve's, 0.19 and 0.16, with no bias to speak of.
+
+The placement's estimate of the routed critical path, by the line and by
+the curve, the same placement:
+
+| design | routed | line | curve | line, over | curve, over |
+|---|---|---|---|---|---|
+| `adders` | 2.07 | 2.46 | 2.37 | +19 % | +14 % |
+| `barrel` | 2.28 | 2.29 | 2.39 | +0 % | +5 % |
+| `bram_fifo` | 4.16 | 3.58 | 3.62 | −14 % | −13 % |
+| `counter64` | 3.33 | 3.29 | 3.04 | −1 % | −9 % |
+| `crc32` | 1.98 | 2.09 | 1.90 | +6 % | −4 % |
+| `fir8` | 9.17 | 9.16 | 9.16 | −0 % | −0 % |
+| `fsm` | 2.03 | 2.13 | 2.16 | +5 % | +6 % |
+| `gray_cdc` | 1.45 | 1.68 | 1.68 | +16 % | +16 % |
+| the Apple II | 18.14 | 31.05 | **19.85** | +71 % | +9 % |
+| the NES | 23.06 | 32.46 | **27.18** | +41 % | +18 % |
+| `rv32_mcu` | 7.62 | 9.58 | 9.74 | +26 % | +28 % |
+| `lutram32` | 2.00 | 1.88 | 1.95 | −6 % | −3 % |
+| `mul18` | 2.07 | 1.60 | 1.64 | −23 % | −21 % |
+| `regfile_alu` | 5.53 | 6.72 | 5.80 | +22 % | +5 % |
+| `srl_delay` | 1.66 | 1.62 | 1.69 | −2 % | +2 % |
+| `widemux` | 2.64 | 3.24 | 2.33 | +23 % | −12 % |
+
+**17 % from the route on average by the line, 11 % over; 10 % by the curve,
+3 % over.** What is left on the NES is the router doing better than the
+average critical connection on the path it knows is latest: on the NES's
+latest routed path, a connection inside one tile took 0.16 to 0.36 ns where
+the critical ones of its class average 0.64 (*read* from the path's own
+arrivals in `--timing-endpoints`, not measured further). `rv32_mcu`'s
+estimate is its paths' cells and short connections, where the curve and the
+line agree, and both are over by the same.
+
+### What the curve was worth to the placement: nothing
+
+Weighing the rounds' connections by the curve's criticalities, as well as
+estimating by it, changed the placement; over three walks of each design
+(walk `k` of the sweep) the routed critical paths were:
+
+| build | walks 0, 1, 2, each against the default's walk 0 | mean | placement s, all 16, walk 0 |
+|---|---|---|---|
+| the line (the default) | 1, 0.9936, 0.9878 | 0.9939 | 191 |
+| the curve, weights and estimate | 0.9939, 0.9946, 0.9939 | 0.9943 | 225 |
+
+The same, in a sixth more time (a reading of why: more connections near the
+longest path in the curve's estimate, so more weighted connections for every
+move to price). And choosing between walks by the estimate was still no
+better than chance on the corpus: of the 29 pairs of walks of one design
+that routed apart and were estimated apart, the line's estimate ordered 16
+as the route did, and the curve's, weighing the rounds too, 15. Over the large designs' five walks each, the default's
+placements estimated both ways (the same placements, so the same routes):
+
+| design | routed ns, walks 0 to 4 | line's estimate | curve's estimate | pairs ordered as routed, line / curve |
+|---|---|---|---|---|
+| the NES | 23.06 23.58 22.58 23.71 23.68 | 32.46 32.09 32.32 33.22 34.24 | 27.18 27.37 26.83 27.69 28.03 | 7 / **9** of 10 |
+| the Apple II | 18.14 18.92 18.31 18.85 18.56 | 31.05 28.95 30.55 27.03 29.27 | 19.85 18.91 19.39 19.18 19.67 | 1 / 1 of 10 |
+| `rv32_mcu` | 7.62 7.70 7.60 7.60 7.71 | 9.58 9.58 9.58 9.78 9.37 | 9.74 9.74 9.74 9.74 9.54 | 0 of 6 / 0 of 4 |
+
+On the NES the curve orders the walks almost as the route does, and the
+better of two walks by it would have routed 1.4 % earlier than one walk on
+average (23.00 against 23.32, each walk with the next), the best of five by
+it the best of the five. **On the Apple II both estimates order the walks
+backwards**, the walk estimated earliest routing latest: a walk whose rounds
+pulled its paths shortest in the estimate is one the route then made later,
+which reads as the rounds crowding the critical cells, and was not looked
+into further. `rv32_mcu`'s estimate is one path the walks do not change.
+So the better of two walks by the curve would gain the NES 1.4 % and cost
+the Apple II as much, at twice the placement's time: not worth it, and the
+default stays one walk.
+
+So the curve is the estimate's and not the weights': `refine_walk` weighs
+each round by the line, as before, and reports, keeps (`--place-rounds
+best`) and chooses walks by the curve. The placement is the default's to
+the bit (*checked*: all sixteen designs routed to the hundredth as before),
+the estimate it prints is the curve's, and it costs one more path analysis a
+round. The router's seed (`route::Timing::seed_from_placement`) still reads
+`estimated_wire`, the line: the router was not to be touched here, and how
+it would route from the curve's criticalities was not measured.
+
+### A congestion term: dropped
+
+`place/rudy.rs` (not kept) added RUDY to the anneal's and the descent's cost
+(Spindler and Johannes, *Fast and accurate routing demand estimation for
+efficient routability-driven placement*, DATE 2007; quoted, not checked):
+each signal's half-perimeter spread evenly over its box, `(w + h)/(w·h)` a
+tile, summed into bins of 4 by 4 tiles in integer fixed point, and each bin
+charged the square of its demand past 1.25 times the mean bin's, over that,
+as a weight in sixteenths of a tile of wirelength. Taking a box out
+subtracted exactly what putting it in added, so the cost kept move by move
+was the cost counted afresh (two unit tests pinned that); signals of more
+than 32 pins were left out. In the wirelength stage only, as displacing is.
+
+Over five walks of the large designs, against the default's five:
+
+| design | build | routed ns, walks 0 to 4 | mean | first route pass, overused nodes | placement s |
+|---|---|---|---|---|---|
+| the NES | default | 23.06 23.58 22.58 23.71 23.68 | 23.32 | 7765 | 104 |
+| | RUDY, weight 1 | 22.73 23.43 23.91 22.61 23.46 | 23.23 | 7667 | 161 |
+| the Apple II | default | 18.14 18.92 18.31 18.85 18.56 | 18.56 | 3910 | 23 |
+| | RUDY, weight 1 | 17.86 18.77 18.57 17.62 19.37 | 18.44 | 3985 | 66 |
+| `rv32_mcu` | default | 7.62 7.70 7.60 7.60 7.71 | 7.65 | 1002 | 11 |
+| | RUDY, weight 1 | 7.62 7.84 7.59 7.86 8.13 | 7.81 | 965 | 17 |
+
+Walk 0 of all sixteen: 0.9958 of the default, in 323 s of placement against
+191. **It did not remove the NES's regression** (23.23 against the 22.80 of
+not displacing, over five walks each), and it hardly moved what it was
+aimed at: the first route pass's overused nodes, the congestion the router
+starts from, changed by 1 % to 4 % either way. The anneal's boxes were
+already spread; the NES's late routes are not explained by crowding that a
+box-based estimate can see, and the regression's cause is still unknown.
+Over five walks each its size is 0.52 ns with walk-to-walk deviations of
+about 0.45, so it is two standard errors and not more.
+
+### The rounds' time
+
+Two ways to spend less on them, over three walks of the sixteen designs
+(placement seconds summed over the sixteen, the mean of the walks):
+
+| build | walks 0, 1, 2 against the default's walk 0 | mean | placement s | the NES, mean ns and s | the Apple II | `rv32_mcu` |
+|---|---|---|---|---|---|---|
+| the default, effort 3 throughout | 1, 0.9936, 0.9878 | 0.9939 | 196 | 23.07, 105 | 18.46, 22 | 7.64, 10.5 |
+| the rounds at effort 2 | 1.0010, 1.0002, 0.9878 | 0.9965 | 164 | 23.15, 83 | 18.52, 21 | 7.88, 8.5 |
+| the rounds at effort 1 | 1.0029, 1.0040, 0.9945 | 1.0007 | 121 | 23.10, 58 | 18.33, 15 | 7.95, 6.5 |
+
+And a round that stops the rounds when its estimate is no earlier than the
+one before it, measured with the curve weighing the rounds (so against that
+build's walk 0): 1.0046 of it, in 214 s against 225. Few rounds stopped (the
+NES routed to the same picosecond, so all its rounds ran); dropped.
+
+**The rounds at effort 1 halve the NES's placement at the same routed path
+on average, and cost the corpus 0.7 %**: `rv32_mcu` routes 4 % later at
+every walk, and the small designs a little later on average. That is a
+trade, not a gain, so it is not the default: `--place-round-effort`
+(`PlaceOptions::round_effort`) asks for it, a build for iterating on.
+
+### On the router with the lookahead
+
+Rebased onto `09b8e3af`, whose router reads a lookahead off the graph, the
+default (the same placements: the estimate changes nothing placed) and the
+rounds at a lower effort were built again, walk 0, all sixteen:
+
+| design | routed before the lookahead | routed now | curve's estimate | over | rounds at effort 1, ns | at 2, ns |
+|---|---|---|---|---|---|---|
+| `adders` | 2.07 | 2.07 | 2.37 | +14 % | 2.19 | 2.12 |
+| `barrel` | 2.28 | 2.29 | 2.39 | +4 % | 2.27 | 2.36 |
+| `bram_fifo` | 4.16 | 3.99 | 3.62 | −9 % | 3.80 | 3.90 |
+| `counter64` | 3.33 | 3.33 | 3.04 | −9 % | 3.39 | 3.31 |
+| `crc32` | 1.98 | 1.95 | 1.90 | −3 % | 1.94 | 2.02 |
+| `fir8` | 9.17 | 9.17 | 9.16 | −0 % | 9.17 | 9.17 |
+| `fsm` | 2.03 | 2.03 | 2.16 | +6 % | 2.12 | 2.05 |
+| `gray_cdc` | 1.45 | 1.45 | 1.68 | +16 % | 1.45 | 1.50 |
+| the Apple II | 18.14 | 17.99 | 19.85 | +10 % | 18.63 | 19.00 |
+| the NES | 23.06 | 23.18 | 27.18 | +17 % | 23.55 | 23.67 |
+| `rv32_mcu` | 7.62 | 7.72 | 9.74 | +26 % | 8.04 | 7.97 |
+| `lutram32` | 2.00 | 2.01 | 1.95 | −3 % | 1.91 | 1.89 |
+| `mul18` | 2.07 | 2.07 | 1.64 | −21 % | 1.98 | 1.95 |
+| `regfile_alu` | 5.53 | 5.54 | 5.80 | +5 % | 5.77 | 5.66 |
+| `srl_delay` | 1.66 | 1.66 | 1.69 | +2 % | 1.65 | 1.67 |
+| `widemux` | 2.64 | 2.65 | 2.33 | −12 % | 2.53 | 2.54 |
+
+The NES routes at 23.18 ns where it routed at 23.06, as the router's own
+measurement found. The curve's estimate is 10 % from the route on average,
+3 % over, as before; fitted again on this router's connections it is 1.66,
+0.10 and 0.24 of the line's slope against 1.6, 0.11 and 0.23, so the
+constants stand.
+
+The rounds at effort 1 placed all sixteen in 105 s against 174 (the NES in
+45 against 83) and routed 0.24 % later at this walk, the three large
+designs each later (the NES 23.55, the Apple II 18.63, `rv32_mcu` 8.04);
+at effort 2, 137 s and 0.47 % later. One walk on this router, three on the
+one before: the same answer, a trade and not a gain.
+
+### What is the default
+
+The placement is what it was: the same cells on the same sites, the same
+routes, the same bitstreams, so the before-and-after table is the estimate's
+table above, and the placement seconds the default's own. What changed is
+the estimate the build prints, keeps a round by and chooses walks by, which
+is the curve's (`xray::PLACE_WIRE_CURVE`, with the fitted delay model only);
+and `--timing-endpoints` gives each endpoint's estimate by the curve as the
+last field of its `estimate_endpoint` line. Every build in this section
+routed every signal, and every bitstream decoded with 0 bits unexplained
+and its arcs exactly the router's (*checked*, each build's own report).
+
+### What is left
+
+- **Why the Apple II's walks route in the reverse order of their
+  estimates**, by either estimate. If the rounds crowd the critical cells,
+  a congestion term in the rounds, or a pull that stops at the curve's knee
+  (a connection past three tiles is routed at nearly one figure, and the
+  pull still charges every tile), is what would show it.
+- **The NES's regression with displacing**, still unexplained, and at two
+  standard errors not certainly there.
+- **Not measured:** RUDY at a weight above one, or in the timing rounds;
+  two timing rounds in place of three.
+- **The router's seed from the curve.** `estimated_wire` is the line still,
+  and the router orders its first pass by it.
+- **The rest of the estimate's error** is the router beating the average
+  critical connection on the latest path; an estimate that knew which
+  connections the router will favour would need the router's own model.
+
 ## What was not done, and would be next
 
-- **The cost function has no congestion term.** VPR's is
+- **The cost function has no congestion term.** (RUDY was tried on
+  2026-12-12 and dropped: "An estimate that bends".) VPR's is
   `Σ q(n) (bb_x/C_av,x + bb_y/C_av,y)`: the `q(n)` factor corrects the
   bounding box for nets with more than three terminals, and the channel
   capacities make a placement pay for crowding a narrow part of the die.
