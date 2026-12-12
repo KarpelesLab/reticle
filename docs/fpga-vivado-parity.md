@@ -979,7 +979,8 @@ said otherwise:
 | `create_generated_clock` on a scalar register's `Q` | a clock at the divided period on that net: `-divide_by`, `-multiply_by`, `-edges`, `-invert` are worked out as Vivado worked them out |
 | `create_generated_clock` on a clock manager's output | a note: the flow derives it from the instance's parameters, as Vivado derives it unasked, and the period written is not compared with that. Its name stands for that output in an exception between clocks |
 | the clocks Vivado derives unasked on a clock manager's outputs | derived in the reading too since 2026-12-10, with Vivado's names (the net on the output), periods and waveforms, where the file puts a clock on the manager's `CLKIN1`, through clock buffers or not: `get_clocks <name>`, `get_clocks -of_objects [get_pins u_mmcm/CLKOUT3]`, `all_clocks` and `get_clocks -include_generated_clocks <master>` answer with them |
-| `set_false_path`, `set_max_delay [-datapath_only]`, `set_multicycle_path -to` with one end | applied by the timing-driven placement, on a whole cell (a pin stands for its cell only when it is `C` or `D`) |
+| `set_false_path`, `set_max_delay [-datapath_only]`, `set_multicycle_path -to` with one end | applied by the placement, the route and the routed estimate, on a whole cell (a pin stands for its cell only when it is `C` or `D`). A `set_max_delay` was the placement's first round's alone until 2026-12-12, lost when a register's launch and setup were rewritten for its site, with no message; it is now a path group of its own, held to the delay whatever its clocks' edges (`docs/timing.md`, "Maximum delays") |
+| `create_clock -waveform {rise fall}` | applied since 2026-12-12 to the paths between the clock's two edges: the time it is high one way, the rest of the period back. When its first edge comes is not kept, a note |
 | the same with both ends, or `set_multicycle_path -from` alone | kept in `Constraints`, with a warning: the placement cannot tell the paths between two ends apart |
 | `set_input_delay -clock` on an input, against a rising edge | applied |
 | `set_clock_groups`, `set_false_path` between clocks, anything only `-hold` | a note: the placement times no path between two clocks unless both are outputs of one clock manager, and has no hold analysis, so it holds already |
@@ -990,7 +991,7 @@ said otherwise:
 **Warned, because only timing or placement can differ:** `-through`, `set_min_delay`,
 `set_output_delay`, an exception naming a clock other than across two, a virtual clock
 and any delay against it, `-clock_fall`, `-add_delay` for a second clock, a
-non-even `-waveform`, `-add`, a clock on a bit of a bus or of a register,
+`-waveform` that is not a rise and then a fall inside one period, `-add`, a clock on a bit of a bus or of a register,
 `set_case_analysis` and the other commands that only inform analysis, `LOC` on a
 `SLICE`, `BEL`, `ASYNC_REG`, `DONT_TOUCH`, `CLOCK_DEDICATED_ROUTE`, `MAX_FANOUT`,
 debug cores, `RAMB` and `DSP` and `CLOCKREGION` ranges of a pblock.

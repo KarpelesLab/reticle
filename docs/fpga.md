@@ -66,7 +66,13 @@ against; the clocks Vivado derives on a manager's outputs are derived here too,
 so `get_clocks -of_objects [get_pins u_mmcm/CLKOUT3]` and `get_clocks
 -include_generated_clocks clk50` find them (`docs/timing.md`, "Paths between
 clocks in the FPGA flow's own estimate"). Other exceptions apply to whole
-cells, by one end.
+cells, by one end. A path between the two edges of one clock (a register on
+`negedge clk` reading one on `posedge clk`, or the other way) is held to the
+time between the edges, half the period unless a `-waveform` says otherwise,
+and a `set_max_delay` on cells to its delay; what is honoured of each form,
+what is refused with a message, and that `set_output_delay` is not supported,
+is in `docs/timing.md`, "Maximum delays, and what else a path constraint may
+say".
 
 How far the flow is from "nothing the vendor can do, Reticle can't" — and which
 of the three kinds each remaining gap is (a missing capability, a quality delta,

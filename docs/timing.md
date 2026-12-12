@@ -337,9 +337,125 @@ UG472's description of the outputs as divisions of one VCO, and is what
 Vivado assumes of the clocks it derives on them; nothing here measured it
 on a part. The relation uses the phase the parameter says, not the
 eighth of a VCO cycle the bitstream rounds it to. There is **no hold
-analysis**, so a related crossing is checked for setup only, and only
-between rising edges: the relation knows nothing of a register clocked
-on the falling edge.
+analysis**, so a related crossing is checked for setup only.
+
+## The two edges of one clock in the FPGA flow's estimate
+
+Until 2026-12-12 the same estimate knew one edge of a clock. A register
+on the falling edge was in its clock's one domain, so a path from the
+rising edge to the falling one, or back, was held to the whole period in
+the placement, the route, the routed estimate and the endpoints file: on a
+full design on a board with an XC7A100T, logic on both edges of one clock
+was passed with half a period it did not have. Since then:
+
+- **A clock's falling edge is a domain of its own**, named after the clock
+  (`clk (falling edge)`), with the clock's period. In it are the cells
+  clocked on that edge: an `always @(negedge clk)` register (an `FD*_1`),
+  a distributed RAM written on it (`RAM*_1`), a cell whose own clock
+  inverter is set (`IS_C_INVERTED`, `IS_CLK_INVERTED`, `IS_WCLK_INVERTED`:
+  a shift register, a `DSP48E1`), a block RAM's or FIFO's port whose
+  inverter is (`IS_CLKARDCLK_INVERTED`, `IS_CLKBWRCLK_INVERTED`,
+  `IS_RDCLK_INVERTED`, `IS_WRCLK_INVERTED`), and the `Q2` of an `IDDR` and
+  the `D2` of an `ODDR` in `OPPOSITE_EDGE`, which is those primitives'
+  default.
+- **The two domains are related** (`fpga::xray::timing`, `edge_relations`):
+  from the rising edge to the falling one a path has the time the clock is
+  high, and from the falling edge to the next rising one the rest of the
+  period. That is half each for an even clock; a `create_clock -waveform
+  {rise fall}` says otherwise for a clock of the file (in a `.rcf`,
+  `-waveform <rise>,<fall>`), and `CLKOUTn_DUTY_CYCLE` for a clock
+  manager's output. A manager's output's falling edge is that output so
+  much later, so it is related to the manager's other outputs and their
+  falling edges as well, by the same `setup_relation`.
+- **They are timed as any related crossing is**, in the capturing domain,
+  as a path group of its own, with one difference: a pad timed against one
+  edge of a clock (a `set_input_delay`, which is after a rising edge) starts
+  paths to the registers on the other edge, where between two clocks of one
+  manager only registers do. A path between two registers on one edge has
+  the whole period, as before.
+- **A register on an inverted clock net is one on the falling edge.**
+  `wire nclk = ~clk; always @(posedge nclk)`, or a module given
+  `.clk(~clk)`, is turned round before mapping
+  (`fpga::techcells::fold_clock_inverters`) into the same `FD*_1` on `clk`,
+  as Vivado takes the inverter into the flip-flop. Before, the complement
+  was a lookup table driving a global buffer of its own, a second clock tree
+  no constraint named: those registers were in no domain and **neither
+  started nor ended a timed path**, so their paths were missing from every
+  estimate rather than held to the wrong time.
+
+What the flow prints: before placing, `the two edges of one clock, timed
+across from one edge to the other: clk to clk (falling edge) 4.000 ns, ...`;
+after the route, `routed paths between the two edges of one clock, timed:`
+with each direction's endpoints, latest arrival, relation and slack. A late
+crossing makes its capturing domain late, counted in that clock's periods
+as every crossing is (4.15 ns of 4 reads `8.29 ns of 8 ns`), and the
+warning (`F0410`) names the endpoint and what it was allowed; the latest
+path printed for a late domain is the one furthest past what it is
+allowed, with that figure. In the endpoints file (`--timing-endpoints`)
+each `endpoint` line carries what the endpoint is required by, the
+relation for a crossing; an endpoint reached from both edges has a line
+for each.
+
+An exception between clocks (`set_false_path -from [get_clocks a] -to
+[get_clocks b]` and the others above) names both edges of each clock, and
+is not about the two edges of one: nothing here takes the half-cycle paths
+of a clock out as a group. A `set_max_delay` or `set_false_path` on the
+cells does.
+
+**What is left out.** A latch is timed as it was, as a flip-flop on its
+gate's clock in that clock's rising domain whichever way it is open:
+with time borrowing a transparent latch has more than half a period from
+a register on the same clock, and a path through an open latch is not
+followed. An `ISERDESE2` and an `OSERDESE2` are timed on one edge. That an
+`IDDR`'s `Q2` leaves on the falling edge in `OPPOSITE_EDGE` is UG471's
+account, **quoted**, not measured against Vivado's timer here. There is no
+hold analysis, and a half-cycle path is where hold is easiest and setup
+hardest.
+
+## Maximum delays, and what else a path constraint may say
+
+A `set_max_delay` naming cells or pins at one end is the time a path from
+them (`-from`), or to them (`-to`), may take from its launching edge to
+when it must be settled at its end, in place of what the clocks give it:
+the period, the relation between two edges or two clocks, or a multicycle
+path's periods. With `-datapath_only` or without: this timing does not tell
+them apart, and counts the clock's arrival at both ends either way. From a
+path's start it stands over one to its end. The paths from the cells given
+one figure are a path group of their own (`PlaceTiming::max_from`), so the
+placement's criticalities, the route, the estimate, the latest path and the
+endpoints file all hold them to it.
+
+Until 2026-12-12 a maximum delay was applied by moving the cell's launch or
+capture by its difference from the period. The placement's first round read
+that; then each register's launch and setup were rewritten for the site it
+was placed on, and the route, its report and the verdict held those paths
+to the period again, with no message. On the same full design a
+`set_max_delay -datapath_only -from` its falling-edge registers changed
+nothing that could be seen.
+
+What the 7-series timing honours of each form, and what it says of the
+rest:
+
+| The constraint | What happens |
+|---|---|
+| `set_max_delay [-datapath_only] -from <cells, pins>` or `-to <cells, pins>` | honoured, as above; a pin stands for its cell when it is `C`, `D`, `CLK`, `I`, `I0` or `O`, and any other is a warning |
+| `set_max_delay`, `set_false_path`, `set_multicycle_path` with both `-from` and `-to` cells | **not applied**, and said: the analysis is by blocks, and cannot tell the paths between two sets of cells from the rest. From an XDC a warning at the command (`F0113`), from a `.rcf` a warning of the flow |
+| `set_max_delay` on a pad no constraint puts in a clock's domain, or on a cell no clock reaches | **not applied**, and said by the flow, with how many of the cells it names are so |
+| any of the three whose end no cell or pad of the placed design answers to | changes nothing, and said by the flow: the cells were optimised away, or the glob is mistyped |
+| `set_false_path -from <cells>` or `-to <cells>` | honoured: those paths are in no path group |
+| `set_multicycle_path N [-setup] -to <cells>` | honoured: `N` periods of the capturing clock, or the relation and `N − 1` more across a crossing |
+| `set_multicycle_path -from <cells>` alone | **not applied**, and said: a multicycle path is applied by where it ends |
+| `set_multicycle_path -hold`, `set_false_path -hold` | a note: there is no hold analysis |
+| `set_min_delay` | **not applied**, a warning (`F0113`): there is no hold analysis |
+| any of them `-through` | **not applied**, a warning (`F0113`) |
+| between clocks (`get_clocks` at both ends, `-from_clock`/`-to_clock`) | the table above |
+| `set_input_delay -clock c [-max] ns <ports>` | honoured: the pad is in `c`'s rising domain, launched that long after the edge less the clock's own insertion. `-clock_fall`, `-rise`, `-fall`, `-reference_pin`, the latency flags, a virtual clock and `-add_delay` against a second clock are each a warning and dropped; `-min` is a note |
+| `set_output_delay` | **not supported**, a warning (`F0113`) at each: under the fitted delay model no output pad is timed at all, so a path from a register to a pad is in no estimate |
+
+So **delays at pads are half supported**: an input delay against a rising
+edge is, an output delay is not, and an output's path to its pad is untimed
+unless the legacy delay model is asked for, which times every pad in every
+domain against the period.
 
 ## Test data
 
