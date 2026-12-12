@@ -7361,31 +7361,130 @@ two pips away, from the tile beside its own: `LOGIC_OUTS11`, `NL1BEG2`, and
 its fan is taken, as that it ties one on the bypass input at all (above).
 **Nothing of it has been on a part.**
 
-*Not done*, and why. Reserving the fan outright, so that the reset cannot
-take it, would trade a failed tie for a failed route, the reset having no
-other way in. Telling the placer (no zero tie on a lane whose fan a
-global control signal of the same slice will take) would keep the fan for
-the tie, and is the better end state: it needs the placer to know which fan
-a control pin's way in will take, which the router decides. Synthesising the
-zero as a table beside the flip-flop costs a table a flip-flop, on a design
-that was short of them. The tie after the route costs nothing until it is
-needed, and what it needs then, an empty slice within a few tiles, a design
-with four tables in five in use still has; one with no empty slice in reach
-is told so.
+**And it was not enough.** The same day, a full design on a board with an
+XC7A100T, most of the part's lookup tables in use, routed whole and with its
+timing met, stopped with the new message: `tying a flip-flop's data to zero:
+the ground fan of its interconnect tile ... carries a signal ..., and no
+empty slice's lookup table reaches it over free wires within 16 pips`.
+On some seeds. A tie decided after the route can always find the route has
+left it nothing, and a design that full has few empty slices.
+
+**So a flip-flop's zero is not a tie any more.** `xc7.dev`'s `FD*` lines say
+`absorbs_one d` where they said `absorbs d` (`BelKind::absorbs_one`): a one
+is still the bypass input left undriven, which nothing can take from it, its
+wires being closed to the router. A zero is driven by **a lookup table of
+the flip-flop's own that holds zeros** (`techcells::drive_constant_data`,
+one a flip-flop, named `<register>$zero$lut`, not the module's one shared
+`const0`). It is a table feeding one flip-flop, so the placer holds the two
+in one lane as it holds any such pair, the data mux selects the table
+(`<L>FFMUX.O6`), and the wire between them is the slice's own: no bypass
+input, no fan, nothing routed, nothing to find out later.
+
+What it costs is a lookup table for each such flip-flop: 512 on the
+reproduction, which is all it is made of; 76 on the N64 console harness by
+the count above (its 79 less the three ones). Two of them could share a table (`O6`
+for the lane's flip-flop, `O5` for its second), which was not done.
+
+*What is still tied after the route*, and can in principle still find its
+fan taken: a `CARRY4` generate left on a bypass input
+(`tie_bypass_generates`), which keeps the fan and the empty table behind
+it; a distributed RAM's and a block RAM's constant inputs; a shift
+register's enable. None of these was the failure reported, and none has a
+table of the slice's to take instead: a generate is on the bypass input
+because its lane's table is full. They are what a check before routing, or
+a fan closed outright to the router, would be for. **Not done.**
 
 *Tests.* `bram`'s `a_bypass_zero_with_no_fan_comes_from_an_empty_table`, on
-a tile of eleven wires: the fan routed over, the zero comes from the table
-over the one free way, its two pips recorded and every wire of it held; that
-way routed over as well, the other table's, which is over a cell's input, is
-refused. `fpga_xray_ffdata`'s
+a tile of eleven wires, for the tie a carry generate still takes: the fan
+routed over, the zero comes from the table over the one free way, its two
+pips recorded and every wire of it held; that way routed over as well, the
+other table's, which is over a cell's input, is refused. `fpga_xray_ffdata`:
 `a_constant_through_a_port_leaves_only_the_registers_that_must_stay`
-(synthesis alone: two flip-flops of seven) and
-`a_zero_whose_ground_fan_a_global_reset_took_comes_from_an_empty_table` (the
-sixty-four bytes: builds, 512 ties of which some from tables, the decoded
-bitstream's data muxes and grounded `BYP_ALT`s adding up, every bit
-decoded). The last asks that at least one zero came from a table, so that a
-router that keeps every fan free makes it fail and say so, rather than pass
-without meeting the case.
+(synthesis alone: two flip-flops of seven);
+`a_constant_one_is_the_bypass_input_and_a_zero_a_table_of_its_own` (one of
+each: the log's counts, the zero's table in the netlist, one data mux on the
+bypass input and one on the lane's table, no grounded `BYP_ALT`); and
+`a_zero_under_a_global_reset_is_a_table_and_asks_for_no_fan` (the sixty-four
+bytes: 512 tables, no tie, no grounded `BYP_ALT`, every bit decoded).
+
+### A pblock out of slices (2026-12-12)
+
+**What stopped.** A full design on a board with an XC7A100T that had placed
+two days before stopped in placement: ``$lut…$dual` is one of 2 cell(s) that
+the fabric's own dedicated wiring holds in one rigid group, and no run of
+that shape is free; the part has … `lut` site(s)`. The two cells, a table
+and the flip-flop it feeds, belonged to a block assigned to a pblock that
+was far from full by its flip-flops. Without the pblock it placed.
+
+*Reproduced*, small (`tests/fpga_xray_pblock.rs`): two blocks in one pblock,
+each a CRC and eighty registers of four bits with a clock enable each, 392
+flip-flops in 82 control sets, in `SLICE_X30Y60:SLICE_X35Y75`, 96 slices.
+Builds on `591c9446` (2026-12-10); on `7da8c7bc` stops on `$lut1055` and
+`u_a.word$part_5$ff$ff3`. **Bisected** over `src/fpga`, `src/synth` and
+`src/bin`: the first that fails is `42385e08`, "place every 7-series design
+without a seed by default", which starts every placement from a global
+placement that spreads the cells.
+
+**Why.** A slice has one clock, one clock enable and one reset for its eight
+flip-flops, so what a pblock of registers runs out of is slices, not sites.
+The legaliser seats each rigid group on the fit nearest its target, and
+charges one that opens a slice sixteen tiles (`OPENING`), so that a
+flip-flop joins a slice of its own signals nearby before it closes an empty
+one to the rest. Two things made that charge nothing for a table and its
+flip-flop:
+
+- **the table "opens" too.** A table on a lane nothing else holds opens that
+  lane's ways through, which is a group of shared pins like any other, so
+  every seating of such a pair opened something: beside its own clock
+  enable, in a slice with three lanes free, it cost what an empty slice
+  did, and the nearer won. Seen at the failure: of 56 registers seated, 27
+  were over two slices, and the pblock's 96 slices were all taken by 267
+  flip-flops;
+- within a tile the first sites that fit were taken, the tile's first slice
+  before its second, whichever held the group's own signals.
+
+From targets that sat together, as the analytic placement left them before,
+neither showed: a register's four bits went to the same tile in turn. From
+spread targets they do. And the seating of a region's cells first, which
+exists for a region that would otherwise be filled by cells free to go
+anywhere, was asked for only when a single cell found no site
+(`RegionTooSmall`), not a group, and did not put a region's groups before
+the others.
+
+**Now.** When a cell or a group a region holds finds no site, the placement
+is legalised again with the region's cells first (`legalise`,
+`regions_first`), as before, and in that pass: the region's groups go
+before the other groups; what a group opens is judged by its flip-flops and
+not its tables; a tile is looked through for sites that open nothing before
+ones that do (`exact_sites`); and opening a slice costs a region's cell more
+than the region is across (`opening_in`), so that it joins a slice of its
+own signals anywhere in the region first. The first pass is as it was, so a
+design whose pblocks place is placed as before: nothing here changes a
+build that did not stop.
+
+**And when it does not fit, the message is the region's.** `` `$lut1034` is
+one of 2 cell(s) … and no run of that shape is free where
+`u_a.word$part_9$ff$ff3` is assigned: region `pb_units` holds 512 `ff`
+site(s): 251 taken by cells assigned to it, 0 by cells that are not, and 261
+free, of which `u_a.word$part_9$ff$ff3` may take none: 261 because its `en`
+pin is shared and wanted otherwise … a larger region, or fewer different
+clock enables and resets among the flip-flops assigned to it, is what makes
+room`` (the same design in 64 slices, which cannot hold 82 control sets). A
+single cell in the same position said `region … holds 1408 ff site(s) and
+368 cell(s) were assigned to it`, the two numbers of a region that is not
+too small; it says the same as the group now (`PlaceError::RegionRefused`).
+The count of cells not assigned to the region is what tells a pblock filled
+by its neighbours from one that is short of slices.
+
+*Not known*: whether this is all of what stopped the full design, which was
+not available. If its pblock's registers have more control sets than the
+pblock has slices, no placement fits it, and the message now says so with
+the numbers.
+
+*Not done*: the charge for opening counts a table's lane in every other
+seating too, the first pass and every design without a region. Changing it
+there changes every placement, and wants measuring on the timing corpus
+before it is the default.
 
 ### A second route only where it can matter (2026-12-03)
 
