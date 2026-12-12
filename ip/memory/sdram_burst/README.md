@@ -382,7 +382,9 @@ macroblock; read as long as the line above was used, 55 336 words and
 4 and 2, 1 320; 16 and 2, 1 258. On H.264's `p_64x48_ref4`: 8 and 1,
 1 943; **8 and 2, 1 921**; 8 and 3, 2 051; 16 and 2, 1 802. 8 and 2 are
 the defaults; sixteen groups buy H.264 6 % for twice the groups'
-comparators and words, a trade for the system that builds it.
+comparators and words — at 100 MHz some 670 more LUT6, 290 more
+flip-flops and 1.1 ns more on the longest path, which still fits
+(*Size and timing*, measured) — a trade for the system that builds it.
 
 Through `gpu2d`, clocks a macroblock or MCU on this controller (its
 README, *Writes, posted*, has the other memories):
@@ -413,12 +415,114 @@ with the reading ahead taken out). Each of these faults, planted, fails
 it: no group marked stale by a write; a group replaced while its burst
 is coming; a doubleword answered a word early; a word into the wrong
 lane; a write taken before the one before has given its words; the
-burst's end counted on the wrong group; no reading ahead.
+burst's end counted on the wrong group; no reading ahead. Planted
+again in the restructured bridge (*Size and timing*, below), each of
+those still fails it, and so does each fault in what that change added:
+a group's mask of held doublewords claiming the whole four, or its
+first doubleword always; the mask of a burst's doublewords in not
+cleared at its end; the words stored by their offset from the group's
+base but read by their place in the four; a read answered when any
+group holding the doubleword has it in rather than the one answering.
+**It does not catch** a wrong search for the line above (planted: the
+test passes), since that only sets how long a line read ahead is,
+which is pace, and the third it requires is loose. The lockstep
+comparison below held it for that change, once; no test holds it from
+here on.
 
-**Not checked**: the bridge is in no routed build, so its size and
-timing are not known (*not measured*); nothing in `examples/` uses it
-yet (`examples/rv64_soc`'s memory is the testbench's); and nothing here
-ran on a part.
+**Not checked**: nothing in `examples/` uses the bridge yet
+(`examples/rv64_soc`'s memory is the testbench's), and nothing here ran
+on a part.
+
+### Size and timing
+
+*Measured* 12 December 2026, by routing `testdata/ip/sdram_dw_bridge_fpga.v`
+— *The FPGA build*'s design with the bridge on port 0 and a
+pseudo-random doubleword master that holds its request until ready —
+for the XC7A100T in FGG484 at speed grade 2, timing-driven, with
+`testdata/ip/sdram_burst_fpga.xdc`. `NS` sets the groups, `CLK_DIV` the
+clock (6: 166.7 MHz, 10: 100 MHz):
+
+```sh
+reticle fpga --device xc7a100t-fgg484 --speed-grade 2 --timing-driven \
+    --top sdram_dw_bridge_fpga --param NS=8 --param CLK_DIV=10 \
+    --constraints testdata/ip/sdram_burst_fpga.xdc --bitstream /tmp/br.bit \
+    --timing-endpoints /tmp/br.late testdata/ip/sdram_dw_bridge_fpga.v \
+    ip/memory/sdram_burst/rtl/sdram_burst.v ip/memory/sdram_burst/rtl/sdram_phy_xc7.v \
+    ip/memory/sdram_burst/rtl/sdram_burst_xc7.v ip/memory/sdram_burst/rtl/sdram_dw_bridge.v
+```
+
+The whole design, and its latest endpoint by the routed estimate (every
+one of them in the bridge):
+
+| groups, period | LUT6 | flip-flops | distributed RAM | latest endpoint |
+|---|---|---|---|---|
+| the controller alone (`sdram_burst_fpga`), 6 ns | 1 756 | 1 481 | 6 RAM64M | 5.29 ns |
+| 8, 10 ns | 2 805 | 2 066 | + 12 RAM32M | **7.15 ns**, `e_u`'s enable |
+| 8, 6 ns | 2 622 | 2 084 | + 12 RAM32M | 7.25 ns, `e_u`'s enable |
+| 16, 10 ns | 3 478 | 2 357 | + 20 RAM64M, 4 RAM64X1D | **8.26 ns**, `pf_n`'s enable |
+| 16, 6 ns | 3 292 | 2 375 | + 20 RAM64M, 4 RAM64X1D | 8.47 ns, `pf_n`'s enable |
+| *before*: 8, 10 ns | 3 161 | 2 030 | + 12 RAM32M | 11.81 ns, `pf_n` |
+| *before*: 8, 6 ns | 2 972 | 2 048 | + 12 RAM32M | 11.94 ns, `pf_n` |
+| *before*: 16, 10 ns | 4 145 | 2 289 | + 20 RAM64M, 4 RAM64X1D | 15.76 ns, `pf_n` |
+
+Less the controller's harness, the bridge and its master are some 870
+to 1 050 LUT6 and 590 flip-flops at 8 groups, 1 540 to 1 720 and 880 at
+16; the master is 97 of the flip-flops. The LUT count moves with the
+period because a timing-driven build copies drivers. No block RAM, no
+DSP. Every bitstream decodes back with 0 bits unexplained, and the
+arcs its bits select are exactly the router's. The clock's own figure
+in the 6 ns builds (13.09 ns in two of them) is not the bridge's: it is
+the harness's status light taking the IDELAYCTRL's ready from the
+200 MHz clock, one endpoint across a 1 ns edge pair, 0.80 ns in one
+placement and 2.18 in another.
+
+**At 100 MHz it fits, at 166.7 MHz it does not.** Eight groups leave
+2.85 ns at 10 ns, sixteen 1.74. At 6 ns, where the controller beside it
+makes its period (nothing of it late in the 8-group build), the bridge
+is 1.25 ns over with eight groups and 2.47 with sixteen. What is left
+is the lookup itself: the master's address, an equality per group, the
+first group that holds it, and the write enables and read address that
+follow, five levels of lookup table at 0.5 to 1 ns of wire each. Making
+6 ns needs a register in it — the lookup a clock after the address, a
+clock more on every read — which changes the pace that *Why it reads
+ahead* measured; it has not been done.
+
+**Before**, the bridge did not synthesise at all (*fixed*): its
+combinational block wrote `has`, `live` and `pf_has` a bit at a time
+and read `live[j]` back in an `if` before the rest was written, and the
+flow's process lowering (`synth::proc`) recursed on that without end —
+a stack overflow at the default 8 MB, and tens of gigabytes before
+anything stopped it with the stack unlimited. A ten-line module with a
+two-bit vector does it; writing every vector whole first is the
+workaround, and the flow's defect is reported. The *before* rows are
+the bridge as it landed with only that changed. Its longest path then
+ran from the master's address through a subtraction per group, the
+first group's index, that group's base less four and a comparison per
+group again, to the length of the line read ahead. The bridge now:
+
+* keeps for each group which doublewords of its aligned four it holds,
+  so holding one is an equality above bit 2 and a bit, not a
+  subtraction and a comparison;
+* stores the words at their place in the four, so the read address is
+  the group and the master's own bits 1:0, and keeps a burst's progress
+  as a mask of the doublewords in;
+* finds the group above in parallel with the lookup, with a carry-free
+  test of base + 1 == address, and the line ahead from the master's
+  address;
+* takes whether the group's word is in, whether its next line was asked
+  for, and the writes of its use from the one-hot match, not through a
+  binary index and back.
+
+**The same bridge, clock for clock** (*checked*): the bridge as it
+landed and this one, given the same inputs in lockstep — a master
+walking tiles with writes among its reads, a memory answering with
+random gaps — gave the same outputs on every clock of 200 000, at 8
+groups and 2 lines ahead, 16 and 2, 2 and 1, 4 and 3, 16 and 3, 8 and
+1; a planted fault in the search for the line above made 3 915 clocks
+of 20 000 differ. So the pace figures above stand as measured, and
+`the_dw_bridge_reads_ahead_and_keeps_order` counts the same 825 bursts
+of 4 492 reads. The comparison was run once, in `reticle sim`, and is
+not a test in the repository.
 
 ## The 7-series pins
 
