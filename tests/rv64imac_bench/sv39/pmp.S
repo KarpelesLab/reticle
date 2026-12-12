@@ -401,6 +401,18 @@ s_c:
     li s9, -1
     sd a3, 0(a2)
     NOTRAP(30)
+    // 33: a scan compares only a region it has read for its own range.
+    //     The scan of page_byp (r14, R) ends at r14 with r15 (RWX, over
+    //     everything) already read; walked again after an SFENCE.VMA by a
+    //     load, a store right behind the load still faults (7), while the
+    //     new scan is still on its way to r14.
+    sfence.vma
+    li a2, VPG(3)
+    ld a4, 0(a2)
+    SETTLE
+    sfence.vma
+    li a2, VPG(3)
+    TRAP(1, 7, 33, ld a4, 0(a2); sd a3, 0(a2))
     // 31: a PMP CSR write leaves no kept decision, with no SFENCE.VMA:
     //     page_byp (r14, unlocked, R) takes loads and not stores, twice
     //     each; with r14 made RW in M, a store to it passes and reads back;

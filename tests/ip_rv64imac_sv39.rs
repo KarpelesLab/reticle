@@ -1039,6 +1039,12 @@ const PMP_FAULTS: &[Fault] = &[
         replace: "ps_whole = (ps_lt | (ps_eq & ps_lz)) & ~ps_lt_n;",
     },
     Fault {
+        name: "the scan compares a region before it has been read",
+        file: "rv64imac.v",
+        find: "wire             ps_done = ps_busy & ps_fv & (ps_touch | ps_last);",
+        replace: "wire             ps_done = ps_busy & (ps_touch | ps_last);",
+    },
+    Fault {
         name: "the scan takes a range no region touches as allowed",
         file: "rv64imac.v",
         find: "(ps_wr & {TLB_N{ps_touch & ps_cfg[0]}})",

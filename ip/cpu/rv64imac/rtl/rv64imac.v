@@ -2767,9 +2767,17 @@ module rv64imac #(
     // comparison is kept (`ps_lt`, `ps_eq`, `ps_lz`) as region k+1's
     // bottom (region 0's is 0). A new data fill restarts the scan on the
     // entry it fills, and a PMP CSR write abandons it: whatever it had
-    // found was found on the registers before the write.
+    // found was found on the registers before the write. Each region is
+    // read out of the sixteen into registers (`ps_ai`, `ps_mk`, `ps_cfg`,
+    // region `ps_kr`, valid with `ps_fv`) a clock before it is compared,
+    // the next read while one is compared: the selection among the sixteen
+    // in front of the comparison was the PMP build's latest path.
     reg              ps_busy;
-    reg  [3:0]       ps_k;
+    reg  [3:0]       ps_k;      // the region read next
+    reg  [3:0]       ps_kr;     // the region read, compared now
+    reg              ps_fv;
+    reg  [53:0]      ps_ai, ps_mk;
+    reg  [7:0]       ps_cfg;
     reg  [43:0]      ps_pg;     // the range's first page
     reg  [17:0]      ps_gm;     // the page-number bits the range leaves free
     reg  [TLB_N-1:0] ps_slot;
@@ -2778,9 +2786,7 @@ module rv64imac #(
     wire [17:0]      fill_gm = (wk_lvl == 2'd2) ? 18'h3FFFF
                              : (wk_lvl == 2'd1) ? 18'h001FF
                              : fill_napot       ? 18'h0000F : 18'h00000;
-    wire [53:0]      ps_ai   = pmpaddr_r[(PMP_REGIONS != 0) ? ps_k : 4'd0];
-    wire [53:0]      ps_mk   = pmpmask_r[(PMP_REGIONS != 0) ? ps_k : 4'd0];
-    wire [7:0]       ps_cfg  = pmpcfg_r[(PMP_REGIONS != 0) ? ps_k : 4'd0];
+    wire [3:0]       ps_kx   = (ps_k < PMP_REGIONS) ? ps_k : 4'd0;
     wire [43:0]      ps_gm44 = {26'd0, ps_gm};
     wire [43:0]      ps_hi   = ps_ai[53:10] & ~ps_gm44;
     wire             ps_lt_n = (ps_hi < ps_pg);
@@ -2807,13 +2813,18 @@ module rv64imac #(
             end
         endcase
     end
-    wire             ps_last = (ps_k == PMP_REGIONS - 1);
-    wire             ps_done = ps_busy & (ps_touch | ps_last);
+    wire             ps_last = (ps_kr == PMP_REGIONS - 1);
+    wire             ps_done = ps_busy & ps_fv & (ps_touch | ps_last);
     wire [TLB_N-1:0] ps_wr   = ps_done ? ps_slot : {TLB_N{1'b0}};
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             ps_busy <= 1'b0;
             ps_k    <= 4'd0;
+            ps_kr   <= 4'd0;
+            ps_fv   <= 1'b0;
+            ps_ai   <= 54'd0;
+            ps_mk   <= 54'd0;
+            ps_cfg  <= 8'd0;
             ps_pg   <= 44'd0;
             ps_gm   <= 18'd0;
             ps_slot <= {TLB_N{1'b0}};
@@ -2827,6 +2838,7 @@ module rv64imac #(
             if (dt_fill) begin
                 ps_busy <= 1'b1;
                 ps_k    <= 4'd0;
+                ps_fv   <= 1'b0;
                 ps_pg   <= fill_wppn & ~{26'd0, fill_gm};
                 ps_gm   <= fill_gm;
                 ps_slot <= dt_wslot;
@@ -2836,11 +2848,18 @@ module rv64imac #(
             end else if (pmp_we | pw_v) begin
                 ps_busy <= 1'b0;
             end else if (ps_busy) begin
-                if (ps_touch | ps_last) ps_busy <= 1'b0;
-                ps_k  <= ps_k + 4'd1;
-                ps_lt <= ps_lt_n;
-                ps_eq <= ps_eq_n;
-                ps_lz <= ps_lz_n;
+                ps_ai  <= pmpaddr_r[ps_kx];
+                ps_mk  <= pmpmask_r[ps_kx];
+                ps_cfg <= pmpcfg_r[ps_kx];
+                ps_kr  <= ps_k;
+                ps_k   <= ps_k + 4'd1;
+                ps_fv  <= 1'b1;
+                if (ps_fv) begin
+                    if (ps_touch | ps_last) ps_busy <= 1'b0;
+                    ps_lt <= ps_lt_n;
+                    ps_eq <= ps_eq_n;
+                    ps_lz <= ps_lz_n;
+                end
             end
             // The decision found, for the entry scanned (on the edge a
             // fill or a PMP write ends the scan too: it was found on the
