@@ -7,6 +7,661 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.10](https://github.com/KarpelesLab/reticle/compare/v0.0.9...v0.0.10) - 2026-12-12
+
+### Added
+
+- *(fpga)* an output delay holds its pad before its clock's edge (`set_output_delay`)
+- *(sdram_burst)* a 64-bit master bridge that reads the next lines ahead
+- *(rv64_soc)* a USB device stack in C for usb_device_regs, run on the core
+- *(usb)* usb_device_regs, a device controller at packet level for a processor
+- *(usb)* usb_ulpi_link's pull-up follows a signal, and it reports VBUS and LineState
+- *(route)* the refinement's searches read the router's lookahead
+- *(sim)* compiled mode takes clocks the design makes itself
+- *(place)* the timing rounds' own effort (`--place-round-effort`)
+- *(place)* estimate the routed critical path by a curve, not the line
+- *(route)* a lookahead read off the graph guides the 7-series searches
+- *(xray)* one placement walk by default, its macros displacing
+- *(place)* a macro may displace the single cells in its way (`--place-displace`)
+- *(n64)* the cartridge save SRAM into the cart bus
+- *(n64)* the PIF's reset button and watchdog into the processor
+- *(n64)* cartridge save FlashRAM in domain 2, held to the executor
+- *(xray)* place without a seed by default, the better of two ordered walks
+- *(n64)* cartridge save SRAM in domain 2, held to the executor
+- *(n64)* the PIF's reset button and five-second boot watchdog
+- *(n64)* forward the SI's joybus devices through n64_console
+- *(sim)* compiled mode runs designs with several clocks
+- *(xray)* place every 7-series design without a seed by default
+- *(place)* threshold-accepting passes before the descent (`--place-refine wander`)
+- *(place)* a deterministic descent and global placement for every design
+- *(n64)* wire the SI's optional joybus devices into the console
+- *(fpga)* place and route a 7-series build with a clock's period for time by default
+- *(vr4300)* carry the pipelined front end in the save-state
+- *(gpu2d-linux)* a watchdog interval the simulation can shorten, and a hang to find
+- *(fpga)* time every clocked build after routing and warn on a missed period
+- *(vr4300)* a pipelined fetch front end with branch prediction (PREFETCH=2)
+- *(n64_asm)* RSP vector-unit, vector load/store and CP2-move opcodes
+- *(n64_si)* a Controller Pak behind the CPAK parameter
+- *(n64_vi)* bilinear resample and gamma on the filtered scan-out
+- *(rv64_soc)* the TRNG behind the core's Zkr seed CSR
+- *(rv64imac)* Zkr's seed CSR and mseccfg (EXT_ZKR)
+- *(rv64_soc)* the photo album as a Linux program on the gpu2d driver
+- *(rv64_soc)* a Linux hwrng driver for the TRNG, and its section
+- *(trng)* defaults from one part's measurement, and the README
+- *(trng)* measurement tools, a Basys 3 measurement design, shorter health paths
+- *(rv64_soc)* the TRNG at 0x1003_0000 on PLIC source 13 (EN_TRNG)
+- *(trng)* a ring-oscillator TRNG with SP 800-90B health tests
+- *(vr4300)* overlap the cached fetch with execute (CACHE=1)
+- *(n64)* cache the SD-card ROM in the SDRAM the console does not use
+- *(vr4300)* overlap the next fetch with execute (PREFETCH)
+- *(n64_vi)* a parameter-gated coverage-reading filter
+- *(rv64imac)* wire the External Debug Module into the hart
+- *(rv64imac)* add hardware triggers (Sdtrig, type-2 mcontrol)
+- *(n64_si)* optional second controller, EEPROM and RTC joybus devices
+- *(rv64imac)* add Sstc (stimecmp, menvcfg.STCE, hardware STIP)
+- *(rv64imac)* add PMP (PMP_REGIONS entries, OFF/TOR/NA4/NAPOT, L bit)
+- *(rv64imac)* raise access faults from imem_err/dmem_err bus-error inputs
+- *(gpu2d)* a frame layout for each decoder; the SoC gives Linux 3.1 MiB
+- *(fpga)* an exception between two clocks of one clock manager is applied
+- *(rv64_soc)* build the gpu2d driver into a second kernel
+- *(rv64_soc)* a photo album on the GPU's display layers
+- *(rv64_soc)* the device tree takes the board's 32 MiB, a region per decoder
+- *(rv64imac)* implement ASIDs (ASIDLEN 16, tagged TLBs)
+- *(rv64imac)* implement Svadu hardware A/D update (SVADU parameter)
+- *(rv64imac)* implement Svpbmt (PTE bits 62:61, gated by menvcfg.PBMTE)
+- *(rv64imac)* implement Svnapot (PTE bit 63, 64 KiB NAPOT leaves)
+- *(rv64imac)* implement Svinval (SINVAL.VMA, SFENCE.W.INVAL, SFENCE.INVAL.IR)
+- *(gpu2d)* load a nearest row beside the run before it; a wait state in SCALE's row setup
+- *(gpu2d)* two display layers, sub-pixel SCALE and JPEG's scale
+- *(fpga)* time paths between two outputs of one 7-series clock manager
+- *(rv64_soc)* the GPU owns the display and the decoders
+- *(rv64_soc)* a priority master for the RAM arbiter, within a bound
+- *(gpu2d)* blend COPY, SCALE and YUV_BLIT with an alpha, and BLEND two sources
+- *(ip)* jpeg_dec decodes straight to 1/2, 1/4 or 1/8 of the size
+- *(ip)* dct8_common gains reduced 4x4/2x2/1x1 transforms and a short-row writer
+- *(n64)* add a block-device port to the console's cartridge bus
+- *(sim)* asynchronous resets from logic in the compiled engine
+- *(ip)* gpu2d drives JPEG, MPEG-2 and H.264 decoders from its command ring
+- *(h264_dec)* EN_POC1 and PPS_IDS, so the Baseline build can leave type 1 and 255 PPS ids out
+- *(h264_recon)* h264_deblock filters in eight lookup-table memory banks
+- *(ip)* an ILLEGAL parameter to build rv32i_serial without its illegal check
+- *(rv64_soc)* h264_accel on the core's bus, an N-master RAM arbiter
+- *(ip)* mpeg2_dec, an MPEG-2 video decoder with h264_dec's memory and display ports
+- *(ip)* jpeg_dec, a baseline JPEG decoder with h264_dec's memory and display ports
+- *(ip)* dct8_common, the inverse DCT and the pieces JPEG and MPEG-2 share
+- *(h264_dec)* the active picture's size and cropping on three output ports
+- *(h264_dec)* parameters that leave out CABAC, B slices, 8x8, weights and scaling
+- *(ip)* rv32i_serial_mcu runs on rv32i_serial
+- *(ip)* add rv32i_serial, a chunk-serial RV32I core
+- *(ip)* h264_accel, the H.264 decoder as a memory-mapped device
+- *(ip)* examples/rv32_mcu and the tests that run C on rv32i_serial_mcu
+- *(ip)* rv32i_serial_mcu, a drop-in RV32I microcontroller with a clang firmware flow
+- *(rv64imac)* interrupts pending together, sleeping WFI, and Spike's PLIC
+- *(n64)* a whole-console save-state with a clock-enable pause
+- *(tools)* emit SPS_POC1 in the model dump, craft a reordering type-1 stream
+- *(examples)* an RV64 system on chip that boots OpenSBI in simulation
+- *(n64_rdp)* a parameter-gated, RAM-safe hardware save-state
+- *(rv64imac)* programs for Spike's platform, and an exact LR reservation
+- *(tools)* an Svade corpus for the RV64IMAC model, with TLB programs
+- *(n64_rdram)* a hardware save-state for the RDRAM controller
+- *(n64_si)* a hardware save-state for the Serial Interface
+- *(n64_pi)* a hardware save-state for the Parallel Interface
+- *(n64_mi)* a hardware save-state for the MIPS Interface
+- *(n64_ai)* a parameter-gated save-state
+- *(n64_vi)* a parameter-gated, RAM-safe save-state
+- *(rv64imac)* put a load's own byte lanes on dmem_be
+- *(ip)* rv64imac, an RV64IMAC core with S mode and Sv39
+- *(tools)* a program generator and corpus for the RV64IMAC model
+- *(tools)* an instruction-set model of a Linux-capable RV64IMAC hart
+- *(ip)* uart16550, a 16550A-compatible UART
+- *(ip)* riscv_plic, the RISC-V platform-level interrupt controller
+- *(ip)* riscv_clint, the RISC-V core-local interruptor
+- *(usb)* usb_hid_host hardware tuning from first on-part results ([#18](https://github.com/KarpelesLab/reticle/pull/18))
+- *(ip)* parameter-gated save-state for the SNES picture unit ppu5c77
+- *(n64_rsp)* a hardware save-state for the RSP
+- *(ip)* a save-state for the vr4300, round-trip tested, RAM-safe
+- *(ip)* a state-preserving clock enable for the vr4300
+- *(sdsp)* a hardware save-state for the S-DSP core
+- *(ip)* a save-state for the vr4300, round-trip tested
+- *(ip)* a state-preserving clock enable for the vr4300
+- *(ip)* ppu2c02 save-state through ss_* and an OAM save port
+- *(ip)* apu2a03 save-state through an ss_* port, round-trip tested
+- *(fpga)* target the XC7A200T in its FBG484 package
+- *(fpga)* build a single-site serialiser on a single-pad `_SING` IO tile
+- *(ip)* h264_parse decodes B slices with CABAC
+- *(ip)* h264_mvpred predicts temporal direct vectors
+- *(ip)* n64_rdp has the Z-buffer and dither
+- *(ip)* MI's repeat mode in RTL, armed in n64_mi and written by n64_rdram_cpu
+- *(ip)* n64_rdram stores the ninth bits, for the ports that have them
+- *(ip)* n64_rdp has 2-cycle mode, image read and the blender
+- *(ip)* n64_rdp samples a texture in 1-cycle mode
+- *(ip)* n64_rdp has TMEM, the three loads and copy mode
+- *(examples)* the n64 console on n64_rsp after its timing pass
+- *(ip)* n64_rsp has the XBUS port, DMEM for the RDP beside a running core
+- *(ip)* n64_rsp keeps its instruction in a register, and queues a second SP DMA
+- *(examples)* the n64 console has the RDP's first stage, and fills a rectangle
+- *(examples)* the n64 console's processor has its caches, and a line is one burst
+- *(examples)* the n64 console has the RSP, boots a libdragon ROM's way, and runs in lockstep with the executor
+- *(examples)* the n64 console takes the processor's FPU and the new sdram_burst
+- *(examples)* the n64 console has a picture, sound and a controller
+- *(ip)* n64_si, the Serial Interface with the PIF's RAM and a controller
+- *(ip)* n64_ai, the Nintendo 64's Audio Interface
+- *(ip)* n64_vi, the Nintendo 64's Video Interface without its filter
+- *(examples)* n64, a console that boots a program out of SDRAM and prints
+- *(ip)* n64_pi, the Nintendo 64's Parallel Interface
+- *(ip)* n64_mi, the Nintendo 64's MIPS Interface
+- *(ip)* n64_rdram, the Nintendo 64's RDRAM on SDRAM, and the RI registers
+- *(ip)* n64_rdp has a pixel pipeline, the combiner in DSP48E1 and shade
+- *(ip)* the H.264 decoder decodes CAVLC B slices with spatial direct prediction
+- *(ip)* h264_mvpred predicts both lists and spatial direct vectors
+- *(ip)* h264_dpb builds a B slice's two lists and its scale factors
+- *(place)* --place-rounds best, a timing-driven placement that ends on its best round
+- *(ip)* vr4300 has Status.RE, reverse endian in user mode
+- *(ip)* h264_parse tokenises B slices coded with CAVLC
+- *(ip)* n64_rdp, the RDP's first stage, held to the executor
+- *(ip)* vr4300's bus says an access's size and low address bits
+- *(ip)* vr4300 has the caches behind a parameter, held to the cache corpus
+- *(ip)* the vr4300 model has the caches, and a corpus of them
+- *(ip)* the H.264 decoder applies scaling matrices
+- *(ip)* n64_rsp has SP DMA, through the console's RDRAM port
+- *(ip)* n64_rsp, the RSP's core and vector unit, held to the executor
+- *(snes)* the board can read and write battery RAM while it holds the console
+- *(ip)* cpu5a22 has HDMA
+- *(ip)* sdsp gets its echo, anomie's reading, and a voice memory in lookup tables
+- *(xray)* the loaded region grows to fit the design, up to the whole die
+- *(ip)* vr4300 has CP1, behind a parameter, held to the model
+- *(ip)* a low-speed device behind the hub is reached through the transceiver's preamble mode
+- *(ip)* usb_hid_host brings the sticks out, and reads usage ranges and the D-pad usages
+- *(ip)* snes_apu holds sdsp behind $F2/$F3 and shares its RAM with it
+- *(ip)* sdsp, the S-DSP's eight voices without its echo
+- *(ip)* sdram_burst can have a refresh held off, and the console's ROM port uses it
+- *(snes)* the cartridge on a ROM port, an SDRAM adapter for it, and the console routed
+- *(snes)* the console is put together: cpu5a22, ppu5c77 and snes_apu on one clock
+- *(ip)* ppu5c77 draws 512 dots a line: modes 5 and 6, pseudo-hi-res, interlace
+- *(ip)* ppu5c77 draws modes 2, 3, 4 and 7, direct colour and mosaic
+- *(ip)* the vr4300 model has CP1, and the executor's is held to it
+- *(ip)* h264_inter applies explicit weighted prediction in P slices
+- *(ip)* usb_hid_host, a game controller read over USB as wires
+- *(ip)* usb_host_ulpi gains a pipe, low speed, a detach seen and one hub
+- *(ip)* sd_host, an SD card host on the four-bit bus, read only
+- *(ip)* cpu5a22, the rest of the Ricoh 5A22, and the skeleton of a console round it
+- *(ip)* ppu5c77 draws sprites, windows, the sub screen and colour math
+- *(ip)* ppu5c77, the SNES picture unit's register port and mode 0/1 backgrounds
+- *(ip)* snes_apu without the DSP, and a loader written to the handshake
+- *(ip)* spc700, the Sony SPC700 held to every cycle of 256 000 vectors
+
+### Fixed
+
+- *(snes)* the console sees to its own save-state load, its waits and the ROM
+- *(ip)* ppu5c77's memories stay block RAM with the save-state port built
+- *(synth)* resolve a blocking value one level deep when folding a condition
+- *(ffi)* own the simulator's design through a raw pointer, not a moved Box
+- *(xray)* every constant pin's wires are decided before routing, and the router keeps off them
+- *(xray)* a flip-flop's constant zero is a table of its own, not a tie after the route
+- *(place)* a region's rigid groups are seated in it, and a region out of slices says so
+- *(xdc)* a query over every cell and a delay between two sets of them are read in linear time
+- *(xray)* a flip-flop's zero whose ground fan is taken comes from an empty table
+- *(fpga)* a register on an inverted clock net is one on the falling edge
+- *(xray)* a clock's two edges are timed apart, and a maximum delay holds after placement
+- *(route)* read the lookahead at the piece of a wire it knows
+- *(rv64imac)* the debugger's read port folds away with DEBUG = 0
+- *(route)* claim a held input only from a less critical connection
+- *(xray)* anneal first by default; the descent alone is opt-in
+- *(place)* `Refine::Wander` does not anneal first
+- *(synth)* `synth --verify` matches a split register part by part
+- *(rv64imac)* under Svadu a fetch sets A instead of faulting
+- *(synth)* an array reset asynchronously keeps its asynchronous reset
+- *(xray)* a pad's road into a clock manager's input mux is marked used
+- *(rv64_soc)* the album decodes each photograph before the next one's buffers
+- *(rv64_soc)* tie the core's bus-error inputs low
+- *(rv64imac)* keep the register file one write port with DEBUG
+- *(mpeg2_dec)* finish a macroblock abandoned at a damaged block; a run past the block refused a cycle later
+- *(fpga)* a late path between two clocks does not stop the route being refined
+- *(rv64_soc)* OpenSBI puts the device tree at 0x80F0_0000
+- *(synth)* a signed variable a parallel case assigns keeps its sign when read in the same process
+- *(xray)* a table that drives O5 keeps A6 off the router
+- *(fpga)* an XDC clock exception between one manager's outputs is not honoured
+- *(test)* rv64imac's bench builds C with clang 18
+- *(sim)* a loop with an empty body still steps and re-tests its condition
+- *(rv64_soc)* require gpu2d ^0.3.0, and leave loop indices out of the two-engine comparison
+- *(ip)* reduced JPEG decodes are the box average of the whole picture
+- *(h264_accel)* DISP hides an offer in its first clock too
+- *(h264_accel)* DONE waits while the CPU holds two slots
+- *(ip)* rv32i_serial reports no CSRs on RVFI when it has none
+- *(fpga)* a manager's buffered reference enters on the clock row
+- *(fpga)* drive a zero onto an iCE40 block RAM clock enable tied to zero
+- *(fpga)* a clock reaching flip-flops through an alias or a port clocks them
+- *(examples)* build rv32_mcu's Basys 3 undivided, where its MCU is timed
+- *(ip)* rv32i_serial relies on no RAM contents and defines CSR = 0 traps
+- *(jpeg_dec)* consume a code's bits in the cycle that reads them
+- *(ip)* keep rv32i_serial's mtvec and mepc aligned, an illegal JALR's mtval whole
+- *(sim)* make the compiled engine's extract cost what it extracts
+- *(test)* rv32imac's compiled C builds with clang 18
+- *(rv64imac)* give each test thread its own scratch directory
+- *(fpga)* no bitstream unless routed, and a manager's whole clock region ([#17](https://github.com/KarpelesLab/reticle/pull/17))
+- *(fpga)* buffer a clock pin straight into an MMCM or PLL ([#16](https://github.com/KarpelesLab/reticle/pull/16))
+- *(synth)* a signed registered memory read infers block RAM
+- *(fpga)* place a synthesized MMCM on an MMCM site
+- *(fpga)* find a frequency request's source clock through its port
+- *(sdsp)* gate the save-state ports behind SS_ENABLE so the memories stay RAM
+- *(xray)* configure a synthesized MMCME2_BASE like an MMCME2_ADV
+- *(ip)* parameter-gate ppu2c02's OAM save port so OAM stays block RAM
+- *(fpga)* tie a flip-flop's constant data on its lane's bypass input
+- *(fpga)* tie a distributed RAM's constant address and data in its tile
+- *(ip)* shade's correction drops fourteen bits, as the witness has it
+- *(ip)* depth out of range and its correction, as the witness has them
+- *(ip)* a triangle's dz is the bit length of the sizes' sum
+- *(ip)* depth at a line's first pixel keeps DzDx's low five bits
+- *(ip)* the edge's fraction times DX drops DX's low nine bits
+- *(ip)* 2-cycle alpha compare takes the next pixel's first cycle
+- *(ip)* a triangle's depth steps by all of DzDx
+- *(ip)* memory's dz widens where the stored depth is coarse
+- *(ip)* 2-cycle mode's first pass reads the pixel before's memory
+- *(ip)* the blender against memory's coverage, from the second reading
+- *(ip)* four n64_rdp texture rules taken from the second reading
+- *(ip)* w65c816 reads a (d,x) pointer's high byte in its page in emulation mode whatever DL is
+- *(fpga)* refuse to write an output over a file the run read
+- *(fpga)* logic left on a primitive's pin is an error at its source
+- *(fpga)* an active-low reset reaches a DSP48E1 on a net, not as `~` on its pin
+- *(ip)* n64_pi holds a written word for 256 clocks, and a console test measures why
+- *(ip)* n64_pi moves PI_DRAM_ADDR and sizes blocks as n64-systemtest measures
+- *(ip)* n64_pi keeps a written word readable for IO_HOLD clocks after its bus writes
+- *(ip)* n64_rsp answers the processor in DMEM and IMEM while an SP DMA runs
+- *(xray)* an unread carry lane keeps the bypass a flip-flop of it needs
+- *(tools)* n64_systemtest_fetch.sh names its target directory
+- *(xray)* a table leaves room for a flip-flop's way only with an input carrying nothing
+- *(ip)* vr4300 drives a byte or halfword store as the register shifted into place
+- *(examples)* the n64 console on the RSP as it now is
+- *(xray)* a site the region's edge cuts from its interconnect is not placed on
+- *(snes)* the picture trace is compared in LF on every platform
+- *(xray)* a site kind the loaded region has none of is looked for further out
+- *(xray)* a DSP48E1's operand with a register is timed at that register
+- *(xray)* a region that holds the design is enough however often it was asked for
+- *(snes)* the console asks for the picture unit and sound module the library now has
+- *(ip)* vr4300 does nothing for a COP0 function that is no instruction
+- *(ip)* usb_host_sie does not retry a refused SOF as a transaction
+
+### Other
+
+- *(xray)* output delays, what the figure holds, and the corpus unchanged
+- *(snes)* the save-state port as a board uses it, what it costs and how it times
+- *(synth)* partial writes and self-reading values tested in a condition
+- *(sdram_burst)* the bridge's size and timing, routed
+- *(ip)* measure sdram_dw_bridge in the footprint table
+- *(sdram_burst)* a whole design to route sdram_dw_bridge with the controller
+- *(n64)* a lenient console lockstep to measure past the cart latch
+- *(ffi)* say that the simulation tests check the handle under Miri
+- *(xray)* the opening charge by flip-flops in the first legalisation pass, measured and not kept
+- *(xray)* a pblock out of slices, and a zero that is no longer a tie
+- *(usb_device_regs)* what `reticle fpga` does with the crossing's Vivado constraints
+- *(gpu2d)* run the pace tests' controller through sdram_dw_bridge
+- *(gpu2d)* run the decoders' pace on sdram_burst itself
+- *(gpu2d)* post the decoders' writes through a queue
+- *(gpu2d)* measure JPEG's and H.264's pace through the bridge
+- *(xray)* a zero whose ground fan is taken, what took it and where the zero comes from
+- *(xray)* constants through ports, and a zero tied under a global reset
+- *(timing)* what the 7-series estimate times between a clock's edges, and of each path constraint
+- *(xray)* the two edges of one clock, and a maximum delay, on the XC7A100T
+- *(rv64imac)* the feature builds' third pass, measured before and after
+- *(rv64imac)* the D-cache's tags read out of block RAM a clock ahead
+- *(rv64imac)* the trap vector's adder split around the interrupt decision
+- *(rv64imac)* the shift amount is chosen apart from X's second operand
+- *(rv64imac)* the PMP scanner reads each region a clock before comparing it
+- *(rv64imac)* WFI wakes from a registered pending-and-enabled bit
+- *(rv64imac)* an interrupt's trap vector is added before M decides
+- *(rv64imac)* the D-cache reads its tags out of block RAM a clock ahead
+- *(rv64imac)* each data TLB entry keeps its PMP decision
+- *(xray)* the refinement's lookahead over four placements is a draw
+- *(card-bench)* today's placer and router build the bench design that works on the part
+- *(usb)* usb_device_regs against a transceiver, a host and a bus master
+- *(gpu2d)* the JPEG + MPEG-2 build routed again after the bridge change
+- *(gpu2d)* the decoders' bridge asks for a burst's doublewords back to back
+- *(gpu2d)* measure MPEG-2's pace through the bridge
+- *(xray)* the refinement's searches read off the table, and the seed by the curve, measured
+- *(sim)* clocks the design makes, in rounds, checked and where they race
+- *(sim)* pin what the event simulator does at an edge the design makes
+- *(place)* an estimate that bends, a congestion term and the rounds' time, measured
+- *(rv64imac)* the D-cache's own copy of M's set index
+- *(rv64imac)* the D-cache reads M's set index from a register of its own
+- *(rv64imac)* the data TLB is looked up on rs1 and the offset, not their sum
+- *(rv64imac)* X's operand choices and a fetch walk's fault are registered
+- *(rv64imac)* PMP's shared matcher takes its inputs from registers
+- *(rv64imac)* the trigger's address match is made on rs1 and the immediate
+- *(rv64imac)* the caches compare their tags in the clock a request is taken
+- *(xray)* a lookahead built from the graph, measured and what was dropped
+- *(place)* a macro that displaces, measured
+- *(rv64imac)* M shares the PMP matcher again, selected by a registered AND
+- *(ip-library)* rv64imac's footprint after the PMP timing work
+- *(rv64imac)* M keeps its own PMP matcher; the page check is taken from a register
+- *(rv64imac)* the debugger's GPR read takes the register file's read port
+- *(rv64imac)* the WFI-wake fault pins wfi_wake as it now reads
+- *(rv64imac)* one PMP matcher for the walker, M and the fetch's doubleword check
+- *(rv64imac)* rustfmt the PMP start-up constant
+- *(rv64imac)* PMP's matchers pick the lowest match without a chain
+- *(rv64imac)* the PTE-read bus-error fault pins the walker's wk_rdy
+- *(rv64imac)* clocks of the C programs with PMP built
+- *(rv64imac)* register the fetch's and the walker's PMP checks
+- *(n64)* the cartridge save FlashRAM in the running console
+- *(n64)* the console filters an RDP edge's partial coverage
+- *(place)* a placement no seed chooses, measured
+- *(viewer)* part_write's pages after the register split
+- *(sim)* several clocks in compiled mode, checked and measured
+- *(xray)* routing that settles, measured on the timing corpus
+- *(route)* read ahead in the refinement's searches
+- *(xray)* the placed probes ask for the placer their fixture was made with
+- *(formal)* no intra-doc link to the private `part_offset`
+- *(place)* a placement the seed does not choose, measured
+- *(n64_lockstep)* drive the rest of the RSP and FPU through the console
+- *(n64_asm)* VSAR, the single-lane reciprocals/VMOV, and round/trunc to word and long
+- *(ip_n64_rsp)* the RSP single-steps one instruction per release
+- *(n64_lockstep)* FPU double/rounding/exceptions and more RSP in the console
+- *(n64_asm)* element broadcasts and all vector loads and stores
+- *(n64)* prove the console filter reworks a scanned-out framebuffer
+- say which recorded 7-series figures were timing-driven
+- *(xray)* the recorded 7-series builds ask for `--no-timing-driven`
+- *(sim)* the eligibility census after part_write's register split
+- *(sim)* reuse assignments' store lists, and fill a Logic by whole words
+- *(sim)* a case stops comparing at its first match unless it is unique
+- *(sim)* bitwise and arithmetic Logic operators build inline words
+- *(sim)* place Logic's words without temporary vectors, and write a whole signal unsplit
+- *(synth)* an enable taken out of a case holds on the arms that hold
+- *(synth)* VHDL arrays reset asynchronously keep that reset too
+- *(rv64imac)* a directed Spike program that makes each trigger fire
+- *(rv64imac)* run the trig programs on Spike with two triggers, and Svpbmt on
+- *(fpga)* the default and the forced flag give the bench one bitstream
+- *(fpga)* timing-driven by default on the 7 series, and what it costs the tests
+- *(rv64imac)* compare the zkr programs with Spike's Zkr on
+- *(rv64_soc)* count the seed CSR's reads through the Linux TRNG boot
+- *(ip-library)* refresh the footprint table after the partial-write enables
+- *(xray)* the Baseline decoder routed with an enable per part
+- *(synth)* a register written in part gets an enable per part
+- *(fpga)* timing after routing, F0410, and what each backend times
+- *(fpga)* a missed period warns without --timing-driven, a met one does not
+- *(vr4300)* a poorly-predictable branch stays correct through the refill
+- *(vr4300)* rustfmt the restore-identical test's assert
+- *(vr4300)* prove the pipelined front end restores to identical results
+- *(rv64imac)* compare the host's output by lines, not Windows line ends
+- *(card-bench)* build the bench timing-driven, and why it went silent
+- *(n64)* directed RSP vector-unit and processor-cache programs in lockstep
+- *(n64)* pin the two sized/low-address bus accesses, and correct the stale README
+- *(h264_recon)* the residual stage's zero flags in a memory, one coded vector
+- *(ip-library)* rv64imac's footprint with the seed ports
+- *(rv64_soc)* count the album's configurations without a sign-losing cast
+- *(rv64_soc)* the photo album under Linux, every frame against the reference
+- *(trng)* hold each health test's first failure to a model of SP 800-90B
+- *(ip-library)* rv64imac's footprint after the timing restructure
+- *(rv64imac)* the pipeline's timing restructure, over this round's features
+- *(rv64imac)* compiled C in S mode through Sv39, and its clocks
+- *(n64_vi)* pipeline the coverage filter into two stages
+- *(n64)* the SD-card ROM cached in the SDRAM
+- *(ip-library)* refresh the rv64imac footprint after this round's features
+- *(rv64_soc)* the program's lines matched anywhere in a console line
+- *(rv64_soc)* where OpenSBI's tree sits in the new memory map
+- *(rv64_soc)* the gpu2d driver's engine error and overlay planes in Linux
+- *(mpeg2_dec)* routed in gpu2d's build at 9.89 and 9.61 ns, nothing of the decoder's over 9.39
+- *(n64)* run the RSP and exercise the FPU in the console lockstep
+- *(n64)* assemble the CP1 instructions
+- *(rv64imac)* gate stimecmp read/write on EXT_SSTC so it folds away when off
+- *(gpu2d)* routed with each decoder at its own layout: no GPU endpoint over 10 ns
+- *(gpu2d, rv64_soc)* each decoder's layout, and the board's memory with it
+- *(fpga)* exceptions between one clock manager's outputs, and how its clocks are named
+- *(rv64_soc)* the gpu2d driver's README, and its run in simulation
+- *(rv64_soc)* Linux drives the GPU through the gpu2d driver
+- *(gpu2d)* routed with the decoders' fixes: no GPU endpoint over 10 ns
+- *(rv64imac)* sweep a cached build and plant a FENCE.I cache fault
+- *(n64)* n64-systemtest on the console on an XC7A100T board: 3 of 3721 fail, the three XBUS tests
+- *(rv64imac)* drive the standalone debug module from the DMI side
+- *(sd_host)* the footprint table after the write path
+- *(rv64_soc)* the board's memory, the photo album, and Linux in 32 MiB
+- *(jpeg_dec)* a generated upright 192 x 256 picture for the RV64 photo album
+- *(rv64imac)* rustfmt the new Svadu and ASID directed-test helpers
+- *(mpeg2_dec)* routed timing alone, before and after, and in gpu2d's build
+- *(mpeg2_dec)* a stream with a motion code of +16 whose sign matters
+- *(dct8_common)* hold bitwin's window aligned, so peek is a register
+- *(cpu)* drive the rv64imac caches against a memory model
+- *(rv64_soc)* gpu2d's VERSION register reads 4 with display layers
+- *(gpu2d)* a stage between the layers' neighbours and their products
+- *(gpu2d)* take the row load beside the run back out; keep S_T3's wait state
+- *(gpu2d)* parenthesise the layer margin's surface sizes for clippy
+- *(gpu2d)* display layers, sub-pixel scaling, JPEG's scale, what fits
+- *(gpu2d)* one product a channel in the layers' filter and blends
+- *(n64)* the executor passes all 3 721 of n64-systemtest's tests, not 3 400
+- *(snes)* say how the ROM port's crossing between two PLL clocks is timed
+- *(fpga)* paths between one clock manager's outputs are timed
+- *(ip)* walk dct8's reduced-constant rows instead of indexing them
+- *(rv64_soc)* the GPU's H.264 option builds; record the Linux run
+- *(gpu2d)* throughput at full size, blending, and the first routed build
+- *(gpu2d)* take three constants off the engine's late paths
+- *(gpu2d)* FILL writes a doubleword at a time
+- *(gpu2d)* keep 4:2:0's chroma row for the second luma row
+- *(gpu2d)* overlap the YUV row loader's reads with its conversion
+- *(sd_host,n64)* the write path and the block port
+- *(sd_host)* model SD writes and round-trip the block device
+- *(h264_recon)* intra prediction modes go straight into h264_intra's own memory of them
+- *(h264_recon)* boundary strengths go straight into h264_deblock's own memory of them
+- *(h264_recon)* h264_tokin keeps the row above's intra bits in its line buffer, and a 16-bit mask without 8x8
+- *(h264_parse)* one subtraction and one negation for every Exp-Golomb code
+- *(h264_recon)* every scaling of h264_residual on one multiplier and one shifter
+- *(ip)* the box-average reduced transforms, derived and measured
+- *(ip)* jpeg_dec at a fraction of the size, and the reduced transforms
+- *(ip)* idct_red forms its outputs one a cycle, in distributed RAM
+- *(n64)* satisfy the newest clippy's manual_is_multiple_of in n64_blkdev
+- *(fpga)* an unrouted build leaves no bitstream, as 338f80c4 made it
+- *(rv64_soc)* Linux boots to /init with the decoder in the device tree
+- *(rv64_soc)* the whole system on the compiled engine
+- *(ip)* rv32i_serial's architecture tests and C with wait states
+- *(fpga)* hold the managers' placed probes to cd7ae789 until Vivado is asked
+- *(ip)* rv32i_serial's clock, re-measured, and how it is now checked
+- *(ip)* hold rv32_mcu's timing to the shorter core path
+- *(ip)* rv32i_serial keeps the immediate in a shift register
+- *(ip)* rv32i_serial decides a misaligned branch's trap at EXEC2's prime
+- *(ip)* gpu2d's decoders, the colour conversion, and what fits the XC7A100T
+- *(fpga)* gate fpga_clock_alias on verilog as well, as it elaborates Verilog
+- *(n64)* pin the lockstep stub-boot verdict to 0 failures
+- refer to the target board without its private name
+- *(ip)* walk gpu2d's RAM snapshot instead of indexing it
+- *(ip)* rv32i_serial's register RAM may collide nowhere now
+- *(ip)* hold rv32i_serial to a coverage list, every CSR number, interrupt boundaries and RAM collisions
+- *(ip)* rv32i_serial programs for corners, every CSR form and traps under interrupts
+- *(ip)* let a bench test watch the core around every clock edge
+- *(n64)* document the SD-card ROM mode and its board interface
+- *(n64)* drive n64_cart_sd through its PI bus with a modelled SD card
+- *(ip)* gpu2d's README and its row in the library
+- *(ip)* gpu2d against a reference renderer, every byte and pixel
+- iterate instead of indexing where clippy's needless_range_loop says so
+- *(ip)* rv32i_serial's figures after the shifter and decode changes
+- *(ip)* list rv32i_serial in the library's footprint table
+- *(ip)* hold rv32i_serial's footprint to its new figures
+- drop rv32i_serial's ILLEGAL parameter
+- *(ip)* plant two of rv32i_serial's decode faults where its decode now is
+- *(ip)* measure rv32i_serial with ILLEGAL = 0 too, at today's bounds
+- *(ip)* without its illegal check, rv32i_serial decodes the privileged words loosely
+- *(dct8_common)* the random-block figures measured on the RTL itself
+- *(ip)* what jpeg_dec, mpeg2_dec and dct8_common decode, refuse and were checked against
+- *(h264_dec)* the size ports' check fails with width and height swapped
+- *(n64)* record the n64-systemtest ROM setup and its checked figures
+- *(ip)* measure rv32i_serial_mcu in the footprint table
+- *(ip)* say what rv32i_serial's corpus and stand-in leave out, now WFI is in
+- *(ip)* WFI and the ID CSRs in rv32i_serial's corpus, and planted faults
+- *(ip)* rv32i_serial's bench sees WFI and pairs dbg pulses in order
+- *(ip)* hold rv32i_serial's dbg_pc to each trap's mepc
+- *(ip)* write up rv32i_serial
+- *(ip)* measure rv32i_serial at every width on four targets
+- *(ip)* the vr4300 timing harness ties ce high, which it predated
+- *(ip)* satisfy the newest clippy's cast_possible_truncation in ip_h264_accel
+- *(ip)* run h264_accel's slow-bus fault and its control by default
+- *(rv64_soc)* Linux boots to /init, and the README says how
+- *(ip)* check rv32i_serial's dbg ports against its trace
+- *(ip)* rv32i_serial under the architecture tests and compiled C
+- *(ip)* rv32i_serial's retirement trace held to the instruction-set model
+- *(ip)* RV32I machine-mode programs for rv32i_serial
+- *(ip)* let rv32imac's bench drive a core without a sleep port
+- *(snes)* pre-register the picture unit's per-layer scroll select
+- *(ip)* refresh rv64imac's footprint rows for branches resolved a stage later
+- *(rv64imac)* resolve branches a stage later
+- *(rv64imac)* compiled C on the core, against the host's output
+- *(h264-decoder)* document SPS_POC1 and pic_order_cnt_type 1 support
+- *(h264)* pin pic_order_cnt_type 1 order and accept SPS_POC1
+- *(examples)* the Linux run was still working when the simulator slowed
+- *(examples)* rv64_soc's README, and how far OpenSBI and Linux get
+- *(ip)* refresh rv64imac's footprint rows for the faster core
+- *(rv64_soc)* satisfy the newest clippy's cast_sign_loss
+- *(ip)* put rv64imac and the three RV64 platform blocks in the footprint table
+- *(rv32imac)* fall back to clang and ld.lld when no RISC-V GCC is found
+- *(rv64imac)* what Spike says about the model's privileged reading
+- *(rv64imac)* the model against Spike, retirement by retirement
+- *(tools)* fetch and build Spike, pinned, into the cache
+- *(tools)* the model's arch tests under GCC: no code-offset words
+- *(rv64imac)* the arch tests under GCC: no code-offset words at all
+- *(rv64imac)* what the comparison with the model found
+- *(rv64imac)* hold the core to the model, retirement by retirement
+- *(rv64imac)* check the arch tests' code offsets against the binary
+- *(asm)* a move closure for the line-error helper, no needless borrow
+- *(snes)* a whole-console save-state round-trip ([#19](https://github.com/KarpelesLab/reticle/pull/19))
+- *(rv64imac)* satisfy the newest clippy
+- *(rv64imac)* package manifest, README, measurement harness
+- *(rv64imac)* directed S-mode, interrupt and Sv39 programs
+- *(tools)* what the RV64IMAC model was checked against
+- *(tools)* hold the RV64IMAC model to compiled C and the host
+- *(ip)* list riscv_clint, riscv_plic and uart16550 in the library
+- *(fpga)* pin the manager clock-pin and region fixes (#16, #17)
+- *(ip)* refresh w65c816/cpu5a22 footprints for their save-state ports
+- *(verilog)* pin issue #13, a part-select of an array element
+- *(cpu5a22)* save-state round-trips for the w65c816 and cpu5a22
+- *(n64)* run vr4300 at ce=1 in the console and the lockstep harness
+- *(nes)* whole-console save-state round-trip
+- Revert "vr4300 clock-enable and save-state" (regressed the n64 console size)
+- *(n64)* the console's DSP48E1 tripwire is forty, the RDP now twenty-six
+- *(ip)* refresh footprints for the cores that gained a save-state
+- *(ip)* spc700 save-state round-trips over a rich program
+- *(cpu)* mos6502 save-state round-trips mid-flight
+- *(fpga)* a flip-flop's constant data tied too, and what still has a table
+- *(fpga)* a flip-flop's constant data is tied on the real fabric
+- *(fpga)* logicram_xc7's goldens with its RAMs' constant address tied
+- *(fpga)* a constant routed like a signal, found on the RDP and fixed
+- a distributed RAM's constant address is grounded, and the RDP routes at seed 1
+- *(fpga)* gate the fbg484 testdata helper on cli, as its only caller is
+- *(n64)* the console with today's RDP routes at 14.13 ns on the 100T
+- *(n64)* the plan's RDP row has the second reading's size and timing
+- *(ip)* n64_rdp registers a rectangle's start, 14.12 ns back to 11.34
+- *(n64)* the whole console fits the XC7A200T at 31 % of its tables
+- *(n64)* the grown box costs the console 0.56 ns, on four seeds a side
+- *(usb)* two players, and what is left of handoff item 5
+- two pads on two ports, and the crossing between clocks
+- *(n64)* the handoff's item 3 after the blender and depth
+- *(n64)* what the second reading witnesses, and the handoff's item 3
+- *(n64)* hold the RDP's textures, depth and blender to the second reading
+- *(n64)* run angrylion-rdp-plus as a black-box second reading
+- *(n64)* the XC7A200T-FBG484 is a target now; the handoff's item 2
+- *(fpga)* the XC7A200T, what was checked and what was quoted
+- *(snes)* the SPC700 timer question re-checked and closed, and the handoff's item 4
+- *(snes_apu)* enabling a timer restarts it, and writing its bit over a set bit does not
+- *(snes)* the ($F7,x) wrap is decided for cputest-full, and why the vectors lost
+- a test runs at most four of its own builds or simulations at once
+- *(fpga)* mark serialisers on a _SING tile as confirmed
+- *(fpga)* a coverage ledger triaging the gap to vendor parity
+- *(cli)* the refused output's name as the platform spells it
+- *(fpga)* the side files' doc comment back on the function it describes
+- *(h264)* the decoder's logic clock on the rui30 board is 83.33 MHz
+- *(n64)* seed 1 of the console before the Z-buffer routes at 13.52 ns, and the region's 0.71 ns is not measured
+- *(n64)* the box the flow grows cost the console 0.71 ns on one seed
+- *(n64)* the console with the Z-buffer and dither is 39 589 LUT6 and routes at 13.64 and 13.57 ns
+- *(n64)* the console with the RDP's stages up to D routes at 14.96 ns on one seed
+- *(h264)* temporal direct and CABAC B slices, what is checked and what is not
+- *(xray)* five designs built before and after the unread-lane fix write the same bits
+- *(xray)* an unread lane's flip-flop fed by a table output its mux cannot select
+- *(ip)* n64_rdp with the Z-buffer and dither: what it draws, what it costs, what holds it
+- *(ip)* depth's small print, for seven faults the lists missed
+- *(snes)* the APU's deliberate faults are thirteen, ten in the RTL
+- *(n64)* the lockstep check counts as time only what reads time, and the ROM passes it for 45 million clocks
+- *(n64)* a value given to the executor in lockstep must be a reading of time
+- *(n64)* 60 million clocks of n64-systemtest on the RTL console, and the hold that passes its decay test
+- *(n64)* the console with the RDP's five stages and this branch's blocks is 38 793 LUT6
+- *(n64)* n64-systemtest reaches its tests on the RTL console
+- *(n64)* the lockstep run says what each patched value was on both machines
+- *(n64)* the console routes at 14.57 and 14.74 ns on two seeds
+- *(ip)* n64_vi works out a row's length over three clocks
+- *(n64)* the RSP's XBUS port stays tied in the console, and why
+- *(h264)* the token queue behind the parser
+- *(ip)* h264_recon routes at 8.6 and 9.0 ns alone; the parser and h264_mvpred measured again
+- *(ip)* three registers in h264_cabac where the parser's late paths crossed into it
+- *(ip)* h264_tokin reads a segment's two sides a cycle before it compares them
+- *(snes)* what the third-party ROMs said, and why the SPC700 ones stopped after one test
+- *(snes)* Peter Lemon's ROMs may end in STP or WAI, and the SPC700 ones run on the sound module
+- *(snes_apu)* the wait Peter Lemon's SPC700 ROMs run between tests
+- *(snes)* the oracle lets go of the button, so cputest goes on after a failure
+- *(snes)* Peter Lemon's CPUTest ROMs, their PASS and FAIL read from video RAM
+- *(xray)* a flip-flop beside a carry lane nothing reads, and h264_recon's seed 2
+- *(ip)* n64_rdp with the blender: what it draws, what it costs, what holds it
+- *(ip)* the blender's small print, for five faults the lists missed
+- *(ip)* n64_rdp with textures: what it draws, what it costs, what holds it
+- where the console, decoder and flow work stood on 3 December 2026
+- *(xray)* route_through_room names leaves_room without linking a private item
+- *(n64)* the console with the RDP's third stage is 34 814 LUT6 and 26 DSP48E1
+- *(ip)* the RDP's mapped netlist a case at a time, in the RTL's clocks
+- *(ip)* the RDP's corpus on the netlist the flow maps it to
+- *(xray)* h264_parse on three seeds, the whole die against the region the flow chooses
+- *(n64)* the console meets 62.5 MHz on two seeds, 15.32 and 14.83 ns
+- *(n64)* a byte and a halfword stored to SP memory and PIF RAM, in lockstep
+- *(n64)* the ROM on the RTL agrees with the executor for five million steps
+- *(n64)* the executor has MI's repeat mode, and the ROM's five tests of it pass
+- *(ip)* n64_rsp's register port is registered both ways, and LTV's transposition is a flag
+- *(n64)* the console's size with the RDP's second stage under it
+- *(n64)* the megabyte passes, the cached console is late, and where the path runs
+- *(n64)* the plan and the library list with both branches' facts
+- *(n64)* the console with the RSP routes at 15.99 ns of 16
+- *(n64)* the ROM's boot in lockstep, repeated on the RSP as it now is
+- *(n64)* the megabyte test has a verdict: it passes
+- *(n64)* the cache software can observe belongs inside the processor
+- *(n64)* steps 4 and 5 as built, and what a board is given
+- *(n64)* what building step 3 showed of the plan and its contracts
+- *(sdram_burst)* the SDRAM model is a module other tests can use
+- *(ip)* the footprint table after cpu5a22 registered the core's bus
+- *(ip)* a crafted B stream and a random merge test for three faults that passed
+- *(snes)* the whole console routes at 10.80 and 10.57 ns, and what it took
+- *(snes)* the core two clocks behind its byte, the cycle's length and the sound decode registered
+- *(ip)* cpu5a22 registers the core's address, data and strobes on their way out
+- *(xray)* the N64 harness built again with the code as committed
+- *(xray)* a --region without its clock row is given it, shown on blink
+- *(xray)* no second route for a design half a period late
+- *(snes)* what somebody else's test ROMs said, and the loader's owed verdict
+- *(sim)* the compiled engine leaves out operations whose inputs did not change
+- *(n64)* the executor test's excuse list, as rustfmt wants one entry
+- *(ip)* vr4300 with its FPU and caches routes at 12 to 13 ns, and the account of Status.RE
+- *(ip)* vr4300's units start from the decode, and the multiplicand is registered
+- *(ip)* vr4300 judges an address's segment a state early, and registers the TLB match
+- *(ip)* a crafted stream for the B-slice syntax libx264 never writes
+- *(n64)* the RDP's pipeline rule by rule, and what a console holds of it
+- *(n64)* the RDP model has its pixel pipeline, and a console's shade
+- *(n64)* the RDP model has shade, and texture on a rectangle; the blender meets libdragon's constants
+- *(n64)* 4 463 console pictures are the RDP model's: every triangle shape, and the ninth bits
+- *(n64)* the executor's RDP against a console's framebuffers, 511 pictures of them
+- *(n64)* the RDP's model as begun, what holds it, and the witnesses found
+- *(n64)* the executor has an RDP: registers, every command, fill, copy and flat primitives
+- *(ip)* vr4300's caches route at 15.8 ns, and the account of them
+- *(fpga)* the same placement and route in fewer instructions
+- *(fpga)* a DSP48E1 with one operand register is timed as having none
+- *(ip)* the footprint table after cpu5a22 gained HDMA
+- *(n64)* the executor has the processor's caches, and the ROM's nine pass
+- *(ip)* n64_rsp is 8 600 lookup tables and 1.9 clocks an instruction
+- *(ip)* n64_rsp is 16 800 lookup tables and routes at 15.7 ns
+- *(snes)* somebody else's test ROMs run on the console, and say Success
+- *(xray)* the whole decoder and a 72-block-RAM console, built with no region named
+- *(ip)* the footprint table after cpu5a22 gained its quiet output
+- *(n64)* the executor has the RSP, and the ROM's RSP tests pass on it
+- *(ip)* vr4300 routed at 13.6 ns without its FPU and 14.2 ns with it
+- *(ip)* the vr4300 FPU is 4 300 lookup tables, not 8 250
+- *(ip)* the CP1 corpus lands on ties, and tininess is measured
+- *(snes)* how a consumer gets 512 pixels a line from the picture unit
+- *(snes)* pix_valid is twenty clocks behind its dot, and why
+- *(ip)* cpu5a22 and sd_host join the footprint table and the mapped-equivalence proof
+- *(n64)* the ROM fetch script says first that it changes the machine
+- *(n64)* an executor that runs n64-systemtest as a ROM, in seconds
+- *(ip)* sd_host's README, its place in the library, and its timing
+- *(snes)* what the picture unit does about sprites and colour math, and who says so
+- *(snes)* the picture unit's contract as built, and a line length that did not add up
+- *(ip)* ppu5c77 is held to nine more planted faults, and one found a hole
+
 ## [0.0.9](https://github.com/KarpelesLab/reticle/compare/v0.0.8...v0.0.9) - 2026-12-01
 
 ### Added
