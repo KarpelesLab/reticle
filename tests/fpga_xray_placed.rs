@@ -263,11 +263,22 @@ const AWAITING_VIVADO: [(&str, &str); 5] = [
 /// no Vivado to ask. [`only_the_routes_moved`] holds the rest of each probe to
 /// its entry meanwhile, and a probe matching its entry again fails the test,
 /// so that it leaves this list when the entry is made again.
-const ROUTED_SINCE: [(&str, &str); 5] = [
+///
+/// Later on 2026-12-12 the router's searches were guided by a lookahead read
+/// off the graph (`route::lookahead`, `docs/fpga-xray.md`, "A lookahead built
+/// from the graph"), and three more were routed otherwise: `bufh_probe` by
+/// four interconnect pips, a hex line taken a row on, `ram128x1d_probe` by
+/// four, and `bufmr_probe` by five pips for six and the truth table whose
+/// inputs they reach.
+/// The same holds of them.
+const ROUTED_SINCE: [(&str, &str); 8] = [
+    ("bufh_probe", "xc7a100t-ftg256"),
+    ("bufmr_probe", "xc7a100t-ftg256"),
     ("fifo18e1_probe", "xc7a100t-ftg256"),
     ("fifo36e1_probe", "xc7a100t-ftg256"),
     ("ibuf_intermdisable_probe", "xc7a100t-ftg256"),
     ("iserdese2_probe", "xc7a100t-ftg256"),
+    ("ram128x1d_probe", "xc7a100t-ftg256"),
     ("ramb18e1_probe", "xc7a100t-ftg256"),
 ];
 

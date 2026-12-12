@@ -50,10 +50,13 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
+use std::sync::{Arc, OnceLock};
 
 use super::arch::{FastMap, NodeId, PipId, RoutingGraph};
 use super::place::{Netlist, Placement};
 
+mod lookahead;
+pub use lookahead::Lookahead;
 mod refine;
 
 /// Why a design could not be routed.
@@ -199,6 +202,26 @@ pub struct RouteOptions {
     /// twentieth of an ordinary wire cannot be charged a whole tile of
     /// distance for standing on it.
     pub astar_weight: f64,
+    /// What a search's estimate of the rest of its way read off a lookahead
+    /// built from the graph ([`Lookahead`]) is weighed by, or zero for no
+    /// lookahead.
+    ///
+    /// With one, a search's estimate at a node the table has is the larger
+    /// of the distance charge ([`RouteOptions::astar_weight`]) and the
+    /// table's figure times this. The table is built from the router's own
+    /// sinks and serves a signal kept off [`RouteOptions::network`]; a
+    /// clock's searches and a node the table has nothing for are estimated by
+    /// distance alone. At one the table's figure is under what the rest of
+    /// the way costs wherever the samples it was built from stand for the
+    /// sink; above one it is greedier.
+    pub lookahead: f64,
+    /// Where the lookahead ([`RouteOptions::lookahead`]) is kept between
+    /// routes, or `None` to build it for each. The first route given one
+    /// builds the table into it and every later route reads that, which is
+    /// what a flow that routes one design twice wants: the table depends on
+    /// the fabric and on the kinds of sink the design has, and a second
+    /// placement of the same cells has the same kinds.
+    pub lookahead_shared: Option<Arc<OnceLock<Arc<Lookahead>>>>,
     /// The base cost of entering each node, by node id, or empty for "one
     /// for every node".
     ///
@@ -676,6 +699,8 @@ impl Default for RouteOptions {
             bounding_margin: None,
             history_factor: 1.0,
             astar_weight: 0.3,
+            lookahead: 0.0,
+            lookahead_shared: None,
             node_base: Vec::new(),
             network: Vec::new(),
             closed: Vec::new(),
@@ -1049,6 +1074,8 @@ struct Geometry {
     /// True when it is one of [`RouteOptions::network_entry`]'s, read on
     /// every pip likewise.
     entry: bool,
+    /// Its row of the lookahead (`route::lookahead`), or none.
+    ahead: u32,
 }
 
 impl Geometry {
@@ -1079,6 +1106,7 @@ impl Geometry {
                 ps: delays.get(index).copied().unwrap_or(0),
                 root: NodeId::try_from(index).unwrap_or(NodeId::MAX),
                 entry: false,
+                ahead: lookahead::NO_ROW,
             })
             .collect()
     }
@@ -1133,6 +1161,9 @@ struct State {
     /// The nodes each signal has filed in `claimed`, by signal, to take
     /// out when it is ripped up.
     claims_of: Vec<Vec<NodeId>>,
+    /// What the rest of a search's way costs, read off the graph, when
+    /// [`RouteOptions::lookahead`] asks for it: see `route::lookahead`.
+    lookahead: Option<Arc<Lookahead>>,
 }
 
 /// What [`State`] keeps of one physical node, together because the
@@ -1183,6 +1214,7 @@ impl State {
             owner: FastMap::default(),
             claimed: FastMap::default(),
             claims_of: Vec::new(),
+            lookahead: None,
         }
     }
 
@@ -1331,6 +1363,25 @@ pub fn route(
         options.timing.as_ref(),
     );
     Geometry::join(&mut geometry, &state.group, &options.network_entry);
+    if options.lookahead > 0.0 {
+        let build = || {
+            Arc::new(Lookahead::build(
+                graph,
+                &geometry,
+                terminals
+                    .iter()
+                    .flat_map(|t| t.sinks.iter().map(|s| s.node)),
+            ))
+        };
+        let built = match &options.lookahead_shared {
+            Some(shared) => Arc::clone(shared.get_or_init(build)),
+            None => build(),
+        };
+        for (at, row) in geometry.iter_mut().zip(built.rows()) {
+            at.ahead = *row;
+        }
+        state.lookahead = Some(built);
+    }
     // Every outgoing pip with the node it reaches, in the order
     // [`RoutingGraph::outgoing`] hands the pips over, so the inner loop of
     // the expansion walks one sequential array instead of chasing a
@@ -3952,6 +4003,9 @@ fn maze(
     // what it always was.
     let tile_delay = scratch.tile_delay;
     let astar_weight = estimate_weight(critical, scratch.critical_astar, options.astar_weight);
+    // A data signal's estimate is read off the lookahead where it has one:
+    // see `RouteOptions::lookahead`.
+    let ahead = state.lookahead.as_ref().filter(|_| barred);
     let heuristic = |node: NodeId| -> f64 {
         let geometry = &geometry[node as usize];
         let (x, y) = geometry.nearest_tile(target.0, target.1);
@@ -3961,9 +4015,20 @@ fn maze(
         } else {
             f64::from(geometry.delay)
         };
-        astar_weight
+        let flat = astar_weight
             * distance as f64
-            * (slack * f64::from(heuristic_base(geometry.base)) + critical * delay)
+            * (slack * f64::from(heuristic_base(geometry.base)) + critical * delay);
+        // Where the lookahead has the node, the larger of the two: the table
+        // knows the last hops into a sink and which wires head away from it,
+        // and the flat charge is the greedier far from it, which is what kept
+        // the searches narrow before there was a table.
+        if let Some(ahead) = ahead
+            && let Some([base, delay]) = ahead.estimate(geometry.ahead, geometry.tile, target)
+        {
+            let read = options.lookahead * (slack * f64::from(base) + critical * f64::from(delay));
+            return flat.max(read);
+        }
+        flat
     };
 
     scratch.start();
@@ -4124,7 +4189,7 @@ mod tests {
     /// A line of tiles, each with two source bels and two sink bels
     /// joined by `tracks` parallel tracks running the length of the row.
     /// How many tracks there are is what decides whether two signals fit.
-    fn line(length: u32, tracks: usize) -> (Arch, RoutingGraph) {
+    pub(super) fn line(length: u32, tracks: usize) -> (Arch, RoutingGraph) {
         let mut arch = Arch::new("line", "test", length, 1);
         let mut tile = TileType::new("t", "t_tile", 8, 8);
         for k in 0..tracks {
@@ -5320,6 +5385,44 @@ mod tests {
         assert!(routing.pips(1).is_empty());
     }
 
+    /// **A route guided by the lookahead finds what the flat estimate finds,
+    /// and a shared table is built once.** Two pairs on a line of two tracks,
+    /// routed with [`RouteOptions::lookahead`] and a
+    /// [`RouteOptions::lookahead_shared`] cell twice: both routes converge in
+    /// one pass, every signal takes as many pips as the flat estimate gives it,
+    /// the second route is the first's, and it reads the table the first
+    /// built rather than its own.
+    ///
+    /// Would catch a table that sends a search the wrong way (a longer
+    /// route), one that loses the sink (`verify`), or a cell built into twice.
+    /// Would not catch a table worse than the flat estimate on a real
+    /// fabric, which is what the corpus measures.
+    #[test]
+    fn a_lookahead_guided_route_finds_the_shortest_way_and_shares_its_table() {
+        let (_, graph) = line(12, 2);
+        let netlist = pairs(2);
+        let placement = place_in_order(&netlist, &graph, &[0, 5, 1, 9]);
+        let shared = Arc::new(OnceLock::new());
+        let options = RouteOptions {
+            lookahead: 1.0,
+            lookahead_shared: Some(Arc::clone(&shared)),
+            ..RouteOptions::default()
+        };
+        let (routing, report) = route(&netlist, &graph, &placement, &options).unwrap();
+        assert_eq!(report.iterations.len(), 1);
+        assert!(routing.verify(&netlist, &graph, &placement).is_empty());
+        let built = Arc::clone(shared.get().expect("the first route built the table"));
+        let (again, _) = route(&netlist, &graph, &placement, &options).unwrap();
+        assert!(Arc::ptr_eq(&built, shared.get().unwrap()));
+        assert_eq!(again, routing);
+        let flat = route(&netlist, &graph, &placement, &RouteOptions::default())
+            .unwrap()
+            .0;
+        for signal in 0..2 {
+            assert_eq!(routing.pips(signal).len(), flat.pips(signal).len());
+        }
+    }
+
     /// **A routing given to start from is kept where it still serves the
     /// placement** ([`RouteOptions::start`]). Two pairs on a line of two
     /// tracks: routed again from its own routing, nothing is routed in the
@@ -5778,6 +5881,7 @@ mod tests {
             ps: 0,
             root: 0,
             entry: false,
+            ahead: lookahead::NO_ROW,
         };
         let b = Bounds {
             x0: 4,

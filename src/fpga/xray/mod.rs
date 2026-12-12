@@ -4542,6 +4542,22 @@ pub const UNTIMED_PIP_PS: u32 = 175;
 /// and not a measured optimum.
 pub const ASTAR_WEIGHT: f64 = 2.0;
 
+/// What the router weighs the estimate it reads off its lookahead by on this
+/// fabric ([`RouteOptions::lookahead`](crate::fpga::route::RouteOptions)): the
+/// least cost of the rest of the way from a wire of that name at that offset
+/// to a sink, as the graph has it round a sample of the design's sinks, taken
+/// where it is more than [`ASTAR_WEIGHT`]'s flat charge.
+///
+/// At one the table's figure is a lower bound. Over the timing corpus and the
+/// Apple II and NES, one build each on 2026-12-12: the searches visited 324 M
+/// nodes against 497 M with no table, the route took 139.5 s against 155.9,
+/// in 449 passes against 433, and the critical paths' geometric mean was
+/// 3.186 ns against 3.195. On eight of those designs a weight of 1.5 visited
+/// 249 M against 176 M at one; the table alone, read in place of the flat
+/// charge, visited about as many as no table at one and flooded at two and
+/// four (`docs/fpga-xray.md`, "A lookahead built from the graph").
+pub const LOOKAHEAD_WEIGHT: f64 = 1.0;
+
 /// What the router's congestion charge is multiplied by each pass on this
 /// fabric ([`RouteOptions::present_growth`](crate::fpga::route::RouteOptions)):
 /// VPR's `pres_fac_mult`. The router's default, 1.8, reached the

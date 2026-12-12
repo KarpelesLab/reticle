@@ -5406,6 +5406,9 @@ fn write_xc7_bitstream(
         reticle::fpga::place::PlacementReport,
     )> = None;
     let mut first_route: Option<FirstRoute> = None;
+    // The router's lookahead, built by the first route and read by the second:
+    // see `RouteOptions::lookahead_shared`.
+    let lookahead = std::sync::Arc::new(std::sync::OnceLock::new());
     let (placement, placement_report, routed_at) = loop {
         options.timing.clone_from(&unplaced_timing);
         let fresh = refined.is_none();
@@ -5605,6 +5608,8 @@ fn write_xc7_bitstream(
             // congested tile dear before the estimate knows it, and the
             // searches flood.
             astar_weight: reticle::fpga::xray::ASTAR_WEIGHT,
+            lookahead: reticle::fpga::xray::LOOKAHEAD_WEIGHT,
+            lookahead_shared: Some(std::sync::Arc::clone(&lookahead)),
             reroute_congested_only: true,
             // And a congested signal keeps its clear branches: see
             // `RouteOptions::incremental`.
