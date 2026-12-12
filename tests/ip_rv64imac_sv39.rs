@@ -1256,8 +1256,8 @@ const ACCESSFAULT_FAULTS: &[Fault] = &[
     Fault {
         name: "a fetch bus error is ignored (treated as good data)",
         file: "rv64imac.v",
-        find: "wire        f_faf   = wk_iafault_nr | (f_err & ~bus_stale) | f_pmp_fault;",
-        replace: "wire        f_faf   = wk_iafault_nr | f_pmp_fault;",
+        find: "wire        f_faf   = wk_afq | (f_err & ~bus_stale) | f_pmp_fault;",
+        replace: "wire        f_faf   = wk_afq | f_pmp_fault;",
     },
     Fault {
         name: "a load access fault is reported as a store (wrong cause)",
@@ -1276,6 +1276,14 @@ const ACCESSFAULT_FAULTS: &[Fault] = &[
         file: "rv64imac.v",
         find: "wire        wk_rerr     = wk_busy & ~wk_wb & wk_rdy & cd_err;",
         replace: "wire        wk_rerr     = 1'b0;",
+    },
+    // A fetch walk's fault is pushed a clock after the walk ends in it
+    // (2026-12-12): its access-fault bit, registered (`wk_afq`).
+    Fault {
+        name: "a fetch walk's access fault is pushed as a page fault",
+        file: "rv64imac.v",
+        find: "wk_afq  <= wk_iafault_nr & ~redirect;",
+        replace: "wk_afq  <= 1'b0;",
     },
     Fault {
         name: "a bus-errored data access still completes",

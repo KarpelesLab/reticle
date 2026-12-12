@@ -426,6 +426,38 @@ const FAULTS: &[Fault] = &[
         find: "                     : x_fw1_m ? m_result\n                     : x_fw1_w ? w_result",
         replace: "                     : x_fw1_w ? w_result\n                     : x_fw1_m ? m_result",
     },
+    // X's operand choices are registers loaded with the edge that loads X,
+    // M and W (2026-12-12): each is planted wrong where it could be.
+    Fault {
+        name: "forwarding from M misses the instruction D moves into X",
+        file: CORE,
+        find: "x_fm1_r <= m_free ? (x_rd_ok & (x_rd == x_rs1_n))",
+        replace: "x_fm1_r <= m_free ? (x_rd_ok & (x_rd == x_rs1))",
+    },
+    Fault {
+        name: "an instruction waiting in X loses M's forward while M waits",
+        file: CORE,
+        find: ": (m_rd_ok & (m_rd == x_rs1_n));",
+        replace: ": 1'b0;",
+    },
+    Fault {
+        name: "M's forward is taken when M has emptied",
+        file: CORE,
+        find: "wire x_fw1_m = x_fm1_r & m_valid;",
+        replace: "wire x_fw1_m = x_fm1_r;",
+    },
+    Fault {
+        name: "forwarding from W misses the instruction D moves into X",
+        file: CORE,
+        find: "x_fw1_r <= w_ld & (m_rd == x_rs1_n);",
+        replace: "x_fw1_r <= w_ld & (m_rd == x_rs1);",
+    },
+    Fault {
+        name: "x0 as an operand is decided on the instruction before",
+        file: CORE,
+        find: "x_z1_r  <= x_rs1_n == 5'd0;",
+        replace: "x_z1_r  <= x_rs1 == 5'd0;",
+    },
     Fault {
         name: "no load-use stall",
         file: CORE,
@@ -533,6 +565,21 @@ const FAULTS: &[Fault] = &[
         file: CORE,
         find: "x_rest = {x_pc + {62'd0, x_ipf_hi}, 1'b0};",
         replace: "x_rest = {x_pc, 1'b0};",
+    },
+    // A fetch walk's fault is pushed a clock after the walk ends in it
+    // (2026-12-12, `wk_fq`, `wk_afq`). Not planted, because nothing here
+    // catches them: the fault kept across a redirect in the clock the walk
+    // ends (no program makes a redirect land on exactly that clock), and
+    // the fetch going on in the clock the fault is pushed (it walks the
+    // same page again, which faults again behind the fault already queued:
+    // D traps on the first, and nothing the second does retires). Its
+    // access-fault bit is planted with accessfault.S's faults
+    // (`ip_rv64imac_sv39.rs`), which make one.
+    Fault {
+        name: "a fetch walk's page fault is never pushed",
+        file: CORE,
+        find: "wk_fq   <= (wk_ifault_nr | wk_iafault_nr) & ~redirect;",
+        replace: "wk_fq   <= wk_iafault_nr & ~redirect;",
     },
     Fault {
         name: "a stale fetch walk's fault is kept",

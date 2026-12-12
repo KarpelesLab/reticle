@@ -629,6 +629,15 @@ module rv64imac #(
     wire        wk_ifault_nr;  // ... were there no redirect (which overrides it)
     wire        wk_iafault;    // ... or in an access fault (a PTE read bus-errored)
     wire        wk_iafault_nr; // ... were there no redirect
+    // A fetch walk's fault, page or access, reaches the queue a clock after
+    // the walk ends in it (`wk_fq`, and `wk_afq` for an access fault),
+    // unless a redirect overrode it in that clock. Pushed in the clock it
+    // was found, it put the PTE the walker reads, out of the data port
+    // (the D-cache's data RAM, when it is built), through the walker's
+    // checks in front of the queue. Meanwhile the fetch neither asks nor
+    // walks (`f_want`), as `f_stop` would have kept it: a fetch page fault
+    // costs a clock.
+    reg         wk_fq, wk_afq;
     wire        wk_start_d;    // M starts a data walk now
     wire        m_req_raw;     // M wants the data port now
 
@@ -703,7 +712,7 @@ module rv64imac #(
     wire        itlb_moved;   // the fetch TLB is filled or flushed on this edge
     // No fetch while parked in debug mode; the program-buffer fetch below
     // supplies words during `dbg_exec`.
-    wire        f_want = ~bus_busy & (q_cnt <= 4'd4) & ~f_stop & ~dbg_park;
+    wire        f_want = ~bus_busy & (q_cnt <= 4'd4) & ~f_stop & ~dbg_park & ~wk_fq;
     // PMP on the fetch's physical doubleword: deny execute is an instruction
     // access fault, raised in place of the bus request (nothing is fetched).
     // The check is made a clock ahead and registered, as the translation is
@@ -771,11 +780,11 @@ module rv64imac #(
     // What reaches the queue on this edge if nothing redirects (a redirect
     // empties the queue instead, so it is not in any of these: it comes
     // late): a fetch that was not overtaken, or a fetch fault, which marks
-    // the half-words from `f_pc` on — a page fault from a fetch walk
-    // (`wk_ifault_nr`), or an instruction access fault from a walk's
-    // PTE-read bus error, a direct fetch bus error, or PMP.
-    wire        f_faf   = wk_iafault_nr | (f_err & ~bus_stale) | f_pmp_fault;
-    wire        f_fault = wk_ifault_nr | f_faf;
+    // the half-words from `f_pc` on — a page fault from a fetch walk, or an
+    // instruction access fault from a walk's PTE-read bus error (both
+    // registered, `wk_fq`, `wk_afq`), a direct fetch bus error, or PMP.
+    wire        f_faf   = wk_afq | (f_err & ~bus_stale) | f_pmp_fault;
+    wire        f_fault = wk_fq | f_faf;
     wire        f_push  = (f_done & ~bus_stale) | f_fault;
     wire [63:0] f_in    = f_fault ? 64'd0 : f_data;
     wire [3:0]  f_fl    = f_fault ? (4'b1111 >> f_pc[1:0]) : 4'b0000;
@@ -852,6 +861,8 @@ module rv64imac #(
             fd_ps     <= 1'b0;
             fd_v      <= 1'b0;
             fd_ok     <= 1'b0;
+            wk_fq     <= 1'b0;
+            wk_afq    <= 1'b0;
         end else begin
             ft_ok   <= f_lk_ok;
             ft_ppn  <= it_ppn;
@@ -874,6 +885,8 @@ module rv64imac #(
             fd_ps   <= fd_hold & s_fetch;
             fd_v    <= fd_hold & fd_ps;
             fd_ok   <= s_ok;
+            wk_fq   <= (wk_ifault_nr | wk_iafault_nr) & ~redirect;
+            wk_afq  <= wk_iafault_nr & ~redirect;
             if (f_done) begin
                 bus_busy  <= 1'b0;
                 bus_stale <= 1'b0;
@@ -1278,17 +1291,36 @@ module rv64imac #(
     // -----------------------------------------------------------------
     // X: forward, compute, decide.
     // -----------------------------------------------------------------
-    wire x_fw1_m = m_valid & (m_rd != 5'd0) & (m_rd == x_rs1);
-    wire x_fw2_m = m_valid & (m_rd != 5'd0) & (m_rd == x_rs2);
-    wire x_fw1_w = rf_we & (w_rd == x_rs1);
-    wire x_fw2_w = rf_we & (w_rd == x_rs2);
+    // Where X's operands come from: x0, M's result, W's, the bypass or the
+    // register file. Each choice is a register (`x_z1_r`, `x_fm1_r`,
+    // `x_fw1_r` and the same for rs2), loaded on the edge that loads X, M
+    // and W from what they are loaded with, so that the comparisons of
+    // register numbers are not in front of the operands: they were two of
+    // the lookup tables between the register file and X's adder, the
+    // latest path of the feature builds. What each is:
+    //   x_fm = m_valid & (m_rd != 0) & (m_rd == x_rs)   (m_valid ANDed at use)
+    //   x_fw = rf_we & (w_rd == x_rs)      (rf_we is w_rd != 0)
+    //   x_z  = (x_rs == 0)
+    // and on the edge: `x_rs` takes `d_rs` when D moves (`d_go`); M takes
+    // X's rd (0 for an exception) when it is free and X moves, is emptied
+    // when it is free and X does not, and keeps its own otherwise; W takes
+    // M's rd when M is done (and no debug event defers it), 0 otherwise.
+    // M's choice is ANDed with `m_valid` where it is used, so that whether
+    // X moves into M, which comes late, is not in front of the register:
+    // the register says what M's rd will be if M holds an instruction.
+    // (They are loaded below, where M's decision is.)
+    reg  x_z1_r, x_z2_r, x_fm1_r, x_fm2_r, x_fw1_r, x_fw2_r;
+    wire x_fw1_m = x_fm1_r & m_valid;
+    wire x_fw2_m = x_fm2_r & m_valid;
+    wire x_fw1_w = x_fw1_r;
+    wire x_fw2_w = x_fw2_r;
 
-    wire [63:0] x_r1 = (x_rs1 == 5'd0) ? 64'd0
+    wire [63:0] x_r1 = x_z1_r ? 64'd0
                      : x_fw1_m ? m_result
                      : x_fw1_w ? w_result
                      : byp1_v  ? byp1
                      :           rf_q1;
-    wire [63:0] x_r2 = (x_rs2 == 5'd0) ? 64'd0
+    wire [63:0] x_r2 = x_z2_r ? 64'd0
                      : x_fw2_m ? m_result
                      : x_fw2_w ? w_result
                      : byp2_v  ? byp2
@@ -2563,6 +2595,30 @@ module rv64imac #(
     // `m_free` where M does not trap: what X moves on, since a trap
     // flushes X anyway (`x_go` has `~m_flush`).
     assign m_free_nt = ~m_valid | m_ready;
+
+    // X's operand choices for the next clock (at `x_z1_r`, above).
+    wire [4:0] x_rs1_n = d_go ? d_rs1 : x_rs1;
+    wire [4:0] x_rs2_n = d_go ? d_rs2 : x_rs2;
+    wire       x_rd_ok = ~x_exc & (x_rd != 5'd0);
+    wire       m_rd_ok = m_rd != 5'd0;
+    wire       w_ld    = m_done & ~dbg_defer & m_rd_ok;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            x_z1_r  <= 1'b1;
+            x_z2_r  <= 1'b1;
+            x_fm1_r <= 1'b0;
+            x_fm2_r <= 1'b0;
+            x_fw1_r <= 1'b0;
+            x_fw2_r <= 1'b0;
+        end else begin
+            x_z1_r  <= x_rs1_n == 5'd0;
+            x_z2_r  <= x_rs2_n == 5'd0;
+            x_fm1_r <= m_free ? (x_rd_ok & (x_rd == x_rs1_n)) : (m_rd_ok & (m_rd == x_rs1_n));
+            x_fm2_r <= m_free ? (x_rd_ok & (x_rd == x_rs2_n)) : (m_rd_ok & (m_rd == x_rs2_n));
+            x_fw1_r <= w_ld & (m_rd == x_rs1_n);
+            x_fw2_r <= w_ld & (m_rd == x_rs2_n);
+        end
+    end
 
     wire m_do_mret   = m_done & m_mret & ~dbg_defer;
     wire m_do_sret   = m_done & m_sret & ~dbg_defer;
