@@ -1316,14 +1316,15 @@ impl Memory {
                 }
                 self.pending = Some(r);
                 // The part learns from the bench's RAM what the GPU has not
-                // written and this request may bring: a read's group of four
-                // doublewords (the bridge reads ahead), a write's own.
+                // written and this request may bring: for a read, the rest
+                // of its SDRAM row (512 words, 128 doublewords), which is as
+                // far as the bridge reads ahead; for a write, its own.
                 let real = self.real.as_mut().expect("the controller");
                 let dw = us(off / 8);
                 let last = if r.we {
                     dw
                 } else {
-                    (dw | 3).min(real.written.len() - 1)
+                    (dw | 127).min(real.written.len() - 1)
                 };
                 for d in dw..=last {
                     if real.written[d] {
@@ -5216,7 +5217,7 @@ enum PaceMem {
     /// at 62.4 MHz and another master holding a tenth of the memory; the
     /// memory's clock `mt` ticks (`TICKS` 100 MHz, 3 166.7 MHz).
     Shared { mt: u64 },
-    /// `sdram_burst` itself at 100 MHz behind `SDR_BRIDGE`, the part its
+    /// `sdram_burst` itself at 100 MHz behind `sdram_dw_bridge`, the part its
     /// tests' model, nothing else asking: `Sdram`'s case on the real
     /// controller.
     Controller,
@@ -5441,7 +5442,7 @@ fn pace_cases(var: &str, default: &str) -> Vec<(PaceMem, String)> {
 
 /// MPEG-2's clocks a picture and a macroblock through the GPU's bridge,
 /// for each memory of `PACE_MEMS` — `sdram_burst` itself among them,
-/// behind `SDR_BRIDGE` — with where the bridge's clocks went:
+/// behind `sdram_dw_bridge` — with where the bridge's clocks went:
 /// printed, never asserted (a count of clocks, not a time). The same
 /// streams as `mpeg2_dec`'s own `mpeg2_dec_cycles_a_macroblock`, which
 /// counts the decoder against a memory that never waits.
@@ -5575,121 +5576,11 @@ fn h264_pace_measured() {
 // The real controller: `sdram_burst` behind a bridge, on the part's model
 // ---------------------------------------------------------------------------
 
-/// A bridge from the GPU's master port to one `sdram_burst` client port,
-/// for `mpeg2_on_sdram_burst_measured` only: no package has one yet, and
-/// this one is the simplest that reads ahead and posts writes, both in
-/// the GPU's clock.
-///
-/// * a doubleword read asks for the words from it to the end of its
-///   aligned group of four doublewords (at most 16 words, never across
-///   an SDRAM row), and every doubleword of that group is answered from
-///   the burst once its fourth word is in;
-/// * a write is one four-word burst under its lanes, answered when the
-///   bridge has it, its beats given after; any write forgets the group
-///   read;
-/// * one thing at a time: a request that needs the controller waits for
-///   the write before it to be given and the read before it to be in.
-const SDR_BRIDGE: &str = "
-module sdr_bridge (
-    input  wire        clk,
-    input  wire        rst_n,
-    input  wire        m_req,
-    input  wire        m_we,
-    input  wire [31:3] m_addr,
-    input  wire [63:0] m_wdata,
-    input  wire [7:0]  m_be,
-    output reg         m_ready,
-    output reg  [63:0] m_rdata,
-    output reg         cmd_valid,
-    input  wire        cmd_ready,
-    output reg         cmd_we,
-    output reg  [23:0] cmd_addr,
-    output reg  [3:0]  cmd_len,
-    output wire        wr_valid,
-    input  wire        wr_ready,
-    output wire [15:0] wr_data,
-    output wire [1:0]  wr_be,
-    input  wire        rd_valid,
-    input  wire [15:0] rd_data
-);
-    wire [21:0] dw = m_addr[24:3];
-    reg         g_v;
-    reg  [21:0] g_base;
-    reg  [2:0]  g_n;
-    reg  [4:0]  g_got;
-    reg  [63:0] g_d0, g_d1, g_d2, g_d3;
-    wire        g_busy = g_v && g_got != {g_n, 2'b00};
-    wire [21:0] g_off  = dw - g_base;
-    wire        g_hit  = g_v && g_off < {19'd0, g_n};
-    wire [4:0]  g_need = {g_off[2:0] + 3'd1, 2'b00};
-    wire [63:0] g_pick = (g_off[1:0] == 2'd0) ? g_d0 : (g_off[1:0] == 2'd1) ? g_d1 :
-                         (g_off[1:0] == 2'd2) ? g_d2 : g_d3;
-    reg  [63:0] w_d;
-    reg  [7:0]  w_b;
-    reg  [2:0]  w_left;
-    reg  [1:0]  w_i;
-    assign wr_valid = w_left != 3'd0 && !cmd_valid;
-    assign wr_data  = w_d[{w_i, 4'b0000} +: 16];
-    assign wr_be    = w_b[{w_i, 1'b0} +: 2];
-    wire        idle = !cmd_valid && w_left == 3'd0 && !g_busy;
-
-    always @(posedge clk or negedge rst_n) begin
-        if (!rst_n) begin
-            m_ready <= 1'b0;  m_rdata <= 64'd0;
-            cmd_valid <= 1'b0; cmd_we <= 1'b0; cmd_addr <= 24'd0; cmd_len <= 4'd0;
-            g_v <= 1'b0; g_base <= 22'd0; g_n <= 3'd0; g_got <= 5'd0;
-            g_d0 <= 64'd0; g_d1 <= 64'd0; g_d2 <= 64'd0; g_d3 <= 64'd0;
-            w_d <= 64'd0; w_b <= 8'd0; w_left <= 3'd0; w_i <= 2'd0;
-        end else begin
-            m_ready <= 1'b0;
-            if (cmd_valid && cmd_ready) cmd_valid <= 1'b0;
-            if (wr_valid && wr_ready) begin
-                w_left <= w_left - 3'd1;
-                w_i    <= w_i + 2'd1;
-            end
-            if (rd_valid) begin
-                case (g_got[4:2])
-                    3'd0:    g_d0[{g_got[1:0], 4'b0000} +: 16] <= rd_data;
-                    3'd1:    g_d1[{g_got[1:0], 4'b0000} +: 16] <= rd_data;
-                    3'd2:    g_d2[{g_got[1:0], 4'b0000} +: 16] <= rd_data;
-                    default: g_d3[{g_got[1:0], 4'b0000} +: 16] <= rd_data;
-                endcase
-                g_got <= g_got + 5'd1;
-            end
-            if (m_req && !m_ready) begin
-                if (m_we) begin
-                    if (idle) begin
-                        cmd_valid <= 1'b1;
-                        cmd_we    <= 1'b1;
-                        cmd_addr  <= {dw, 2'b00};
-                        cmd_len   <= 4'd3;
-                        w_d       <= m_wdata;
-                        w_b       <= m_be;
-                        w_left    <= 3'd4;
-                        w_i       <= 2'd0;
-                        g_v       <= 1'b0;
-                        m_ready   <= 1'b1;
-                    end
-                end else if (g_hit) begin
-                    if (g_got >= g_need) begin
-                        m_rdata <= g_pick;
-                        m_ready <= 1'b1;
-                    end
-                end else if (idle) begin
-                    cmd_valid <= 1'b1;
-                    cmd_we    <= 1'b0;
-                    cmd_addr  <= {dw, 2'b00};
-                    cmd_len   <= {~dw[1:0], 2'b11};
-                    g_v       <= 1'b1;
-                    g_base    <= dw;
-                    g_n       <= 3'd4 - {1'b0, dw[1:0]};
-                    g_got     <= 5'd0;
-                end
-            end
-        end
-    end
-endmodule
-
+/// The GPU's master port on `sdram_burst` at 100 MHz, one client port,
+/// through the package's own bridge, `sdram_dw_bridge` (its header has
+/// what it does: groups of up to four doublewords read with one burst,
+/// the next line of each read ahead, writes posted).
+const SDR_MEM: &str = "
 module sdr_mem (
     input  wire        clk,
     input  wire        rst_n,
@@ -5719,9 +5610,9 @@ module sdr_mem (
     wire [3:0]  cl;
     wire [15:0] wd, rd;
     wire [1:0]  wb;
-    sdr_bridge u_br (
+    sdram_dw_bridge u_br (
         .clk(clk), .rst_n(rst_n),
-        .m_req(m_req), .m_we(m_we), .m_addr(m_addr), .m_wdata(m_wdata), .m_be(m_be),
+        .m_req(m_req), .m_we(m_we), .m_addr(m_addr[24:3]), .m_wdata(m_wdata), .m_be(m_be),
         .m_ready(m_ready), .m_rdata(m_rdata),
         .cmd_valid(cv), .cmd_ready(cr), .cmd_we(cw), .cmd_addr(ca), .cmd_len(cl),
         .wr_valid(wv), .wr_ready(wr), .wr_data(wd), .wr_be(wb),
@@ -5749,12 +5640,13 @@ module sdr_mem (
 endmodule
 ";
 
-/// `SDR_BRIDGE` and `sdram_burst` elaborated, once a run: leaked, as a
+/// `SDR_MEM`, its bridge and `sdram_burst` elaborated, once a run: leaked, as a
 /// simulator of it must outlive the bench that holds it.
 fn sdr_design() -> &'static Design {
     let mut all = vec![
         read("ip/memory/sdram_burst/rtl/sdram_burst.v"),
-        ("sdr_bridge.v".to_owned(), SDR_BRIDGE.to_owned()),
+        read("ip/memory/sdram_burst/rtl/sdram_dw_bridge.v"),
+        ("sdr_mem.v".to_owned(), SDR_MEM.to_owned()),
     ];
     let mut map = SourceMap::new();
     let mut diags = Diagnostics::new();

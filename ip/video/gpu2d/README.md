@@ -1266,7 +1266,7 @@ the share of the 926-clock budget:
 | SDRAM | 983 / 962 | **915 / 897** |
 | shared, 100 MHz | 2 366 / 2 362 | **1 809 / 1 655** |
 | shared, 166.7 MHz | 1 753 / 1 708 | **1 324 / 1 234** |
-| `sdram_burst` (below) | — | 914 / 897 |
+| `sdram_burst` (below), one group / **`sdram_dw_bridge`** | — | 914 / 897 / **911 / 896** |
 
 | H.264: parts / ref4 / pan, a macroblock | before | after |
 |---|---|---|
@@ -1274,7 +1274,7 @@ the share of the 926-clock budget:
 | SDRAM | 1 868 / 1 746 / 1 215 | **1 721 / 1 600 / 990** (186 / 173 / 107 %) |
 | shared, 100 MHz | 4 640 / 4 414 / 3 014 | **4 216 / 3 918 / 2 324** |
 | shared, 166.7 MHz | 3 390 / 3 147 / 2 120 | **3 070 / 2 826 / 1 758** (332 / 305 / 190 %) |
-| `sdram_burst` (below) | — | 3 016 / 2 727 / 1 569 |
+| `sdram_burst` (below), one group / **`sdram_dw_bridge`** | — | 3 016 / 2 727 / 1 569 / **2 146 / 1 921 / 1 043** |
 
 | MPEG-2: ip / ipb / pan, a macroblock, of 2 469 | before (*MPEG-2 through the bridge*'s after) | after |
 |---|---|---|
@@ -1282,7 +1282,7 @@ the share of the 926-clock budget:
 | SDRAM | 1 236 / 1 455 / 1 338 | **1 112 / 1 334 / 1 194** (45 / 54 / 48 %) |
 | shared, 100 MHz | 3 273 / 3 878 / 3 550 | **2 544 / 3 202 / 2 788** (103 / 130 / 113 %) |
 | shared, 166.7 MHz | 2 361 / 2 827 / 2 546 | **1 871 / 2 317 / 2 027** (76 / 94 / 82 %) |
-| `sdram_burst` (below) | — | 1 515 / 1 995 / 1 649 (61 / 81 / 67 %) |
+| `sdram_burst` (below), one group / **`sdram_dw_bridge`** | — | 1 515 / 1 995 / 1 649 (61 / 81 / 67 %) / **1 078 / 1 273 / 1 161 (44 / 52 / 47 %)** |
 
 So: **JPEG now decodes at its own pace against the SDRAM model** (897
 clocks an MCU on the portrait, against 896 with a memory that answers at
@@ -1343,25 +1343,29 @@ on the real controller: `sdram_burst` at 100 MHz, CAS latency 3, one
 client port, on the part's model its own tests hold it to
 (`tests/sdram_model`), in step with the GPU's clock, every doubleword it
 reads back held to what the GPU wrote there. Between the GPU's port and
-the controller is a test-only bridge (`SDR_BRIDGE` in the test: no
-package has one): a read asks for the rest of its aligned group of four
-doublewords (up to 16 words) and answers each from that burst as its
-words arrive; a write is posted as one four-word burst; one command at a
-time. The figures are in the tables' last rows. **JPEG is the model's,
-to the clock** (897), its writes posted; **MPEG-2 is 36 to 50 % slower
-than the model says and H.264 58 to 75 %**: on `ipb_64x48` the sequencer
-spent 142 149 clocks reading against the model's 68 013, 16.0 clocks a
-doubleword where the model's average is 7.7 (9 for a fresh read, 4 for
-a run's next). *Why, by reading, not measured apart:* the bridge keeps one read
-in the controller at a time, and a read's first word comes after the
-controller's command buffer, two arbiter steps, its queue, ACTIVE when
-the row is not open, READ, the CAS latency and the PHY's four cycles —
-so the model's fresh read is optimistic for this bridge by about half.
-A bridge that kept the next group's read queued in the controller while
-the one before arrives (the controller chains bursts with no gap, its
-README's *Bursts that the next command ends*) would close part of it;
-it is the SoC's bridge to write, and the model's 9 clocks should be
-read as what such a bridge would have to reach.
+the controller was first a test-only bridge with one group: a read asked
+for the rest of its aligned four doublewords and the next was asked for
+only once that burst was all in. With it **JPEG was the model's, to the
+clock** (897), its writes posted, and **MPEG-2 36 to 50 % slower than the
+model said and H.264 58 to 75 %**: on `ipb_64x48` 17.3 clocks a
+doubleword read. Measured since (12 December 2026): a fresh read is 14
+clocks from the controller taking its command to its first word, and
+with one read in the controller at a time every prediction row paid all
+of it; row misses were under 3 % of the run.
+
+That bridge is now the package's own, `sdram_dw_bridge`
+(`ip/memory/sdram_burst/README.md`, *A 64-bit master*): eight groups,
+and **the next two lines of a tile read ahead** while the master uses one,
+so the controller has the next rows' bursts queued; a line read ahead is
+as long as the master used of the line above. The tables' last rows give
+both, *one group / `sdram_dw_bridge`*: MPEG-2 28 to 36 % fewer clocks a
+macroblock (6.6 clocks a doubleword read on `ipb_64x48`), now **below the
+SDRAM model's** 1 112 / 1 334 / 1 194; H.264 29 to 34 % fewer, still
+above the model's (its reads come from `h264_inter`'s cache, only the
+words it lacks, so the next line is less often the next request); JPEG
+as it was, its reads only the stream's. With sixteen groups H.264's
+`p_64x48_ref4` is 1 802 and MPEG-2's `ipb_64x48` 1 258 (*measured*; the
+bridge's default stays eight, its size not yet measured).
 
 What these figures are not: the pictures are 64 x 48 to 192 x 256, so
 a stream's start is in the count; the shared runs are the model's; the
@@ -2467,9 +2471,10 @@ Not proved:
   shape forbids it, and the SDRAM bridge has to make up for it. It is
   now what bounds MPEG-2 and H.264 against the memory: each prediction
   row is a fresh read, one at a time (*Writes, posted*'s *What is
-  left*); and a bridge to `sdram_burst` that keeps one read in the
-  controller at a time is measured there at twice the model's clocks a
-  read.
+  left*); a bridge to `sdram_burst` that kept one read in the
+  controller at a time measured twice the model's clocks a read, and
+  `sdram_dw_bridge`, which reads the next lines ahead, 6.6 clocks a
+  doubleword on MPEG-2 (*On `sdram_burst` itself*).
 * **The display reading the ring of lines past `SCAN_WHI` mid-line**:
   a line must not cross it.
 * **Timing at 100 MHz** for the build with JPEG and MPEG-2: *Routed

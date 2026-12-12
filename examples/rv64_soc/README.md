@@ -102,8 +102,11 @@ the core's data port and the devices' master ports through an arbiter,
 the GPU first ([The arbiter](#the-arbiter)). A board whose memory has one port needs a
 second arbiter, between fetches and data, which is not written; a board
 also needs a memory controller, which the library has for SDRAM and
-HyperRAM but not wired here. So this is a system to simulate, and
-**not yet something to put on a part**.
+HyperRAM but not wired here (for SDRAM, with a bridge from this port's
+shape to the controller's: `sdram_burst`'s `sdram_dw_bridge`, which
+reads ahead and so must see every write to the part: below both
+arbiters, where every master's accesses pass). So this is a system to
+simulate, and **not yet something to put on a part**.
 
 Every address decode compares every bit above its window: an untranslated
 address on this core is the full 64-bit effective address, and a stray
