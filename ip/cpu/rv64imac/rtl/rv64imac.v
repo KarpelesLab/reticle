@@ -2458,6 +2458,9 @@ module rv64imac #(
         .flush_all (tlb_flush_all),
         .fasid     (m_asid_val),
         .vpn       (f_vpn),
+        .va        (27'd0),
+        .vneg      (1'b0),
+        .vc        (1'b0),
         .asid      (satp_asid),
         .asid_new  (satp_we),
         .hit       (it_hit),
@@ -2480,13 +2483,26 @@ module rv64imac #(
         .wperm     (fill_wperm)
     );
 
-    rv64imac_tlb #(.BITS(TLB_BITS), .ASIDW(ASIDLEN)) u_dtlb (
+    // The data TLB is looked up on rs1 and the immediate rather than on
+    // their sum (`SUMVPN`): `x_addr` is rs1 plus a 12-bit immediate sign-
+    // extended, for every access (an AMO's is zero), so its bits 38:12 are
+    // rs1's plus all ones or all zeros plus the carry out of the low
+    // twelve (`x_c12`). The adder's carry chain was in front of the
+    // comparison, the latest path of the feature builds after the PMP
+    // work. (For an instruction that is not an access the lookup is of
+    // something else, and nothing reads it: `dt_sel` is used only for an
+    // access.)
+    wire [12:0] x_lo12 = {1'b0, x_r1[11:0]} + {1'b0, x_imm64[11:0]};
+    rv64imac_tlb #(.BITS(TLB_BITS), .ASIDW(ASIDLEN), .SUMVPN(1)) u_dtlb (
         .clk       (clk),
         .rst_n     (rst_n),
         .flush     (tlb_flush),
         .flush_all (tlb_flush_all),
         .fasid     (m_asid_val),
         .vpn       (x_addr[38:12]),
+        .va        (x_r1[38:12]),
+        .vneg      (x_imm[31]),
+        .vc        (x_lo12[12]),
         .asid      (satp_asid),
         .asid_new  (satp_we),
         .hit       (),

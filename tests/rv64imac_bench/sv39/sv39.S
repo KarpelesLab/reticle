@@ -57,6 +57,14 @@ _start:
     PTE(l0, 12, page_a, PTE_V | PTE_W | PTE_A | PTE_D)              // W without R
     PTE(l0, 13, page_a, PTE_V)                                      // pointer at level 0
     PTE(l0, 14, page_a, PTE_V | PTE_R | PTE_A)
+    // For checks 74 to 76: PAGE(32) and PAGE(33), side by side, on
+    // page_b and page_a; l1[4], a megapage over PA 0..2 MiB, and l1[5]
+    // after it, through l0 again, whose l0[0] is page_b.
+    PTE(l0, 32, page_b, PTE_V | PTE_R | PTE_W | PTE_A | PTE_D)
+    PTE(l0, 33, page_a, PTE_V | PTE_R | PTE_W | PTE_A | PTE_D)
+    PTE(l0, 0, page_b, PTE_V | PTE_R | PTE_W | PTE_A | PTE_D)
+    PTE_RAW(l1, 4, PTE_V | PTE_R | PTE_W | PTE_A | PTE_D)
+    PTE(l1, 5, l0, PTE_V)
     la t1, l0
     ld t0, 14 * 8(t1)
     li t2, 1 << 60                                                  // a reserved bit (60:54)
@@ -199,6 +207,37 @@ s_1:
     .word 0x18000073            // sfence.w.inval
     .word 0x18100073            // sfence.inval.ir
 1:  NOTRAP(66)
+
+    // ---- an offset that carries the address into the next page -------------
+    // The data TLB is looked up on rs1 and the offset, not on their sum,
+    // so these reach a page through an offset whose sum carries into, or
+    // borrows from, the page number, with the page rs1 is in already in
+    // the TLB, mapped elsewhere. Markers at the last doubleword of each
+    // physical page: page_a's 0xA0A0, page_b's 0xB0B0.
+    li t0, PAGE(1) + 0x800
+    li t1, 0xA0A0
+    sd t1, 0x7F8(t0)
+    li t0, PAGE(32) + 0x800
+    li t1, 0xB0B0
+    sd t1, 0x7F8(t0)
+    // 74: from the last doubleword of PAGE(32) (page_b), +8 is PAGE(33)'s
+    //     first (page_a's 0x1111).
+    li t0, PAGE(32) + 0xFF8
+    ld t1, 8(t0)
+    CHECKI(t1, 0x1111, 74)
+    // 75: from PAGE(33)'s first doubleword, -8 is PAGE(32)'s last.
+    li t0, PAGE(33)
+    ld t1, -8(t0)
+    CHECKI(t1, 0xB0B0, 75)
+    // 76: the megapage at l1[4] (PA 0..2 MiB) in the TLB, entered at an
+    //     address whose level-0 index has its top bit set; from its last
+    //     doubleword, +8 is the first of the next megapage, l1[5]'s l0[0]:
+    //     page_b's 0xBBBB.
+    li t0, KBASE + 0x800000 + 0x100000
+    ld t1, 0(t0)
+    li t0, KBASE + 0xA00000 - 8
+    ld t1, 8(t0)
+    CHECKI(t1, 0xBBBB, 76)
 
     // ---- Svnapot: a 64 KiB NAPOT leaf over sixteen pages ----------------
     // l0[16..31] all hold one NAPOT PTE (N set, ppn[3:0]=1000) for the

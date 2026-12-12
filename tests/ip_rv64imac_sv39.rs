@@ -178,6 +178,27 @@ struct Fault {
 }
 
 const FAULTS: &[Fault] = &[
+    // The data TLB is looked up on rs1 and the immediate, not their sum
+    // (2026-12-12): the carries the sum would have are each planted wrong,
+    // and sv39.S's checks 74 to 76 reach a page through such a carry.
+    Fault {
+        name: "the data TLB drops the carry out of the page offset",
+        file: "rv64imac.v",
+        find: ".vc        (x_lo12[12]),",
+        replace: ".vc        (1'b0),",
+    },
+    Fault {
+        name: "the data TLB takes a negative offset as positive",
+        file: "rv64imac.v",
+        find: ".vneg      (x_imm[31]),",
+        replace: ".vneg      (1'b0),",
+    },
+    Fault {
+        name: "the data TLB carries into a megapage's index as if into its offset",
+        file: "rv64imac_tlb.v",
+        find: "wire        s_f9  = ~(|s_k[17:10]) & (s_x[9] == s_c9);",
+        replace: "wire        s_f9  = ~(|s_k[17:10]) & (s_x[9] == s_g[8]);",
+    },
     Fault {
         name: "medeleg is ignored",
         file: "rv64imac.v",

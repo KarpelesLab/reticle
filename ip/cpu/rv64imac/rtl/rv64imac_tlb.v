@@ -49,13 +49,25 @@
 //   so the core raises `asid_new` with the edge `asid` changes on, and in
 //   the clock after it every lookup misses.
 //
+//   Sum-addressed lookup (`SUMVPN = 1`): `sel` is found for the page of
+//   `va` + the sign extension `vneg` + the carry `vc` (the address's bits
+//   38:12, as rs1 + a 12-bit immediate makes them), without that sum's
+//   carry chain: a tag equals a sum exactly when each bit's carry in, as
+//   `va ^ b ^ tag` needs it, is the carry out of the bit below as the tag
+//   makes it, and the carry into the first bit of each field compared is
+//   the real one (`vc`, or an AND or OR of `va`'s bits below, since the
+//   other addend is all ones or all zeros). `hit`, `ppn` and `perm` are
+//   still of `vpn`, which the core then gives the sum itself.
+//
 // What it does not do
 //   Nothing kept across a matching flush.
 module rv64imac_tlb #(
     // log2 of the number of entries.
     parameter BITS  = 2,
     // Width of the ASID tag.
-    parameter ASIDW = 16
+    parameter ASIDW = 16,
+    // `sel` from `va`, `vneg` and `vc` rather than from `vpn` (above).
+    parameter SUMVPN = 0
 ) (
     input  wire             clk,
     input  wire             rst_n,
@@ -64,6 +76,9 @@ module rv64imac_tlb #(
     input  wire [ASIDW-1:0] fasid,       // the ASID an ASID-specific flush names
 
     input  wire [26:0]      vpn,
+    input  wire [26:0]      va,          // with SUMVPN: vpn = va + {27{vneg}} + vc
+    input  wire             vneg,
+    input  wire             vc,
     input  wire [ASIDW-1:0] asid,        // the current satp.ASID, for the lookup
     input  wire             asid_new,    // `asid` may change on this edge
     output reg              hit,
@@ -106,6 +121,14 @@ module rv64imac_tlb #(
     endfunction
 
     reg [BITS-1:0] victim;
+
+    // For SUMVPN: the carry into each field's first bit (0, 4, 9, 18) of
+    // va + {27{vneg}} + vc. Adding all ones carries out of a field unless
+    // it and the carry in are all zero; adding zeros, only if it is all
+    // ones and the carry in is one.
+    wire s_c4  = vneg ? (vc | (|va[3:0]))  : (vc & (&va[3:0]));
+    wire s_c9  = vneg ? (vc | (|va[8:0]))  : (vc & (&va[8:0]));
+    wire s_c18 = vneg ? (vc | (|va[17:0])) : (vc & (&va[17:0]));
 
     wire [N-1:0]    match;
     wire [N*44-1:0] ppns;
@@ -156,11 +179,25 @@ module rv64imac_tlb #(
                 else                             asid_ok <= e_global | (e_asid == asid);
             end
 
-            assign match[gi] = v & asid_ok
-                             & (e_vpn[26:18] == vpn[26:18])
-                             & ((e_lvl == 2'd2) | (e_vpn[17:9] == vpn[17:9]))
-                             & ((e_lvl != 2'd0) | (e_napot ? (e_vpn[8:4] == vpn[8:4])
-                                                           : (e_vpn[8:0] == vpn[8:0])));
+            // With SUMVPN, bit i of the sum is the tag's exactly when the
+            // carry into i is `s_x[i]`; it is, given the bits below match,
+            // when it is `s_g[i-1]`, and at a field's first bit when it is
+            // the real carry.
+            wire [26:0] s_b = {27{vneg}};
+            wire [26:0] s_x = va ^ s_b ^ e_vpn;
+            wire [26:0] s_g = (va & s_b) | ((va | s_b) & ~e_vpn);
+            wire [26:0] s_k = s_x ^ {s_g[25:0], vc};   // 0 where a bit holds
+            wire        s_f18 = ~(|s_k[26:19]) & (s_x[18] == s_c18);
+            wire        s_f9  = ~(|s_k[17:10]) & (s_x[9] == s_c9);
+            wire        s_f4  = ~(|s_k[8:5])   & (s_x[4] == s_c4);
+            wire        s_f0  = ~(|s_k[3:0]);
+            wire        m_hi  = (SUMVPN != 0) ? s_f18 : (e_vpn[26:18] == vpn[26:18]);
+            wire        m_mid = (SUMVPN != 0) ? s_f9  : (e_vpn[17:9] == vpn[17:9]);
+            wire        m_nap = (SUMVPN != 0) ? s_f4  : (e_vpn[8:4] == vpn[8:4]);
+            wire        m_lo  = (SUMVPN != 0) ? s_f0  : (e_vpn[3:0] == vpn[3:0]);
+            assign match[gi] = v & asid_ok & m_hi
+                             & ((e_lvl == 2'd2) | m_mid)
+                             & ((e_lvl != 2'd0) | (m_nap & (e_napot | m_lo)));
             assign ppns[gi*44 +: 44]  = page(e_lvl, e_napot, e_ppn, vpn);
             assign rppns[gi*44 +: 44] = page(e_lvl, e_napot, e_ppn, rvpn);
             assign perms[gi*6 +: 6] = e_perm;
