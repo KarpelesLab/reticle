@@ -98,7 +98,16 @@ module snes_console #(
     // nothing, the memory streams fold away and every memory keeps its
     // plain ports, so the console is byte-for-byte the one without it. A
     // board top takes the default; `tests/snes_savestate.rs` sets it to 1.
-    parameter SS_ENABLE = 0
+    parameter SS_ENABLE = 0,
+    // The save-state port's two waits, in clocks (1 to 31; below).
+    // SS_LOAD is how long a restore holds the vector on the registers it
+    // loads: **more than the largest multicycle exception the board
+    // gives the console**, which is the sound processor's four.
+    // SS_SETTLE is how long the console stands still before it loads and
+    // before it runs again: at least the same, and with the ROM outside
+    // at least twelve, which is `rom_quiet`'s promise.
+    parameter SS_LOAD   = 8,
+    parameter SS_SETTLE = 12
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -171,23 +180,87 @@ module snes_console #(
     // that is not in a block RAM: `snes_main`'s vector (the processor chip
     // and the board glue), the picture unit's, the sound module's, and this
     // file's clock-enable phase and sync registers. Reading `ss_o` is
-    // combinational; to restore, drive `ss_i` and raise `ss_we` for one
-    // clock while paused — every block loads ahead of its frozen update.
+    // combinational. The writable memories cannot ride a wire, so each
+    // has an addressed stream that borrows the memory's one read/write
+    // port: the work RAM (`ss_wram_*`), the sound RAM (`ss_aram_*`), the
+    // picture unit's VRAM, CGRAM, OAM, sprite line buffer and sprite list
+    // (`ss_vram_*` … `ss_objlist_*`), the sound DSP's registers, voice
+    // state and echo history (`ss_dsp_*`), and the processor chip's DMA
+    // channel files (`ss_ch_*`). The battery SRAM is read and written
+    // through the board's own `save_*` port, which `pause` lets through
+    // the same way `hold` does. The immutable ROM is reloaded from its
+    // image, not saved. Width of `ss_o`/`ss_i` is 4692.
     //
-    // The writable memories cannot ride a wire, so each has an addressed
-    // stream that borrows the memory's one read/write port: the work RAM
-    // (`ss_wram_*`), the sound RAM (`ss_aram_*`), the picture unit's VRAM,
-    // CGRAM, OAM, sprite line buffer and sprite list (`ss_vram_*` …
-    // `ss_objlist_*`), the sound DSP's registers, voice state and echo
-    // history (`ss_dsp_*`), and the processor chip's DMA channel files
-    // (`ss_ch_*`). The battery SRAM is read and written through the board's
-    // own `save_*` port, which `pause` lets through the same way `hold`
-    // does. The immutable ROM is reloaded from its image, not saved. Width
-    // of `ss_o`/`ss_i` is 4692.
+    // What a board does, and all it has to get right:
+    //
+    //   to save     raise `pause`; wait 2048 clocks; read `ss_o` and
+    //               read the memories out through their streams; lower
+    //               `pause`.
+    //   to restore  raise `pause`; wait 2048 clocks; write the memories
+    //               through their streams; give the vector on `ss_i`
+    //               with `ss_we` high **for one clock**; lower `pause`,
+    //               in the next clock if it likes. The memories and the
+    //               vector can be in the other order.
+    //
+    // The 2048 clocks are the sound DSP's: it runs the sample it is in to
+    // its end, which is the one point its state is whole, and until then
+    // it reads and writes the sound RAM a stream would be borrowing. The
+    // streams are the board's only while `pause` is high, and so is
+    // battery RAM. Everything else the console sees to itself, because a
+    // board cannot be relied on to count clocks it has no way to check:
+    //
+    //   * **The vector is taken into a register here in the clock of
+    //     `ss_we`** and loaded from there, so `ss_i` need be right in
+    //     that one clock only. The console then stands still for
+    //     SS_SETTLE clocks and holds the load for SS_LOAD more. A load
+    //     of one clock would not do on a part: the two multicycle
+    //     exceptions a board gives the console (README.md, "Timing")
+    //     end at the registers of the two processors, the paths from the
+    //     vector to those registers are among the paths they relax, and
+    //     a register given four periods to take a value cannot be asked
+    //     to take it in one. Held for SS_LOAD clocks, every register has
+    //     the vector by the last of them whatever it caught in the
+    //     first; nothing can move meanwhile, because every enable is low
+    //     and every register that loads on every clock is itself loading
+    //     the vector. No simulation can show this either way.
+    //   * **After `pause` falls, or a load ends, the console runs
+    //     SS_SETTLE clocks later and not at once.** A stream leaves its
+    //     memory's read register holding the stream's last word, and the
+    //     register is the array's own, so it is not in the vector: those
+    //     clocks let each memory read again at the address the console
+    //     had, and give the paths out of the restored registers their
+    //     periods before the first enable.
+    //   * **With the ROM outside (ROM_INTERNAL = 0) it also waits for
+    //     the ROM.** The ROM port's registers are not in the vector and
+    //     are not stopped: after a restore the processor's address is
+    //     the saved one, the port asks the memory for that byte, and
+    //     the console does not run until it has come, however long the
+    //     memory takes. (It used to run when `pause` fell, and four
+    //     clocks after a restore the processor was given the byte the
+    //     port had before: `rom_late`.) While the console stands still
+    //     with `pause` high `rom_quiet` is high, so a memory with
+    //     housekeeping does it then, and SS_SETTLE is what keeps the
+    //     promise `rom_quiet` makes of the twelve clocks after.
+    //   * **A clock that is a master clock is finished before anything
+    //     stops.** `pause` rising in a clock where `mclk_en` is high
+    //     takes effect in the next: the processor chip acts on that
+    //     master clock, so the picture unit must see its dot and its
+    //     register write too.
+    //
+    // `ss_busy` is high while the console is stopped by any of this: from
+    // the clock `pause` rises or `ss_we` comes, until the clock it runs
+    // again. A board need not look at it. A board that wants to know when
+    // the console is running again, or a test that lines two runs up,
+    // does.
+    //
+    // What is still the board's: the 2048 clocks (`ss_busy` does not say
+    // when the sound DSP is done); the serial transmitter (snes_main.v);
+    // and the image the ROM is reloaded from.
     input  wire          pause,
     output wire [4691:0] ss_o,
     input  wire [4691:0] ss_i,
     input  wire          ss_we,
+    output wire          ss_busy,
 
     // Processor-chip DMA channel files (12 bytes each, 8 channels).
     input  wire [2:0]    ss_ch_addr,
@@ -270,9 +343,14 @@ module snes_console #(
     localparam C_HZEROQ = SS_CGLUE + 35;   // h_zero_q
     localparam C_BLKLN  = SS_CGLUE + 36;   // blank_line [2:0]
 
-    wire ss_load  = (SS_ENABLE != 0) & ss_we;
     wire pause_g  = (SS_ENABLE != 0) & pause;
-    wire [4691:0] ss_i_g = (SS_ENABLE != 0) ? ss_i : 4692'd0;
+    wire ss_we_g  = (SS_ENABLE != 0) & ss_we;
+    // From the save-state sequencer, below the master clock.
+    wire          ss_load;    // the vector is on the registers it loads
+    wire          ss_stop;    // nothing advances in this clock
+    wire          ss_idle;    // ... nor for twelve clocks after it
+    wire [4691:0] ss_i_g;     // the vector, held
+    wire          rom_pending;
     // -----------------------------------------------------------------
     // Reset: a register, so that `hold` is a clean edge for everything.
     // -----------------------------------------------------------------
@@ -285,10 +363,12 @@ module snes_console #(
     // -----------------------------------------------------------------
     // The master clock.
     // -----------------------------------------------------------------
-    // While `pause` is high the counter holds and the enable is forced
+    // While the console is stopped the counter holds and the enable is
     // low, so every block that runs on `mclk_en` — the processor chip, the
     // dot-enable phase in `snes_main`, and so the picture unit — freezes
-    // without losing the phase the counter stands at. A restore loads both.
+    // without losing the phase the counter stands at. `ss_stop` is never
+    // high in a clock where `mclk_en` is: that clock is a master clock
+    // to the processor chip, and it is one to everything.
     reg [2:0] mclk_cnt;
     reg       mclk_q;
     always @(posedge clk or negedge run) begin
@@ -296,9 +376,12 @@ module snes_console #(
             mclk_cnt <= 3'd0;
             mclk_q   <= 1'b0;
         end else if (ss_load) begin
+            // The enable itself is not loaded. It is low in any vector
+            // read while the console stood still, and one that is not
+            // must not enable a console in the middle of its load.
             mclk_cnt <= ss_i_g[C_MCNT +: 3];
-            mclk_q   <= ss_i_g[C_MQ];
-        end else if (pause_g) begin
+            mclk_q   <= 1'b0;
+        end else if (ss_stop) begin
             mclk_q   <= 1'b0;
         end else begin
             mclk_cnt <= (mclk_cnt == MCLK_DIV - 1) ? 3'd0 : mclk_cnt + 3'd1;
@@ -316,18 +399,18 @@ module snes_console #(
     reg  [23:0] aclk_acc;
     wire [24:0] aclk_sum = {1'b0, aclk_acc} + ACLK_INC;
     reg         aclk_en;
-    // Paused, the accumulator holds and `aclk_en` is forced low: the
+    // Stopped, the accumulator holds and `aclk_en` is forced low: the
     // processor stops, and its enable going low lets the DSP (whose hold,
     // `stall`, is `aclk_en`) run the current sample to completion and park
-    // idle — the one point its save is valid. A restore loads both.
+    // idle — the one point its save is valid.
     always @(posedge clk or negedge run) begin
         if (!run) begin
             aclk_acc <= 24'd0;
             aclk_en  <= 1'b0;
         end else if (ss_load) begin
             aclk_acc <= ss_i_g[C_AACC +: 24];
-            aclk_en  <= ss_i_g[C_AEN];
-        end else if (pause_g) begin
+            aclk_en  <= 1'b0;   // as `mclk_q`
+        end else if (ss_stop) begin
             aclk_en  <= 1'b0;
         end else begin
             aclk_acc <= aclk_sum[23:0];
@@ -336,6 +419,91 @@ module snes_console #(
     end
     assign ss_o[C_AACC +: 24] = aclk_acc;
     assign ss_o[C_AEN]        = aclk_en;
+
+    // -----------------------------------------------------------------
+    // The save-state sequencer: when the console stands still, and when
+    // a vector is on its registers. The port's comment says why.
+    //
+    //   S_RUN     running
+    //   S_STILL   stopped, counting SS_SETTLE clocks that begin again
+    //             while `pause` is high; then, when the ROM port has
+    //             its byte, to S_RUN
+    //   S_WAIT    a vector has come: SS_SETTLE clocks, then
+    //   S_LOAD    SS_LOAD clocks of `ss_load`, then S_STILL
+    // -----------------------------------------------------------------
+    generate
+        if (SS_ENABLE != 0) begin : g_ss
+            localparam [1:0] S_RUN = 2'd0, S_STILL = 2'd1, S_WAIT = 2'd2, S_LOAD = 2'd3;
+            reg [4691:0] vec_q;
+            reg [1:0]    state;
+            reg [4:0]    count;
+            reg [3:0]    calm;    // clocks stood still with `pause` high, to 15
+            wire         still = (state == S_STILL);
+            always @(posedge clk) begin
+                if (ss_we_g) vec_q <= ss_i;
+            end
+            always @(posedge clk or negedge run) begin
+                if (!run) begin
+                    state <= S_RUN;
+                    count <= 5'd0;
+                end else if (ss_we_g) begin
+                    state <= S_WAIT;
+                    count <= SS_SETTLE - 1;
+                end else begin
+                    case (state)
+                        S_WAIT: begin
+                            count <= count - 5'd1;
+                            if (count == 5'd0) begin
+                                state <= S_LOAD;
+                                count <= SS_LOAD - 1;
+                            end
+                        end
+                        S_LOAD: begin
+                            count <= count - 5'd1;
+                            if (count == 5'd0) begin
+                                state <= S_STILL;
+                                count <= SS_SETTLE - 1;
+                            end
+                        end
+                        S_STILL: begin
+                            if (pause_g)             count <= SS_SETTLE - 1;
+                            else if (count != 5'd0)  count <= count - 5'd1;
+                            else if (!rom_pending)   state <= S_RUN;
+                        end
+                        default: begin
+                            if (pause_g) begin
+                                state <= S_STILL;
+                                count <= SS_SETTLE - 1;
+                            end
+                        end
+                    endcase
+                end
+            end
+            // The processor chip's last master clock is five clocks
+            // reaching the ROM port (the core's enable, the core, its
+            // registered bus, the port). Fifteen clocks still is past it.
+            always @(posedge clk or negedge run) begin
+                if (!run)                         calm <= 4'd0;
+                else if (!(still & pause_g))      calm <= 4'd0;
+                else if (calm != 4'd15)           calm <= calm + 4'd1;
+            end
+            assign ss_busy = pause_g | (state != S_RUN);
+            assign ss_load = (state == S_LOAD);
+            assign ss_stop = ss_busy & ~mclk_q;
+            // Nothing has moved for fifteen clocks, no vector has come,
+            // and one that comes now waits SS_SETTLE clocks before it
+            // loads, as the console does after `pause` falls before it
+            // runs: no bus cycle can begin for that long.
+            assign ss_idle = still & pause_g & ~ss_we_g & (calm == 4'd15);
+            assign ss_i_g  = vec_q;
+        end else begin : g_no_ss
+            assign ss_busy = 1'b0;
+            assign ss_load = 1'b0;
+            assign ss_stop = 1'b0;
+            assign ss_idle = 1'b0;
+            assign ss_i_g  = 4692'd0;
+        end
+    endgenerate
 
     // -----------------------------------------------------------------
     // The three pieces
@@ -349,6 +517,8 @@ module snes_console #(
     wire [1:0]  apu_port_addr;
     wire [7:0]  apu_port_din, apu_port_dout;
     wire        apu_port_rd, apu_port_wr;
+    wire        ppu_ss_wr = pause_g & (ss_vram_we | ss_cgram_we | ss_oam_we
+                                       | ss_objbuf_we | ss_objlist_we);
 
     snes_main #(
         .ROM_FILE  (ROM_FILE),
@@ -395,9 +565,11 @@ module snes_console #(
         .rom_ready     (rom_ready),
         .rom_late      (rom_late),
         .rom_quiet     (rom_quiet),
+        .rom_pending   (rom_pending),
+        .rom_idle      (ss_idle),
         // The battery RAM is the board's while held, and the save-state
         // host's while paused — the same side port, one state or the other.
-        .save_en       ((~run) | pause_g),
+        .save_en       ((~run) | (pause_g & ss_stop)),
         .save_addr     (save_addr),
         .save_we       (save_we),
         .save_din      (save_din),
@@ -448,29 +620,34 @@ module snes_console #(
         .pix_y     (vid_y),
         .pix_rgb   (vid_rgb),
         .hires     (),
-        // Save-state: `ss_en` pauses the block and opens its memory ports.
+        // Save-state: `ss_en` pauses the block and opens its memory ports,
+        // for as long as the console stands still, which is longer than
+        // `pause` is high; the streams write only while `pause` is. A
+        // stream's write in the clock `pause` rises lands even if that
+        // clock is a master clock: the unit then misses a dot of a state
+        // that is being replaced.
         .ss_o          (ss_o[SS_PPU +: SS_PPU_W]),
         .ss_i          (ss_i_g[SS_PPU +: SS_PPU_W]),
         .ss_we         (ss_load),
-        .ss_en         (pause_g),
+        .ss_en         (ss_stop | ppu_ss_wr),
         .ss_vram_addr  (ss_vram_addr),
-        .ss_vram_we    (ss_vram_we),
+        .ss_vram_we    (ss_vram_we & pause_g),
         .ss_vram_wdata (ss_vram_wdata),
         .ss_vram_rdata (ss_vram_rdata),
         .ss_cgram_addr (ss_cgram_addr),
-        .ss_cgram_we   (ss_cgram_we),
+        .ss_cgram_we   (ss_cgram_we & pause_g),
         .ss_cgram_wdata(ss_cgram_wdata),
         .ss_cgram_rdata(ss_cgram_rdata),
         .ss_oam_addr   (ss_oam_addr),
-        .ss_oam_we     (ss_oam_we),
+        .ss_oam_we     (ss_oam_we & pause_g),
         .ss_oam_wdata  (ss_oam_wdata),
         .ss_oam_rdata  (ss_oam_rdata),
         .ss_objbuf_addr (ss_objbuf_addr),
-        .ss_objbuf_we   (ss_objbuf_we),
+        .ss_objbuf_we   (ss_objbuf_we & pause_g),
         .ss_objbuf_wdata(ss_objbuf_wdata),
         .ss_objbuf_rdata(ss_objbuf_rdata),
         .ss_objlist_addr (ss_objlist_addr),
-        .ss_objlist_we   (ss_objlist_we),
+        .ss_objlist_we   (ss_objlist_we & pause_g),
         .ss_objlist_wdata(ss_objlist_wdata),
         .ss_objlist_rdata(ss_objlist_rdata)
     );

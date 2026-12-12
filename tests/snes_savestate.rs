@@ -28,16 +28,29 @@
 //! sample to the end and park idle, which is the one point its save is valid;
 //! the test steps a settling window after raising `pause` for that reason.
 //!
-//! The block-RAM read-data registers (work RAM's, the sound RAM's) are the
-//! arrays' own output registers, so they are not in `ss_o`. Streaming a RAM
-//! out through the shared read port disturbs them, so both the save and the
-//! restore end by stepping a short "prime" window with `pause` still high:
-//! each register refills from the frozen functional address it will read on,
-//! leaving the two paths in the same state at the instant `pause` falls.
+//! **What a board has to count, and what it does not.** A save and a
+//! restore each wait 2048 clocks after raising `pause`, for the DSP; that
+//! is the board's and the tests' `pause_and_settle`. Nothing else is
+//! counted here, because the
+//! console counts it (`snes_console.v`, at the port): it takes the vector
+//! into a register in the one clock of `ss_we` and holds the load on its
+//! registers for as long as the board's multicycle exceptions need; it
+//! stands still for some clocks after `pause` falls, so that each block
+//! RAM's read register — the array's own, not in `ss_o`, and left by a
+//! stream holding the stream's last word — reads again at the address the
+//! console had; and with the ROM outside it does not run until the ROM
+//! port has the byte at the restored address. These tests used to step a
+//! four-clock "prime" with `pause` high before every release, and with the
+//! ROM outside four was too few. They now lower `pause` in the clock after
+//! `ss_we`, put something else on `ss_i`, and wait for `ss_busy`.
 //!
 //! | Test | What it proves |
 //! |------|----------------|
 //! | `the_whole_console_saves_runs_restores_and_replays` | a rich mid-flight state saved through the port, run on to `expected`, then restored from the saved image and run the same cycles to `actual`, is bit-for-bit identical on every watched output each clock; and restoring a corrupted memory image makes the replay differ |
+//! | `a_rom_outside_is_waited_for_and_left_alone_while_the_console_stands_still` | the same round trip with `ROM_INTERNAL = 0` and a ROM sixteen clocks slow: bit-for-bit, `rom_late` never; `rom_quiet` is high while the console stands still and no `rom_rd` comes within twelve clocks of one, the restore's own read included |
+//! | `only_the_wait_for_the_rom_keeps_a_fast_restore_from_a_stale_byte` | with both of the console's waits cut to a clock, eight restores leave `rom_late` low; with the wait for the ROM port taken out as well, it rises |
+//! | `a_console_stopped_and_let_go_draws_and_plays_what_it_would_have` | a console stopped two thousand times, in every clock of a dot, puts out the pixels and the samples of one left alone, in order; one that stops in a master clock, as the console did, loses a pixel |
+//! | `the_console_with_the_port_keeps_its_memories_in_block_ram` | mapped onto an XC7A100T with the port built and the ROM outside, VRAM, OAM, CGRAM, the line buffer, work RAM, battery RAM and the sound RAM are block RAM, and the distributed RAM is a small part of what the part has |
 //!
 //! ## What this would and would not catch
 //!
@@ -59,9 +72,22 @@
 //! reason. The serial transmitter inside `uart` has shift state on no port,
 //! so this test builds the console with `UART = 0` to exclude it (a board
 //! that keeps the UART must drain it before saving; `snes_main.v` says so).
-//! Because both the save and the restore end with the same prime window, the
-//! test proves the two paths agree on the block-RAM read registers, not that
-//! the prime rebuilds any particular byte.
+//!
+//! **No test here can see why the load is held for several clocks.** The
+//! two processors' registers are given two and four clock periods by a
+//! board's timing exceptions, and whether a one-clock load reaches them is
+//! a question of delays on a part, which a simulation does not have. What
+//! is held is what the hold must not break: that a vector taken in one
+//! clock and loaded for eight restores the console bit for bit, with
+//! `ss_i` changed under it. The two replays also prove less than they
+//! look: both runs resume through the same waits, so they show the two
+//! paths agree on the block-RAM read registers, not that a wait rebuilds
+//! any particular byte. The fourth test is the one with something outside
+//! to compare with, a console never stopped; it compares pixels and
+//! samples in order and not the clocks they came on, since a stop moves
+//! those, and the program in it writes no picture register after its
+//! first few hundred cycles, so a register write lost to a stop would
+//! pass it.
 
 #![cfg(all(feature = "verilog", feature = "sim"))]
 
@@ -76,6 +102,8 @@ use reticle::sim::compiled::{CompileOptions, CompiledSim};
 use reticle::sim::{MemoryFiles, NetHandle};
 use reticle::source::SourceMap;
 use reticle::verilog::{Dialect, ElabOptions, NoIncludes, elaborate, parse_source};
+
+mod jobs;
 
 /// The RTL the console is built from: the processor chip and its core, the
 /// picture unit, the sound module and its two cores, the serial port, and
@@ -114,14 +142,31 @@ fn example() -> Option<PathBuf> {
 }
 
 /// The console elaborated with its save-state port built (`SS_ENABLE = 1`)
-/// and the serial port left out (`UART = 0`), from the RTL files alone.
+/// and the serial port left out (`UART = 0`), from the RTL files alone, with
+/// the ROM inside.
 fn design() -> Design {
+    design_with(&[], None)
+}
+
+/// The same with more parameters set, and with one piece of the console's
+/// own source replaced when a test plants a fault.
+fn design_with(params: &[(&str, &str)], fault: Option<(&str, &str)>) -> Design {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut map = SourceMap::new();
     let mut diags = Diagnostics::new();
     let mut files = Vec::new();
     for rel in SOURCES {
-        let text = fs::read_to_string(root.join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"));
+        let mut text = fs::read_to_string(root.join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"));
+        if let Some((from, to)) = fault
+            && rel.ends_with("snes_console.v")
+        {
+            assert_eq!(
+                text.matches(from).count(),
+                1,
+                "the fault does not name exactly one place in {rel}"
+            );
+            text = text.replace(from, to);
+        }
         let id = map.add((*rel).to_owned(), &text).expect("the source fits");
         files.push(parse_source(
             &mut map,
@@ -133,10 +178,13 @@ fn design() -> Design {
     }
     assert!(!diags.has_errors(), "{}", diags.render(&map));
     let refs: Vec<_> = files.iter().collect();
-    let options = ElabOptions::new(Dialect::Verilog2005)
+    let mut options = ElabOptions::new(Dialect::Verilog2005)
         .with_top("snes_console")
         .with_param("SS_ENABLE", "1")
         .with_param("UART", "0");
+    for (name, value) in params {
+        options = options.with_param(*name, *value);
+    }
     let design = elaborate(&refs, &options, &mut diags);
     assert!(!diags.has_errors(), "{}", diags.render(&map));
     design.expect("snes_console elaborates with the save-state port on")
@@ -148,6 +196,21 @@ fn design() -> Design {
 /// spins — so the picture unit rasters, the sound module runs and the state
 /// evolves while the processor sits in a tight, deterministic loop.
 fn program_hex() -> String {
+    let image = program_image();
+    let mut out = String::from("// generated by tests/snes_savestate.rs\n");
+    let mut expect = None;
+    for (offset, byte) in &image {
+        if expect != Some(*offset) {
+            out.push_str(&format!("@{offset:04x}\n"));
+        }
+        out.push_str(&format!("{byte:02x}\n"));
+        expect = Some(offset + 1);
+    }
+    out
+}
+
+/// The same program by offset into the cartridge, for a ROM the bench holds.
+fn program_image() -> BTreeMap<u32, u8> {
     // A flat image at $8000 (LoROM: offset = address & $7FFF), with the one
     // backward branch patched by hand below.
     let mut code: Vec<u8> = Vec::new();
@@ -187,18 +250,32 @@ fn program_hex() -> String {
     }
     image.insert(0xFFFC & 0x7FFF, 0x00);
     image.insert(0xFFFD & 0x7FFF, 0x80);
-
-    let mut out = String::from("// generated by tests/snes_savestate.rs\n");
-    let mut expect = None;
-    for (offset, byte) in &image {
-        if expect != Some(*offset) {
-            out.push_str(&format!("@{offset:04x}\n"));
-        }
-        out.push_str(&format!("{byte:02x}\n"));
-        expect = Some(offset + 1);
-    }
-    out
+    image
 }
+
+/// A ROM outside the console, as slow as the port allows a board's to be
+/// without more: the byte is there `latency` clocks after `rom_rd`.
+struct ExtRom {
+    image: BTreeMap<u32, u8>,
+    latency: u64,
+    rom_addr: NetHandle,
+    rom_rd: NetHandle,
+    rom_data: NetHandle,
+    rom_ready: NetHandle,
+    rom_late: NetHandle,
+    rom_quiet: NetHandle,
+    /// Clocks until the byte asked for is there; 0 when none is owed.
+    owed: u64,
+    /// Clocks since `rom_quiet` was last high, and the fewest a `rom_rd`
+    /// ever came after one.
+    since_quiet: u64,
+    least_after_quiet: u64,
+    reads: u64,
+    quiets_while_paused: u64,
+}
+
+/// What `rom_quiet` promises: no `rom_rd` for this many clocks after it.
+const QUIET: u64 = 12;
 
 /// One addressed memory stream, as a set of nets and the addresses to walk.
 struct Stream {
@@ -224,9 +301,9 @@ struct Console<'d> {
     ss_o: NetHandle,
     ss_i: NetHandle,
     ss_we: NetHandle,
-    /// The battery-SRAM address, zeroed by the prime step; its read, write
-    /// and data lines live in the SRAM `Stream`, which `pause` lets through.
-    save_addr: NetHandle,
+    ss_busy: NetHandle,
+    /// The ROM, when the console was built with it outside.
+    rom: Option<ExtRom>,
     /// Every writable memory, in the order the save and the restore walk.
     streams: Vec<Stream>,
     /// The watched outputs, in a fixed order.
@@ -238,6 +315,11 @@ type Sample = Vec<Logic>;
 
 impl<'d> Console<'d> {
     fn boot(design: &'d Design) -> Console<'d> {
+        Console::boot_with(design, None)
+    }
+
+    /// With `latency`, the ROM is the bench's and that slow.
+    fn boot_with(design: &'d Design, latency: Option<u64>) -> Console<'d> {
         let mut files = MemoryFiles::new();
         files.insert(ROM_FILE, program_hex());
         let options = CompileOptions {
@@ -441,7 +523,22 @@ impl<'d> Console<'d> {
 
         let (rst_n, hold, pause) = (net("rst_n"), net("hold"), net("pause"));
         let (ss_o, ss_i, ss_we) = (net("ss_o"), net("ss_i"), net("ss_we"));
-        let save_addr = net("save_addr");
+        let ss_busy = net("ss_busy");
+        let rom = latency.map(|latency| ExtRom {
+            image: program_image(),
+            latency,
+            rom_addr: net("rom_addr"),
+            rom_rd: net("rom_rd"),
+            rom_data: net("rom_data"),
+            rom_ready: net("rom_ready"),
+            rom_late: net("rom_late"),
+            rom_quiet: net("rom_quiet"),
+            owed: 0,
+            since_quiet: u64::MAX,
+            least_after_quiet: u64::MAX,
+            reads: 0,
+            quiets_while_paused: 0,
+        });
 
         // Every save-state control idle, the cartridge pins fixed, the
         // controllers held. Resolve all these handles up front, so the `net`
@@ -470,7 +567,8 @@ impl<'d> Console<'d> {
         for (handle, width) in zeroed {
             sim.set(handle, Logic::from_u64(0, width));
         }
-        sim.set(rom_mask, Logic::from_u64(0x3F_FFFF, 22));
+        // One LoROM bank, as the ROM inside is.
+        sim.set(rom_mask, Logic::from_u64(0x7FFF, 22));
         sim.set(ram_mask, Logic::from_u64(0x7FFF, 15));
         // All memory-stream strobes and addresses low to start.
         for s in &streams {
@@ -494,7 +592,8 @@ impl<'d> Console<'d> {
             ss_o,
             ss_i,
             ss_we,
-            save_addr,
+            ss_busy,
+            rom,
             streams,
             watched,
             sim,
@@ -505,23 +604,80 @@ impl<'d> Console<'d> {
         self.sim.set(net, Logic::from_u64(value, width));
     }
 
-    /// Steps `n` system clocks with the console running.
-    fn run(&mut self, n: u64) {
-        for _ in 0..n {
+    /// One clock, and the ROM outside with it: a byte asked for with
+    /// `rom_rd` is on `rom_data`, with `rom_ready`, `latency` clocks later.
+    fn step(&mut self) {
+        let Some(rom) = &mut self.rom else {
             self.sim.step();
+            return;
+        };
+        let rd = self.sim.get(rom.rom_rd).to_u64() == Some(1);
+        let quiet = self.sim.get(rom.rom_quiet).to_u64() == Some(1);
+        if rd {
+            rom.reads += 1;
+            rom.least_after_quiet = rom.least_after_quiet.min(rom.since_quiet);
+        }
+        if quiet {
+            rom.since_quiet = 0;
+            if self.sim.get(self.pause).to_u64() == Some(1) {
+                rom.quiets_while_paused += 1;
+            }
+        } else {
+            rom.since_quiet = rom.since_quiet.saturating_add(1);
+        }
+        self.sim.step();
+        if rd {
+            rom.owed = rom.latency;
+            self.sim.set(rom.rom_ready, Logic::zero(1));
+        } else if rom.owed != 0 {
+            rom.owed -= 1;
+            if rom.owed == 0 {
+                let addr = self.sim.get(rom.rom_addr).to_u64().expect("an address");
+                let byte = rom
+                    .image
+                    .get(&u32::try_from(addr).expect("22 bits"))
+                    .copied()
+                    .unwrap_or(0);
+                self.sim
+                    .set(rom.rom_data, Logic::from_u64(u64::from(byte), 8));
+                self.sim.set(rom.rom_ready, Logic::from_u64(1, 1));
+            }
         }
     }
 
-    /// Raises `pause` and steps a settling window, long enough for the sound
-    /// DSP to finish any sample in flight and park idle — the one point its
-    /// save is valid.
+    /// Whether the processor was ever given a ROM byte that had not come.
+    fn rom_late(&mut self) -> bool {
+        let rom = self.rom.as_ref().expect("the ROM is outside");
+        self.sim.get(rom.rom_late).to_u64() != Some(0)
+    }
+
+    /// Steps `n` system clocks.
+    fn run(&mut self, n: u64) {
+        for _ in 0..n {
+            self.step();
+        }
+    }
+
+    /// Raises `pause` and steps the 2048 clocks a save waits, long enough
+    /// for the sound DSP to finish any sample in flight and park idle — the
+    /// one point its save is valid.
     fn pause_and_settle(&mut self) {
         self.set(self.pause, 1, 1);
         self.run(2048);
     }
 
-    fn release(&mut self) {
+    /// Lowers `pause` and steps until the console runs again, which is
+    /// the console's to decide and not this bench's: it returns how many
+    /// clocks that took. The next clock is the first the console runs in.
+    fn release(&mut self) -> u64 {
         self.set(self.pause, 0, 1);
+        let mut waited = 0;
+        while self.sim.get(self.ss_busy).to_u64() != Some(0) {
+            self.step();
+            waited += 1;
+            assert!(waited < 10_000, "the console never ran again");
+        }
+        waited
     }
 
     /// The whole non-block-RAM state, read combinationally while paused.
@@ -541,7 +697,7 @@ impl<'d> Console<'d> {
         for a in addrs {
             self.sim.set(addr, Logic::from_u64(a, addr_w));
             if registered {
-                self.sim.step();
+                self.step();
             }
             out.push(self.sim.get(rdata));
         }
@@ -561,7 +717,7 @@ impl<'d> Console<'d> {
         for (a, value) in addrs.into_iter().zip(image) {
             self.sim.set(addr, Logic::from_u64(a, addr_w));
             self.sim.set(wdata, value.clone());
-            self.sim.step();
+            self.step();
         }
         self.sim.set(we, Logic::from_u64(0, 1));
     }
@@ -579,32 +735,23 @@ impl<'d> Console<'d> {
         }
     }
 
-    /// Loads the saved vector into the sub-blocks, paused: one clock with
-    /// `ss_we` high.
+    /// Gives the console the saved vector as the port asks: on `ss_i`
+    /// with `ss_we` high for one clock, and nothing after it. `ss_i` is
+    /// something else from the next clock on, so a console that still read
+    /// the port then would load that.
     fn restore_vector(&mut self, vector: &Logic) {
         self.sim.set(self.ss_i, vector.clone());
         self.set(self.ss_we, 1, 1);
-        self.sim.step();
+        self.step();
         self.set(self.ss_we, 0, 1);
-    }
-
-    /// The prime window: with the streams idle and `pause` still high, step a
-    /// few clocks so the block-RAM read registers refill from the frozen
-    /// functional address. Both the save and the restore end with this, so
-    /// the two paths reach `pause` low in the same state.
-    fn prime(&mut self) {
-        for s in &self.streams {
-            self.sim.set(s.addr, Logic::zero(s.addr_w));
-        }
-        self.sim.set(self.save_addr, Logic::zero(15));
-        self.run(4);
+        self.sim.set(self.ss_i, Logic::ones(SS_W));
     }
 
     /// Records `n` running clocks, the watched outputs after each.
     fn record(&mut self, n: u64) -> Vec<Sample> {
         (0..n)
             .map(|_| {
-                self.sim.step();
+                self.step();
                 self.watched.iter().map(|h| self.sim.get(*h)).collect()
             })
             .collect()
@@ -615,6 +762,35 @@ impl<'d> Console<'d> {
 /// active pixels come every sixteen, so this spans several lines — enough for
 /// many pixels, a `vid_frame`, the sync edges and many processor cycles.
 const REPLAY: u64 = 20_000;
+
+/// What a save took out of the console.
+struct Saved {
+    vector: Logic,
+    images: Vec<Vec<Logic>>,
+}
+
+impl Console<'_> {
+    /// A save as the port asks for it: `pause`, the 2048 clocks, the
+    /// vector and the memories. `pause` is left high.
+    fn save(&mut self) -> Saved {
+        self.pause_and_settle();
+        let vector = self.vector();
+        let images = self.save_memories();
+        Saved { vector, images }
+    }
+
+    /// A restore as the port asks for it and no more: `pause`, the 2048
+    /// clocks, the memories, the vector for one clock, and `pause` low
+    /// **in the very next clock**. No clock is counted after the vector:
+    /// what a restore must wait for then is the console's to know.
+    /// Returns how long the console took to run again.
+    fn restore(&mut self, images: &[Vec<Logic>], vector: &Logic) -> u64 {
+        self.pause_and_settle();
+        self.restore_memories(images);
+        self.restore_vector(vector);
+        self.release()
+    }
+}
 
 #[test]
 fn the_whole_console_saves_runs_restores_and_replays() {
@@ -634,31 +810,28 @@ fn the_whole_console_saves_runs_restores_and_replays() {
         fresh.vector()
     };
 
-    // --- save: settle, read the vector, stream the memories, prime -----
-    console.pause_and_settle();
-    let vector = console.vector();
+    // --- save: settle, read the vector, stream the memories ------------
+    let saved = console.save();
     assert_ne!(
-        vector, reset_vector,
+        saved.vector, reset_vector,
         "the warm-up left the console at reset; the round-trip would be vacuous"
     );
-    let images = console.save_memories();
     assert!(
-        images.iter().flatten().any(|b| b.to_u64() != Some(0)),
+        saved.images.iter().flatten().any(|b| b.to_u64() != Some(0)),
         "the saved memory image is all zero; nothing was captured"
     );
-    console.prime();
 
     // --- run on, recording every watched output each clock -------------
-    console.release();
+    let after_save = console.release();
     let expected = console.record(REPLAY);
 
     // --- restore the save over the console as it now is, and replay ----
-    console.pause_and_settle();
-    console.restore_memories(&images);
-    console.restore_vector(&vector);
-    console.prime();
-    console.release();
+    let after_restore = console.restore(&saved.images, &saved.vector);
     let actual = console.record(REPLAY);
+    println!(
+        "the console ran again {after_save} clocks after the save's `pause` fell and \
+         {after_restore} after the restore's"
+    );
 
     assert_eq!(
         expected.len(),
@@ -677,7 +850,8 @@ fn the_whole_console_saves_runs_restores_and_replays() {
     //     The backdrop is CGRAM entry 0, which every main-screen pixel shows
     //     while the layers are off, so a wrong CGRAM changes the recorded
     //     pixels — proving the memory round-trip is load-bearing.
-    let corrupt: Vec<Vec<Logic>> = images
+    let corrupt: Vec<Vec<Logic>> = saved
+        .images
         .iter()
         .enumerate()
         .map(|(i, image)| {
@@ -691,14 +865,377 @@ fn the_whole_console_saves_runs_restores_and_replays() {
                 .collect()
         })
         .collect();
-    console.pause_and_settle();
-    console.restore_memories(&corrupt);
-    console.restore_vector(&vector);
-    console.prime();
-    console.release();
+    console.restore(&corrupt, &saved.vector);
     let broken = console.record(REPLAY);
     assert!(
         expected != broken,
         "a corrupted memory restore changed nothing; the memory round-trip is not tested"
+    );
+}
+
+/// The ROM's latency in these tests: sixteen clocks, where the port allows
+/// a board's memory eighteen on the shortest bus cycle.
+const ROM_LATENCY: u64 = 16;
+
+#[test]
+fn a_rom_outside_is_waited_for_and_left_alone_while_the_console_stands_still() {
+    if example().is_none() {
+        return;
+    }
+    let design = design_with(&[("ROM_INTERNAL", "0")], None);
+    let mut console = Console::boot_with(&design, Some(ROM_LATENCY));
+    console.run(400_000);
+    assert!(
+        !console.rom_late(),
+        "the ROM is too slow for the console as it runs"
+    );
+
+    let saved = console.save();
+    let after_save = console.release();
+    let expected = console.record(REPLAY);
+    let after_restore = console.restore(&saved.images, &saved.vector);
+    let actual = console.record(REPLAY);
+    if let Some(clock) = (0..expected.len()).find(|&i| expected[i] != actual[i]) {
+        panic!(
+            "with the ROM outside, the restored console diverged from the one that ran \
+             on at replay clock {clock} of {REPLAY}"
+        );
+    }
+    assert!(
+        !console.rom_late(),
+        "the processor was given a ROM byte that had not come"
+    );
+
+    let rom = console.rom.as_ref().expect("the ROM is outside");
+    println!(
+        "{} ROM reads; the console ran again {after_save} clocks after the save's `pause` \
+         fell and {after_restore} after the restore's; rom_quiet was high for {} clocks of \
+         `pause`; the soonest rom_rd after a rom_quiet was {} clocks later",
+        rom.reads,
+        rom.quiets_while_paused,
+        rom.least_after_quiet.saturating_add(1)
+    );
+    assert!(rom.reads > 1000, "{} ROM reads", rom.reads);
+    // `rom_quiet`'s promise, through two pauses, a restore and what the
+    // console ran before, between and after: the restore's own read of the
+    // saved address comes after a clock in which the memory was told it
+    // would be left alone.
+    assert!(
+        rom.least_after_quiet >= QUIET,
+        "a rom_rd came {} clocks after a rom_quiet",
+        rom.least_after_quiet.saturating_add(1)
+    );
+    // And a memory with housekeeping is told so while the console stands
+    // still: all of the save's streaming but its first clocks.
+    assert!(
+        rom.quiets_while_paused > 300_000,
+        "rom_quiet was high for {} clocks of `pause`",
+        rom.quiets_while_paused
+    );
+}
+
+/// Restores into a console whose two waits are a clock each, so that only
+/// the wait for the ROM stands between a restore and the processor's next
+/// byte: eight of them, at eight places in the program. Returns whether
+/// `rom_late` rose.
+fn restores_with_no_time_to_spare(design: &Design) -> bool {
+    let mut console = Console::boot_with(design, Some(ROM_LATENCY));
+    for n in 0..8u64 {
+        console.run(20_000 + 37 * n);
+        assert!(!console.rom_late(), "rom_late before any restore");
+        // The vector is all this needs: the memories are as they were.
+        console.pause_and_settle();
+        let vector = console.vector();
+        console.release();
+        console.run(3_000 + 11 * n);
+        console.pause_and_settle();
+        console.restore_vector(&vector);
+        console.release();
+        console.run(200);
+        if console.rom_late() {
+            return true;
+        }
+    }
+    false
+}
+
+#[test]
+fn only_the_wait_for_the_rom_keeps_a_fast_restore_from_a_stale_byte() {
+    if example().is_none() {
+        return;
+    }
+    let hurried = [("ROM_INTERNAL", "0"), ("SS_LOAD", "1"), ("SS_SETTLE", "1")];
+    let built = [
+        None,
+        // The console as it was: it ran when its clocks were counted,
+        // whether or not the ROM port had its byte.
+        Some((
+            "else if (!rom_pending)   state <= S_RUN;",
+            "else                     state <= S_RUN;",
+        )),
+    ];
+    let late = jobs::map(&built, |fault| {
+        restores_with_no_time_to_spare(&design_with(&hurried, *fault))
+    });
+    assert!(
+        !late[0],
+        "the processor was given a ROM byte that had not come, after a restore"
+    );
+    assert!(
+        late[1],
+        "a console that does not wait for the ROM port was never late: this test \
+         does not hold the wait"
+    );
+}
+
+/// What a board sees of the picture and the sound, in order and without
+/// the clocks they came on: each pixel with its place, each sample.
+#[derive(Default, PartialEq)]
+struct Seen {
+    pixels: Vec<(u64, u64, u64)>,
+    samples: Vec<(u64, u64)>,
+}
+
+/// Runs the console for `clocks` clocks in which it is not stopped, and
+/// stops it for `stop(n)` clocks before the `n`th of them when that is not
+/// zero.
+fn watch(design: &Design, clocks: u64, stop: impl Fn(u64) -> u64) -> Seen {
+    let mut console = Console::boot(design);
+    let net = |console: &Console<'_>, name: &str| {
+        console
+            .sim
+            .net(&format!("snes_console.{name}"))
+            .unwrap_or_else(|| panic!("no net `{name}`"))
+    };
+    let [valid, x, y, rgb, audio, left, right] = [
+        "vid_valid",
+        "vid_x",
+        "vid_y",
+        "vid_rgb",
+        "audio_valid",
+        "audio_l",
+        "audio_r",
+    ]
+    .map(|name| net(&console, name));
+    let mut seen = Seen::default();
+    let get = |console: &mut Console<'_>, net| console.sim.get(net).to_u64().expect("known");
+    let mut look = |console: &mut Console<'_>| {
+        if get(console, valid) == 1 {
+            seen.pixels
+                .push((get(console, x), get(console, y), get(console, rgb)));
+        }
+        if get(console, audio) == 1 {
+            seen.samples.push((get(console, left), get(console, right)));
+        }
+    };
+    for n in 0..clocks {
+        let stopped = stop(n);
+        if stopped != 0 {
+            console.set(console.pause, 1, 1);
+            for _ in 0..stopped {
+                console.step();
+                look(&mut console);
+            }
+            console.set(console.pause, 0, 1);
+            while console.sim.get(console.ss_busy).to_u64() != Some(0) {
+                console.step();
+                look(&mut console);
+            }
+        }
+        console.step();
+        look(&mut console);
+    }
+    seen
+}
+
+/// Whether one of two runs is the other's beginning, pixel for pixel and
+/// sample for sample, with no more left over than a pipeline holds.
+fn same_as_far_as_it_goes(a: &Seen, b: &Seen) -> Result<(), String> {
+    let pixels = a.pixels.len().min(b.pixels.len());
+    if let Some(at) = (0..pixels).find(|&i| a.pixels[i] != b.pixels[i]) {
+        return Err(format!(
+            "pixel {at} is {:?} from one and {:?} from the other",
+            a.pixels[at], b.pixels[at]
+        ));
+    }
+    let samples = a.samples.len().min(b.samples.len());
+    if let Some(at) = (0..samples).find(|&i| a.samples[i] != b.samples[i]) {
+        return Err(format!(
+            "sample {at} is {:?} from one and {:?} from the other",
+            a.samples[at], b.samples[at]
+        ));
+    }
+    // A stop that comes in a master clock begins a clock later, so the
+    // console stopped runs a few hundred clocks more of the same.
+    if a.pixels.len().abs_diff(b.pixels.len()) > 64 || a.samples.len().abs_diff(b.samples.len()) > 1
+    {
+        return Err(format!(
+            "{} pixels and {} samples from one, {} and {} from the other",
+            a.pixels.len(),
+            a.samples.len(),
+            b.pixels.len(),
+            b.samples.len()
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_console_stopped_and_let_go_draws_and_plays_what_it_would_have() {
+    if example().is_none() {
+        return;
+    }
+    // Twenty lines or so of picture and some forty samples.
+    const CLOCKS: u64 = 120_000;
+    // A stop every 61 running clocks, of one to five clocks: 61 is odd and
+    // prime to the sixteen clocks of a dot, so `pause` rises in every one
+    // of a dot's clocks, the master clocks and the dot's own among them.
+    // The third console is the one that was: stopped in the clock `pause`
+    // rose whatever that clock was, so that the picture unit was paused
+    // through a master clock the processor chip acted on.
+    let runs = [
+        (false, None),
+        (true, None),
+        (
+            true,
+            Some((
+                "assign ss_stop = ss_busy & ~mclk_q;",
+                "assign ss_stop = ss_busy;",
+            )),
+        ),
+    ];
+    let seen = jobs::map(&runs, |(stops, fault)| {
+        watch(&design_with(&[], *fault), CLOCKS, |n| {
+            if *stops && n % 61 == 60 {
+                1 + (n / 61) % 5
+            } else {
+                0
+            }
+        })
+    });
+    let (free, stopped, as_it_was) = (&seen[0], &seen[1], &seen[2]);
+    println!(
+        "{} pixels and {} samples left alone; {} and {} stopped and let go",
+        free.pixels.len(),
+        free.samples.len(),
+        stopped.pixels.len(),
+        stopped.samples.len()
+    );
+    assert!(free.pixels.len() > 4000, "{} pixels", free.pixels.len());
+    assert!(free.samples.len() > 30, "{} samples", free.samples.len());
+    if let Err(why) = same_as_far_as_it_goes(free, stopped) {
+        panic!("the console left alone and the one stopped and let go: {why}");
+    }
+    let lost = same_as_far_as_it_goes(free, as_it_was).expect_err(
+        "a console stopped in its master clocks lost nothing: this test does not hold it",
+    );
+    println!("stopped in a master clock: {lost}");
+}
+
+/// The part a console is built for, and what it has of the two things a
+/// memory can be made of (`reticle fpga` says so when a design wants more:
+/// "the design needs 6278 `lutram_m64` site(s) and the part has 4750").
+#[cfg(all(feature = "synth", feature = "fpga"))]
+const DEVICE: &str = "xc7a100t-fgg484";
+#[cfg(all(feature = "synth", feature = "fpga"))]
+const LUTRAM_SITES: usize = 4750;
+#[cfg(all(feature = "synth", feature = "fpga"))]
+const RAMB36_SITES: usize = 135;
+
+/// The console with the port built, as a board builds it — the ROM
+/// outside, the whole of work RAM — is mapped onto the part, and its
+/// memories are where they are without the port.
+///
+/// It would catch what was: VRAM read into two registers and so made of
+/// 6144 `RAM64M`, which with the rest was more than the part has. It maps
+/// and counts; it does not place or route, so that the console *fits* is
+/// held only as far as these two counts go.
+#[cfg(all(feature = "synth", feature = "fpga"))]
+#[test]
+fn the_console_with_the_port_keeps_its_memories_in_block_ram() {
+    use reticle::diag::Severity;
+    use reticle::fpga::{self, Constraints, FpgaOptions};
+
+    if example().is_none() {
+        return;
+    }
+    let mut design = design_with(&[("ROM_INTERNAL", "0")], None);
+    let top = design.top.expect("a top");
+    let device = fpga::target(DEVICE).expect("the XC7A100T is a built-in device");
+    let mut diags = Diagnostics::new();
+    let mut map = SourceMap::new();
+    let file = map.add("none.rcf", "").expect("fits");
+    let mut constraints = Constraints::parse("", file, &mut diags);
+    constraints.merge_attrs(&design, top, &mut diags);
+    let mut options = FpgaOptions::default();
+    // As `reticle fpga` maps memories on a 7-series part.
+    options.map.vivado_memories = true;
+    let flow = fpga::synthesize_for(&mut design, top, device, &constraints, &options, &mut diags)
+        .unwrap_or_else(|e| panic!("the Artix-7 flow failed: {e:?}"));
+    let errors: Vec<String> = diags
+        .iter()
+        .filter(|d| d.severity >= Severity::Error)
+        .map(|d| d.message.clone())
+        .collect();
+    assert!(errors.is_empty(), "the Artix-7 flow reported: {errors:#?}");
+
+    let count = |cell: &str| -> usize {
+        flow.netlist
+            .iter()
+            .filter(|(name, _)| name.as_str() == cell)
+            .map(|(_, n)| *n)
+            .sum()
+    };
+    let lutram: usize = flow
+        .netlist
+        .iter()
+        .filter(|(name, _)| name.starts_with("RAM") && !name.starts_with("RAMB"))
+        .map(|(_, n)| *n)
+        .sum();
+    let ramb36 = count("RAMB36E1") + count("RAMB18E1").div_ceil(2);
+    println!(
+        "{DEVICE}, SS_ENABLE = 1: {} LUTs, {lutram} distributed RAM cells, {} RAMB36E1, {} RAMB18E1",
+        flow.luts,
+        count("RAMB36E1"),
+        count("RAMB18E1")
+    );
+    for fallback in &flow.primitives.bram_fallbacks {
+        println!(
+            "  {} -> {} ({})",
+            fallback.memory, fallback.style, fallback.reason
+        );
+    }
+    let in_block_ram: Vec<&str> = flow
+        .primitives
+        .block_rams
+        .iter()
+        .map(|b| b.memory.as_str())
+        .collect();
+    for memory in [
+        "u_ppu.vram_lo",
+        "u_ppu.vram_hi",
+        "u_ppu.oam_lo",
+        "u_ppu.cgram",
+        "u_ppu.objbuf",
+        "u_main.wram",
+        "u_main.sram",
+        "u_apu.ram",
+    ] {
+        assert!(
+            in_block_ram.iter().any(|m| m.ends_with(memory)),
+            "`{memory}` is not in block RAM; these are: {in_block_ram:?}"
+        );
+    }
+    // 152 distributed RAM cells (the processor chip's channel files, the
+    // picture unit's two 32-entry memories, the DSP's three), 72
+    // RAMB36E1 and 3 RAMB18E1 when this was written: bounds to notice a
+    // memory's worth by, well inside the part.
+    assert!(
+        lutram < LUTRAM_SITES / 4,
+        "{lutram} distributed RAM cells, of the part's {LUTRAM_SITES}"
+    );
+    assert!(
+        ramb36 <= RAMB36_SITES,
+        "{ramb36} RAMB36E1 sites wanted, of the part's {RAMB36_SITES}"
     );
 }

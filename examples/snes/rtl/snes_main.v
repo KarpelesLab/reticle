@@ -79,7 +79,8 @@
 //                 It comes in the seventh clock of a bus cycle that asked
 //                 for no byte, and when a byte arrives early in its
 //                 cycle; a bus cycle is 24 clocks at the least and asks
-//                 in its third.
+//                 in its third. It is also high while `snes_console`'s
+//                 save-state port holds the console still.
 //
 //   **The processor is not made to wait.** A bus cycle is as long as
 //   the part's, to the master clock, whatever the memory does; a memory
@@ -189,6 +190,15 @@ module snes_main #(
     input  wire        rom_ready,
     output reg         rom_late,
     output reg         rom_quiet,
+    // For whoever stops the console without resetting it (`snes_console`'s
+    // save-state port). `rom_pending` is high while the ROM port has a
+    // byte to ask for or is waiting for one: the console must not run
+    // again until it is low, or the processor is given the byte before.
+    // `rom_idle` in says no bus cycle can begin for twelve clocks more,
+    // and makes `rom_quiet` high while the port has nothing to wait for.
+    // Tie `rom_idle` low where nothing stops the console.
+    output wire        rom_pending,
+    input  wire        rom_idle,
 
     // Battery RAM's side port, for whoever keeps it.
     input  wire        save_en,
@@ -217,8 +227,9 @@ module snes_main #(
     // pending flag. The processor chip's DMA channel files stream through
     // `ss_ch_*` (straight to `cpu5a22`), and the 128 KiB work RAM through
     // `ss_wram_*`, borrowing the array's one read/write port. `ss_we`
-    // loads the vector ahead of the frozen functional update; raise it for
-    // one clock with the chip paused (`mclk_en` held low). Width is 676.
+    // loads the vector ahead of the frozen functional update, in every
+    // clock it is high, with the chip paused (`mclk_en` held low);
+    // `snes_console` holds it for several, and says why. Width is 676.
     output wire [675:0] ss_o,
     input  wire [675:0] ss_i,
     input  wire         ss_we,
@@ -259,6 +270,7 @@ module snes_main #(
     wire ss_load    = (SS_ENABLE != 0) & ss_we;
     wire ss_wram_wg = (SS_ENABLE != 0) & ss_wram_we;
     wire ss_wram_rg = (SS_ENABLE != 0) & ss_wram_re;
+    wire rom_idle_g = (SS_ENABLE != 0) & rom_idle;
     wire [675:0] ss_i_g = (SS_ENABLE != 0) ? ss_i : 676'd0;
 
     // -----------------------------------------------------------------
@@ -509,9 +521,11 @@ module snes_main #(
             else if (q_age != 4'd15) q_age <= q_age + 4'd1;
             rom_quiet <= (ROM_INTERNAL != 0)
                        | (cpu_quiet & ~rom_busy)
-                       | (rom_got & ~rom_new & (q_age <= 4'd7));
+                       | (rom_got & ~rom_new & (q_age <= 4'd7))
+                       | (rom_idle_g & ~rom_busy);
         end
     end
+    assign rom_pending = (ROM_INTERNAL == 0) & rom_busy;
 
     // Battery RAM, which has no battery.
     reg  [7:0]  sram [0:SRAM_BYTES-1];
