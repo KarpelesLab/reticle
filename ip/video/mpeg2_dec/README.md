@@ -170,7 +170,7 @@ rounding carries into the pictures predicted from it:
 | the committed `.yuv` files are what the ffmpeg here decodes | `ffmpeg_decodes_the_corpus_as_committed` (skips without ffmpeg) | **checked**: identical with ffmpeg 8.1.2 |
 | a run past the 64th coefficient (corrupt data) refused with bit 3, the P pictures after the damaged I picture with bit 4, what is shown the model's; the decoder not stopped by it | `mpeg2_dec_refuses_a_run_past_the_block` | **checked**, on two single-bit flips of `ip_64x48` (bits 440 and 443 of the file) after which the model abandons a slice for that reason and no other |
 | rate | `mpeg2_dec_cycles_a_macroblock` | **counted**: 894 cycles a macroblock on I/P, 1 004 with B pictures, 913 on the pan, read latency 12, nothing stalled (889, 997 and 908 before the changes of *Timing*; 894, 1 003, 913 before those of *In `gpu2d`'s build*) |
-| Main Level in real time | — | **arithmetic, not measured**: 720 x 576 x 25 is 40 500 macroblocks a second, about 40 M cycles at ~1 000 a macroblock, 40 % of 100 MHz — if the SDRAM keeps up with some 500 words a bidirectional macroblock, which this test's memory always does |
+| Main Level in real time | — | **arithmetic, not measured**: 720 x 576 x 25 is 40 500 macroblocks a second, about 40 M cycles at ~1 000 a macroblock, 40 % of 100 MHz — if the SDRAM keeps up with some 500 words a bidirectional macroblock, which this test's memory always does. Through `gpu2d` and its SDRAM model, **measured** in `gpu2d`'s README (*MPEG-2 through the bridge, measured*): 50 to 59 % with nothing else asking, 133 to 157 % beside the panel's display at 100 MHz |
 | IDCT conformance | `dct8_common`'s README | **checked** there |
 
 ### The deliberate faults
@@ -266,10 +266,16 @@ faults*.
 macroblock (*What is checked*, counted) against the 2 469 that Main
 Level at 25 pictures a second allows at 100 MHz: 36 to 41 % of real
 time, bound by `idct8`'s 129 cycles a block (*Timing*). That is with
-this test's memory, which never stalls; the decoder's pace through
-`gpu2d`'s bridge against an SDRAM has not been measured (`gpu2d`'s
-README reads 17 MB/s off a run where the program, not the decoder,
-set the pace).
+this test's memory, which never stalls. **Through `gpu2d`'s bridge**
+it is measured in `gpu2d`'s README (*MPEG-2 through the bridge,
+measured*, 12 December 2026): against its SDRAM model alone 1 236 /
+1 455 / 1 338 clocks a macroblock on the same three streams (50 to
+59 % of real time), from 1 540 / 2 015 / 1 658 before the bridge asked
+for a burst's doublewords back to back; beside the panel's display, 133
+to 157 % at 100 MHz memory and 96 to 114 % at 166.7 MHz. A
+macroblock's rows started as its prediction's rows are written was
+tried there: 818 / 876 / 836 cycles here, 0 to 4 % through the bridge,
+and not taken.
 
 ## Timing
 

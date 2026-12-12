@@ -917,6 +917,23 @@ every run of the tests and six in the ignored
 | 4 | 25 % | 6 | 121 | **0** | 2 333 / 2 863 | 1 206 / 1 511 | 25 920 / 1 943 / 858 |
 | 2 | 25 % | 6 | 121 | 37, and **no pixel wrong** | — / 429 | 1 203 / 1 499 | 25 920 / 1 950 / 858 |
 
+**Again on 12 December 2026, after the bridge's reads were changed**
+(*MPEG-2 through the bridge, measured*), the same runs:
+
+| lines buffered | other master | frames | lines due | late | slack, least / mean | a line's fetch, mean / most | doublewords: display / decoders / engine |
+|---|---|---|---|---|---|---|---|
+| 4 | 10 % | 2 | 25 | **0** | 2 731 / 3 287 | 906 / 1 113 | 8 640 / 1 771 / 632 |
+| 4 | 10 % | 6 | 121 | **0** | 2 731 / 3 261 | 902 / 1 113 | 25 920 / 6 033 / 1 910 |
+| 2 | 10 % | 6 | 121 | **0** | 205 / 744 | 901 / 1 075 | 25 920 / 6 036 / 1 911 |
+| 4 | 25 % | 6 | 121 | **0** | 2 333 / 2 862 | 1 205 / 1 511 | 25 920 / 2 383 / 794 |
+| 2 | 25 % | 6 | 121 | 32, and **no pixel wrong** | — / 432 | 1 200 / 1 499 | 25 920 / 2 420 / 794 |
+
+The decoders moved a third more in the same time (6 033 doublewords in
+six frames at a tenth, from 4 551) and the engine, waiting on them,
+more too; the display held as it did, its least slack within 12 clocks
+of before and the same configurations holding or missing (32 lines late
+at two lines and a quarter, from 37, still none wrong).
+
 The display's figures are the drawing-only runs' within a few clocks
 (least slack 2 743 and 197 at a tenth, the same): the decoders sit
 behind the display in the arbiter and take what it leaves, as the
@@ -927,8 +944,11 @@ and that is the program, not the arbiter: the ring puts every drawing
 command behind a DEC_WAIT, so the engine sits idle while MPEG-2 decodes
 the next picture, and the decoder's own pace — one request at a time
 through its bridge, each read paying the SDRAM model's latency — sets
-it: 4 551 doublewords in 2.16 ms, 17 MB/s. *A reading of the figures;
-the decoder's pace against this memory was not measured apart.* What
+it: 4 551 doublewords in 2.16 ms, 17 MB/s (6 033, 22 MB/s, after the
+change). *A reading of the figures;
+the decoder's pace against this memory was not measured apart* — until
+*MPEG-2 through the bridge, measured*, which measured it, found the
+bridge's reads the largest loss, and changed them. What
 the decoders took is small also because the pictures are 64 x 48; *How
 YUV_BLIT runs* and *Throughput, measured* have full size.
 
@@ -1064,6 +1084,130 @@ blit* is the measurement this table does not make. The model is this
 file's reading of the part and of a bridge that does not exist; the CDC
 cost and the window are assumptions.
 
+
+### MPEG-2 through the bridge, measured
+
+`mpeg2_pace_measured` (ignored; two and a half minutes in a release
+build, two at a time) decodes three of `mpeg2_dec`'s streams through the
+GPU — `ip_64x48` (8 pictures, I and P), `ipb_64x48` (10, two B pictures
+between anchors) and `pan_64x48` (8, a panning window: long vectors) —
+the program DEC_START and then, for each picture, DEC_WAIT and
+DEC_RELEASE, so that nothing else uses the memory but what the row says;
+every picture is held against ffmpeg's decode. Four memories:
+
+* **at once**: every request answered in the clock it is seen — the
+  bridge's and the arbiter's own pace;
+* **SDRAM**: the model of *The display's margin*, nothing else asking,
+  the display off;
+* **shared, 100 MHz**: the same beside the panel's display (720-pixel
+  lines at 62.4 MHz, four lines buffered) and the other master at a
+  tenth;
+* **shared, 166.7 MHz**: the same at *Throughput, measured*'s faster
+  memory clock.
+
+It counts `clk` from DEC_START handing MPEG-2 its stream to the clock
+the last picture is taken, the stream's start included, as
+`mpeg2_dec_cycles_a_macroblock` counts the decoder alone. Each picture
+is 12 macroblocks. **The budget** is Main Level at 25 pictures a second,
+720 x 576, 1 620 macroblocks a picture: **2 469 clocks a macroblock at
+100 MHz**. Measured on 12 December 2026, before and after the change
+below; clocks a macroblock, ip / ipb / pan, and the share of the
+budget:
+
+| memory | before | share | **after** | **share** | a picture, after |
+|---|---|---|---|---|---|
+| none: `mpeg2_dec` alone, its test's memory (`mpeg2_dec_cycles_a_macroblock`) | 894 / 1 004 / 913 | 36 / 41 / 37 % | 894 / 1 004 / 913 | 36 / 41 / 37 % | 10 738 / 12 057 / 10 968 |
+| at once | 1 066 / 1 305 / 1 113 | 43 / 53 / 45 % | **900 / 1 004 / 932** | **36 / 41 / 38 %** | 10 808 / 12 054 / 11 190 |
+| SDRAM | 1 540 / 2 015 / 1 658 | 62 / 82 / 67 % | **1 236 / 1 455 / 1 338** | **50 / 59 / 54 %** | 14 841 / 17 471 / 16 059 |
+| shared, 100 MHz | 4 032 / 5 318 / 4 400 | 163 / 215 / 178 % | **3 273 / 3 878 / 3 550** | **133 / 157 / 144 %** | 39 286 / 46 543 / 42 608 |
+| shared, 166.7 MHz | 2 920 / 3 837 / 3 158 | 118 / 155 / 128 % | **2 361 / 2 827 / 2 546** | **96 / 114 / 103 %** | 28 334 / 33 935 / 30 560 |
+
+**Where the clocks went** (the probe's counts for `ipb_64x48`, 120
+macroblocks; *before → after*):
+
+| | SDRAM | shared, 100 MHz |
+|---|---|---|
+| reads: a run continued / a fresh access / a row opened | 99 / 7 663 / 1 111 → **2 730 / 5 111 / 1 032** | 86 / 6 955 / 1 832 → 2 560 / 4 876 / 1 437 |
+| writes: the same | 0 / 5 147 / 613 → 0 / 5 154 / 606 | 0 / 4 810 / 950 → 0 / 4 809 / 951 |
+| clocks the bridge asked / had the master port | 131 182 / 116 478 → 114 879 / 100 171 | 532 096 / 140 743 → 409 455 / 119 720 |
+| the bridge's sequencer reading / writing / fetching the stream | 126 089 / 37 521 / 9 900 → **68 136** / 37 461 / 9 964 | 361 612 / 182 627 / 30 185 → 181 421 / 189 480 / 39 220 |
+| `mpeg2_mc` busy | 140 574 → 73 446 | 387 427 → 191 928 |
+
+Which of the four suspects it was:
+
+* **Waits between motion compensation's reads: the largest, and
+  fixed.** The decoder reads a reference 74 doublewords a macroblock
+  (8 873 requests, ipb), each row of a prediction a burst of up to nine
+  words. The bridge asked for a burst's next doubleword only once three
+  words of the one before had gone to the decoder, four or five clocks
+  after its answer, and the SDRAM model keeps a run going only for a
+  request within four clocks of the last transfer: so 99 of 8 873 reads
+  continued a run, and every other paid a fresh access, 9 clocks or 13
+  with a row to open, where a run's next doubleword is 4. And a burst's
+  command was taken only once the bridge was idle again, a few clocks a
+  burst more. The sequencer spent 14.2 clocks a doubleword read; now
+  7.7. *Arithmetic from the counts.*
+* **Burst length**: not a loss of the bridge's. A prediction's row is
+  at most nine words, and the next row is 16 words on in `frame_addr`'s
+  layout, so a row is one burst (two where it crosses a tile) whatever
+  the bridge does; what the bridge controlled was whether a burst's
+  doublewords reached the memory as one run. Reading a prediction's
+  rows as one run through the words between them would be about as
+  costly as now (four doublewords a row at 4 clocks, against a fresh
+  access and the rest of the row at 4: *arithmetic*), so it was not
+  tried.
+* **Bank or row misses**: 1 111 reads and 613 writes of 14 633 opened a
+  row in the SDRAM run, at 4 clocks each about 7 000 of 242 000 clocks:
+  3 %. The current picture's rows and the references' are in the same
+  banks; a layout that kept them apart is `frame_addr`'s, not this
+  package's.
+* **Arbitration**: in the shared runs the decoder waits for the
+  display, 391 000 of 638 000 clocks before and 290 000 of 465 000 after;
+  but that is the display's share of the memory, not time lost: at 100
+  MHz the display holds 56 % of it and the other master a tenth, and
+  any other order between the display and the decoder breaks the
+  display's runs and costs more memory in all. *A reading of the
+  figures.* At 100 MHz the decoder needs about 1 000 clocks of the port
+  a macroblock (119 720 over 120): with a third of the memory left to
+  it that is some 2 900 clocks a macroblock at the very least, above the
+  budget, *arithmetic*. So **beside the panel's display, Main Level
+  does not fit at 100 MHz memory** (133 to 157 % of real time), and at
+  166.7 MHz fits I and P pictures (96 % on `ip_64x48`, 103 % with the
+  pan's long vectors) but not B pictures (114 %).
+
+**The change** (`gpu2d_dec`, port 1): a second doubleword's buffer
+beside the one being handed over, so the next doubleword is asked for
+as the one before is answered and a burst reaches the memory as a run
+(2 730 reads continued a run, from 99); and a read command taken while a
+burst is out, its first doubleword asked for as the last doubleword of
+the one before is answered. The words reach the decoder in the same
+order at a word a clock; reads and writes keep their order (a read
+command is still taken only when no collected write waits). With a
+memory that answers at once the GPU now decodes at the decoder's own
+count, 1 004 clocks a macroblock on ipb (900 and 932 on the others,
+against 894 and 913: the bridge's DMA and the arbiter's clock).
+JPEG and H.264 go through the same bridge; their tests here pass
+unchanged (H.264's ignored one included), and their pace was not
+measured.
+
+**Tried, measured, not taken: a macroblock's rows as its prediction's
+rows are written.** `mpeg2_dec` starts a macroblock's rows only once
+`mpeg2_mc` has fetched the whole prediction. Gating each row on the
+prediction's row it reads instead (`mpeg2_mc` saying how far it has
+written) was built and held bit for bit with the decoder's model on
+every stream, two deliberate faults of it caught; it took the decoder
+alone from 894 / 1 004 / 913 cycles a macroblock to 818 / 876 / 836.
+Through the GPU it moved little: 843 / 916 / 873 at once, 1 209 /
+1 446 / 1 288 with the SDRAM, 3 242 / 3 881 / 3 442 and 2 315 / 2 795 /
+2 503 shared — 0 to 4 %, because the prediction's reads then wait
+behind the rows' writes in the one sequencer. Not committed: a change
+to the reconstruction's path for that, in the decoder whose paths are
+this build's latest, did not pay.
+
+What these figures are not: the streams are 64 x 48, so a picture's
+macroblocks are few and the stream's start is in the count, as it is
+in `mpeg2_dec`'s; the memory is this file's model, not `sdram_burst`;
+and the probe counts clocks, never time.
 
 ## The decoders
 
@@ -1929,6 +2073,7 @@ every other byte of memory.
 | all three decoders built at three layouts: it elaborates and the four registers say them | `three_layouts_elaborate_and_say_so` | anything decoded |
 | the conversion's constants are the formulas; the narrowing's division and that it has no ties | `the_colour_constants_are_the_formulas` (no simulation) | |
 | the display's margin with JPEG and MPEG-2 built and MPEG-2 decoding and blitting beside the drawing | `scanout_margin_with_the_decoders_running` | a decoder's worst case at full size |
+| MPEG-2's clocks a picture and a macroblock through the bridge against four memories, and where the bridge's clocks went; every picture against ffmpeg's decode (*MPEG-2 through the bridge, measured*) | `mpeg2_pace_measured` (ignored: two and a half minutes in a release build) | a change of pace: it prints and asserts none; a full-size stream |
 | H.264, Constrained Baseline: I and P pictures and a cropped one (30 x 18 of 32 x 32), every frame's md5 ffmpeg's, PIC_SIZE the cropped size, the blits byte for byte | `h264_streams_decode_through_the_gpu` (ignored: 27.6 s in a release build), run on 10 December 2026: `intra_32x32_qp26`, `p_32x32_dump`, `crop_30x18`, **10 frames, every one ffmpeg's** | a crop with a left or top offset: no stream here has one; the rest of the Baseline corpus, which `h264_dec`'s own tests decode |
 
 **Against deliberate faults**: `the_bench_catches_deliberate_faults`
@@ -1985,6 +2130,7 @@ their messages are from the run of 10 December 2026, package 0.3.2):
 | green narrowed to six bits without rounding | JPEG | "1179 bytes of memory differ" |
 | a picture offered in the clock it rises, its last burst unwritten | the JPEG test as it stands (stalling memory) | "16 bytes of memory differ": the 4:4:4 image's last Cr row (31 bytes in the run of 0.3.2) |
 | port 1 hands over the word in the next lane | MPEG-2 | "ipb_64x48 picture 1: 214 from ffmpeg's decode": the first P picture |
+| port 1 asks for a doubleword with nowhere to put its answer (added 12 December 2026 with the second doubleword's buffer) | MPEG-2 | "no interrupt in 5000000 clocks (STATUS 0x11, PEND 0x26)": a reference's words lost, the decoder waits for ever |
 | DEC_RELEASE never reaches the decoder | Motion JPEG | "no interrupt in 600000 clocks": the fourth picture never comes with three slots held |
 | the bitstream's bytes from the wrong end of each doubleword | JPEG | "PIC_INFO 0x200": the stream ended with no picture |
 | MPEG-2's rows read at JPEG's layout | two layouts | "10027 bytes of memory differ" |
