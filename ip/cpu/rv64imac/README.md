@@ -1925,7 +1925,148 @@ source registers a clock before D has its instruction (D decodes the
 queue head combinationally, so they would come from the queue's next
 contents); and the operand and result multiplexers replicated per reader,
 so that no one copy is pulled between the shifter, the adder and the
-multiplier.
+multiplier. *The second was done in the fourth pass, below, as the
+register file's read chosen last and an amount of its own for each
+shifter, and X's result came off the triggers build's list; what was
+then left there is M's decision, not the datapath.*
+
+**The feature builds, a fourth pass (2026-12-12 and 13).** The placer and
+router had changed again, so master's RTL (`fdddfee3`) was routed first,
+on the flow as it is at that commit, and each figure below is several
+placements of one netlist rather than one: the seedless default, and
+`--place-refine both --place-seed 1`, `2` and `3`. The same harness,
+XC7A100T-FGG484 grade 2, timing-driven, the PMP build in `--region
+43,26,147,187`. Counts are from the structural netlist the flow wrote,
+the estimates, endpoints and bits from its log and endpoint report.
+
+| Build | | LUT6 | Flip-flops | seedless | seed 1 | seed 2 | seed 3 | mean |
+|---|---|---|---|---|---|---|---|---|
+| `TRIGGERS=2 DEBUG=1` | before | 16 023 | 5991 | 10.52 | 10.60 | 10.51 | 10.35 | 10.50 |
+| | after | 15 129 | 5973 | 10.12 | 10.12 | 10.67 | 10.58 | 10.37 |
+| `ICACHE=1 DCACHE=1` | before | 13 672 | 5705 | 10.15 | 11.03 | 11.41 | 9.66 | 10.56 |
+| | **after** | 12 086 | 5694 | **9.23** | **9.58** | **9.84** | **9.53** | **9.55** |
+| `PMP_REGIONS=16 EXT_SSTC=1` | before | 17 847 | 7370 | 10.20 | 9.77 | 10.38 | — | 10.12 |
+| | after | 16 425 | 7352 | 10.30 | 10.35 | 10.16 | — | 10.27 |
+| default (every feature off) | before | 11 825 | 5021 | 9.52 | — | — | — | — |
+| | **after** | 10 468 | 5001 | **8.94** | **9.18** | **9.13** | — | **9.08** |
+
+(ns, the routed estimate against the 10 ns asked.) Every bitstream
+decodes back through the database with **0 bits unexplained and 0 tiles
+with no segbits**, and the arcs its bits select are exactly the ones the
+router chose and the block RAM ties added, but one: the PMP build's
+seed 1 "after" stopped before its bitstream with the flow's own error (a
+flip-flop's data tie to zero that no free ground wire reached within two
+pips, `X133Y101/CLBLM_M_CX`), so its 10.35 is the routed estimate alone;
+the same error stopped one placement of an intermediate triggers build.
+The "after" rows of the triggers, cached and default builds are the RTL
+before the last commit here (the walker reading the fetch's copy of D's
+redirect, below), which touches one register's enable; that commit was
+made for the PMP build and only that build was routed again on it (it
+was 10.63, 10.45 and 10.33 before it). **Nothing was loaded into a
+part**; Vivado's timer was not run.
+
+**The cached build now meets 10 ns on every placement routed (9.23 to
+9.84 ns, from 9.66 to 11.41), and the default build gained about half a
+nanosecond. The triggers build does not (10.12 to 10.67, from 10.35 to
+10.60), nor does the PMP build, which on this flow did not before either
+(9.77 to 10.38 on master's RTL; the 9.98 of the third pass was one
+placement on the flow before) and is 0.15 ns worse on the mean here.**
+
+What changed, each routed and the next latest path read from the
+endpoint report:
+
+- **A CSR access's legality is decided in X** and registered into M as
+  one flag (`m_csr_bad`), replacing the six decode registers it was made
+  from. Decided in M, the privilege and the enables stood in front of the
+  decision that M traps: the cached build's path out of `priv` into
+  `f_pc`'s enable. Nothing it reads changes between X and M without
+  flushing X: `priv` and debug mode change only with a redirect, and each
+  enable is written only from a privilege above every one it gates, so an
+  xRET separates a write from any access it affects.
+- **The D-cache's set index comes from a copy loaded off rs1 plus the
+  offset** (`cd_idx`, from `x_lo12`, the data TLB's low adder): `m_result`'s
+  index bits, which drive the read addresses of the 72 tag RAMs, were
+  pulled beside them (the cached build's 11.03 and 11.41 ns, into
+  `m_result[5]`). The second pass's copy loaded from `x_result` was as
+  late as X's result; this one has a short adder in front of it.
+- **X's operands choose the register file's read last.** Every other
+  source is a flip-flop, so the choice among them (`x_o1`, `x_o2`) and
+  whether the file's read is taken (`x_rf1`, `x_rf2`) are made during the
+  block RAM's 2.2 ns of clock-to-out, and one table of three inputs
+  stands between the RAM and each reader, where the chain had been mapped
+  as two with the RAM's bit entering the first. `keep`, so the cover does
+  not fold them back.
+- **The shifters are three levels of four-way choices**, two bits of the
+  amount each, and each shifter has an amount of its own chosen the same
+  way (`x_shl_rf`, `x_shl_o` and the right shifter's). Written as `>>>` and
+  `<<` they were six levels of two-way choices of three inputs each, and
+  one amount drove all 128 selects: the triggers build's latest path, out
+  of rs2's RAM through the amount into `m_result`. With these two, X's
+  result came off the triggers build's late list on every placement but
+  one.
+- **The fast multiplier's stages load on the state alone.** `r_pp`,
+  `r_row` and `product` were loaded behind `clear` (X moving or the
+  pipeline flushing), whose 1072 enables by the DSP columns were then the
+  triggers build's latest endpoints. Each is read only in the state after
+  the one that loads it, and a multiplication passes through all three
+  before `done`.
+- **The fetch takes a copy of whether D moves** (`d_go_f`, kept apart
+  from `d_go`), and the walker's `wk_stale` reads its redirect. `d_go` fed
+  X's registers and the register file's read as well as the queue and D's
+  redirect, the two sides far apart, and once the datapath was off the
+  list the placer put it by X and the fetch's enables paid two crossings:
+  the triggers build at 11.47, 10.54 and 11.21 ns (seedless, seeds 1 and
+  2) before it, 10.12 to 10.67 on four placements after. The copy leaves out M's flush: in a clock M or the
+  debugger flushes, `redirect` is theirs and the queue is emptied, so the
+  fetch does not read it; and a fetch walk never starts in a clock M
+  redirects, so `wk_stale` reads exactly what it did.
+
+Tried and not kept, each measured: **X's operand choices comparing both
+candidates before `d_go`** (the third pass's `x_z1_r` path): with `d_go`
+choosing last at registers by X's datapath, it pulled X's move decision
+down to them, and the triggers build went to 11.27, 11.16, 11.56 and
+11.02 ns (12.11 on the CSR change alone plus it; 10.67 seedless with only
+it reverted). **The fetch's own copy of whether X moves too** (`x_go_f`):
+M's decision was then pulled up to the fetch and X's side paid the
+crossing instead (`m_ir`, `byp1`, `byp2`, the operand choices): 11.08,
+10.97, 10.01 and 11.23 against 10.12, 10.12, 10.67 and 10.58 without. Both
+were reverted.
+
+**What it costs, in clocks.** Nothing. `clocks_per_program`,
+`clocks_per_program_under_sv39`, `clocks_per_program_with_pmp` and
+`cache_clocks_per_program` print the tables above to the clock, and the
+300-program random run retires the same 2 753 828 records.
+
+Checked on the result: every suite of the core (`tests/ip_rv64imac*.rs`,
+`rv64imac_model.rs`, `rv64imac_spike.rs`), `rv64_soc`,
+`a_long_random_run_agrees_with_the_model` (300 programs, 2 753 828
+records, 0 disagree), and `ip_library` with the footprint table refreshed
+(`rv64imac`'s rows only: 308 flip-flops, generic LUT6 11 633 → 12 220).
+Planted faults, each caught: a CSR access's illegality kept for the
+accesses after it (sv39 suite; the Sstc gating fault moved onto the X
+side's term); the cache index copy never loaded (the cached I suite fails,
+`a_dcache_index_copy_that_never_loads_fails_i`); the file's read taken
+over the bypass; each shifter's immediate amount taken from rs2, and a
+register shift taking the forward when the amount is the file's; each
+multiplier stage loaded a state late or early; and the fetch's copy of
+whether D moves missing X moving on. Not caught, and so resting on the
+argument in `rv64imac.v` alone: a fetch walk begun beside D's redirect
+left not stale (it matters only to a walk that faults after D predicted
+away from it, which no program arranges; tried in the main corpus and the
+sv39 suite).
+
+**What is left**, read from the endpoint reports. The triggers and PMP
+builds' latest paths are no longer X's datapath but M's decision, read
+on both sides of the die: out of `m_valid` through the interrupt gating
+and the trap to `x_go` and `d_go`, then to the fetch's enables (`f_pc`,
+`q_data`), the walker, or X's own registers (`x_z1_r`, `x_fm2_r`,
+`byp2`), whichever side the placer leaves it away from, through nets of
+1.2 to 2.5 ns. Splitting its readers moved the crossing rather than
+removing it (above). What would take it, not tried: fewer tables between
+`m_valid` and `x_go` (five, one of them a two-input OR of the trap's
+halves), for instance the interrupt's gating by `m_busy`, `m_md` and
+debug mode registered a clock ahead. On the triggers build one placement
+in four still ends at X's shifter (10.12, three endpoints).
 
 ## What is not done
 
