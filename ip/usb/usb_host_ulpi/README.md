@@ -867,6 +867,15 @@ ULPIResource("target_phy", 0,
 - **`SLEWRATE="FAST"` is asked for on all thirteen pins** and this flow
   writes it when a constraint asks (`set_io -slew fast`).
 
+**`stp` and the data pads' enable are gated on `dir` with no register**
+(`usb_ulpi_host_link`: `ulpi_stp = stp_q & ~ulpi_dir`, `ulpi_data_oe =
+~ulpi_dir`), as the device's link does it and for the same reasons. A
+board that gives `dir` an input delay and those pads an output delay has
+two pad-to-pad paths no placement meets in one period;
+`../usb_device_ulpi/README.md` §9, "The gate on `dir`", says what each
+path is and gives the exception lines a board's constraints state it
+with.
+
 And the thing that is a host's and not a device's:
 
 ```

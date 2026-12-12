@@ -424,6 +424,59 @@ of a 12 Mbit/s bit — which no board's oscillator provides, so a PLL makes
 it. ULPI needs 60 MHz, which is what the board in question already runs
 at. **Nothing needs generating**, so nothing is.
 
+### The gate on `dir`, and what a timing constraint makes of it
+
+Two outputs of this block are not registered: `ulpi_stp = stp_q &
+~ulpi_dir`, and the data pads' enable, `ulpi_data_oe = ~ulpi_dir` (§3
+says why `dir` is wired straight to the drivers). Each is a path from the
+`dir` pad through one gate to a pad, with no register of the fabric in
+it.
+
+A board whose constraints give `dir` an input delay and `stp` and the
+data pads an output delay therefore has these paths timed pad to pad,
+within one period: the transceiver's clock to `dir`, the input buffer,
+the gate, the route, the output buffer and the transceiver's setup. On a
+7-series part the two buffers alone are some 4.7 ns, and with a
+transceiver that supplies the clock, drives `dir` up to 9 ns after it and
+asks 5 or 6 ns of setup, that sum is over the 16.667 ns whatever the
+placement. A top level that takes `dir` in a falling-edge register before
+this block has the same path from that register, with half the period.
+
+What an exception on them would state, and what is known of it:
+
+- **That the turnaround cycle is the time the gate has.** A change of
+  `dir` is followed by a cycle in which the bus means nothing (§3), so a
+  gate that takes effect within two periods of the edge that launched
+  `dir`, and not one, is in time for the cycle after the turnaround:
+  `set_multicycle_path 2 -setup -from [get_ports ulpi_dir] -to [get_ports {ulpi_stp ulpi_data[*]}]`.
+  This is the reading this block's own account supports for the data
+  pads' enable: the bus must be driven to idle by the end of the
+  turnaround after `dir` falls (the datasheet quoted beside
+  `ulpi_data_oe` in the source), and must be let go during the one after
+  it rises.
+- **That the gate is not a timed path at all**:
+  `set_false_path -from [get_ports ulpi_dir] -to [get_ports {ulpi_stp ulpi_data[*]}]`.
+  Stronger, and it lets the gate take any time; nothing here supports it
+  over the first.
+- **For `stp` in particular** the gate matters in the one case its
+  comment in the source gives: `stp` held high at the end of a transmit
+  while a receive begins. The transceiver then sees `stp` for as long as
+  the gate takes to close. Whether a cycle of that is harmless on a given
+  transceiver is **not established here**, in simulation or on a part.
+
+From a register in place of the port, name the register's cell. The data
+pads' *values* come from registers and are not on these paths; a pad's
+enable and its data are one end to this flow, which is right here only
+because nothing else of `dir` reaches a data pad.
+
+No such line is applied by anything in this package: a package has no
+constraints file, and these name a board's ports, and which of them is
+true is the board's to say. `reticle fpga` applies either form on a
+7-series part to exactly these paths, leaving `stp_q`'s
+own path to the pad timed against the output delay (`docs/timing.md`,
+"Exceptions naming both ends"). Without one of them, the pad is reported
+late and its clock's estimate reads the gate's path, not the design's.
+
 ### The Link decision times
 
 ULPI states the inter-packet delays as counts of interface clocks, which
