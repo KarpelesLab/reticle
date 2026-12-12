@@ -54,6 +54,7 @@
 //! | `blends_mix_every_byte_right` | COPY, SCALE and BLEND with alphas at both ends and between, keyed, in place, clipped, every byte |
 //! | `a_crossfade_between_two_jpegs_plays` | two decoded JPEG pictures crossfaded with BLEND and FLIP: every frame shown checked |
 //! | `full_size_frames_measured` (ignored) | clocks a 720 x 1280 frame for each command, the display running, the SDRAM model at 100 and 166.7 MHz |
+//! | `mpeg2_pace_measured`, `jpeg_pace_measured`, `h264_pace_measured` (ignored) | each decoder's clocks a macroblock or MCU through its bridge, with a memory that answers at once, the SDRAM model, and the SDRAM model beside the display at 100 and 166.7 MHz; every picture against ffmpeg's |
 //! | `layers_show_every_pixel_frame_by_frame` | the display's two layers: pans and zooms by sub-pixel steps, both filters, alphas, edges and background, every frame against the reference, each configuration committed shown in order and nothing else, 1:1 equal to the old scanout |
 //! | `scales_from_sub_pixel_origins_and_steps` | SCALE with FX's origin and steps, and its integer form equal to SCALE without it |
 //! | `a_photo_album_pans_zooms_and_crossfades` | two JPEGs decoded at half size through DEC_START's scale, a sub-pixel YUV_BLIT, then panned, zoomed and crossfaded on the layers, every frame checked |
@@ -1594,7 +1595,7 @@ struct Bench<'d> {
     xfers: [u64; 5],
     /// The decoders' probe, for the tests that build them.
     vid: Option<VidProbe>,
-    /// MPEG-2's pace, for `mpeg2_pace_measured`.
+    /// A decoder's pace, for the `*_pace_measured` tests.
     pace: Option<PaceProbe>,
 }
 
@@ -4867,23 +4868,29 @@ fn mpeg2_streams_decode_through_the_gpu() {
 }
 
 // ---------------------------------------------------------------------------
-// MPEG-2's pace through the bridge
+// The decoders' pace through the bridge
 // ---------------------------------------------------------------------------
 
-/// What MPEG-2's client of the arbiter, its bridge and its decoder spent
-/// their clocks on, from DEC_START to the last picture taken
-/// (`mpeg2_pace_measured`).
+/// What one decoder's client of the arbiter, its bridge and the decoder
+/// spent their clocks on, from DEC_START to the last picture taken
+/// (`mpeg2_pace_measured`, `jpeg_pace_measured`, `h264_pace_measured`).
 #[derive(Default)]
 struct PaceProbe {
+    /// The decoder: 0 JPEG, 1 MPEG-2, 2 H.264.
+    dec: usize,
     /// The top's `dc_req`, `d_go`, the engine's `d_pop`, the arbiter's
-    /// `grant`; inside MPEG-2's `gpu2d_dec`, its sequencer `q`; inside
-    /// `mpeg2_dec`, `mc_busy`, `d_v` and `r_ph`.
-    nets: Option<[NetHandle; 8]>,
-    /// The clock DEC_START gave MPEG-2 its stream.
+    /// `grant`; inside the decoder's `gpu2d_dec`, its sequencer `q`, both
+    /// ports' `cmd_valid`, `cmd_ready`, and port 0's `wr_valid`,
+    /// `wr_ready`; for MPEG-2, inside `mpeg2_dec`, `mc_busy`, `d_v` and
+    /// `r_ph`.
+    nets: Option<Vec<NetHandle>>,
+    /// The clock DEC_START gave the decoder its stream.
     go: Option<u64>,
     /// The clock each picture was taken, and how many make the stream.
     pops: Vec<u64>,
     want: usize,
+    /// The clock the decoder's last write was answered.
+    last_write: u64,
     /// Clocks the bridge asked (`c_req`), and of those the arbiter had
     /// its request on the master port.
     asked: u64,
@@ -4894,71 +4901,95 @@ struct PaceProbe {
     /// Clocks the bridge's sequencer spent idle, writing, reading
     /// references and fetching the stream.
     q: [u64; 4],
-    /// Clocks `mpeg2_mc` was busy, and a macroblock's reconstruction
-    /// waited for its prediction.
+    /// Clocks the decoder held a write the bridge did not take (its
+    /// command or one of its beats), and a read command.
+    wr_wait: u64,
+    rd_wait: u64,
+    /// MPEG-2 only: clocks `mpeg2_mc` was busy, and a macroblock's
+    /// reconstruction waited for its prediction.
     mc_busy: u64,
     pred_wait: u64,
 }
 
 impl Bench<'_> {
-    /// A net inside MPEG-2's `gpu2d_dec`, by the end of its name.
-    fn mpeg2_net(&self, end: &str) -> NetHandle {
+    /// A net inside decoder `dec`'s `gpu2d_dec`, by the end of its name.
+    fn dec_net(&self, dec: usize, end: &str) -> NetHandle {
+        let inside = format!("g_dec[{dec}]");
         self.sim
             .nets()
             .into_iter()
-            .find(|(n, _)| n.contains("g_dec[1]") && n.ends_with(end))
-            .unwrap_or_else(|| panic!("no net ending {end} in MPEG-2's decoder"))
+            .find(|(n, _)| n.contains(&inside) && n.ends_with(end))
+            .unwrap_or_else(|| panic!("no net ending {end} in decoder {dec}"))
             .1
     }
 
     fn probe_pace(&mut self, m_req: bool) {
         let mut p = self.pace.take().expect("a probe");
-        let nets = match p.nets {
-            Some(n) => n,
-            None => {
-                let n = [
-                    self.n("dc_req"),
-                    self.n("d_go"),
-                    self.n("u_engine.d_pop"),
-                    self.n_grant(),
-                    self.mpeg2_net("u_dec.q"),
-                    self.mpeg2_net("dec.mc_busy"),
-                    self.mpeg2_net("dec.d_v"),
-                    self.mpeg2_net("dec.r_ph"),
-                ];
-                p.nets = Some(n);
-                n
+        let d = p.dec;
+        let nets = if let Some(n) = &p.nets {
+            n.clone()
+        } else {
+            let mut n = vec![
+                self.n("dc_req"),
+                self.n("d_go"),
+                self.n("u_engine.d_pop"),
+                self.n_grant(),
+                self.dec_net(d, "u_dec.q"),
+                self.dec_net(d, "u_dec.cmd_valid"),
+                self.dec_net(d, "u_dec.cmd_ready"),
+                self.dec_net(d, "u_dec.wr_valid"),
+                self.dec_net(d, "u_dec.wr_ready"),
+            ];
+            if d == 1 {
+                for end in ["dec.mc_busy", "dec.d_v", "dec.r_ph"] {
+                    n.push(self.dec_net(d, end));
+                }
             }
+            p.nets = Some(n.clone());
+            n
         };
-        if p.go.is_none() && self.g(nets[1]) >> 1 & 1 != 0 {
+        if p.go.is_none() && self.g(nets[1]) >> d & 1 != 0 {
             p.go = Some(self.cyc);
         }
         if p.go.is_some() && p.pops.len() < p.want {
-            if self.g(nets[2]) >> 1 & 1 != 0 {
+            if self.g(nets[2]) >> d & 1 != 0 {
                 p.pops.push(self.cyc);
             }
-            let mine = self.g(nets[3]) == 1 << 2;
-            if self.g(nets[0]) >> 1 & 1 != 0 {
+            let mine = self.g(nets[3]) == 1 << (d + 1);
+            if self.g(nets[0]) >> d & 1 != 0 {
                 p.asked += 1;
                 if m_req && mine {
                     p.on_port += 1;
                 }
             }
+            let we = self.g(self.p.m_we) != 0;
             if let Some(c) = self.mem.class.take()
                 && mine
             {
-                let we = self.g(self.p.m_we) != 0;
                 p.kinds[usize::from(we)][usize::from(c)] += 1;
+            }
+            if mine && we && self.g(self.p.m_ready) != 0 {
+                p.last_write = self.cyc;
             }
             let q = us(self.g(nets[4]));
             if q < 4 {
                 p.q[q] += 1;
             }
-            if self.g(nets[5]) != 0 {
-                p.mc_busy += 1;
+            let (cv, cr) = (self.g(nets[5]), self.g(nets[6]));
+            let (wv, wr) = (self.g(nets[7]), self.g(nets[8]));
+            if (cv & !cr | wv & !wr) & 1 != 0 {
+                p.wr_wait += 1;
             }
-            if self.g(nets[6]) != 0 && self.g(nets[7]) != 2 {
-                p.pred_wait += 1;
+            if cv & !cr & 2 != 0 {
+                p.rd_wait += 1;
+            }
+            if d == 1 {
+                if self.g(nets[9]) != 0 {
+                    p.mc_busy += 1;
+                }
+                if self.g(nets[10]) != 0 && self.g(nets[11]) != 2 {
+                    p.pred_wait += 1;
+                }
             }
         }
         self.mem.class = None;
@@ -4980,28 +5011,69 @@ enum PaceMem {
     Shared { mt: u64 },
 }
 
-/// The panel's build with the decoders: `PaceMem::Shared`'s.
-fn pace_panel() -> Config {
+/// Every memory a pace test runs each stream against.
+const PACE_MEMS: [PaceMem; 4] = [
+    PaceMem::Ideal,
+    PaceMem::Sdram,
+    PaceMem::Shared { mt: TICKS },
+    PaceMem::Shared { mt: 3 },
+];
+
+/// JPEG alone, at a layout of 192 x 256 (6 x 8 tiles): the photographs.
+const JPEG_PACE: Config = Config {
+    dec: 0b001,
+    tw: 6,
+    th: 8,
+    ..VIDEO
+};
+
+/// H.264 alone, the Constrained Baseline build, at 96 x 64 (3 x 2
+/// tiles), so that `p_80x48_pan` fits.
+const H264_PACE: Config = Config {
+    dec: 0b100,
+    tw: 3,
+    th: 2,
+    ..VIDEO
+};
+
+/// A pace build's twin for `PaceMem::Shared`: the same decoders and
+/// layout, the panel's raster.
+fn pace_panel_of(cfg: Config) -> Config {
     Config {
-        dec: VIDEO.dec,
+        dec: cfg.dec,
+        tw: cfg.tw,
+        th: cfg.th,
+        dec_lay: cfg.dec_lay,
         ..panel(4)
     }
 }
 
-/// MPEG-2 decoding `stream` alone through the GPU: DEC_START, then each
-/// picture waited for and given straight back, so that nothing but the
-/// decoder and (with `Shared`) the display uses the memory. Every
-/// picture is held against ffmpeg's decode as in
-/// `mpeg2_streams_decode_through_the_gpu`. Returns the probe.
-fn mpeg2_pace(design: &Design, mem: PaceMem, stream: &str) -> Result<PaceProbe, String> {
+/// Decoder `dec` decoding `stream` alone through the GPU: DEC_START, then
+/// each of its `n` pictures waited for and given straight back, so that
+/// nothing but the decoder and (with `Shared`) the display uses the
+/// memory. `small` is the build for `Ideal` and `Sdram`; `Shared` runs on
+/// its `pace_panel_of` twin. Returns the probe and the pictures taken,
+/// for the caller to hold against ffmpeg's.
+fn pace_run(
+    design: &Design,
+    small: Config,
+    mem: PaceMem,
+    dec: u32,
+    stream: &[u8],
+    n: usize,
+) -> Result<(PaceProbe, Vec<Pic>), String> {
     let (cfg, pace, periods) = match mem {
         PaceMem::Ideal => (
-            VIDEO,
+            small,
             Pace::Random { min: 0, stall: 0 },
             (SYS_PERIOD, PIX_PERIOD),
         ),
-        PaceMem::Sdram => (VIDEO, Pace::Sdram { other: 0 }, (SYS_PERIOD, PIX_PERIOD)),
-        PaceMem::Shared { .. } => (pace_panel(), Pace::Sdram { other: 10 }, PANEL_PERIODS),
+        PaceMem::Sdram => (small, Pace::Sdram { other: 0 }, (SYS_PERIOD, PIX_PERIOD)),
+        PaceMem::Shared { .. } => (
+            pace_panel_of(small),
+            Pace::Sdram { other: 10 },
+            PANEL_PERIODS,
+        ),
     };
     let mut b = Bench::with_periods(design, cfg, pace, 91, periods);
     if let PaceMem::Shared { mt } = mem {
@@ -5016,9 +5088,15 @@ fn mpeg2_pace(design: &Design, mem: PaceMem, stream: &str) -> Result<PaceProbe, 
     });
     let mut drv = Driver::new(&mut b)?;
     drv.defer = true;
-    for (dec, off) in [reg::FB_JPEG, reg::FB_MPEG2].into_iter().enumerate() {
-        b.wr(off, RAM_BASE + FB_REGION[dec])?;
-        let (lo, hi) = b.vid.as_ref().expect("a probe").region(dec);
+    for (d, off) in [reg::FB_JPEG, reg::FB_MPEG2, reg::FB_H264]
+        .into_iter()
+        .enumerate()
+    {
+        if cfg.dec >> d & 1 == 0 {
+            continue;
+        }
+        b.wr(off, RAM_BASE + FB_REGION[d])?;
+        let (lo, hi) = b.vid.as_ref().expect("a probe").region(d);
         b.mem.allow(lo, hi - lo);
         drv.skip.push((us(lo - RAM_BASE), us(hi - RAM_BASE)));
     }
@@ -5029,50 +5107,109 @@ fn mpeg2_pace(design: &Design, mem: PaceMem, stream: &str) -> Result<PaceProbe, 
             b.idle(200)?;
         }
     }
+    let bs = [BS_JPEG, BS_MPEG2, BS_H264][us(u64::from(dec))];
+    drv.place(&mut b, bs, stream);
+    b.pace = Some(PaceProbe {
+        dec: us(u64::from(dec)),
+        want: n,
+        ..PaceProbe::default()
+    });
+    let mut cmds = vec![Cmd::DecStart {
+        dec,
+        addr: RAM_BASE + bs,
+        len: u32::try_from(stream.len()).expect("small"),
+        last: true,
+    }];
+    for _ in 0..n {
+        cmds.push(Cmd::DecWait(dec));
+        cmds.push(Cmd::DecRelease { dec, slot: None });
+    }
+    cmds.push(Cmd::DecWait(dec));
+    drv.push(&mut b, &cmds)?;
+    drv.finish(&mut b, 40_000_000)?;
+    let taken = b.vid.take().expect("a probe").taken;
+    if taken.len() != n {
+        return Err(format!("{} pictures, {n} expected", taken.len()));
+    }
+    let p = b.pace.take().expect("the probe");
+    if p.pops.len() != n {
+        return Err(format!("the probe saw {} pictures taken", p.pops.len()));
+    }
+    Ok((p, taken))
+}
+
+/// MPEG-2 decoding `stream` through `pace_run`, every picture held
+/// against ffmpeg's decode as in `mpeg2_streams_decode_through_the_gpu`.
+fn mpeg2_pace(design: &Design, mem: PaceMem, stream: &str) -> Result<PaceProbe, String> {
     let m2v = testdata(&format!("mpeg2/{stream}.m2v"));
     let (w, h) = size_in_name(stream);
     let ff = testdata(&format!("mpeg2/{stream}.yuv"));
     let per = us(u64::from(w * h * 3 / 2));
     let n = ff.len() / per;
-    drv.place(&mut b, BS_MPEG2, &m2v);
-    b.pace = Some(PaceProbe {
-        want: n,
-        ..PaceProbe::default()
-    });
-    let mut cmds = vec![Cmd::DecStart {
-        dec: MPEG2,
-        addr: RAM_BASE + BS_MPEG2,
-        len: u32::try_from(m2v.len()).expect("small"),
-        last: true,
-    }];
-    for _ in 0..n {
-        cmds.push(Cmd::DecWait(MPEG2));
-        cmds.push(Cmd::DecRelease {
-            dec: MPEG2,
-            slot: None,
-        });
-    }
-    cmds.push(Cmd::DecWait(MPEG2));
-    drv.push(&mut b, &cmds)?;
-    drv.finish(&mut b, 20_000_000)?;
-    let taken = b.vid.take().expect("a probe").taken;
-    if taken.len() != n {
-        return Err(format!("{stream}: {} pictures, {n} expected", taken.len()));
-    }
-    for (k, p) in taken.iter().enumerate() {
-        let d = max_diff(&p.cropped(), &ff[k * per..(k + 1) * per]);
+    let (p, taken) =
+        pace_run(design, VIDEO, mem, MPEG2, &m2v, n).map_err(|e| format!("{stream}: {e}"))?;
+    for (k, pic) in taken.iter().enumerate() {
+        let d = max_diff(&pic.cropped(), &ff[k * per..(k + 1) * per]);
         if d > 3 {
             return Err(format!("{stream} picture {k}: {d} from ffmpeg's decode"));
         }
     }
-    let p = b.pace.take().expect("the probe");
-    if p.pops.len() != n {
-        return Err(format!(
-            "{stream}: the probe saw {} pictures taken",
-            p.pops.len()
+    Ok(p)
+}
+
+/// One line of a pace run: its clocks, a picture and a `unit` (`units`
+/// of them a picture), and where the bridge's went.
+fn print_pace(name: &str, mem: PaceMem, p: &PaceProbe, units: u64, unit: &str) {
+    let pics = p.pops.len() as u64;
+    let go = p.go.unwrap_or(0);
+    let clocks = p.pops.last().copied().unwrap_or(0) - go;
+    let written = p.last_write.saturating_sub(go);
+    let [rd, wr] = p.kinds;
+    let mut line = format!(
+        "{name}, {mem:?}: {pics} pictures in {clocks} clocks, {} a picture, {} a {unit} (the \
+         last write at {written}, {} a {unit}); the bridge asked {} clocks, {} of them on the \
+         master port; reads {} continued / {} fresh / {} opening a row, writes {} / {} / {}; its \
+         sequencer idle {}, writing {}, reading {}, fetching {}; the decoder's writes waiting \
+         {}, its reads {}",
+        clocks / pics,
+        clocks / (units * pics),
+        written / (units * pics),
+        p.asked,
+        p.on_port,
+        rd[0],
+        rd[1],
+        rd[2],
+        wr[0],
+        wr[1],
+        wr[2],
+        p.q[0],
+        p.q[1],
+        p.q[2],
+        p.q[3],
+        p.wr_wait,
+        p.rd_wait
+    );
+    if p.dec == 1 {
+        line.push_str(&format!(
+            "; mpeg2_mc busy {}, reconstruction waiting on it {}",
+            p.mc_busy, p.pred_wait
         ));
     }
-    Ok(p)
+    println!("{line}");
+}
+
+/// A pace test's cases: the streams `var` names if set (comma-separated),
+/// else `default`, each against every memory of `PACE_MEMS`.
+fn pace_cases(var: &str, default: &str) -> Vec<(PaceMem, String)> {
+    let names: Vec<String> = std::env::var(var)
+        .unwrap_or_else(|_| default.to_owned())
+        .split(',')
+        .map(str::to_owned)
+        .collect();
+    PACE_MEMS
+        .into_iter()
+        .flat_map(|m| names.iter().map(move |s| (m, s.clone())))
+        .collect()
 }
 
 /// MPEG-2's clocks a picture and a macroblock through the GPU's bridge,
@@ -5088,21 +5225,8 @@ fn mpeg2_pace(design: &Design, mem: PaceMem, stream: &str) -> Result<PaceProbe, 
 #[ignore = "a measurement for the README: minutes in the event simulator"]
 fn mpeg2_pace_measured() {
     let small = design(VIDEO, None);
-    let panel = design(pace_panel(), None);
-    let streams: Vec<String> = std::env::var("MPEG2_PACE_STREAMS")
-        .unwrap_or_else(|_| "ip_64x48,ipb_64x48,pan_64x48".to_owned())
-        .split(',')
-        .map(str::to_owned)
-        .collect();
-    let cases: Vec<(PaceMem, String)> = [
-        PaceMem::Ideal,
-        PaceMem::Sdram,
-        PaceMem::Shared { mt: TICKS },
-        PaceMem::Shared { mt: 3 },
-    ]
-    .into_iter()
-    .flat_map(|m| streams.iter().map(move |s| (m, s.clone())))
-    .collect();
+    let panel = design(pace_panel_of(VIDEO), None);
+    let cases = pace_cases("MPEG2_PACE_STREAMS", "ip_64x48,ipb_64x48,pan_64x48");
     let results = jobs::map(&cases, |(mem, stream)| {
         let d = if matches!(mem, PaceMem::Shared { .. }) {
             &panel
@@ -5114,33 +5238,108 @@ fn mpeg2_pace_measured() {
     for ((mem, stream), r) in cases.iter().zip(results) {
         let p = r.unwrap_or_else(|e| panic!("{e}"));
         let (w, h) = size_in_name(stream);
-        let pics = p.pops.len() as u64;
-        let mbs = u64::from(w.div_ceil(16) * h.div_ceil(16)) * pics;
-        let clocks = p.pops.last().copied().unwrap_or(0) - p.go.unwrap_or(0);
-        let [rd, wr] = p.kinds;
-        println!(
-            "{stream}, {mem:?}: {pics} pictures in {clocks} clocks, {} a picture, {} a \
-             macroblock; the bridge asked {} clocks, {} of them on the master port; reads {} \
-             continued / {} fresh / {} opening a row, writes {} / {} / {}; its sequencer idle \
-             {}, writing {}, reading {}, fetching {}; mpeg2_mc busy {}, reconstruction waiting \
-             on it {}",
-            clocks / pics,
-            clocks / mbs,
-            p.asked,
-            p.on_port,
-            rd[0],
-            rd[1],
-            rd[2],
-            wr[0],
-            wr[1],
-            wr[2],
-            p.q[0],
-            p.q[1],
-            p.q[2],
-            p.q[3],
-            p.mc_busy,
-            p.pred_wait
-        );
+        let mbs = u64::from(w.div_ceil(16) * h.div_ceil(16));
+        print_pace(stream, *mem, &p, mbs, "macroblock");
+    }
+}
+
+/// An image's minimum coded units: 8 x 8 for grey and 4:4:4, 16 x 8 for
+/// 4:2:2, 16 x 16 for 4:2:0.
+fn mcus(fmt: u32, w: u32, h: u32) -> u64 {
+    let (mw, mh) = match fmt {
+        1 => (16, 16),
+        2 => (16, 8),
+        _ => (8, 8),
+    };
+    u64::from(w.div_ceil(mw) * h.div_ceil(mh))
+}
+
+/// JPEG's clocks an image and an MCU through the GPU's bridge, for the
+/// memories of `mpeg2_pace_measured`: the corpus's two photographs
+/// (`ff420_128x96_photo`, 48 MCUs, and `ff420_192x256_portrait`, 192),
+/// each its own stream, at a layout that holds the larger. Printed, never
+/// asserted.
+///
+/// Would catch: a picture that differs from ffmpeg's decode by more than
+/// `jpeg_images_decode_through_the_gpu`'s 2, or an image that does not
+/// finish. Would not catch a change of pace, which it only prints.
+#[test]
+#[ignore = "a measurement for the README: minutes in the event simulator"]
+fn jpeg_pace_measured() {
+    let small = design(JPEG_PACE, None);
+    let panel = design(pace_panel_of(JPEG_PACE), None);
+    let cases = pace_cases(
+        "JPEG_PACE_IMAGES",
+        "ff420_128x96_photo,ff420_192x256_portrait",
+    );
+    let results = jobs::map(&cases, |(mem, name)| {
+        let d = if matches!(mem, PaceMem::Shared { .. }) {
+            &panel
+        } else {
+            &small
+        };
+        let bytes = testdata(&format!("jpeg/{name}.jpg"));
+        let ff = testdata(&format!("jpeg/{name}.yuv"));
+        let (p, taken) =
+            pace_run(d, JPEG_PACE, *mem, JPEG, &bytes, 1).map_err(|e| format!("{name}: {e}"))?;
+        let got = taken[0].cropped();
+        let diff = max_diff(&got, &ff);
+        if diff > 2 || got.len() != ff.len() {
+            return Err(format!("{name}: {diff} from ffmpeg's decode"));
+        }
+        Ok(p)
+    });
+    for ((mem, name), r) in cases.iter().zip(results) {
+        let p = r.unwrap_or_else(|e: String| panic!("{e}"));
+        let (w, h) = size_in_name(name);
+        print_pace(name, *mem, &p, mcus(jpeg_fmt(name), w, h), "MCU");
+    }
+}
+
+/// H.264's clocks a picture and a macroblock through the GPU's bridge,
+/// for the memories of `mpeg2_pace_measured`, in the Constrained Baseline
+/// build: `p_64x48_parts` (6 pictures, every partition), `p_64x48_ref4`
+/// (10, four references) and `p_80x48_pan` (6, a panning window).
+/// Printed, never asserted.
+///
+/// Its clocks are given to the decoder's last write as well as to the
+/// last picture taken: `h264_dec` offers its last pictures only once the
+/// stream has ended and its end-of-stream wait has passed.
+///
+/// Would catch: a picture whose md5 is not ffmpeg's, or a stream that
+/// does not finish. Would not catch a change of pace, which it only
+/// prints.
+#[test]
+#[ignore = "a measurement for the README: many minutes in the event simulator"]
+fn h264_pace_measured() {
+    let small = design(H264_PACE, None);
+    let panel = design(pace_panel_of(H264_PACE), None);
+    let cases = pace_cases(
+        "H264_PACE_STREAMS",
+        "p_64x48_parts,p_64x48_ref4,p_80x48_pan",
+    );
+    let results = jobs::map(&cases, |(mem, name)| {
+        let d = if matches!(mem, PaceMem::Shared { .. }) {
+            &panel
+        } else {
+            &small
+        };
+        let bytes = testdata(&format!("h264/{name}.264"));
+        let md5s = h264_md5s(name).ok_or_else(|| format!("{name}: no md5 file"))?;
+        let (p, taken) = pace_run(d, H264_PACE, *mem, H264, &bytes, md5s.len())
+            .map_err(|e| format!("{name}: {e}"))?;
+        for (k, (pic, m)) in taken.iter().zip(&md5s).enumerate() {
+            if md5(&pic.cropped()) != *m {
+                return Err(format!("{name}: frame {k} is not ffmpeg's"));
+            }
+        }
+        Ok(p)
+    });
+    for ((mem, name), r) in cases.iter().zip(results) {
+        let p = r.unwrap_or_else(|e: String| panic!("{e}"));
+        let (w, h) = size_in_name(name);
+        let mbs = u64::from(w.div_ceil(16) * h.div_ceil(16));
+        print_pace(name, *mem, &p, mbs, "macroblock");
     }
 }
 
