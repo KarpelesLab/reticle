@@ -705,6 +705,14 @@ const FAULTS: &[Fault] = &[
         find: "wire [63:0]  quotient  = neg_q ? (64'd0 - lo) : lo;",
         replace: "wire [63:0]  quotient  = neg_q ? (64'd0 - lo) : (~op[0] & word & lo[31]) ? 64'd0 : lo;",
     },
+    // Whether D moves is made twice, the fetch's copy apart (`d_go_f`,
+    // 2026-12-12).
+    Fault {
+        name: "the fetch's copy of whether D moves misses X moving on",
+        file: CORE,
+        find: "assign d_go_f = d_has & x_free;",
+        replace: "assign d_go_f = d_has & ~x_valid;",
+    },
     // The fast multiplier's stages are loaded on the state alone
     // (2026-12-12): each loaded a state late.
     Fault {

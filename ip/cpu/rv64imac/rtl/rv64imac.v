@@ -583,12 +583,25 @@ module rv64imac #(
     // the fetch, with top priority. All 0 / inert when DEBUG = 0.
     wire        dbg_redirect;
     wire [62:0] dbg_target;
-    wire        redirect    = m_redirect | d_redirect | dbg_redirect;
+    wire        d_redirect_f;
+    wire        redirect    = m_redirect | d_redirect_f | dbg_redirect;
     wire [62:0] redirect_pc = dbg_redirect ? dbg_target
                             : m_redirect    ? m_target
                             :                 d_target;
 
-    wire        d_go;
+    // Whether D moves, twice: `d_go` for X's side (its registers and the
+    // register file's read) and `d_go_f` for the fetch's (the queue's
+    // shift and D's redirect). The two sides are far apart on the die,
+    // and one signal between them was pulled to X's and made the fetch's
+    // enables pay two crossings (the triggers build's latest path, out of
+    // M's decision into `f_pc`'s enable). The fetch's copy leaves out M's
+    // flush: in a clock M or the debugger flushes, `redirect` is set by
+    // them and their target taken, and the queue is emptied, so nothing
+    // the fetch does reads it then; in every other clock the two agree.
+    // (The walker's `wk_stale` keeps `d_redirect`, from `d_go`.) `keep`,
+    // so that the two are not merged.
+    (* keep *) wire d_go;
+    (* keep *) wire d_go_f;
     wire        x_go;
     wire        m_free;
     wire        m_free_nt;    // `m_free` if M does not trap
@@ -791,7 +804,7 @@ module rv64imac #(
     wire [3:0]  f_afl   = f_faf   ? (4'b1111 >> f_pc[1:0]) : 4'b0000;
 
     wire        d_c;
-    wire [1:0]  d_n     = d_go ? (d_c ? 2'd1 : 2'd2) : 2'd0;
+    wire [1:0]  d_n     = d_go_f ? (d_c ? 2'd1 : 2'd2) : 2'd0;
     // The queue's next contents for each of the three things D can take
     // (none, one half-word, two), made before it is known which: that
     // comes late, out of whether everything behind D moves, and the shift,
@@ -1066,7 +1079,8 @@ module rv64imac #(
                        :                      1'b0;
     wire d_pred = (BRANCH_PRED != 0) & d_legal & (has_c | ~d_bt[0])
                 & (d_is_jal | (d_is_branch & d_guess));
-    assign d_redirect = d_go & d_pred;
+    assign d_redirect   = d_go & d_pred;
+    assign d_redirect_f = d_go_f & d_pred;
 
     // -----------------------------------------------------------------
     // X registers.
@@ -1105,7 +1119,8 @@ module rv64imac #(
     wire x_amo = has_a & x_amo_r;
 
     wire x_free = ~x_valid | x_go;
-    assign d_go = d_has & x_free & ~m_flush;
+    assign d_go   = d_has & x_free & ~m_flush;
+    assign d_go_f = d_has & x_free;
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
