@@ -2663,12 +2663,34 @@ module rv64imac #(
     // flushes X anyway (`x_go` has `~m_flush`).
     assign m_free_nt = ~m_valid | m_ready;
 
-    // X's operand choices for the next clock (at `x_z1_r`, above).
-    wire [4:0] x_rs1_n = d_go ? d_rs1 : x_rs1;
-    wire [4:0] x_rs2_n = d_go ? d_rs2 : x_rs2;
+    // X's operand choices for the next clock (at `x_z1_r`, above). X's
+    // next source registers are D's when D moves and its own otherwise,
+    // but `d_go` comes late, out of M's decision: chosen first and then
+    // compared, it put a multiplexer and the comparisons after it (the
+    // triggers build's path into `x_z1_r`). So every comparison is made
+    // for both, D's (`_d`) and X's own (`_x`), and `d_go`, `m_free` and
+    // `w_ld` choose among the answers last.
     wire       x_rd_ok = ~x_exc & (x_rd != 5'd0);
     wire       m_rd_ok = m_rd != 5'd0;
     wire       w_ld    = m_done & ~dbg_defer & m_rd_ok;
+    wire       x_z1_d  = d_rs1 == 5'd0;
+    wire       x_z1_x  = x_rs1 == 5'd0;
+    wire       x_z2_d  = d_rs2 == 5'd0;
+    wire       x_z2_x  = x_rs2 == 5'd0;
+    // M's choice: X's rd when M takes X's instruction, M's own otherwise.
+    wire       x_fm1_xd = x_rd_ok & (x_rd == d_rs1);
+    wire       x_fm1_xx = x_rd_ok & (x_rd == x_rs1);
+    wire       x_fm1_md = m_rd_ok & (m_rd == d_rs1);
+    wire       x_fm1_mx = m_rd_ok & (m_rd == x_rs1);
+    wire       x_fm2_xd = x_rd_ok & (x_rd == d_rs2);
+    wire       x_fm2_xx = x_rd_ok & (x_rd == x_rs2);
+    wire       x_fm2_md = m_rd_ok & (m_rd == d_rs2);
+    wire       x_fm2_mx = m_rd_ok & (m_rd == x_rs2);
+    // W's choice: M's rd, when M is done.
+    wire       x_fw1_d = m_rd == d_rs1;
+    wire       x_fw1_x = m_rd == x_rs1;
+    wire       x_fw2_d = m_rd == d_rs2;
+    wire       x_fw2_x = m_rd == x_rs2;
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             x_z1_r  <= 1'b1;
@@ -2678,12 +2700,12 @@ module rv64imac #(
             x_fw1_r <= 1'b0;
             x_fw2_r <= 1'b0;
         end else begin
-            x_z1_r  <= x_rs1_n == 5'd0;
-            x_z2_r  <= x_rs2_n == 5'd0;
-            x_fm1_r <= m_free ? (x_rd_ok & (x_rd == x_rs1_n)) : (m_rd_ok & (m_rd == x_rs1_n));
-            x_fm2_r <= m_free ? (x_rd_ok & (x_rd == x_rs2_n)) : (m_rd_ok & (m_rd == x_rs2_n));
-            x_fw1_r <= w_ld & (m_rd == x_rs1_n);
-            x_fw2_r <= w_ld & (m_rd == x_rs2_n);
+            x_z1_r  <= d_go ? x_z1_d : x_z1_x;
+            x_z2_r  <= d_go ? x_z2_d : x_z2_x;
+            x_fm1_r <= m_free ? (d_go ? x_fm1_xd : x_fm1_xx) : (d_go ? x_fm1_md : x_fm1_mx);
+            x_fm2_r <= m_free ? (d_go ? x_fm2_xd : x_fm2_xx) : (d_go ? x_fm2_md : x_fm2_mx);
+            x_fw1_r <= w_ld & (d_go ? x_fw1_d : x_fw1_x);
+            x_fw2_r <= w_ld & (d_go ? x_fw2_d : x_fw2_x);
         end
     end
 
