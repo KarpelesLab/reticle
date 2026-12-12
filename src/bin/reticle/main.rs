@@ -2982,6 +2982,43 @@ fn fpga(args: &Args) -> Result<Outcome, ArgError> {
             .with_span(region.span),
         );
     }
+    // An exception naming both ends of its paths is applied by the 7-series
+    // flow alone, and an XDC's reading no longer says it is not: said here
+    // for every other.
+    if device.family != "xc7" {
+        let both =
+            |path: &reticle::fpga::constraints::PathSpec| path.from.is_some() && path.to.is_some();
+        let first = constraints
+            .false_paths
+            .iter()
+            .find(|p| both(p))
+            .or_else(|| {
+                constraints
+                    .multicycle_paths
+                    .iter()
+                    .map(|m| &m.path)
+                    .find(|p| both(p))
+            })
+            .or_else(|| {
+                constraints
+                    .max_delays
+                    .iter()
+                    .map(|d| &d.path)
+                    .find(|p| both(p))
+            });
+        if let Some(path) = first {
+            diags.push(
+                reticle::diag::Diagnostic::warning(format!(
+                    "a path exception with both `-from` and `-to` is not applied on `{}`: only \
+                     the 7-series flow's timing tells the paths between two sets of cells from \
+                     the rest (this is the first such constraint)",
+                    device.name
+                ))
+                .with_code(reticle::fpga::xdc::XDC_NOT_HONOURED)
+                .with_span(path.span),
+            );
+        }
+    }
     // An output delay is timed by the 7-series flow alone: said here for
     // every other, where it would otherwise be read and change nothing.
     if device.family != "xc7"
@@ -5293,14 +5330,7 @@ fn write_xc7_bitstream(
         // A path constraint that changes nothing, or less than it says, is
         // said: see `xray::unapplied_exceptions`. One naming both ends is
         // said by an XDC's own reading already.
-        let from_xdc = args
-            .repeated("constraints")
-            .iter()
-            .all(|f| f.to_ascii_lowercase().ends_with(".xdc"));
         for unapplied in reticle::fpga::xray::unapplied_exceptions(&netlist, constraints, &timing) {
-            if unapplied.both_ends && from_xdc {
-                continue;
-            }
             eprintln!("warning: {}", unapplied.message);
         }
         // An output delay that holds nothing is said too, and what the ones
@@ -6657,6 +6687,10 @@ fn write_xc7_bitstream(
                 Some((required, path)) if (required - period).abs() > 0.0005 => {
                     (format!(", allowed {required:.2} ns"), path)
                 }
+                // With exceptions naming both ends the domain's latest
+                // arrival may be of a path that is not timed: the late
+                // path is the one to show.
+                Some((_, path)) if !paths.between.is_empty() => (String::new(), path),
                 _ => (
                     String::new(),
                     reticle::fpga::place::worst_path(&netlist, paths, &wire, domain),

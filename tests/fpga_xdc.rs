@@ -1304,8 +1304,9 @@ endmodule
 /// From elaboration through the reading and the check, at two sizes in one
 /// process: four times the registers take less than nine times as long
 /// (sixteen, read quadratically), with no number of seconds asked. The line
-/// is said to be kept and not applied, once, and the 4,096 pairs are in the
-/// constraints for a tool that can apply them. Would catch either
+/// is read with no word (until 2026-12-13 it was said to be kept and not
+/// applied; the 7-series timing applies it now), and the 4,096 pairs are in
+/// the constraints. Would catch either
 /// comparison back; would not catch one that is merely slow.
 #[test]
 fn a_delay_between_filtered_cells_is_read_and_checked_in_linear_time() {
@@ -1353,12 +1354,7 @@ fn a_delay_between_filtered_cells_is_read_and_checked_in_linear_time() {
     let (small, small_pairs, said) = timed(150);
     let (large, large_pairs, _) = timed(600);
     assert_eq!((small_pairs, large_pairs), (4096, 4096), "{said}");
-    assert_eq!(
-        said.matches("`set_max_delay` with both `-from` and `-to` is kept and not applied")
-            .count(),
-        1,
-        "{said}"
-    );
+    assert!(!said.contains("set_max_delay"), "{said}");
     assert!(!said.contains("no object matches"), "{said}");
     let floor = std::time::Duration::from_millis(20);
     assert!(

@@ -785,6 +785,7 @@ mod tests {
             max_to: Vec::new(),
             other_edge: Vec::new(),
             output_delay: Vec::new(),
+            between: crate::fpga::place::Betweens::default(),
         }
     }
 

@@ -439,18 +439,87 @@ rest:
 | The constraint | What happens |
 |---|---|
 | `set_max_delay [-datapath_only] -from <cells, pins>` or `-to <cells, pins>` | honoured, as above; a pin stands for its cell when it is `C`, `D`, `CLK`, `I`, `I0` or `O`, and any other is a warning |
-| `set_max_delay`, `set_false_path`, `set_multicycle_path` with both `-from` and `-to` cells | **not applied**, and said: the analysis is by blocks, and cannot tell the paths between two sets of cells from the rest. From an XDC a warning at the command (`F0113`), from a `.rcf` a warning of the flow |
+| `set_false_path`, `set_multicycle_path N [-setup]`, `set_max_delay` with both `-from` and `-to`, each cells, pins or ports | honoured since 2026-12-13, by the 7-series flow: applied to the paths from the cells its `-from` names to those its `-to` names, and to no others ("Exceptions naming both ends", below). Until then **not applied**, and said. On any other family a warning (`F0113`) |
 | `set_max_delay` on a pad no constraint puts in a clock's domain, or on a cell no clock reaches | **not applied**, and said by the flow, with how many of the cells it names are so |
 | any of the three whose end no cell or pad of the placed design answers to | changes nothing, and said by the flow: the cells were optimised away, or the glob is mistyped |
 | `set_false_path -from <cells>` or `-to <cells>` | honoured: those paths are in no path group |
 | `set_multicycle_path N [-setup] -to <cells>` | honoured: `N` periods of the capturing clock, or the relation and `N − 1` more across a crossing |
-| `set_multicycle_path -from <cells>` alone | **not applied**, and said: a multicycle path is applied by where it ends |
+| `set_multicycle_path N -from <cells>` alone | honoured since 2026-12-13: every path from those cells has `N` periods (the relation and `N − 1` more across a crossing) |
 | `set_multicycle_path -hold`, `set_false_path -hold` | a note: there is no hold analysis |
 | `set_min_delay` | **not applied**, a warning (`F0113`): there is no hold analysis |
 | any of them `-through` | **not applied**, a warning (`F0113`) |
 | between clocks (`get_clocks` at both ends, `-from_clock`/`-to_clock`) | the table above |
 | `set_input_delay -clock c [-max] ns <ports>` | honoured: the pad is in `c`'s rising domain, launched that long after the edge less the clock's own insertion. `-clock_fall`, `-rise`, `-fall`, `-reference_pin`, the latency flags, a virtual clock and `-add_delay` against a second clock are each a warning and dropped; `-min` is a note |
 | `set_output_delay -clock c [-max] [-clock_fall] ns <ports>` | honoured since 2026-12-12: what ends at the pad is in `c`'s domain, on the edge named, and must be settled that long before the edge, counted from the clock's edge at the clock's own pad ("Output delays", below). `-add_delay` against the same clock and edge keeps the longer delay; a later line without it takes an earlier one's place. `-rise`, `-fall`, `-reference_pin`, the latency flags, a virtual clock, no `-clock`, and `-add_delay` against a second clock or the other edge are each a warning (`F0113`) and dropped. `-min` alone is read and **not checked**, a warning once a file |
+
+## Exceptions naming both ends
+
+`set_false_path -from A -to B`, `set_multicycle_path N [-setup] -from A -to
+B` and `set_max_delay d -from A -to B` say something of the paths that
+start at `A` *and* end at `B`, and of no others. The case that asked for
+it: a link to a device that supplies the clock drives a strobe gated by a
+direction signal sampled on the clock's falling edge, `stp = stp_q &
+~dir_f`, and the strobe's pad has an output delay. The path from `dir_f`
+through the gate to the pad is timed against the next rising edge less
+the delay, half a period away; what it gates is a period later. Until
+2026-12-13 such a line was read and not applied, so that one path put the
+clock's estimate near two periods, listed the pad late, and hid every
+real result. One-ended forms do not say it: `-from dir_f` alone would
+also take out anything else that register drives, and `-to stp` alone
+would take the pad's real path from `stp_q` out with it.
+
+**How it is applied** (`fpga::place::Betweens`). The analysis is by
+blocks: a forward pass gives each pin its latest arrival over every path
+of a group, and cannot say of an arrival which start it came from. So the
+cells are classed by which such lines' `-from` they are among, and the
+paths from each class are a path group of their own, as the paths from
+the cells of one `set_max_delay -from` already were. Within a group every
+path to a given endpoint is under the same lines, so the exception is
+then the endpoint's: not an endpoint of the group (a false path), or held
+to `N` periods (the relation between two edges or two related clocks and
+`N − 1` periods more: the following capturing edge for 2), or to the
+delay. The paths from every other cell are the groups they always were,
+and still reach that endpoint. Every analysis reads the same groups: the
+placement's criticalities, the router's, the routed estimate and its
+warning, the latest path, the per-pad report and the endpoints file; and
+the registers a held pad's budget would confine near it
+("Output delays") are not confined by a path that is false.
+
+**What each end may be.** A cell, a pin of a cell (it stands for its
+cell: `C`, `D`, `CLK`, `I`, `I0`, `O`), or a port, which is its pad; in a
+`.rcf` a glob over instance and port names. So cell to port, cell to
+cell, port to cell and port to port are all one form. One line of an XDC
+naming several cells at each end is the paths from any of its starts to
+any of its ends.
+
+**Ranking.** Of several on one path a false path stands over a maximum
+delay and a maximum delay over a multicycle path, as Vivado ranks them;
+`set_max_delay -from` alone stands over one with both ends, and one with
+both ends over `set_max_delay -to` and over a `-to` multicycle path. A
+one-ended `set_false_path` takes its cells out whatever else is written.
+
+**What is not covered.**
+
+- **A pin does not narrow its cell.** Every output of a cell is one
+  start, and every data input one end: `-from [get_pins u/Q1]` of a cell
+  with two outputs is both.
+- **`-through`** is a warning and dropped, as before.
+- **A clock at one end and cells at the other** (`-from [get_clocks c]
+  -to [get_ports p]`) is not this form. Between clocks at both ends the
+  table above stands: applied between two outputs of one clock manager;
+  nothing takes the paths between the two edges of one clock out by the
+  clocks' names, which is what naming the cells is for.
+- **Hold**: `-hold` forms are a note; there is no hold analysis.
+- **Cost.** Each distinct set of lines a cell starts is a forward and a
+  backward pass more in every domain, in every round. A handful is
+  nothing; a file with hundreds of such lines of different starts has
+  not been measured.
+- Checked against this flow's own reports (`fpga::xray::timing`'s test,
+  `tests/fpga_xray_between.rs`, `tests/fpga_xray_edges.rs`), not against
+  Vivado's timer for the same lines.
+
+A line whose `-from` or `-to` names nothing in the placed design, or
+whose starts are all untimed, is said to change nothing.
 
 ## Output delays
 

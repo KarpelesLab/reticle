@@ -7273,7 +7273,7 @@ fn confine_to_input_budget(
             };
             // What a path launched at `from`, an output of `cell`, has to
             // reach the pad in.
-            let allowed = |cell: usize, from: usize| -> Option<f64> {
+            let allowed_by_clocks = |cell: usize, from: usize| -> Option<f64> {
                 match timing.domain_of_pin(cell, from) {
                     Some(PathDomain::Clock(d)) if d == domain => Some(period),
                     Some(PathDomain::Clock(d)) => timing
@@ -7283,6 +7283,21 @@ fn confine_to_input_budget(
                         .map(|r| r.setup),
                     _ => None,
                 }
+            };
+            let allowed = |cell: usize, from: usize| -> Option<f64> {
+                // An exception naming both ends: a false path from this
+                // register to the pad asks nothing of where it is, and a
+                // maximum delay or a multicycle path gives its own time.
+                let (cut, max, cycles) = timing.between.of_path(cell, pad);
+                if cut {
+                    return None;
+                }
+                if let Some(max) = max {
+                    return Some(max);
+                }
+                let more = cycles.map_or(0.0, |c| f64::from(c.saturating_sub(1)) * period);
+                let time = allowed_by_clocks(cell, from)?;
+                Some(time + more)
             };
             let driver_of = |input: usize| {
                 netlist.pins[input]
@@ -11199,6 +11214,171 @@ pub struct PlaceTiming {
     /// (`confine_to_input_budget`), and to the reports, which name them and
     /// take the figure apart.
     pub output_delay: Vec<f64>,
+    /// The exceptions that name both ends of their paths
+    /// (`set_false_path -from a -to b` and the others), and the classes
+    /// they put the instances that start paths in: see [`Betweens`].
+    pub between: Betweens,
+}
+
+/// What the paths from one set of instances to another are given, in place
+/// of what their clocks give them: one exception naming both ends. See
+/// [`Betweens`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct Between {
+    /// Per instance, whether a path that starts at it is one of these.
+    pub from: Vec<bool>,
+    /// Per instance, whether a path that ends at it is one of these; empty
+    /// for every endpoint (a multicycle path by its start alone).
+    pub to: Vec<bool>,
+    /// What those paths are given.
+    pub kind: BetweenKind,
+}
+
+/// What a [`Between`] gives its paths.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BetweenKind {
+    /// Not timed: a false path.
+    False,
+    /// This many periods of the capturing clock: a multicycle path, which
+    /// across from another edge or a related clock is the relation and one
+    /// period fewer than this more.
+    Multicycle(u32),
+    /// This long after the launching edge, ns: a maximum delay.
+    MaxDelay(f64),
+}
+
+/// The exceptions of a [`PlaceTiming`] that name both ends of their paths.
+///
+/// The analysis here is by blocks: one forward pass gives every pin its
+/// latest arrival over all the paths of a group, so it cannot say of an
+/// arrival at an endpoint which start it came from. What it can do is make
+/// the paths from a set of starts a group of their own, as it does for a
+/// maximum delay from cells ([`PlaceTiming::max_from`]). So the instances
+/// are put in classes by which exceptions' starts they are among; the paths
+/// from each class are a path group of every analysis, and within one group
+/// every path to a given endpoint is under the same exceptions, which is
+/// then a property of the endpoint: not timed, or its periods, or its
+/// delay. The instances in no exception's starts are class 0, and their
+/// groups are the ones a design with no such exception has.
+///
+/// The cost is a forward and a backward pass more for each class in each
+/// domain, so a file with a hundred such lines of different starts times a
+/// hundred groups more.
+///
+/// Of several exceptions on one path a false path stands over a maximum
+/// delay, and a maximum delay over a multicycle path, as Vivado ranks them;
+/// of two maximum delays the shorter stands and of two multicycle paths the
+/// longer.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Betweens {
+    exceptions: Vec<Between>,
+    /// Per instance, its class: 0 for none, or one more than an index into
+    /// `classes`. Empty for no exceptions.
+    class: Vec<u32>,
+    /// Per class, the exceptions whose starts its instances are among.
+    classes: Vec<Vec<usize>>,
+}
+
+/// What a path of one class is given at one endpoint: see
+/// [`Betweens::given`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Given {
+    /// Not timed.
+    cut: bool,
+    /// A maximum delay, ns.
+    max: Option<f64>,
+    /// A multicycle path's periods.
+    cycles: Option<u32>,
+}
+
+impl Betweens {
+    /// `exceptions` over a netlist of `instances` instances, each instance
+    /// classed by which of them it starts paths of.
+    #[must_use]
+    pub fn new(instances: usize, exceptions: Vec<Between>) -> Self {
+        if exceptions.is_empty() {
+            return Self::default();
+        }
+        let mut class = vec![0u32; instances];
+        let mut classes: Vec<Vec<usize>> = Vec::new();
+        let mut known: BTreeMap<Vec<usize>, u32> = BTreeMap::new();
+        for (instance, slot) in class.iter_mut().enumerate() {
+            let among: Vec<usize> = (0..exceptions.len())
+                .filter(|e| exceptions[*e].from.get(instance).copied().unwrap_or(false))
+                .collect();
+            if among.is_empty() {
+                continue;
+            }
+            *slot = *known.entry(among.clone()).or_insert_with(|| {
+                classes.push(among);
+                u32::try_from(classes.len()).unwrap_or(u32::MAX)
+            });
+        }
+        Self {
+            exceptions,
+            class,
+            classes,
+        }
+    }
+
+    /// Whether there is no such exception.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.exceptions.is_empty()
+    }
+
+    /// The exceptions.
+    #[must_use]
+    pub fn exceptions(&self) -> &[Between] {
+        &self.exceptions
+    }
+
+    /// The class of `instance`: 0 for one that starts no exception's paths.
+    fn class_of(&self, instance: usize) -> u32 {
+        self.class.get(instance).copied().unwrap_or(0)
+    }
+
+    /// How many classes there are, class 0 not counted.
+    fn classes(&self) -> u32 {
+        u32::try_from(self.classes.len()).unwrap_or(u32::MAX)
+    }
+
+    /// What a path from an instance of `class` is given at the endpoint
+    /// `instance`.
+    fn given(&self, class: u32, instance: usize) -> Given {
+        let mut given = Given::default();
+        let Some(among) = class
+            .checked_sub(1)
+            .and_then(|c| self.classes.get(c as usize))
+        else {
+            return given;
+        };
+        for e in among {
+            let exception = &self.exceptions[*e];
+            if !exception.to.is_empty() && !exception.to.get(instance).copied().unwrap_or(false) {
+                continue;
+            }
+            match exception.kind {
+                BetweenKind::False => given.cut = true,
+                BetweenKind::MaxDelay(ns) => {
+                    given.max = Some(given.max.map_or(ns, |m| m.min(ns)));
+                }
+                BetweenKind::Multicycle(n) => {
+                    given.cycles = Some(given.cycles.map_or(n, |c| c.max(n)));
+                }
+            }
+        }
+        given
+    }
+
+    /// What a path from `from` to the endpoint `to` is given by these
+    /// exceptions: whether it is not timed, and otherwise its maximum delay
+    /// and its periods, each `None` for what its clocks give it.
+    #[must_use]
+    pub fn of_path(&self, from: usize, to: usize) -> (bool, Option<f64>, Option<u32>) {
+        let given = self.given(self.class_of(from), to);
+        (given.cut, given.max, given.cycles)
+    }
 }
 
 /// Two related domains whose relation a constraint changed: see
@@ -11968,6 +12148,7 @@ fn analyse_paths_against(
                         setup: None,
                         pads: false,
                         max_from: None,
+                        between: 0,
                     },
                 )
             })
@@ -12056,7 +12237,7 @@ fn analyse_paths_against(
             // edge of a clock to the other, or from a maximum delay — that
             // part of it. Against the whole span a connection with half a
             // period to spare of the half it has read as half critical.
-            let unit = if group.pads || group.max_from.is_some() {
+            let unit = if group.pads || group.max_from.is_some() || group.between != 0 {
                 (0..netlist.instances.len())
                     .filter(|index| ends(*index))
                     .map(periods_of)
@@ -12178,6 +12359,10 @@ struct PathGroup {
     /// The paths from the instances given this maximum delay
     /// ([`PlaceTiming::max_from`]), or from those given none.
     max_from: Option<f64>,
+    /// The paths from the instances of this class of [`Betweens`]: those
+    /// among the starts of the same exceptions naming both ends, or with 0
+    /// those among none's.
+    between: u32,
 }
 
 impl PathGroup {
@@ -12191,7 +12376,9 @@ impl PathGroup {
         } else {
             self.from_pad.is_none_or(|from_pad| pad == from_pad)
         };
-        admitted && timing.max_from_of(instance) == self.max_from
+        admitted
+            && timing.max_from_of(instance) == self.max_from
+            && timing.between.class_of(instance) == self.between
     }
 
     /// Whether a path of the group ends at `instance`, an instance of the
@@ -12204,11 +12391,13 @@ impl PathGroup {
         instance: usize,
     ) -> bool {
         let pad = netlist.instances[instance].kind == "io";
-        if self.setup.is_some() {
+        let admitted = if self.setup.is_some() {
             !pad || (self.pads && timing.domain.get(instance) == Some(&PathDomain::Clock(capture)))
         } else {
             self.to_pad.is_none_or(|to_pad| pad == to_pad)
-        }
+        };
+        // A false path from the group's starts to this end takes it out.
+        admitted && !timing.between.given(self.between, instance).cut
     }
 
     /// How many of its domain's periods (`period`) a path of the group may
@@ -12216,33 +12405,63 @@ impl PathGroup {
     /// `cycles`: the group's maximum delay, or the endpoint's
     /// ([`PlaceTiming::max_to`]), or [`group_periods`].
     fn periods_of(&self, timing: &PlaceTiming, instance: usize, cycles: f64, period: f64) -> f64 {
-        match self.max_from.or_else(|| timing.max_to_of(instance)) {
+        let given = timing.between.given(self.between, instance);
+        match self
+            .max_from
+            .or(given.max)
+            .or_else(|| timing.max_to_of(instance))
+        {
             Some(max) if period > 0.0 => max / period,
-            _ => group_periods(self.setup, cycles, period),
+            _ => group_periods(self.setup, given.cycles.map_or(cycles, f64::from), period),
         }
     }
 }
 
-/// `groups`, and after them each once more for every maximum delay some
-/// instance's paths are given ([`PlaceTiming::max_from`]): the paths from the
-/// instances given that figure, where the group as it came is the paths from
-/// those given none. Nothing is added when no instance is given one.
+/// `groups`, and after them each once more for every other set of starts
+/// whose paths are a group of their own: the instances given one maximum
+/// delay ([`PlaceTiming::max_from`]) and those of one class of the
+/// exceptions naming both ends ([`Betweens`]), each pair of the two that
+/// some instance has. The group as it came is the paths from the instances
+/// given no maximum delay and in no such class. Nothing is added when no
+/// instance is given either.
 fn with_max_from(timing: &PlaceTiming, groups: Vec<PathGroup>) -> Vec<PathGroup> {
-    let values = timing.max_from_values();
-    if values.is_empty() {
+    let mut starts: Vec<(u32, Option<f64>)> = Vec::new();
+    if timing.between.is_empty() {
+        starts.extend(timing.max_from_values().into_iter().map(|m| (0, Some(m))));
+    } else {
+        let instances = timing.max_from.len().max(timing.between.class.len());
+        let mut seen: BTreeSet<(u32, Option<u64>)> = BTreeSet::new();
+        for instance in 0..instances {
+            let key = (
+                timing.between.class_of(instance),
+                timing.max_from_of(instance),
+            );
+            if key != (0, None) && seen.insert((key.0, key.1.map(f64::to_bits))) {
+                starts.push(key);
+            }
+        }
+        starts.sort_by(|a, b| {
+            a.0.cmp(&b.0).then(match (a.1, b.1) {
+                (Some(x), Some(y)) => x.total_cmp(&y),
+                (x, y) => x.is_some().cmp(&y.is_some()),
+            })
+        });
+        debug_assert!(starts.iter().all(|s| s.0 <= timing.between.classes()));
+    }
+    if starts.is_empty() {
         return groups;
     }
     let mut out = groups.clone();
-    for max in values {
+    for (between, max_from) in starts {
         for group in &groups {
-            // One figure for every endpoint, so one group whatever their
-            // cycles.
+            // One group for every endpoint, whatever their cycles.
             if group.multi == Some(true) {
                 continue;
             }
             out.push(PathGroup {
                 multi: None,
-                max_from: Some(max),
+                max_from,
+                between,
                 ..*group
             });
         }
@@ -12267,6 +12486,7 @@ fn crossings_into(timing: &PlaceTiming, domain: usize) -> impl Iterator<Item = P
             setup: Some(r.setup),
             pads: timing.edges_of_one_clock(r.launch, domain),
             max_from: None,
+            between: 0,
         })
 }
 
@@ -12467,10 +12687,14 @@ pub fn late_paths(
     late.truncate(limit);
     // Each group's arrivals in each view, worked out once: a group is its
     // launching domain and the maximum delay its starts are given.
-    let mut arrivals: BTreeMap<(usize, Option<u64>), Vec<Vec<f64>>> = BTreeMap::new();
+    let mut arrivals: BTreeMap<(usize, Option<u64>, u32), Vec<Vec<f64>>> = BTreeMap::new();
     late.into_iter()
         .map(|(group, check)| {
-            let key = (check.launch, group.max_from.map(f64::to_bits));
+            let key = (
+                check.launch,
+                group.max_from.map(f64::to_bits),
+                group.between,
+            );
             let each = arrivals.entry(key).or_insert_with(|| {
                 views
                     .iter()
@@ -12654,6 +12878,7 @@ fn grouped_checks(
             setup: None,
             pads: false,
             max_from: None,
+            between: 0,
         };
         let groups: Vec<PathGroup> = std::iter::once(own)
             .chain(crossings_into(timing, domain))
@@ -12894,11 +13119,18 @@ pub fn pad_paths(netlist: &Netlist, timing: &PlaceTiming, wire: &[f64]) -> Vec<P
                     }
                     let at = input_arrival(netlist, &arrival, &wire_of, *pin)
                         + timing.capture_at(index, *pin);
+                    // What an exception naming both ends gives the path
+                    // from this pad to this end (`Betweens`).
+                    let (cut, max, cycles) = timing.between.of_path(pad, index);
+                    if cut {
+                        continue;
+                    }
                     if at.is_finite() && latest.is_none_or(|(l, _)| at > l) {
                         let required = timing
                             .max_from_of(pad)
+                            .or(max)
                             .or_else(|| timing.max_to_of(index))
-                            .unwrap_or(cycles_of(index) * period);
+                            .unwrap_or(cycles.map_or(cycles_of(index), f64::from) * period);
                         latest = Some((at, required));
                     }
                 }
@@ -12916,6 +13148,35 @@ pub fn pad_paths(netlist: &Netlist, timing: &PlaceTiming, wire: &[f64]) -> Vec<P
         }
         // Out of it: to each pad, from every start. A pad is in no clock
         // region, so no launch is charged for its own.
+        // With exceptions naming both ends a pad's paths are of several
+        // groups, each with its own time: the one furthest past its own.
+        if !timing.between.is_empty() {
+            let mut worst: BTreeMap<usize, (f64, f64)> = BTreeMap::new();
+            for check in endpoint_checks(netlist, timing, wire) {
+                if check.capture != domain || check.launch != domain {
+                    continue;
+                }
+                let entry = worst.entry(check.pin).or_insert((check.at, check.required));
+                if check.at - check.required > entry.0 - entry.1 {
+                    *entry = (check.at, check.required);
+                }
+            }
+            for &pad in &pads {
+                for pin in &netlist.instances[pad].pins {
+                    if let Some((latest, required)) = worst.get(pin).copied() {
+                        out.push(PadPath {
+                            instance: pad,
+                            domain,
+                            inward: false,
+                            pin: Some(*pin),
+                            latest,
+                            required,
+                        });
+                    }
+                }
+            }
+            continue;
+        }
         let arrival = domain_arrival(netlist, timing, &order, wire, domain, &|_| true, None);
         for &pad in &pads {
             if !ends(pad) {
@@ -13390,6 +13651,7 @@ mod tests {
             max_to: Vec::new(),
             other_edge: Vec::new(),
             output_delay: Vec::new(),
+            between: Betweens::default(),
         };
         (graph, netlist, placement, timing)
     }
@@ -13487,6 +13749,7 @@ mod tests {
             max_to: Vec::new(),
             other_edge: Vec::new(),
             output_delay: Vec::new(),
+            between: Betweens::default(),
         };
         let mut wire = vec![0.0; netlist.pins.len()];
         wire[end] = 5.6;
@@ -13613,6 +13876,7 @@ mod tests {
             max_to: Vec::new(),
             other_edge: Vec::new(),
             output_delay: Vec::new(),
+            between: Betweens::default(),
         };
         let mut wire = vec![0.0; netlist.pins.len()];
         wire[end] = 5.6;
@@ -13788,6 +14052,7 @@ mod tests {
             max_to: Vec::new(),
             other_edge: Vec::new(),
             output_delay: Vec::new(),
+            between: Betweens::default(),
         };
         let wire = vec![0.0; netlist.pins.len()];
         let (_, cut) = path_criticality(&netlist, &timing, &wire);
@@ -14199,6 +14464,7 @@ mod tests {
             max_to: Vec::new(),
             other_edge: Vec::new(),
             output_delay: Vec::new(),
+            between: Betweens::default(),
         };
         let mut wire = vec![0.0; netlist.pins.len()];
         wire[netlist.signals[0].sinks[0]] = 0.5;
@@ -14327,6 +14593,7 @@ mod tests {
             max_to: Vec::new(),
             other_edge: Vec::new(),
             output_delay: Vec::new(),
+            between: Betweens::default(),
         };
         let mut wire = vec![0.0; netlist.pins.len()];
         wire[netlist.signals[0].sinks[0]] = 0.5;
@@ -18981,6 +19248,7 @@ mod tests {
             max_to: Vec::new(),
             other_edge: Vec::new(),
             output_delay: Vec::new(),
+            between: Betweens::default(),
         };
         let mut sites_by_kind: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         for (index, site) in graph.sites.iter().enumerate() {
@@ -19187,6 +19455,7 @@ mod tests {
                 f64::NAN,
                 f64::NAN,
             ],
+            between: Betweens::default(),
         };
         let mut sites_by_kind: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         for (index, site) in graph.sites.iter().enumerate() {

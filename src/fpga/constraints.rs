@@ -374,11 +374,9 @@ pub struct MulticyclePath {
 }
 
 /// Paths allowed a delay of their own instead of their clock's period:
-/// SDC's `set_max_delay`. Written with one end, `-from` or `-to`; the
-/// timing-driven 7-series flow applies it to the paths from or to the
-/// instances that end names, and keeps one with both ends without
-/// applying it, as it does a multicycle path's (see
-/// `xray::timing::place_timing`).
+/// SDC's `set_max_delay`. The timing-driven 7-series flow applies one
+/// with one end, `-from` or `-to`, to the paths from or to the instances
+/// that end names, and one with both to the paths between the two.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MaxDelay {
     /// The delay the paths may take, ns.

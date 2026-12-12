@@ -4466,7 +4466,6 @@ impl Translate<'_> {
         } else {
             to.into_iter().map(Some).collect()
         };
-        let both = !read.from.is_empty() && !read.to.is_empty();
         if command == "set_multicycle_path" {
             let cycles = read.value.unwrap_or(1.0);
             if cycles < 1.0 {
@@ -4485,21 +4484,11 @@ impl Translate<'_> {
             );
             return;
         }
-        if both {
-            self.warn(
-                span,
-                format!(
-                    "`{command}` with both `-from` and `-to` is kept and not applied by the \
-                     timing-driven placement, which cannot tell the paths between two ends apart"
-                ),
-            );
-        } else if command == "set_multicycle_path" && read.to.is_empty() && !hold {
-            self.warn(
-                span,
-                "`set_multicycle_path -from` alone is kept and not applied by the timing-driven \
-                 placement, which applies a multicycle path by where it ends",
-            );
-        } else if command == "set_multicycle_path" && hold {
+        // One with both ends, and a multicycle path by its start, are kept
+        // as they are written: the 7-series timing applies them to the paths
+        // between the two (`place::Betweens`), and the flow says so of a
+        // family whose timing does not.
+        if command == "set_multicycle_path" && hold {
             self.note(
                 span,
                 "`set_multicycle_path -hold` is kept and needs nothing done by the placement, \

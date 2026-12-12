@@ -110,9 +110,10 @@
 //! gives the paths ending at them that many periods, and a `set_max_delay
 //! -from` or `-to` gives the paths from or to them that delay in place of
 //! what their clocks give (`PlaceTiming::max_from`, `max_to`). A constraint
-//! naming both ends is not applied — telling which paths run between the two
-//! takes an analysis per start point — and neither is a multicycle path by
-//! its start, nor a hold multicycle, since nothing here checks hold.
+//! naming both ends, and a multicycle path by its start, is applied to the
+//! paths between the two and no others (`between_exceptions`,
+//! `place::Betweens`; until 2026-12-13 neither was applied). A hold
+//! multicycle is not, since nothing here checks hold.
 //! [`unapplied_exceptions`] lists what is not applied, and the flow says it.
 //!
 //! An exception between two clocks (`Constraints::clock_exceptions`: an
@@ -142,8 +143,8 @@ use crate::fpga::Constraints;
 use crate::fpga::arch::{NodeId, RoutingGraph};
 use crate::fpga::constraints::{ClockExceptionKind, ClockName, matches_glob};
 use crate::fpga::place::{
-    ClockExcepted, ClockRelation, Netlist, PathDomain, PinDelays, PinTiming, PlaceTiming,
-    Placement, setup_relation,
+    Between, BetweenKind, Betweens, ClockExcepted, ClockRelation, Netlist, PathDomain, PinDelays,
+    PinTiming, PlaceTiming, Placement, setup_relation,
 };
 use crate::ir::{AttrValue, Design, ModuleId};
 use crate::logic::Bit;
@@ -2201,6 +2202,7 @@ pub fn place_timing(
             max_to,
             other_edge,
             output_delay,
+            between: Betweens::new(n, between_exceptions(netlist, constraints)),
         },
         names,
     )
@@ -2218,6 +2220,116 @@ fn instance_answers(netlist: &Netlist, glob: &str, instance: usize) -> bool {
                 .name
                 .split_once('$')
                 .is_some_and(|(port, _)| matches_glob(glob, port)))
+}
+
+/// The exceptions of `constraints` that name both ends of their paths, as
+/// [`Betweens`] takes them: a `set_false_path`, a `set_multicycle_path`
+/// (not a hold one) and a `set_max_delay` with both `-from` and `-to`, and
+/// a `set_multicycle_path -from` alone, which is every path from its
+/// starts. One line of a file is one exception, whatever it names: an XDC's
+/// line with several cells at each end is kept as a path for each pair of
+/// them, all of one span, and is the paths from any of its starts to any of
+/// its ends.
+fn between_exceptions(netlist: &Netlist, constraints: &Constraints) -> Vec<Between> {
+    let n = netlist.instances.len();
+    let answering = |globs: &[&str]| -> Vec<bool> {
+        (0..n)
+            .map(|i| globs.iter().any(|g| instance_answers(netlist, g, i)))
+            .collect()
+    };
+    between_lines(constraints)
+        .into_iter()
+        .map(|line| Between {
+            from: answering(&line.from),
+            to: if line.to.is_empty() {
+                Vec::new()
+            } else {
+                answering(&line.to)
+            },
+            kind: line.kind,
+        })
+        .collect()
+}
+
+/// One line of the constraints naming both ends of its paths, or a
+/// multicycle path naming its start alone: see [`between_exceptions`].
+struct BetweenLine<'a> {
+    command: &'static str,
+    kind: BetweenKind,
+    span: crate::source::Span,
+    /// The globs over its starts, each once, sorted.
+    from: Vec<&'a str>,
+    /// The globs over its ends; empty for a multicycle path by its start.
+    to: Vec<&'a str>,
+}
+
+/// The lines [`between_exceptions`] makes exceptions of, in the order of
+/// their kind (false paths, multicycle paths with both ends, those with a
+/// start alone, maximum delays) and then of where they are written.
+fn between_lines(constraints: &Constraints) -> Vec<BetweenLine<'_>> {
+    type Ends<'a> = (crate::source::Span, Vec<&'a str>, Vec<&'a str>);
+    let mut lines: std::collections::BTreeMap<(u8, usize, u32, u64), Ends> =
+        std::collections::BTreeMap::new();
+    let paths = constraints
+        .false_paths
+        .iter()
+        .map(|path| (0u8, 0u64, path))
+        .chain(
+            constraints
+                .multicycle_paths
+                .iter()
+                .filter(|m| !m.hold)
+                .map(|m| {
+                    (
+                        if m.path.to.is_some() { 1 } else { 2 },
+                        u64::from(m.cycles),
+                        &m.path,
+                    )
+                }),
+        )
+        .chain(
+            constraints
+                .max_delays
+                .iter()
+                .map(|d| (3, d.delay_ns.to_bits(), &d.path)),
+        );
+    for (kind, figure, path) in paths {
+        let Some(from) = &path.from else { continue };
+        if path.to.is_none() && kind != 2 {
+            continue;
+        }
+        let entry = lines
+            .entry((kind, path.span.file.index(), path.span.start, figure))
+            .or_insert_with(|| (path.span, Vec::new(), Vec::new()));
+        entry.1.push(from);
+        if let Some(to) = &path.to {
+            entry.2.push(to);
+        }
+    }
+    lines
+        .into_iter()
+        .map(|((kind, _, _, figure), (span, mut from, mut to))| {
+            from.sort_unstable();
+            from.dedup();
+            to.sort_unstable();
+            to.dedup();
+            BetweenLine {
+                command: match kind {
+                    0 => "set_false_path",
+                    3 => "set_max_delay",
+                    _ => "set_multicycle_path",
+                },
+                kind: match kind {
+                    0 => BetweenKind::False,
+                    3 => BetweenKind::MaxDelay(f64::from_bits(figure)),
+                    _ => BetweenKind::Multicycle(u32::try_from(figure).unwrap_or(u32::MAX).max(1)),
+                },
+                span,
+                from,
+                to,
+            }
+        })
+        .collect()
 }
 
 /// What the name of a clock's falling-edge domain ends in, after the clock's
@@ -2293,8 +2405,7 @@ pub struct Unapplied {
     pub message: String,
     /// Where the constraint was written.
     pub span: crate::source::Span,
-    /// Whether it is one naming both ends of its paths, which an XDC's
-    /// reading has said of it already.
+    /// Whether it is one naming both ends of its paths.
     pub both_ends: bool,
 }
 
@@ -2303,14 +2414,13 @@ pub struct Unapplied {
 /// `netlist`, or applies to less than they name, each with why. `timing` is
 /// what it made.
 ///
-/// One naming both ends is not applied at all: this analysis is by blocks,
-/// and telling the paths between two sets of cells apart from the rest takes
-/// one a set. A multicycle path is applied by where it ends, so one with a
-/// start alone is not. An end that no instance of the placed design answers
-/// to changes nothing; the cells may have been optimised away, or the glob
-/// mistyped. And a maximum delay is applied to cells in one clock's domain:
-/// a pad no constraint puts in one, or a cell no clock reaches, is left as it
-/// was.
+/// An end that no instance of the placed design answers to changes nothing;
+/// the cells may have been optimised away, or the glob mistyped. A maximum
+/// delay is applied to cells in one clock's domain: a pad no constraint puts
+/// in one, or a cell no clock reaches, is left as it was. And one naming both
+/// ends, or a multicycle path by its start, changes nothing when either end
+/// names nothing here or nothing it starts from is timed (it is applied
+/// otherwise, since 2026-12-13: `between_exceptions`).
 ///
 /// Until 2026-12-12 each of these was silent from a `.rcf`, and the last two
 /// from an XDC too.
@@ -2340,64 +2450,29 @@ pub fn unapplied_exceptions(
         .max_delays
         .iter()
         .map(|delay| ("set_max_delay", &delay.path, false, true));
-    // One line of an XDC with several cells at each end is a path for each
-    // pair of them, all of one span: said once, with how many.
-    let mut pairs: std::collections::BTreeMap<(&str, usize, u32), (usize, usize)> =
-        std::collections::BTreeMap::new();
     for (command, path, by_end, in_domain) in false_paths.chain(multicycles).chain(max_delays) {
-        let first_pair = if path.from.is_some() && path.to.is_some() {
-            let key = (command, path.span.file.index(), path.span.start);
-            let (count, _) = pairs.entry(key).or_insert((0, out.len()));
-            *count += 1;
-            *count == 1
-        } else {
-            false
-        };
-        let mut say = |message: String, both_ends: bool| {
+        let mut say = |message: String| {
             out.push(Unapplied {
                 message,
                 span: path.span,
-                both_ends,
+                both_ends: false,
             });
         };
+        // One naming both ends, and a multicycle path by its start, are a
+        // line each below.
         let (flag, glob) = match (&path.from, &path.to) {
-            (Some(from), Some(to)) => {
-                if first_pair {
-                    say(
-                        format!(
-                            "`{command} -from {from} -to {to}` is not applied: this timing \
-                             names a path by one of its ends, and cannot tell the paths between \
-                             two sets of cells from the rest, so those paths are timed as any \
-                             others"
-                        ),
-                        true,
-                    );
-                }
-                continue;
-            }
-            (Some(from), None) if by_end => {
-                say(
-                    format!(
-                        "`{command} -from {from}` is not applied: a multicycle path is applied \
-                         by where it ends (`-to`), so the paths from there are given one period"
-                    ),
-                    false,
-                );
-                continue;
-            }
+            (Some(_), Some(_)) => continue,
+            (Some(_), None) if by_end => continue,
             (Some(from), None) => ("-from", from),
             (None, Some(to)) => ("-to", to),
             (None, None) => continue,
         };
         let named = matched(glob);
         if named.is_empty() {
-            say(
-                format!(
-                    "`{command} {flag} {glob}` names no cell or pad of the placed design, so it \
-                     changes nothing"
-                ),
-                false,
-            );
+            say(format!(
+                "`{command} {flag} {glob}` names no cell or pad of the placed design, so it \
+                 changes nothing"
+            ));
             continue;
         }
         if !in_domain {
@@ -2405,31 +2480,65 @@ pub fn unapplied_exceptions(
         }
         let outside = named.iter().filter(|i| !clocked(**i)).count();
         if outside == named.len() {
-            say(
-                format!(
-                    "`{command} {flag} {glob}` names {outside} cell(s) or pad(s), none in one \
-                     clock's domain, so it changes nothing: a maximum delay is applied to what a \
-                     clock times (a pad, once an input delay puts it in a clock's domain)"
-                ),
-                false,
-            );
+            say(format!(
+                "`{command} {flag} {glob}` names {outside} cell(s) or pad(s), none in one \
+                 clock's domain, so it changes nothing: a maximum delay is applied to what a \
+                 clock times (a pad, once an input delay puts it in a clock's domain)"
+            ));
         } else if outside > 0 {
-            say(
-                format!(
-                    "`{command} {flag} {glob}`: {outside} of the {} cell(s) or pad(s) it names \
-                     are in no one clock's domain and are left as they were",
-                    named.len()
-                ),
-                false,
-            );
-        }
-    }
-    for (count, at) in pairs.into_values() {
-        if count > 1 {
-            out[at].message.push_str(&format!(
-                " (the first of the {count} pairs of cells that constraint names)"
+            say(format!(
+                "`{command} {flag} {glob}`: {outside} of the {} cell(s) or pad(s) it names \
+                 are in no one clock's domain and are left as they were",
+                named.len()
             ));
         }
+    }
+    // A line naming both ends, or a multicycle path's start, is applied to
+    // the paths from the cells its starts name to those its ends name
+    // (`between_exceptions`), so it changes nothing when either end names
+    // nothing here, or when nothing it starts from is timed.
+    for line in between_lines(constraints) {
+        let count = |globs: &[&str]| {
+            (0..netlist.instances.len())
+                .filter(|i| globs.iter().any(|g| instance_answers(netlist, g, *i)))
+                .count()
+        };
+        let shown = |globs: &[&str]| match globs {
+            [one] => (*one).to_owned(),
+            [first, ..] => format!("{first} (the first of {})", globs.len()),
+            [] => String::new(),
+        };
+        let written = if line.to.is_empty() {
+            format!("`{} -from {}`", line.command, shown(&line.from))
+        } else {
+            format!(
+                "`{} -from {} -to {}`",
+                line.command,
+                shown(&line.from),
+                shown(&line.to)
+            )
+        };
+        let timed = (0..netlist.instances.len())
+            .filter(|i| {
+                timing.domain.get(*i) != Some(&PathDomain::Untimed)
+                    && line.from.iter().any(|g| instance_answers(netlist, g, *i))
+            })
+            .count();
+        let why = if count(&line.from) == 0 {
+            "its `-from` names no cell or pad of the placed design"
+        } else if !line.to.is_empty() && count(&line.to) == 0 {
+            "its `-to` names no cell or pad of the placed design"
+        } else if timed == 0 {
+            "nothing its `-from` names is timed (a pad no constraint puts in a clock's domain, \
+             or a cell no clock reaches)"
+        } else {
+            continue;
+        };
+        out.push(Unapplied {
+            message: format!("{written} changes nothing: {why}"),
+            span: line.span,
+            both_ends: !line.to.is_empty(),
+        });
     }
     out
 }
@@ -4245,6 +4354,7 @@ mod tests {
             max_to: Vec::new(),
             other_edge: Vec::new(),
             output_delay: Vec::new(),
+            between: crate::fpga::place::Betweens::default(),
         };
         let setups = |model: DelayModel, ways: &[NodeId]| {
             let mut timing = timing.clone();
@@ -4631,6 +4741,7 @@ mod tests {
             max_to: Vec::new(),
             other_edge: Vec::new(),
             output_delay: Vec::new(),
+            between: crate::fpga::place::Betweens::default(),
         };
         let on = |model: DelayModel| {
             let mut timing = timing.clone();
@@ -6008,6 +6119,210 @@ mod tests {
             remarks[0].starts_with("4 pad(s) an output delay holds are driven by registers whose clock no global buffer drives"),
             "{remarks:?}"
         );
+    }
+
+    /// **An exception naming both ends is applied to the paths between
+    /// them and to no others.** A clock pad through a global buffer clocks
+    /// `r` on its rising edge and `f` on its falling one; both drive a
+    /// lookup table that drives the pad `stp`, held by an output delay of
+    /// 2 ns of a 20 ns clock, and `r` drives the register `c` as well. The
+    /// pad has two checks: from `r` against the period, and from `f`
+    /// against the 10 ns between the edges.
+    ///
+    /// With `set_false_path -from f -to stp` the pad is timed from `r`
+    /// alone. With `set_multicycle_path 2 -from f -to stp` the path from `f`
+    /// has the 10 ns and a period more, the following edge. With
+    /// `set_max_delay 7 -from f -to stp` it has 7 ns. With
+    /// `set_multicycle_path 3 -from r`, by its start alone, both of `r`'s
+    /// ends have three periods and `f`'s path is as it was. A false path
+    /// from `f` to `c`, which no path of `f` reaches, changes nothing; one
+    /// whose start names nothing is said to change nothing. Of a false path
+    /// and a maximum delay on the same paths the false path stands.
+    ///
+    /// Until 2026-12-13 none of these forms was applied. Would catch an
+    /// exception reaching the paths from the other start or to the other
+    /// end, a multicycle path counted in periods without the relation, a
+    /// false path that relaxes without removing, and the ranking. Would not
+    /// catch an exception that should name a pin of a cell and not the
+    /// cell: every start pin of a cell is one start here.
+    #[test]
+    fn an_exception_naming_both_ends_is_applied_to_the_paths_between_them() {
+        let pin = |instance: usize, role: &str, output: bool, signal: usize| NetPin {
+            instance,
+            port: role.to_uppercase(),
+            bit: 0,
+            role: role.to_owned(),
+            output,
+            signal: Some(signal),
+            constant: None,
+        };
+        let instance =
+            |i: usize, name: &str, kind: &str, primitive: &str, pins: Vec<usize>| Instance {
+                cell: CellId::from_index(i),
+                name: name.to_owned(),
+                primitive: primitive.to_owned(),
+                kind: kind.to_owned(),
+                pins,
+                pin: None,
+            };
+        // Signals: 0 the clock pad, 1 the buffered clock, 2 `r`, 3 `f`,
+        // 4 the table's output.
+        let pins = vec![
+            pin(0, "din", true, 0),   // 0
+            pin(1, "i", false, 0),    // 1
+            pin(1, "o", true, 1),     // 2
+            pin(2, "clk", false, 1),  // 3
+            pin(2, "q", true, 2),     // 4
+            pin(3, "clk", false, 1),  // 5
+            pin(3, "q", true, 3),     // 6
+            pin(4, "i0", false, 2),   // 7
+            pin(4, "i1", false, 3),   // 8
+            pin(4, "o", true, 4),     // 9
+            pin(5, "dout", false, 4), // 10: stp
+            pin(6, "clk", false, 1),  // 11
+            pin(6, "d", false, 2),    // 12: c
+        ];
+        let signal = |name: &str, driver: usize, sinks: Vec<usize>| Signal {
+            name: name.to_owned(),
+            driver: Some(driver),
+            sinks,
+        };
+        let netlist = Netlist {
+            instances: vec![
+                instance(0, "clk$io0", "io", "", vec![0]),
+                instance(1, "clk$gbuf", "gb", "", vec![1, 2]),
+                instance(2, "r", "ff", "FDRE", vec![3, 4]),
+                instance(3, "f", "ff", "FDRE_1", vec![5, 6]),
+                instance(4, "gate", "lut", "LUT2", vec![7, 8, 9]),
+                instance(5, "stp$io0", "io", "", vec![10]),
+                instance(6, "c", "ff", "FDRE", vec![11, 12]),
+            ],
+            signals: vec![
+                signal("clk", 0, vec![1]),
+                signal("clk$gb", 2, vec![3, 5, 11]),
+                signal("r", 4, vec![7, 12]),
+                signal("f", 6, vec![8]),
+                signal("gated", 9, vec![10]),
+            ],
+            pins,
+            off_fabric: Vec::new(),
+            sterilises: Vec::new(),
+            gate_inverted: Vec::new(),
+        };
+        let mut map = crate::source::SourceMap::new();
+        let file = map.add("t.rcf", "").unwrap();
+        let mut design = Design::new();
+        let top = design.add_module(crate::ir::Module::new(
+            "t",
+            crate::source::Span::new(file, 0, 0),
+        ));
+        // Each check as (endpoint pin, launching domain, required).
+        let checks = |more: &str| -> (Vec<(usize, usize, f64)>, Vec<String>, PlaceTiming) {
+            let mut diags = crate::diag::Diagnostics::new();
+            let text = format!(
+                "create_clock -name bus -period 20 clk\n\
+                 set_output_delay -clock bus 2 stp\n{more}"
+            );
+            let constraints = Constraints::parse(&text, file, &mut diags);
+            assert!(!diags.has_errors());
+            let (timing, names) = place_timing(
+                &design,
+                top,
+                &netlist,
+                &constraints,
+                DelayModel::Legacy,
+                SpeedGrade::Three,
+            );
+            assert_eq!(names, vec!["bus".to_owned(), format!("bus{FALLING_EDGE}")]);
+            let mut found: Vec<(usize, usize, f64)> =
+                crate::fpga::place::endpoint_checks(&netlist, &timing, &[])
+                    .iter()
+                    .map(|c| (c.pin, c.launch, c.required))
+                    .collect();
+            found.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+            let said = unapplied_exceptions(&netlist, &constraints, &timing)
+                .into_iter()
+                .map(|u| u.message)
+                .collect();
+            (found, said, timing)
+        };
+        let same = |got: &[(usize, usize, f64)], want: &[(usize, usize, f64)]| {
+            got.len() == want.len()
+                && got
+                    .iter()
+                    .zip(want)
+                    .all(|(g, w)| g.0 == w.0 && g.1 == w.1 && (g.2 - w.2).abs() < 1e-9)
+        };
+        let plain = [(10, 0, 20.0), (10, 1, 10.0), (12, 0, 20.0)];
+        let (found, said, timing) = checks("");
+        assert!(same(&found, &plain), "{found:?}");
+        assert!(said.is_empty() && timing.between.is_empty(), "{said:?}");
+        // The pad is late from the falling edge, by the estimate.
+        let late = |timing: &PlaceTiming| -> Vec<usize> {
+            crate::fpga::place::endpoint_checks(&netlist, timing, &[])
+                .iter()
+                .filter(|c| c.at > c.required)
+                .map(|c| c.launch)
+                .collect()
+        };
+        assert_eq!(late(&timing), vec![1]);
+
+        let (found, said, timing) = checks("set_false_path -from f -to stp\n");
+        assert!(same(&found, &[(10, 0, 20.0), (12, 0, 20.0)]), "{found:?}");
+        assert!(said.is_empty(), "{said:?}");
+        assert!(late(&timing).is_empty());
+        assert_eq!(timing.between.of_path(3, 5), (true, None, None));
+        assert_eq!(timing.between.of_path(2, 5), (false, None, None));
+
+        let (found, _, timing) = checks("set_multicycle_path 2 -setup -from f -to stp\n");
+        assert!(
+            same(&found, &[(10, 0, 20.0), (10, 1, 30.0), (12, 0, 20.0)]),
+            "{found:?}"
+        );
+        assert!(late(&timing).is_empty());
+
+        let (found, _, _) = checks("set_max_delay 7 -from f -to stp\n");
+        assert!(
+            same(&found, &[(10, 0, 20.0), (10, 1, 7.0), (12, 0, 20.0)]),
+            "{found:?}"
+        );
+
+        let (found, said, _) = checks("set_multicycle_path 3 -setup -from r\n");
+        assert!(
+            same(&found, &[(10, 0, 60.0), (10, 1, 10.0), (12, 0, 60.0)]),
+            "{found:?}"
+        );
+        assert!(said.is_empty(), "{said:?}");
+
+        let (found, said, _) = checks(
+            "set_false_path -from f -to c\nset_false_path -from nothing -to stp\n\
+             set_false_path -from f -to nowhere\n",
+        );
+        assert!(same(&found, &plain), "{found:?}");
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert!(
+            said[0].contains(
+                "`set_false_path -from f -to nowhere` changes nothing: its `-to` names no cell"
+            ) || said[1].contains(
+                "`set_false_path -from f -to nowhere` changes nothing: its `-to` names no cell"
+            ),
+            "{said:?}"
+        );
+        assert!(
+            said.iter().any(|m| m.contains(
+                "`set_false_path -from nothing -to stp` changes nothing: its `-from` names no cell"
+            )),
+            "{said:?}"
+        );
+
+        let (found, _, _) =
+            checks("set_max_delay 7 -from f -to stp\nset_false_path -from f -to stp\n");
+        assert!(same(&found, &[(10, 0, 20.0), (12, 0, 20.0)]), "{found:?}");
+
+        // The one-ended forms are as they were, beside one with both ends.
+        let (found, _, _) =
+            checks("set_multicycle_path 2 -setup -to c\nset_false_path -from f -to stp\n");
+        assert!(same(&found, &[(10, 0, 20.0), (12, 0, 40.0)]), "{found:?}");
     }
 
     /// **A clock's falling edge is a domain of its own, half a period from

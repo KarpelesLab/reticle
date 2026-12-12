@@ -472,54 +472,76 @@ fn a_maximum_delay_on_cells_is_held_after_the_route() {
     );
 }
 
-/// **A path constraint the timing does not apply says so.** From an XDC:
-/// one naming both ends, a multicycle path by its start and a minimum delay
-/// are each a warning (`F0113`) naming the command (an output delay was a
-/// fourth until 2026-12-12, and is honoured now:
-/// `tests/fpga_xray_output_delay.rs`). From a
-/// `.rcf`: one naming both ends, a multicycle path by its start, and an end
-/// that no cell of the placed design answers to, each a warning of the flow.
-/// The design is built and timed as without them.
+/// **An exception naming both ends is applied to the paths between them,
+/// and what the timing does not apply says so.** `a` (falling edge) is the
+/// only start of the paths into `p` (rising), half the period of 20 ns
+/// apart.
 ///
-/// The `.rcf` three were silent until 2026-12-12.
+/// From an XDC, `set_max_delay 2.0 -from a -to p` holds `p`'s sixteen
+/// endpoints to 2 ns and leaves `n`'s at 10; a `set_min_delay` is a warning
+/// (`F0113`). `set_false_path -from a -to p` leaves `p` no timed endpoint.
+/// From a `.rcf`, `set_multicycle_path 2 -setup -from a*`, by its start
+/// alone, gives `p` the 10 ns between the edges and a period more; and an
+/// exception whose start names nothing says it changes nothing.
+///
+/// Until 2026-12-13 each of the three forms was a warning that it was not
+/// applied, and `p` was held to 10 ns whatever was written. Would catch any
+/// of them back to that, a false path that only relaxes, and an exception
+/// reaching the paths it does not name (`n`'s). Would not catch a path
+/// through `p` to something else being touched: the design has none.
 #[test]
-fn a_constraint_that_is_not_applied_says_so() {
+fn an_exception_between_two_ends_is_applied_and_the_rest_say_so() {
     let Some(root) = chipdb() else { return };
     let text = xdc("20.0", "")
         + "set_max_delay 2.0 -from [get_cells {a_reg[*]}] -to [get_cells {p_reg[*]}]\n\
-           set_multicycle_path 2 -setup -from [get_cells {a_reg[*]}]\n\
-           set_min_delay 1.0 -from [get_cells {a_reg[*]}]\n\
-           set_false_path -from [get_cells {a_reg[*]}] -to [get_cells {p_reg[*]}]\n";
-    let built = build(&root, "edges_refused_xdc", DESIGN, "t.xdc", &text);
-    for said in [
-        "`set_max_delay` with both `-from` and `-to` is kept and not applied",
-        "`set_multicycle_path -from` alone is kept and not applied",
-        "`set_min_delay` is not honoured",
-        "`set_false_path` with both `-from` and `-to` is kept and not applied",
-    ] {
-        assert!(built.log.contains(said), "no `{said}`:\n{}", built.log);
-    }
-    let ends = endpoints_of(&built.endpoints, "p$ff");
+           set_min_delay 1.0 -from [get_cells {a_reg[*]}]\n";
+    let built = build(&root, "edges_between_max", DESIGN, "t.xdc", &text);
     assert!(
-        ends.iter().all(|(_, _, r)| (r - 10.0).abs() < 1e-9),
+        built.log.contains("`set_min_delay` is not honoured"),
+        "{}",
+        built.log
+    );
+    assert!(!built.log.contains("not applied"), "{}", built.log);
+    let ends = endpoints_of(&built.endpoints, "p$ff");
+    assert_eq!(ends.len(), 16, "{ends:?}");
+    assert!(
+        ends.iter().all(|(_, _, r)| (r - 2.0).abs() < 1e-9),
+        "{ends:?}"
+    );
+    let ends = endpoints_of(&built.endpoints, "n$ff");
+    assert!(
+        !ends.is_empty() && ends.iter().all(|(_, _, r)| (r - 10.0).abs() < 1e-9),
+        "{ends:?}"
+    );
+
+    let text = xdc("20.0", "")
+        + "set_false_path -from [get_cells {a_reg[*]}] -to [get_cells {p_reg[*]}]\n";
+    let built = build(&root, "edges_between_false", DESIGN, "t.xdc", &text);
+    assert!(!built.log.contains("not applied"), "{}", built.log);
+    let ends = endpoints_of(&built.endpoints, "p$ff");
+    assert!(ends.is_empty(), "{ends:?}");
+    let ends = endpoints_of(&built.endpoints, "n$ff");
+    assert!(
+        !ends.is_empty() && ends.iter().all(|(_, _, r)| (r - 10.0).abs() < 1e-9),
         "{ends:?}"
     );
 
     let text = rcf("20.0")
-        + "set_max_delay 2.0 -from a* -to p*\n\
-           set_multicycle_path 2 -setup -from a*\n\
-           set_false_path -from r -to q\n";
-    let built = build(&root, "edges_refused_rcf", DESIGN, "t.rcf", &text);
-    for said in [
-        "warning: `set_max_delay -from a* -to p*` is not applied",
-        "warning: `set_multicycle_path -from a*` is not applied",
-        "warning: `set_false_path -from r -to q` is not applied",
-    ] {
-        assert!(built.log.contains(said), "no `{said}`:\n{}", built.log);
-    }
-    let ends = endpoints_of(&built.endpoints, "p$ff");
+        + "set_multicycle_path 2 -setup -from a*\n\
+           set_false_path -from nothing* -to p*\n";
+    let built = build(&root, "edges_between_rcf", DESIGN, "t.rcf", &text);
     assert!(
-        ends.iter().all(|(_, _, r)| (r - 10.0).abs() < 1e-9),
+        built.log.contains(
+            "warning: `set_false_path -from nothing* -to p*` changes nothing: its `-from` names \
+             no cell or pad of the placed design"
+        ),
+        "{}",
+        built.log
+    );
+    let ends = endpoints_of(&built.endpoints, "p$ff");
+    assert_eq!(ends.len(), 16, "{ends:?}");
+    assert!(
+        ends.iter().all(|(_, _, r)| (r - 30.0).abs() < 1e-9),
         "{ends:?}"
     );
 }
