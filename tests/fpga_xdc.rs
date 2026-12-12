@@ -1154,3 +1154,114 @@ fn no_text_makes_the_reader_panic() {
         let _ = diags.render(&map);
     }
 }
+
+/// A design of two blocks, each a crossing of two 32-bit registers and a core
+/// of `words` 32-bit registers with an enable each.
+fn large_design(words: usize) -> String {
+    format!(
+        "module xing (input clk, input [31:0] d, output reg [31:0] a_hold, output reg [31:0] b_req);
+  always @(posedge clk) begin a_hold <= d; b_req <= a_hold; end
+endmodule
+module core (input clk, input [15:0] sel, input [31:0] d, output [31:0] q);
+  wire [31:0] r [0:{last}];
+  genvar i;
+  generate for (i = 0; i < {words}; i = i + 1) begin : w
+    reg [31:0] word;
+    always @(posedge clk) if (sel == i) word <= d ^ (i == 0 ? 32'd0 : r[i == 0 ? 0 : i - 1]);
+    assign r[i] = word;
+  end endgenerate
+  assign q = r[{last}];
+endmodule
+module block (input clk, input [15:0] sel, input [31:0] d, output [31:0] q);
+  wire [31:0] held, req;
+  xing u_xing (.clk(clk), .d(d), .a_hold(held), .b_req(req));
+  core u_core (.clk(clk), .sel(sel), .d(req), .q(q));
+endmodule
+module top (input clk, input [15:0] sel, input [31:0] d, output [31:0] q);
+  wire [31:0] mid;
+  block b0 (.clk(clk), .sel(sel), .d(d), .q(mid));
+  block b1 (.clk(clk), .sel(sel), .d(mid), .q(q));
+endmodule
+",
+        last = words - 1
+    )
+}
+
+/// **A `set_max_delay` between two filtered sets of cells is read, checked
+/// and refused in time linear in the design.** The form is the one a
+/// crossing's held words are given: `-from [get_cells -hier -filter {NAME =~
+/// *u_xing/a_hold_reg*}] -to [get_cells -hier -filter {NAME =~
+/// *u_xing/b_req_reg*}]`, 64 cells at each end of a design with two of the
+/// block, so 4,096 paths of one line.
+///
+/// On a full design on a board with an XC7A100T, such lines kept `reticle
+/// fpga` at its constraints for minutes with nothing printed. Two things were quadratic or worse: the query
+/// compared each cell it found with every one found before it, and the
+/// check of the constraints looked each end of each of the 4,096 paths up
+/// among every name of the design, all of them for an end none answers to.
+///
+/// From elaboration through the reading and the check, at two sizes in one
+/// process: four times the registers take less than nine times as long
+/// (sixteen, read quadratically), with no number of seconds asked. The line
+/// is said to be kept and not applied, once, and the 4,096 pairs are in the
+/// constraints for a tool that can apply them. Would catch either
+/// comparison back; would not catch one that is merely slow.
+#[test]
+fn a_delay_between_filtered_cells_is_read_and_checked_in_linear_time() {
+    let xdc = "create_clock -name clk -period 10 [get_ports clk]\n\
+               set_max_delay -datapath_only 16.6 \
+               -from [get_cells -hier -filter {NAME =~ *u_xing/a_hold_reg*}] \
+               -to [get_cells -hier -filter {NAME =~ *u_xing/b_req_reg*}]\n";
+    let device = target(DEVICE).unwrap();
+    let timed = |words: usize| {
+        let mut map = SourceMap::new();
+        let source = map.add("top.v", large_design(words)).unwrap();
+        let file = map.add("top.xdc", xdc).unwrap();
+        let mut diags = Diagnostics::new();
+        let ast = reticle::verilog::parse_source(
+            &mut map,
+            source,
+            reticle::verilog::Dialect::Verilog2005,
+            &mut reticle::verilog::NoIncludes,
+            &mut diags,
+        );
+        let design = reticle::verilog::elaborate_file(
+            &ast,
+            &reticle::verilog::ElabOptions::default(),
+            &mut diags,
+        )
+        .unwrap();
+        let top = design.top.unwrap();
+        assert_eq!(diags.error_count(), 0, "{}", diags.render(&map));
+        let mut best = std::time::Duration::MAX;
+        let mut said = String::new();
+        let mut pairs = 0;
+        // The best of three, so that one slow run of a shared machine is
+        // not the measurement.
+        for _ in 0..3 {
+            let mut diags = Diagnostics::new();
+            let start = std::time::Instant::now();
+            let constraints = Constraints::parse_xdc(xdc, file, &design, top, &mut diags);
+            constraints.check(&design, device, &mut diags);
+            best = best.min(start.elapsed());
+            pairs = constraints.max_delays.len();
+            said = diags.render(&map);
+        }
+        (best, pairs, said)
+    };
+    let (small, small_pairs, said) = timed(150);
+    let (large, large_pairs, _) = timed(600);
+    assert_eq!((small_pairs, large_pairs), (4096, 4096), "{said}");
+    assert_eq!(
+        said.matches("`set_max_delay` with both `-from` and `-to` is kept and not applied")
+            .count(),
+        1,
+        "{said}"
+    );
+    assert!(!said.contains("no object matches"), "{said}");
+    let floor = std::time::Duration::from_millis(20);
+    assert!(
+        large < 9 * small.max(floor),
+        "150 words a block read and checked in {small:?}, 600 in {large:?}"
+    );
+}

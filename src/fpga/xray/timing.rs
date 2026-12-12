@@ -2256,7 +2256,19 @@ pub fn unapplied_exceptions(
         .max_delays
         .iter()
         .map(|delay| ("set_max_delay", &delay.path, false, true));
+    // One line of an XDC with several cells at each end is a path for each
+    // pair of them, all of one span: said once, with how many.
+    let mut pairs: std::collections::BTreeMap<(&str, usize, u32), (usize, usize)> =
+        std::collections::BTreeMap::new();
     for (command, path, by_end, in_domain) in false_paths.chain(multicycles).chain(max_delays) {
+        let first_pair = if path.from.is_some() && path.to.is_some() {
+            let key = (command, path.span.file.index(), path.span.start);
+            let (count, _) = pairs.entry(key).or_insert((0, out.len()));
+            *count += 1;
+            *count == 1
+        } else {
+            false
+        };
         let mut say = |message: String, both_ends: bool| {
             out.push(Unapplied {
                 message,
@@ -2266,14 +2278,17 @@ pub fn unapplied_exceptions(
         };
         let (flag, glob) = match (&path.from, &path.to) {
             (Some(from), Some(to)) => {
-                say(
-                    format!(
-                        "`{command} -from {from} -to {to}` is not applied: this timing names a \
-                         path by one of its ends, and cannot tell the paths between two sets of \
-                         cells from the rest, so those paths are timed as any others"
-                    ),
-                    true,
-                );
+                if first_pair {
+                    say(
+                        format!(
+                            "`{command} -from {from} -to {to}` is not applied: this timing \
+                             names a path by one of its ends, and cannot tell the paths between \
+                             two sets of cells from the rest, so those paths are timed as any \
+                             others"
+                        ),
+                        true,
+                    );
+                }
                 continue;
             }
             (Some(from), None) if by_end => {
@@ -2323,6 +2338,13 @@ pub fn unapplied_exceptions(
                 ),
                 false,
             );
+        }
+    }
+    for (count, at) in pairs.into_values() {
+        if count > 1 {
+            out[at].message.push_str(&format!(
+                " (the first of the {count} pairs of cells that constraint names)"
+            ));
         }
     }
     out

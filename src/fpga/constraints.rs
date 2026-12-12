@@ -1369,8 +1369,9 @@ impl Constraints {
                 );
             }
         }
+        let mut checked = PathChecks::default();
         for path in &self.false_paths {
-            check_path(path, &names, diags);
+            check_path(path, &names, &mut checked, diags);
         }
         for path in &self.multicycle_paths {
             if path.cycles == 0 {
@@ -1380,7 +1381,7 @@ impl Constraints {
                         .with_span(path.path.span),
                 );
             }
-            check_path(&path.path, &names, diags);
+            check_path(&path.path, &names, &mut checked, diags);
         }
         for delay in &self.max_delays {
             if delay.delay_ns.is_nan() || delay.delay_ns <= 0.0 {
@@ -1397,7 +1398,7 @@ impl Constraints {
                         .with_span(delay.path.span),
                 );
             }
-            check_path(&delay.path, &names, diags);
+            check_path(&delay.path, &names, &mut checked, diags);
         }
         let mut inputs: Vec<String> = Vec::new();
         for port in module.ports.iter().filter(|p| p.dir != PortDir::Out) {
@@ -2272,10 +2273,40 @@ fn check_pattern(pattern: &str, names: &[String], what: &str, span: Span, diags:
     );
 }
 
-fn check_path(path: &PathSpec, names: &[String], diags: &mut Diagnostics) {
+/// [`check_pattern`] for each end of `path`, an end checked once a line.
+///
+/// `checked` is what has been looked for already: each end's pattern with
+/// whether a name answered, and where it has been said that none did. One
+/// line of an XDC naming sixty-four cells at each end is 4,096 paths, every
+/// one with the same span and one of the same 128 ends, and looking each
+/// end of each path up among a large design's names (every one, for an end
+/// nothing answers to) was minutes of a build that printed nothing.
+fn check_path(
+    path: &PathSpec,
+    names: &[String],
+    checked: &mut PathChecks,
+    diags: &mut Diagnostics,
+) {
     for end in [&path.from, &path.to].into_iter().flatten() {
-        check_pattern(end, names, "object", path.span, diags);
+        let found = *checked
+            .found
+            .entry(end.clone())
+            .or_insert_with(|| names.iter().any(|name| matches_glob(end, name)));
+        if !found && checked.said.insert((end.clone(), path.span.start)) {
+            diags.push(
+                Diagnostic::warning(format!("no object matches `{end}`"))
+                    .with_code(NO_MATCH)
+                    .with_span(path.span),
+            );
+        }
     }
+}
+
+/// What [`check_path`] has looked for: see there.
+#[derive(Default)]
+struct PathChecks {
+    found: BTreeMap<String, bool>,
+    said: std::collections::BTreeSet<(String, u32)>,
 }
 
 /// Matches a glob with `*` (any run) and `?` (one character).
@@ -2283,17 +2314,29 @@ fn check_path(path: &PathSpec, names: &[String], diags: &mut Diagnostics) {
 /// Anything else, `/` included, is matched literally, so `u_cpu/*` means
 /// "everything under `u_cpu`" once hierarchical names exist.
 pub fn matches_glob(pattern: &str, text: &str) -> bool {
+    // Names are ASCII but for the odd escaped identifier, and a byte of
+    // ASCII is a character: matched in place, where collecting both into
+    // characters first was two allocations a comparison, of which a large
+    // design's constraints make hundreds of millions.
+    if pattern.is_ascii() && text.is_ascii() {
+        return glob(pattern.as_bytes(), text.as_bytes(), b'?', b'*');
+    }
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
+    glob(&p, &t, '?', '*')
+}
+
+/// [`matches_glob`] over bytes or characters, `one` being `?` and `any` `*`.
+fn glob<T: Copy + PartialEq>(p: &[T], t: &[T], one: T, any: T) -> bool {
     // Iterative backtracking: linear in the common case, and no
     // recursion depth to worry about on long names.
     let (mut pi, mut ti) = (0usize, 0usize);
     let (mut star, mut mark) = (None, 0usize);
     while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+        if pi < p.len() && (p[pi] == one || p[pi] == t[ti]) {
             pi += 1;
             ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
+        } else if pi < p.len() && p[pi] == any {
             star = Some(pi);
             mark = ti;
             pi += 1;
@@ -2305,7 +2348,7 @@ pub fn matches_glob(pattern: &str, text: &str) -> bool {
             return false;
         }
     }
-    while pi < p.len() && p[pi] == '*' {
+    while pi < p.len() && p[pi] == any {
         pi += 1;
     }
     pi == p.len()

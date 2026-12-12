@@ -65,7 +65,7 @@
 //! The translation turns them into the names the flattened netlist has:
 //! `u_sub.q$ff`, `t$ff$ff0`, and `a$io0` for a bit of a port's pad.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 
 use super::constraints::{
@@ -1909,10 +1909,15 @@ impl Reader<'_> {
             patterns.push("*".to_owned());
         }
         let mut found: Vec<Object> = Vec::new();
+        // What is found already, by name: looked for in `found` itself, a
+        // query that answers with every cell (`get_cells -hier -filter ...`,
+        // which is filtered afterwards) compared each of a hundred thousand
+        // names with all those before it.
+        let mut seen: HashSet<String> = HashSet::new();
         let filtering = parsed.option("filter").is_some();
         for pattern in &patterns {
             for name in self.cells_matching(pattern, hierarchical || filtering) {
-                if !found.iter().any(|o| o.name == name) {
+                if seen.insert(name.clone()) {
                     found.push(Object::new(ObjectClass::Cell, name));
                 }
             }
@@ -1948,12 +1953,19 @@ impl Reader<'_> {
         }
         let hierarchical = parsed.flag("hierarchical");
         let mut found: Vec<Object> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let registers: HashSet<&str> = self
+            .design
+            .registers
+            .iter()
+            .map(|r| r.vivado.as_str())
+            .collect();
         for pattern in Self::patterns(&parsed.positional) {
             let Some((cell_pattern, pin_pattern)) = pattern.rsplit_once('/') else {
                 continue;
             };
             for cell in self.cells_matching(cell_pattern, hierarchical) {
-                let pins: Vec<String> = if self.design.register(&cell).is_some() {
+                let pins: Vec<String> = if registers.contains(cell.as_str()) {
                     ["C", "CE", "D", "Q", "R", "S", "CLR", "PRE"]
                         .iter()
                         .map(|p| (*p).to_owned())
@@ -1973,7 +1985,7 @@ impl Reader<'_> {
                 };
                 for pin in pins {
                     let name = format!("{cell}/{pin}");
-                    if matches_glob(pin_pattern, &pin) && !found.iter().any(|o| o.name == name) {
+                    if matches_glob(pin_pattern, &pin) && seen.insert(name.clone()) {
                         found.push(Object::new(ObjectClass::Pin, name));
                     }
                 }
@@ -2017,14 +2029,13 @@ impl Reader<'_> {
             patterns.push("*".to_owned());
         }
         let mut found: Vec<Object> = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::new();
         for pattern in &patterns {
             for (net, _) in &self.design.nets {
                 let Some(relative) = net.strip_prefix(self.scope.as_str()) else {
                     continue;
                 };
-                if name_matches(pattern, relative, hierarchical)
-                    && !found.iter().any(|o| o.name == *net)
-                {
+                if name_matches(pattern, relative, hierarchical) && seen.insert(net.as_str()) {
                     found.push(Object::new(ObjectClass::Net, net.clone()));
                 }
             }
@@ -4939,6 +4950,109 @@ mod tests {
             nets: Vec::new(),
             unwritten: Vec::new(),
         }
+    }
+
+    /// A design of `blocks` instances `b<i>` of one block, each with a
+    /// crossing `u_xing` of two 32-bit registers and a core `u_core` of
+    /// `words` 32-bit registers: `32 × blocks × (words + 2)` flip-flops.
+    fn large(blocks: usize, words: usize) -> XdcDesign {
+        let mut registers = Vec::new();
+        let mut instances = Vec::new();
+        for b in 0..blocks {
+            let mut word = |path: &str| {
+                for bit in 0..32 {
+                    registers.push(XdcRegister {
+                        vivado: format!("b{b}/{path}_reg[{bit}]"),
+                        netlist: format!("b{b}.{}$ff$ff{bit}", path.replace('/', ".")),
+                        clock: Some("clk".into()),
+                        scalar_net: None,
+                    });
+                }
+            };
+            word("u_xing/a_hold");
+            word("u_xing/b_req");
+            for w in 0..words {
+                word(&format!("u_core/r{w}"));
+            }
+            for path in [
+                format!("b{b}"),
+                format!("b{b}/u_xing"),
+                format!("b{b}/u_core"),
+            ] {
+                instances.push(XdcInstance {
+                    path,
+                    module: "block".into(),
+                    hierarchical: true,
+                    pins: Vec::new(),
+                    params: Vec::new(),
+                });
+            }
+        }
+        registers.sort_by(|a, b| a.vivado.cmp(&b.vivado));
+        instances.sort_by(|a, b| a.path.cmp(&b.path));
+        XdcDesign {
+            top: "t".to_owned(),
+            ports: vec![XdcPort {
+                name: "clk".into(),
+                dir: PortDir::In,
+                width: 1,
+                left: 0,
+                right: 0,
+                vector: false,
+            }],
+            registers,
+            instances,
+            nets: Vec::new(),
+            unwritten: Vec::new(),
+        }
+    }
+
+    /// **A query over every cell of a large design is read in time linear
+    /// in the design.** `get_cells -hier -filter {NAME =~ ...}` answers with
+    /// every cell and then filters, and each cell found was looked for among
+    /// those found before it: four times the registers took seventeen times
+    /// as long (0.29 s at 19,328 and 4.9 s at 76,928, measured on this test
+    /// before the fix), and a full design with such lines did not get past
+    /// its constraints in minutes.
+    ///
+    /// Two sizes in one process, the larger four times the smaller, and the
+    /// larger read in less than nine times the smaller's time, against the
+    /// sixteen a quadratic reading takes; no number of seconds is asked. And
+    /// both find the same 64 cells at each end. Would catch the comparison
+    /// back; would not catch a slow reading that is merely linear.
+    #[test]
+    fn a_filtered_query_is_read_in_time_linear_in_the_design() {
+        let text = "create_clock -name clk -period 10 [get_ports clk]\n\
+                    set_max_delay -datapath_only 16.6 \
+                    -from [get_cells -hier -filter {NAME =~ *u_xing/a_hold_reg*}] \
+                    -to [get_cells -hier -filter {NAME =~ *u_xing/b_req_reg*}]\n";
+        let timed = |words: usize| {
+            let design = large(2, words);
+            let mut map = SourceMap::new();
+            let file = map.add("t.xdc", text).unwrap();
+            let mut diags = Diagnostics::new();
+            // The best of three, so that one slow run of a shared machine
+            // is not the measurement.
+            let mut best = std::time::Duration::MAX;
+            let mut pairs = 0;
+            for _ in 0..3 {
+                let start = std::time::Instant::now();
+                let constraints =
+                    read_xdc(text, file, &design, &mut diags).constraints(&design, &mut diags);
+                best = best.min(start.elapsed());
+                pairs = constraints.max_delays.len();
+            }
+            (best, pairs, design.registers.len())
+        };
+        let (small, small_pairs, small_registers) = timed(600);
+        let (large_time, large_pairs, large_registers) = timed(2400);
+        assert_eq!((small_pairs, large_pairs), (4096, 4096));
+        assert_eq!(large_registers, 4 * small_registers - 3 * 128);
+        let floor = std::time::Duration::from_millis(5);
+        assert!(
+            large_time < 9 * small.max(floor),
+            "{small_registers} registers read in {small:?} and {large_registers} in {large_time:?}"
+        );
     }
 
     fn read(text: &str) -> (XdcReading, Diagnostics, SourceMap) {
