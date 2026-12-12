@@ -1761,6 +1761,11 @@ pub struct PlaceOptions {
     /// `docs/fpga-placement.md` no earlier over three walks (0.9943 of the
     /// line's routed paths against 0.9939) in a sixth more time.
     pub wire_curve: Option<WireCurve>,
+    /// The timing rounds' [`PlaceOptions::move_effort`], or `None` for the
+    /// wirelength stage's. The rounds are most of a placement's time, and
+    /// each anneals in a narrow window from a placement already near where
+    /// it will end.
+    pub round_effort: Option<usize>,
 }
 
 /// A connection's delay by its tile distance `t`, bent where a routed
@@ -1901,6 +1906,7 @@ impl Default for PlaceOptions {
             walks: 1,
             displace: false,
             wire_curve: None,
+            round_effort: None,
         }
     }
 }
@@ -4596,6 +4602,7 @@ fn refine_walk(
             // is for, and measured so it routed later (`PlaceOptions::displace`).
             displace: false,
             start_acceptance: Some(TIMING_ACCEPTANCE),
+            move_effort: options.round_effort.unwrap_or(options.move_effort),
             timing: None,
             ..options.clone()
         };
@@ -14215,6 +14222,68 @@ mod tests {
         let (_, report) =
             place(&netlist, &arch, &graph, &Constraints::default(), &options).expect("it fits");
         assert_eq!(report.timing.len(), 2, "{:?}", report.timing);
+    }
+
+    /// **The timing rounds anneal at their own effort when given one.** The
+    /// five register paths of [`the_best_round_is_the_placement_kept`] placed
+    /// at an effort of 4 throughout and with the rounds at 1: the second
+    /// tries fewer moves, and its last step, a round's, no more than an
+    /// effort of 1 offers. Would catch `PlaceOptions::round_effort` not
+    /// reaching the rounds, or reaching the wirelength stage too (whose steps
+    /// would then be the shorter); would not catch what an effort is worth,
+    /// which `docs/fpga-placement.md` measures.
+    #[test]
+    fn the_timing_rounds_anneal_at_their_own_effort() {
+        let (arch, graph) = grid(7, 7);
+        let netlist = chain(40);
+        let mut pins = vec![PinTiming::Through; netlist.pins.len()];
+        let mut domain = vec![PathDomain::Untimed; 40];
+        for (index, pin) in netlist.pins.iter().enumerate() {
+            if pin.instance % 5 == 0 || pin.instance == 39 {
+                pins[index] = if pin.output {
+                    PinTiming::Start
+                } else {
+                    PinTiming::End
+                };
+                domain[pin.instance] = PathDomain::Clock(0);
+            }
+        }
+        let (_, _, _, small) = timed_chain();
+        let timing = PlaceTiming {
+            pins,
+            cell: vec![0.1; 40],
+            launch: vec![0.3; 40],
+            capture: vec![0.05; 40],
+            domain,
+            rounds: 2,
+            frozen: vec![false; 40],
+            ..small
+        };
+        let placed = |round_effort: Option<usize>| {
+            let options = PlaceOptions {
+                move_effort: 4,
+                max_temperatures: 3,
+                timing: Some(timing.clone()),
+                round_effort,
+                ..PlaceOptions::default()
+            };
+            place(&netlist, &arch, &graph, &Constraints::default(), &options)
+                .expect("it fits")
+                .1
+        };
+        let same = placed(None);
+        let quick = placed(Some(1));
+        let first = same.schedule.first().expect("it annealed");
+        assert_eq!(quick.schedule.first(), Some(first));
+        assert!(
+            quick.moves.0 < same.moves.0,
+            "{:?} {:?}",
+            quick.moves,
+            same.moves
+        );
+        let last = quick.schedule.last().expect("a round annealed");
+        assert!(last.tried <= moves_for(40, 1) as u64, "{last:?}");
+        assert!(same.schedule.last().unwrap().tried > moves_for(40, 1) as u64);
     }
 
     #[test]

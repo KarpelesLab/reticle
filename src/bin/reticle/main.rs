@@ -315,6 +315,12 @@ Options:
                      quicker; docs/fpga-trellis.md has what the
                      wirelength does at each. For iterating on hardware,
                      not for the bitstream you keep.
+  --place-round-effort <n>
+                     The timing rounds' --place-effort, where it is to
+                     differ from the wirelength stage's. The rounds are most
+                     of a timed placement's time: on the 7 series, 1 places
+                     about a third quicker and routes a little later (see
+                     docs/fpga-placement.md, 'An estimate that bends').
   --place-rounds <last|best>
                      On a timing-driven build: which of the placement's timing
                      rounds it ends on, the last (the default) or the one
@@ -979,6 +985,7 @@ fn spec_for(usage: &str) -> Spec {
                 "borrow-clock",
                 "east",
                 "place-effort",
+                "place-round-effort",
                 "place-rounds",
                 "place-seed",
                 "route-attempts",
@@ -3663,6 +3670,12 @@ fn place_options(args: &Args) -> Result<reticle::fpga::place::PlaceOptions, Stri
         place_options.move_effort = text
             .parse::<usize>()
             .map_err(|_| format!("`--place-effort` wants a whole number, not `{text}`"))?;
+    }
+    if let Some(text) = args.option("place-round-effort") {
+        place_options.round_effort =
+            Some(text.parse::<usize>().map_err(|_| {
+                format!("`--place-round-effort` wants a whole number, not `{text}`")
+            })?);
     }
     if let Some(text) = args.option("place-seed") {
         place_options.seed = text
