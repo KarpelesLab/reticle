@@ -1092,6 +1092,10 @@ struct Memory {
     // Counts.
     reads: u64,
     writes: u64,
+    /// How the SDRAM model took the last request it saw first: 0 a run
+    /// continued, 1 a fresh access to an open row, 2 a row opened. Taken
+    /// (and cleared) by a probe that counts them.
+    class: Option<u8>,
     error: Option<String>,
 }
 
@@ -1116,6 +1120,7 @@ impl Memory {
             next_refresh: 780 * TICKS,
             reads: 0,
             writes: 0,
+            class: None,
             error: None,
         }
     }
@@ -1153,9 +1158,11 @@ impl Memory {
             Some((a, we, t, ready))
                 if a + 8 == r.addr && we == r.we && now <= t + 4 * mt.max(TICKS) && open =>
             {
+                self.class = Some(0);
                 now.max(t).max(ready + 4 * mt)
             }
             _ => {
+                self.class = Some(if open { 1 } else { 2 });
                 let cdc = if mt == TICKS { 0 } else { CDC };
                 now + cdc + (3 + if r.we { 1 } else { 5 } + if open { 0 } else { 4 }) * mt
             }
@@ -1587,6 +1594,8 @@ struct Bench<'d> {
     xfers: [u64; 5],
     /// The decoders' probe, for the tests that build them.
     vid: Option<VidProbe>,
+    /// MPEG-2's pace, for `mpeg2_pace_measured`.
+    pace: Option<PaceProbe>,
 }
 
 fn get(sim: &Simulator<'_>, n: NetHandle, what: &str) -> u64 {
@@ -1665,6 +1674,7 @@ impl<'d> Bench<'d> {
             margin: None,
             xfers: [0; 5],
             vid: None,
+            pace: None,
         };
         let dw = cfg.dw;
         let rst_n = b.n("rst_n");
@@ -1811,6 +1821,9 @@ impl<'d> Bench<'d> {
             {
                 self.check_write(who, r.addr)?;
             }
+        }
+        if self.pace.is_some() {
+            self.probe_pace(req.is_some());
         }
         if self.vid.is_some() {
             self.probe_decoders();
@@ -4850,6 +4863,284 @@ fn mpeg2_streams_decode_through_the_gpu() {
         mpeg2_and_jpeg(&design, VIDEO, Pace::Random { min: 0, stall: 20 }, *seed, s)
     }) {
         r.unwrap_or_else(|e| panic!("{e}"));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MPEG-2's pace through the bridge
+// ---------------------------------------------------------------------------
+
+/// What MPEG-2's client of the arbiter, its bridge and its decoder spent
+/// their clocks on, from DEC_START to the last picture taken
+/// (`mpeg2_pace_measured`).
+#[derive(Default)]
+struct PaceProbe {
+    /// The top's `dc_req`, `d_go`, the engine's `d_pop`, the arbiter's
+    /// `grant`; inside MPEG-2's `gpu2d_dec`, its sequencer `q`; inside
+    /// `mpeg2_dec`, `mc_busy`, `d_v` and `r_ph`.
+    nets: Option<[NetHandle; 8]>,
+    /// The clock DEC_START gave MPEG-2 its stream.
+    go: Option<u64>,
+    /// The clock each picture was taken, and how many make the stream.
+    pops: Vec<u64>,
+    want: usize,
+    /// Clocks the bridge asked (`c_req`), and of those the arbiter had
+    /// its request on the master port.
+    asked: u64,
+    on_port: u64,
+    /// The requests the memory saw, [read, write] by class: a run
+    /// continued, a fresh access to an open row, a row opened.
+    kinds: [[u64; 3]; 2],
+    /// Clocks the bridge's sequencer spent idle, writing, reading
+    /// references and fetching the stream.
+    q: [u64; 4],
+    /// Clocks `mpeg2_mc` was busy, and a macroblock's reconstruction
+    /// waited for its prediction.
+    mc_busy: u64,
+    pred_wait: u64,
+}
+
+impl Bench<'_> {
+    /// A net inside MPEG-2's `gpu2d_dec`, by the end of its name.
+    fn mpeg2_net(&self, end: &str) -> NetHandle {
+        self.sim
+            .nets()
+            .into_iter()
+            .find(|(n, _)| n.contains("g_dec[1]") && n.ends_with(end))
+            .unwrap_or_else(|| panic!("no net ending {end} in MPEG-2's decoder"))
+            .1
+    }
+
+    fn probe_pace(&mut self, m_req: bool) {
+        let mut p = self.pace.take().expect("a probe");
+        let nets = match p.nets {
+            Some(n) => n,
+            None => {
+                let n = [
+                    self.n("dc_req"),
+                    self.n("d_go"),
+                    self.n("u_engine.d_pop"),
+                    self.n_grant(),
+                    self.mpeg2_net("u_dec.q"),
+                    self.mpeg2_net("dec.mc_busy"),
+                    self.mpeg2_net("dec.d_v"),
+                    self.mpeg2_net("dec.r_ph"),
+                ];
+                p.nets = Some(n);
+                n
+            }
+        };
+        if p.go.is_none() && self.g(nets[1]) >> 1 & 1 != 0 {
+            p.go = Some(self.cyc);
+        }
+        if p.go.is_some() && p.pops.len() < p.want {
+            if self.g(nets[2]) >> 1 & 1 != 0 {
+                p.pops.push(self.cyc);
+            }
+            let mine = self.g(nets[3]) == 1 << 2;
+            if self.g(nets[0]) >> 1 & 1 != 0 {
+                p.asked += 1;
+                if m_req && mine {
+                    p.on_port += 1;
+                }
+            }
+            if let Some(c) = self.mem.class.take()
+                && mine
+            {
+                let we = self.g(self.p.m_we) != 0;
+                p.kinds[usize::from(we)][usize::from(c)] += 1;
+            }
+            let q = us(self.g(nets[4]));
+            if q < 4 {
+                p.q[q] += 1;
+            }
+            if self.g(nets[5]) != 0 {
+                p.mc_busy += 1;
+            }
+            if self.g(nets[6]) != 0 && self.g(nets[7]) != 2 {
+                p.pred_wait += 1;
+            }
+        }
+        self.mem.class = None;
+        self.pace = Some(p);
+    }
+}
+
+/// How a pace run's memory and display are set.
+#[derive(Clone, Copy, Debug)]
+enum PaceMem {
+    /// Every request answered the clock after it is seen, nothing else
+    /// asking: the bridge's own pace.
+    Ideal,
+    /// The SDRAM model with nothing else asking, the display off.
+    Sdram,
+    /// The SDRAM model, the display showing the panel's 720-pixel lines
+    /// at 62.4 MHz and another master holding a tenth of the memory; the
+    /// memory's clock `mt` ticks (`TICKS` 100 MHz, 3 166.7 MHz).
+    Shared { mt: u64 },
+}
+
+/// The panel's build with the decoders: `PaceMem::Shared`'s.
+fn pace_panel() -> Config {
+    Config {
+        dec: VIDEO.dec,
+        ..panel(4)
+    }
+}
+
+/// MPEG-2 decoding `stream` alone through the GPU: DEC_START, then each
+/// picture waited for and given straight back, so that nothing but the
+/// decoder and (with `Shared`) the display uses the memory. Every
+/// picture is held against ffmpeg's decode as in
+/// `mpeg2_streams_decode_through_the_gpu`. Returns the probe.
+fn mpeg2_pace(design: &Design, mem: PaceMem, stream: &str) -> Result<PaceProbe, String> {
+    let (cfg, pace, periods) = match mem {
+        PaceMem::Ideal => (
+            VIDEO,
+            Pace::Random { min: 0, stall: 0 },
+            (SYS_PERIOD, PIX_PERIOD),
+        ),
+        PaceMem::Sdram => (VIDEO, Pace::Sdram { other: 0 }, (SYS_PERIOD, PIX_PERIOD)),
+        PaceMem::Shared { .. } => (pace_panel(), Pace::Sdram { other: 10 }, PANEL_PERIODS),
+    };
+    let mut b = Bench::with_periods(design, cfg, pace, 91, periods);
+    if let PaceMem::Shared { mt } = mem {
+        b.mem.mt = mt;
+    }
+    b.vid = Some(VidProbe {
+        layouts: Layout::each(&cfg),
+        pics: Default::default(),
+        taken: Vec::new(),
+        nets: None,
+        fb: FB_REGION,
+    });
+    let mut drv = Driver::new(&mut b)?;
+    drv.defer = true;
+    for (dec, off) in [reg::FB_JPEG, reg::FB_MPEG2].into_iter().enumerate() {
+        b.wr(off, RAM_BASE + FB_REGION[dec])?;
+        let (lo, hi) = b.vid.as_ref().expect("a probe").region(dec);
+        b.mem.allow(lo, hi - lo);
+        drv.skip.push((us(lo - RAM_BASE), us(hi - RAM_BASE)));
+    }
+    if matches!(mem, PaceMem::Shared { .. }) {
+        let fb = surface(&mut b, 0, 1440, 720, 24);
+        show(&mut b, fb.base, 1440, None)?;
+        while b.video.frames.len() < 2 {
+            b.idle(200)?;
+        }
+    }
+    let m2v = testdata(&format!("mpeg2/{stream}.m2v"));
+    let (w, h) = size_in_name(stream);
+    let ff = testdata(&format!("mpeg2/{stream}.yuv"));
+    let per = us(u64::from(w * h * 3 / 2));
+    let n = ff.len() / per;
+    drv.place(&mut b, BS_MPEG2, &m2v);
+    b.pace = Some(PaceProbe {
+        want: n,
+        ..PaceProbe::default()
+    });
+    let mut cmds = vec![Cmd::DecStart {
+        dec: MPEG2,
+        addr: RAM_BASE + BS_MPEG2,
+        len: u32::try_from(m2v.len()).expect("small"),
+        last: true,
+    }];
+    for _ in 0..n {
+        cmds.push(Cmd::DecWait(MPEG2));
+        cmds.push(Cmd::DecRelease {
+            dec: MPEG2,
+            slot: None,
+        });
+    }
+    cmds.push(Cmd::DecWait(MPEG2));
+    drv.push(&mut b, &cmds)?;
+    drv.finish(&mut b, 20_000_000)?;
+    let taken = b.vid.take().expect("a probe").taken;
+    if taken.len() != n {
+        return Err(format!("{stream}: {} pictures, {n} expected", taken.len()));
+    }
+    for (k, p) in taken.iter().enumerate() {
+        let d = max_diff(&p.cropped(), &ff[k * per..(k + 1) * per]);
+        if d > 3 {
+            return Err(format!("{stream} picture {k}: {d} from ffmpeg's decode"));
+        }
+    }
+    let p = b.pace.take().expect("the probe");
+    if p.pops.len() != n {
+        return Err(format!(
+            "{stream}: the probe saw {} pictures taken",
+            p.pops.len()
+        ));
+    }
+    Ok(p)
+}
+
+/// MPEG-2's clocks a picture and a macroblock through the GPU's bridge,
+/// for three memories (`PaceMem`), with where the bridge's clocks went:
+/// printed, never asserted (a count of clocks, not a time). The same
+/// streams as `mpeg2_dec`'s own `mpeg2_dec_cycles_a_macroblock`, which
+/// counts the decoder against a memory that never waits.
+///
+/// Would catch: a picture that differs from ffmpeg's by more than the
+/// tolerance, or a stream that does not finish. Would not catch a change
+/// of pace, which it only prints.
+#[test]
+#[ignore = "a measurement for the README: minutes in the event simulator"]
+fn mpeg2_pace_measured() {
+    let small = design(VIDEO, None);
+    let panel = design(pace_panel(), None);
+    let streams: Vec<String> = std::env::var("MPEG2_PACE_STREAMS")
+        .unwrap_or_else(|_| "ip_64x48,ipb_64x48,pan_64x48".to_owned())
+        .split(',')
+        .map(str::to_owned)
+        .collect();
+    let cases: Vec<(PaceMem, String)> = [
+        PaceMem::Ideal,
+        PaceMem::Sdram,
+        PaceMem::Shared { mt: TICKS },
+        PaceMem::Shared { mt: 3 },
+    ]
+    .into_iter()
+    .flat_map(|m| streams.iter().map(move |s| (m, s.clone())))
+    .collect();
+    let results = jobs::map(&cases, |(mem, stream)| {
+        let d = if matches!(mem, PaceMem::Shared { .. }) {
+            &panel
+        } else {
+            &small
+        };
+        mpeg2_pace(d, *mem, stream)
+    });
+    for ((mem, stream), r) in cases.iter().zip(results) {
+        let p = r.unwrap_or_else(|e| panic!("{e}"));
+        let (w, h) = size_in_name(stream);
+        let pics = p.pops.len() as u64;
+        let mbs = u64::from(w.div_ceil(16) * h.div_ceil(16)) * pics;
+        let clocks = p.pops.last().copied().unwrap_or(0) - p.go.unwrap_or(0);
+        let [rd, wr] = p.kinds;
+        println!(
+            "{stream}, {mem:?}: {pics} pictures in {clocks} clocks, {} a picture, {} a \
+             macroblock; the bridge asked {} clocks, {} of them on the master port; reads {} \
+             continued / {} fresh / {} opening a row, writes {} / {} / {}; its sequencer idle \
+             {}, writing {}, reading {}, fetching {}; mpeg2_mc busy {}, reconstruction waiting \
+             on it {}",
+            clocks / pics,
+            clocks / mbs,
+            p.asked,
+            p.on_port,
+            rd[0],
+            rd[1],
+            rd[2],
+            wr[0],
+            wr[1],
+            wr[2],
+            p.q[0],
+            p.q[1],
+            p.q[2],
+            p.q[3],
+            p.mc_busy,
+            p.pred_wait
+        );
     }
 }
 
