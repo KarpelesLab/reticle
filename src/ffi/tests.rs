@@ -767,6 +767,16 @@ fn synthesis_reports_unsupported_when_absent() {
     }
 }
 
+/// The simulator handle, which owns a design and a simulator borrowing it.
+///
+/// Every test here goes through `reticle_sim_create`, so under Miri
+/// (`cargo +nightly miri test --lib --no-default-features --features
+/// ffi,verilog,vhdl,sim,synth -- ffi::tests::simulation`) they check that
+/// self-reference against Rust's aliasing rules. That is how a handle that
+/// moved its `Box<Design>` after lending it out was found: Miri reported
+/// undefined behaviour on the first of these tests while a plain
+/// `cargo test` passed them all, and nothing short of Miri would catch a
+/// regression.
 #[cfg(feature = "sim")]
 mod simulation {
     use super::*;
