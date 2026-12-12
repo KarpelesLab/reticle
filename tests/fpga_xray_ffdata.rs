@@ -1,12 +1,14 @@
-//! A flip-flop whose data is a constant, on the real 7-series fabric: tied on
-//! its lane's bypass input, not given a lookup table routed like a signal.
+//! A flip-flop whose data is a constant, on the real 7-series fabric: a one
+//! is its lane's bypass input left undriven, and a zero is a lookup table
+//! of its own that holds zeros, in its lane.
 //!
-//! `src/fpga/xray/ffdata.rs` has the account and says what of it is measured
-//! (the interconnect's ground, on a `CARRY4` generate's identical tie) and
-//! what is inferred (that Vivado ties a flip-flop's data this way: no fixture
-//! here has one). `docs/fpga-xray.md`, "A constant routed like a signal", has
-//! why: the one constant table the flow built for a design took the only wire
-//! into another flip-flop on the N64 RDP and failed the route.
+//! `src/fpga/xray/ffdata.rs` has the account. `docs/fpga-xray.md`, "A
+//! constant routed like a signal", has why neither is the design's one
+//! shared constant table (it took the only wire into another flip-flop on
+//! the N64 RDP and failed the route), and "A zero whose ground fan is
+//! taken" why the zero is no longer a tie on the bypass input: its ground
+//! is one of two fans a reset on the global clock network also needs, and
+//! whether it was left was found out after the route.
 //!
 //! Skips without a Project X-Ray database, as every `fpga_xray` test does.
 
@@ -64,24 +66,23 @@ const PINS: &str = "create_clock -name clk -period 10 clk\n\
                     set_io -io_standard LVCMOS33 p L5\n\
                     set_io -io_standard LVCMOS33 q M1\n";
 
-/// **A flip-flop's constant data is its slice's bypass input, grounded in the
-/// interconnect tile beside it for a zero and left undriven for a one, and no
-/// constant lookup table is built.** The log counts one tie of each; the
-/// bitstream, decoded, has a data mux on the bypass input for each register
-/// (`<L>FFMUX.<L>X` or `<L>5FFMUX.IN_B`), and a ground fan off `GND_WIRE`
-/// feeding a `BYP_ALT` in an interconnect tile; and every bit decodes, the arcs
-/// exactly the router's and the ties'.
+/// **A flip-flop's constant one is its slice's bypass input left undriven,
+/// its constant zero a table of its own, and no shared constant table is
+/// built.** The log counts one bypass input left at its default and none
+/// grounded; the netlist has one table named after the zero's register; the
+/// bitstream, decoded, has one data mux on the bypass input (`<L>FFMUX.<L>X`
+/// or `<L>5FFMUX.IN_B`), one on its lane's table (`<L>FFMUX.O6`), and no
+/// ground fan feeding a `BYP_ALT`; and every bit decodes, the arcs exactly
+/// the router's and the ties'.
 ///
-/// Would catch the constant table back (the netlist would name `const0$lut`,
-/// and the log count no tie), a tie made without its data mux (the register
-/// would read its lane's table instead, and no bypass mux would decode), and a
-/// zero left undriven, which reads one (no grounded `BYP_ALT`). Would not catch
-/// a tie on another lane's bypass than the register's, which decodes the same
-/// in a count, nor what the part does: **nothing here has been on a board**;
-/// nor what the RDP met, a tile with no wire left, which
-/// `fpga_xray_fgg484`'s `the_rdp_routes_at_seed_1_without_placing_again` is for.
+/// Would catch the shared constant table back (the netlist would name
+/// `const0$lut`), the zero back on the bypass input (a grounded `BYP_ALT`,
+/// and the log's count), a one given a table (no bypass mux), and a zero's
+/// table placed off its flip-flop's lane (no `O6` data mux: the zero would
+/// be a routed signal). Would not catch what the part does: **nothing here
+/// has been on a board**.
 #[test]
-fn a_flip_flops_constant_data_is_tied_on_its_bypass_input() {
+fn a_constant_one_is_the_bypass_input_and_a_zero_a_table_of_its_own() {
     let Some(root) = chipdb() else { return };
     let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join("ffdata");
     let _ = std::fs::remove_dir_all(&out);
@@ -113,7 +114,7 @@ fn a_flip_flops_constant_data_is_tied_on_its_bypass_input() {
     for said in [
         " 0 bit(s) unexplained, 0 tile(s) with no segbits file",
         "the interconnect arcs those bits select are exactly the ones the router chose",
-        "note: 1 flip-flop data input(s) tied to zero on their lane's bypass input, 1 left at \
+        "note: 0 flip-flop data input(s) tied to zero on their lane's bypass input, 1 left at \
          its VCC default",
     ] {
         assert!(log.contains(said), "nothing said `{said}`:\n{log}");
@@ -121,7 +122,12 @@ fn a_flip_flops_constant_data_is_tied_on_its_bypass_input() {
     let netlist = std::fs::read_to_string(build.join("ffdata.v")).unwrap();
     assert!(
         !netlist.contains("const0") && !netlist.contains("const1"),
-        "a constant lookup table was built:\n{netlist}"
+        "a shared constant lookup table was built:\n{netlist}"
+    );
+    assert_eq!(
+        netlist.matches("p_r$ff$zero$lut").count(),
+        1,
+        "the zero's own table:\n{netlist}"
     );
 
     let run = Command::new(env!("CARGO_BIN_EXE_reticle"))
@@ -138,8 +144,8 @@ fn a_flip_flops_constant_data_is_tied_on_its_bypass_input() {
             Some((tile.to_owned(), feature.trim().to_owned()))
         })
         .collect();
-    // A data mux on the bypass input, one per register: `AFFMUX.AX` and the
-    // like, or a five-input flip-flop's `A5FFMUX.IN_B`.
+    // A data mux on the bypass input for the one: `AFFMUX.AX` and the like,
+    // or a five-input flip-flop's `A5FFMUX.IN_B`.
     let bypass_muxes: Vec<&(String, String)> = decoded
         .iter()
         .filter(|(_, f)| {
@@ -152,9 +158,15 @@ fn a_flip_flops_constant_data_is_tied_on_its_bypass_input() {
                     .is_some_and(|(lane, from)| lane.len() == 1 && from == format!("{lane}X"))
         })
         .collect();
-    assert_eq!(bypass_muxes.len(), 2, "{bypass_muxes:?}\n{decoded:?}");
-    // The zero's ground: `GFAN<k>.GND_WIRE` and `BYP_ALT<n>.GFAN<k>` in one
-    // interconnect tile.
+    assert_eq!(bypass_muxes.len(), 1, "{bypass_muxes:?}\n{decoded:?}");
+    // And one on its lane's table, for the zero.
+    let table_muxes = decoded
+        .iter()
+        .filter(|(_, f)| f.ends_with("FFMUX.O6"))
+        .count();
+    assert_eq!(table_muxes, 1, "{decoded:?}");
+    // No ground on a bypass input: `GFAN<k>.GND_WIRE` and
+    // `BYP_ALT<n>.GFAN<k>` in one interconnect tile.
     let grounded: BTreeSet<(&str, &str)> = decoded
         .iter()
         .filter_map(|(tile, f)| Some((tile.as_str(), f.strip_suffix(".GND_WIRE")?)))
@@ -168,7 +180,7 @@ fn a_flip_flops_constant_data_is_tied_on_its_bypass_input() {
             })
         })
         .count();
-    assert_eq!(bypass_grounds, 1, "{grounded:?}\n{decoded:?}");
+    assert_eq!(bypass_grounds, 0, "{grounded:?}\n{decoded:?}");
 }
 
 /// Seven registers, each loading a constant zero that reaches it through a
@@ -290,36 +302,32 @@ create_clock -name clk -period 10 clk
 ";
 
 /// **A flip-flop's constant zero does not stop a build whose reset is on a
-/// global buffer.** 512 flip-flops reset to one by a `BUFG`'s output and
-/// loading zero. The reset reaches a slice's `SR` from the clock network
-/// only over one of its interconnect tile's two ground fans, and where it
-/// takes one, a flip-flop on a lane that fan grounds has no fan left for its
-/// zero. Those take it from an empty slice's lookup table, over wires
-/// nothing uses; the rest are tied on their fan as before. Every bit
-/// decodes, the arcs exactly the router's and the ties'.
+/// global buffer, and cannot.** 512 flip-flops reset to one by a `BUFG`'s
+/// output and loading zero. Each zero is a table of its flip-flop's own:
+/// 512 of them in the netlist, each placed in its flip-flop's lane and read
+/// over the slice's own wire, so nothing of them is routed and no ground fan
+/// is asked for. The log counts no bypass input tied to zero and none that
+/// took its zero from another slice's table; the decoded bitstream has no
+/// grounded `BYP_ALT`; every bit decodes.
 ///
-/// Until 2026-12-12 such a build stopped after its route: `tying a
+/// From 2026-12-09 a zero was a tie on the lane's bypass input, whose only
+/// ground is one of the interconnect tile's two fans. A reset on the global
+/// clock network reaches a slice's `SR` over the same fans, and where it
+/// took the one a tie needed, the build stopped after its route: `tying a
 /// flip-flop's data to Zero: no free GND_WIRE path reaches <tile>/<L>X
-/// within two pips`. Which flip-flops meet it is the router's doing: a fan
-/// kept for a tie costs the reset a million, so it takes another wherever
-/// one is free, and sixteen of these bytes are few enough for that (which
-/// is how that size, the first reproduction, stopped reproducing when the
-/// router's lookahead changed on 2026-12-12). At sixty-four some tied lanes
-/// lose their fan, six on the day this was written.
+/// within two pips` (this design on `840a97c0`). A ground taken from an
+/// empty slice's table instead (2026-12-12, `ebef9c43`) built this design
+/// and still lost a full one, most of the part's tables in use, where no
+/// empty slice was within reach.
 ///
-/// Would catch the tie failing again, a zero left untied (it would read one;
-/// the count of data muxes on a bypass input would fall short of the 512),
-/// and a tie over a wire the router used (the arcs would not be exactly the
-/// router's and the ties'). **It asks that at least one zero came from a
-/// table**, so that it cannot pass by no longer meeting the case: if a
-/// router keeps every fan free here, it fails and says so, and the design
-/// wants making denser; `bram`'s
-/// `a_bypass_zero_with_no_fan_comes_from_an_empty_table` pins the tie itself
-/// whatever the router does. Would not catch a table that is not empty being
-/// taken for one, except through that same decode, nor what the part does:
-/// **nothing here has been on a board**.
+/// Would catch the zero back on the bypass input (the log's count, a
+/// grounded `BYP_ALT`) and a zero with no table. Would not catch a table
+/// placed off its flip-flop's lane, which would be a routed signal and no
+/// fault (`a_constant_one_is_the_bypass_input_and_a_zero_a_table_of_its_own`
+/// looks for the lane's own mux), nor what the part does: **nothing here
+/// has been on a board**.
 #[test]
-fn a_zero_whose_ground_fan_a_global_reset_took_comes_from_an_empty_table() {
+fn a_zero_under_a_global_reset_is_a_table_and_asks_for_no_fan() {
     let Some(root) = chipdb() else { return };
     if !Path::new(&format!("{root}/artix7/xc7a100tfgg484-1/package_pins.csv")).is_file() {
         eprintln!("skipped: the database has no XC7A100T FGG484 package");
@@ -352,30 +360,17 @@ fn a_zero_whose_ground_fan_a_global_reset_took_comes_from_an_empty_table() {
     for said in [
         " 0 bit(s) unexplained, 0 tile(s) with no segbits file",
         "the interconnect arcs those bits select are exactly the ones the router chose",
-        "note: 512 flip-flop data input(s) tied to zero on their lane's bypass input, 0 left at \
-         its VCC default",
     ] {
         assert!(log.contains(said), "nothing said `{said}`:\n{log}");
     }
-    let from_tables: usize = log
-        .lines()
-        .find_map(|l| {
-            l.strip_prefix("note: ")?
-                .strip_suffix(
-                    " of the bypass inputs tied to zero take it from an empty slice's lookup \
-                     table, their tile's ground fan carrying a signal",
-                )?
-                .parse()
-                .ok()
-        })
-        .unwrap_or_else(|| {
-            panic!(
-                "no bypass input took its zero from a table: the router kept every ground fan \
-                 free on this design, so it no longer meets the case it is here for, and wants \
-                 making denser (the tie itself is pinned by `bram`'s unit test):\n{log}"
-            )
-        });
-    assert!((1..512).contains(&from_tables), "{from_tables}:\n{log}");
+    for unsaid in [
+        "flip-flop data input(s) tied to zero",
+        "take it from an empty slice's lookup table",
+    ] {
+        assert!(!log.contains(unsaid), "`{unsaid}` was said:\n{log}");
+    }
+    let netlist = std::fs::read_to_string(build.join("gfan.v")).unwrap();
+    assert_eq!(netlist.matches("$zero$lut").count(), 512, "{log}");
 
     let run = Command::new(env!("CARGO_BIN_EXE_reticle"))
         .args(["fpga", "--device", "xc7a100t-fgg484", "--chipdb", &root])
@@ -391,22 +386,6 @@ fn a_zero_whose_ground_fan_a_global_reset_took_comes_from_an_empty_table() {
             Some((tile.to_owned(), feature.trim().to_owned()))
         })
         .collect();
-    // Every one of the 512 has its data mux on the bypass input.
-    let bypass_muxes = decoded
-        .iter()
-        .filter(|(_, f)| {
-            let Some((_, mux)) = f.split_once('.') else {
-                return false;
-            };
-            mux.ends_with("5FFMUX.IN_B")
-                || mux
-                    .split_once("FFMUX.")
-                    .is_some_and(|(lane, from)| lane.len() == 1 && from == format!("{lane}X"))
-        })
-        .count();
-    assert!(bypass_muxes >= 512, "{bypass_muxes}");
-    // Those on a fan: a `BYP_ALT<n>` off a fan that `GND_WIRE` drives. The
-    // rest of the 512 are the tables'.
     let grounded: BTreeSet<(&str, &str)> = decoded
         .iter()
         .filter_map(|(tile, f)| Some((tile.as_str(), f.strip_suffix(".GND_WIRE")?)))
@@ -420,5 +399,5 @@ fn a_zero_whose_ground_fan_a_global_reset_took_comes_from_an_empty_table() {
             })
         })
         .count();
-    assert_eq!(on_fans + from_tables, 512, "{on_fans} on fans:\n{log}");
+    assert_eq!(on_fans, 0, "{grounded:?}");
 }

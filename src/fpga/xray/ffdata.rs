@@ -25,6 +25,26 @@
 //! (`XrayFabric::configure_block_rams`) over the same held wires
 //! (`XrayFabric::bypass_tie_wires`), plus the mux's own bits.
 //!
+//! # A zero is no longer this (2026-12-12)
+//!
+//! Only a one is tied here now. `xc7.dev` says `absorbs_one d`, and a zero
+//! reaches the backend driven by a lookup table of the flip-flop's own that
+//! holds zeros (`techcells::drive_constant_data`), which the placer puts in
+//! the flip-flop's lane as it puts any table beside the flip-flop it feeds:
+//! the data mux selects the table (`<L>FFMUX.O6`), the wire between them is
+//! the slice's, and nothing is routed.
+//!
+//! A zero on the bypass input had one ground, a fan of its interconnect
+//! tile, and that fan is also the only way a reset or an enable on the
+//! global clock network reaches the slice's control pins. Whether the fan
+//! was left for the tie was the router's doing and was found out after the
+//! route, at the bitstream: a build of hours lost at its last step, on some
+//! seeds. A ground from an empty slice's table (`bram::tie_zero_from_table`)
+//! covered a small design and not a full one, where no empty slice was in
+//! reach. A table of its own costs a lookup table a flip-flop and cannot
+//! fail. The code below still ties a zero it is given, as a carry generate's
+//! is tied; the 7 series gives it none.
+//!
 //! # Checked, and inferred
 //!
 //! - **The interconnect half is measured**: Vivado's own routes of a

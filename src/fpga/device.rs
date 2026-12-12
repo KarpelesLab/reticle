@@ -789,6 +789,20 @@ pub struct BelKind {
     /// Basys 3. Same source defect, one family has a mechanism for it and
     /// the other has not, and this is where that is written down.
     pub absorbs: Vec<String>,
+    /// Input pin **roles** of which the family's backend applies a constant
+    /// one itself and a constant zero it does not: a zero on one is driven
+    /// by a lookup table of the cell's own. Written `absorbs_one d`.
+    ///
+    /// A 7-series slice flip-flop's data. A one is its lane's bypass input
+    /// left undriven, which reads `VCC_WIRE` and which nothing can take from
+    /// it, the wires behind it being closed to the router. A zero on that
+    /// input is another matter: its only ground is one of the interconnect
+    /// tile's two fans, the same fans a reset or an enable on the global
+    /// clock network enters the tile over, and whether the fan was left was
+    /// found out after the route (`xray::ffdata`). A table that holds zeros,
+    /// in the flip-flop's own lane, reaches its data over the slice's own
+    /// wire: no fan, no bypass input and no route, so nothing to lose.
+    pub absorbs_one: Vec<String>,
     /// The **port names** (not roles) that are outputs, written
     /// `outputs O,LOCKED`. Only a primitive a design may instantiate by
     /// name needs it: a black-box instance carries its connections and
@@ -836,6 +850,7 @@ impl BelKind {
             ff: None,
             io_dirs: Vec::new(),
             absorbs: Vec::new(),
+            absorbs_one: Vec::new(),
             outputs: Vec::new(),
             global_outputs: Vec::new(),
             site: None,
@@ -2622,6 +2637,9 @@ fn write_bel(bel: &BelKind) -> String {
     if !bel.absorbs.is_empty() {
         line.push_str(&format!(" absorbs {}", join(&bel.absorbs)));
     }
+    if !bel.absorbs_one.is_empty() {
+        line.push_str(&format!(" absorbs_one {}", join(&bel.absorbs_one)));
+    }
     if !bel.outputs.is_empty() {
         line.push_str(&format!(" outputs {}", join(&bel.outputs)));
     }
@@ -3314,6 +3332,16 @@ impl<'a> Parser<'a> {
                     index += 1;
                     for word in token.as_str().split(',').filter(|w| !w.is_empty()) {
                         bel.absorbs.push(word.to_owned());
+                    }
+                }
+                "absorbs_one" => {
+                    let Some(token) = line.get(index) else {
+                        self.error(line.span, "expected pin roles after `absorbs_one`");
+                        break;
+                    };
+                    index += 1;
+                    for word in token.as_str().split(',').filter(|w| !w.is_empty()) {
+                        bel.absorbs_one.push(word.to_owned());
                     }
                 }
                 "outputs" => {
@@ -4472,12 +4500,15 @@ end
                 lutrams += 1;
             }
             assert!(lutrams >= 19, "{name}: {lutrams} distributed RAM shapes");
-            // A flip-flop's data, on every one of its twenty lines, which
-            // `xray::ffdata` ties on the slice's bypass input; and nothing else
-            // of it, its enable and reset being the slice's own muxes'.
+            // A flip-flop's data, on every one of its twenty lines: a one
+            // `xray::ffdata` ties on the slice's bypass input, and a zero is
+            // a table of the flip-flop's own (`BelKind::absorbs_one`); and
+            // nothing else of it, its enable and reset being the slice's own
+            // muxes'.
             let mut flip_flops = 0;
             for bel in device.bels.iter().filter(|b| b.role == BelRole::Ff) {
-                assert_eq!(bel.absorbs, ["d"], "{name}: `{}`", bel.name);
+                assert!(bel.absorbs.is_empty(), "{name}: `{}`", bel.name);
+                assert_eq!(bel.absorbs_one, ["d"], "{name}: `{}`", bel.name);
                 flip_flops += 1;
             }
             assert_eq!(flip_flops, 20, "{name}: flip-flop lines");

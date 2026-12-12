@@ -1908,12 +1908,27 @@ fn drive_constant_data(
     if data_ports.is_empty() {
         return;
     }
+    // The pins of which a one is the backend's and a zero is a table of the
+    // cell's own, not the module's shared one (`BelKind::absorbs_one`).
+    let own_zero: Vec<(&str, &str)> = device
+        .bels
+        .iter()
+        .flat_map(|bel| {
+            bel.absorbs_one.iter().flat_map(move |role| {
+                bel.ports
+                    .iter()
+                    .filter(move |(r, _)| r == role)
+                    .flat_map(|(_, names)| names.split(',').filter(|n| !n.is_empty()))
+                    .map(move |name| (bel.name.as_str(), name))
+            })
+        })
+        .collect();
     // Which pin asks for which constant, decided on the bit-level view so
     // that a constant reaching the pin through a continuous assignment, a
     // slice or a concatenation counts as one — and **per bit**, because a
     // block RAM's address arrives as one fourteen-bit pin of which four
     // bits are the constant.
-    let mut wanted: Vec<(CellId, String, Vec<Option<Bit>>)> = Vec::new();
+    let mut wanted: Vec<(CellId, String, Vec<Option<Bit>>, bool)> = Vec::new();
     match BitView::new(module) {
         Ok(view) => {
             for (id, cell) in module.cells.iter() {
@@ -1933,9 +1948,13 @@ fn drive_constant_data(
                     let Ok(bits) = view.expr_bits(d) else {
                         continue;
                     };
+                    let own = own_zero.contains(&(primitive.as_str(), port.as_str()));
                     let values: Vec<Option<Bit>> = bits
                         .iter()
                         .map(|bit| match view.canonical(*bit) {
+                            // A one the backend applies itself stays a
+                            // constant on the pin.
+                            SigBit::Const(Bit::One) if own => None,
                             // An `x` or a `z` is not built: there is no
                             // wire value for either, so the pin is left as
                             // it is and the backend names it.
@@ -1944,7 +1963,7 @@ fn drive_constant_data(
                         })
                         .collect();
                     if values.iter().any(Option::is_some) {
-                        wanted.push((id, port.clone(), values));
+                        wanted.push((id, port.clone(), values, own));
                     }
                 }
             }
@@ -1956,7 +1975,7 @@ fn drive_constant_data(
 
     let mut zero: Option<NetId> = None;
     let mut one: Option<NetId> = None;
-    for (id, port, values) in wanted {
+    for (id, port, values, own) in wanted {
         let span = module.cells[id].span;
         let name = module.cells[id].name.as_str().to_owned();
         let Some(old) = module.cells[id].input(&port) else {
@@ -1984,17 +2003,31 @@ fn drive_constant_data(
                 parts.push(slice_expr(module, base, bit, bit, span));
                 continue;
             };
-            let held = if *value == Bit::One {
-                &mut one
+            // A table of the cell's own, named after it, where the family
+            // says so: placed in the cell's own lane, it reaches the pin
+            // over the slice's wire and is never routed.
+            let net = if own {
+                let base = format!("{name}$zero");
+                constant_lut(module, device, &lut, *value, &base, span, report, diags)
             } else {
-                &mut zero
-            };
-            let net = match *held {
-                Some(net) => net,
-                None => {
-                    let net = constant_lut(module, device, &lut, *value, span, report, diags);
-                    *held = Some(net);
-                    net
+                let held = if *value == Bit::One {
+                    &mut one
+                } else {
+                    &mut zero
+                };
+                match *held {
+                    Some(net) => net,
+                    None => {
+                        let base = if *value == Bit::One {
+                            "const1"
+                        } else {
+                            "const0"
+                        };
+                        let net =
+                            constant_lut(module, device, &lut, *value, base, span, report, diags);
+                        *held = Some(net);
+                        net
+                    }
                 }
             };
             parts.push(net_expr(module, net, span));
@@ -2027,17 +2060,21 @@ fn drive_constant_data(
 /// not depend on what the inputs read — and it is the shape Lattice's own
 /// packer writes, an `INIT` of all zeros or all ones with every input
 /// tied.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the table, its value and name, and where to say what"
+)]
 fn constant_lut(
     module: &mut Module,
     device: &Device,
     bel: &BelKind,
     value: Bit,
+    base: &str,
     span: crate::source::Span,
     report: &mut CellMapReport,
     diags: &mut Diagnostics,
 ) -> NetId {
     let one = value == Bit::One;
-    let base = if one { "const1" } else { "const0" };
     let out = add_net(module, base, Type::bit(), span);
     let init = if one { Const::ones(2) } else { Const::zero(2) };
     let a = const_expr(module, Const::zero(1), span);
