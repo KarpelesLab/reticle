@@ -705,6 +705,26 @@ const FAULTS: &[Fault] = &[
         find: "wire [63:0]  quotient  = neg_q ? (64'd0 - lo) : lo;",
         replace: "wire [63:0]  quotient  = neg_q ? (64'd0 - lo) : (~op[0] & word & lo[31]) ? 64'd0 : lo;",
     },
+    // The fast multiplier's stages are loaded on the state alone
+    // (2026-12-12): each loaded a state late.
+    Fault {
+        name: "the partial products are registered a state late",
+        file: "rv64imac_muldiv.v",
+        find: "if (state == S_RUN) r_pp    <= pp;",
+        replace: "if (state == S_ROW) r_pp    <= pp;",
+    },
+    Fault {
+        name: "the row sums are registered a state late",
+        file: "rv64imac_muldiv.v",
+        find: "if (state == S_ROW) r_row   <= row;",
+        replace: "if (state == S_SUM) r_row   <= row;",
+    },
+    Fault {
+        name: "the product is registered a state early",
+        file: "rv64imac_muldiv.v",
+        find: "if (state == S_SUM) product <= fp;",
+        replace: "if (state == S_ROW) product <= fp;",
+    },
     // Access faults (caught by the `af` programs' bus errors).
     Fault {
         name: "a data access fault is never raised",

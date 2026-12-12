@@ -163,9 +163,6 @@ module rv64imac_muldiv #(
             dvs     <= 64'd0;
             neg_q   <= 1'b0;
             neg_r   <= 1'b0;
-            product <= 128'd0;
-            r_pp    <= {(16*36){1'b0}};
-            r_row   <= {(4*92){1'b0}};
         end else if (clear) begin
             state <= S_IDLE;
         end else begin
@@ -197,7 +194,6 @@ module rv64imac_muldiv #(
                 end
                 S_RUN: begin
                     if (~is_div & fast_mul) begin
-                        r_pp  <= pp;
                         state <= S_ROW;
                     end else begin
                         if (is_div) begin
@@ -217,17 +213,36 @@ module rv64imac_muldiv #(
                     end
                 end
                 S_ROW: begin
-                    r_row <= row;
                     state <= S_SUM;
                 end
                 S_SUM: begin
-                    product <= fp;
-                    state   <= S_DONE;
+                    state <= S_DONE;
                 end
                 default: begin
                     state <= S_DONE;
                 end
             endcase
+        end
+    end
+
+    // The fast multiplier's three stages are loaded on the state alone,
+    // not on `clear` or the operation: each is read only in the state
+    // after the one that loads it, and a multiplication always passes
+    // through all three before `done`, so what a cancelled one or a
+    // division leaves in them is never read. Behind `clear` (X moving or
+    // the pipeline flushing, which comes late out of M's decision), the
+    // enables of their 1072 flip-flops took that decision across the die
+    // to the DSP columns: the triggers build's latest paths once the
+    // datapath's were gone.
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            product <= 128'd0;
+            r_pp    <= {(16*36){1'b0}};
+            r_row   <= {(4*92){1'b0}};
+        end else begin
+            if (state == S_RUN) r_pp    <= pp;
+            if (state == S_ROW) r_row   <= row;
+            if (state == S_SUM) product <= fp;
         end
     end
 
