@@ -643,6 +643,12 @@ pub struct Timing {
     /// The criticality, before [`Timing::exponent`], from which a sink is
     /// refined: see [`Timing::refine_rounds`].
     pub refine_above: f64,
+    /// What the refinement's searches weigh the route's lookahead
+    /// ([`RouteOptions::lookahead`]) by, or zero for none. A search's estimate
+    /// of the rest of its way is then the larger of its flat charge a tile and
+    /// this times the delay the table reads, in picoseconds; without a
+    /// lookahead it is the flat charge. See `route::refine`.
+    pub refine_lookahead: f64,
     /// Whether each pass's analysis, the first pass's seed and the
     /// refinement weigh a connection against its path group's longest path
     /// whether or not the period is met, rather than against the period or
@@ -684,6 +690,7 @@ impl Timing {
             keep_criticality: false,
             refine_rounds: 0,
             refine_above: 1.0,
+            refine_lookahead: 0.0,
             against_longest: false,
         }
     }
@@ -1794,10 +1801,27 @@ fn refine_routing(
     let Some(timing) = options.timing.as_ref().filter(|t| t.refine_rounds > 0) else {
         return 0;
     };
+    // The lookahead's delay is in cost units, at the scale `Geometry::of`
+    // gave every node's; the refinement's searches count picoseconds.
+    let lookahead = state
+        .lookahead
+        .clone()
+        .filter(|_| timing.refine_lookahead > 0.0);
+    let scale = delay_scale(
+        graph.nodes.len(),
+        &options.node_base,
+        &options.closed,
+        &timing.node_delay,
+        timing.delay_weight,
+    );
     let cx = refine::Context {
         netlist,
         graph,
         geometry,
+        ahead: lookahead
+            .as_deref()
+            .filter(|_| scale > 0.0)
+            .map(|table| (table, timing.refine_lookahead / scale)),
         edges,
         terminals,
         timing,
@@ -4595,7 +4619,10 @@ mod tests {
     /// catch the refinement not run, a moved sink not recorded, and a group
     /// whose slack is no better kept (it would count the second case); would
     /// not catch a round that made another path later being kept, which this
-    /// fabric has no other path to show.
+    /// fabric has no other path to show. Run again with the searches reading a
+    /// lookahead, it would catch the table's delay read in cost units larger
+    /// than picoseconds, which puts the way over `far` past the search's bound;
+    /// it would not catch one read too small, which only searches more.
     #[test]
     fn the_refinement_gives_a_tables_fast_input_to_its_latest_input() {
         use crate::fpga::place::{PathDomain, PinTiming, PlaceTiming};
@@ -4758,14 +4785,16 @@ mod tests {
         let mut delays = vec![0u32; graph.nodes.len()];
         delays[b as usize] = 300;
         delays[far as usize] = 100;
-        let ends = |rounds: u32, delays: &[u32]| {
+        let ends = |rounds: u32, delays: &[u32], ahead: f64| {
             let mut timing = Timing::for_netlist(&netlist, delays.to_vec(), 0);
             timing.paths = Some(paths.clone());
             timing.refine_rounds = rounds;
             timing.refine_above = 0.0;
+            timing.refine_lookahead = ahead;
             let options = RouteOptions {
                 equivalent: equivalent.clone(),
                 timing: Some(timing),
+                lookahead: ahead,
                 ..RouteOptions::default()
             };
             let (routing, report) =
@@ -4786,12 +4815,18 @@ mod tests {
             };
             (end(0), end(1), report.refined)
         };
-        assert_eq!(ends(0, &delays), (Some(a), Some(b), 0));
-        let (first, second, refined) = ends(2, &delays);
-        assert_eq!((first, second), (Some(b), Some(a)));
-        assert!(refined >= 1, "{refined}");
-        delays[far as usize] = 0;
-        assert_eq!(ends(2, &delays), (Some(a), Some(b), 0));
+        // And the same with the searches reading the route's lookahead
+        // (`Timing::refine_lookahead`), whose delay is in cost units and read
+        // back in picoseconds.
+        for ahead in [0.0, 1.0] {
+            delays[far as usize] = 100;
+            assert_eq!(ends(0, &delays, ahead), (Some(a), Some(b), 0));
+            let (first, second, refined) = ends(2, &delays, ahead);
+            assert_eq!((first, second), (Some(b), Some(a)), "lookahead {ahead}");
+            assert!(refined >= 1, "{refined}");
+            delays[far as usize] = 0;
+            assert_eq!(ends(2, &delays, ahead), (Some(a), Some(b), 0));
+        }
     }
 
     /// **A group the refinement's searches find better but whose new branch's

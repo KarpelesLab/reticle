@@ -1153,6 +1153,7 @@ pub fn route_timing(paths: PlaceTiming, node_delay: Vec<u32>) -> crate::fpga::ro
         keep_criticality: false,
         refine_rounds: 0,
         refine_above: 1.0,
+        refine_lookahead: 0.0,
         against_longest: false,
     }
 }

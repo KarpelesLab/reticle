@@ -81,6 +81,9 @@ pub(super) struct Context<'a> {
     pub(super) netlist: &'a Netlist,
     pub(super) graph: &'a RoutingGraph,
     pub(super) geometry: &'a [Geometry],
+    /// The route's lookahead and what a unit of its delay is in picoseconds,
+    /// [`Timing::refine_lookahead`] included, when the searches read it.
+    pub(super) ahead: Option<(&'a super::Lookahead, f64)>,
     /// The route's table of each node's pips and the nodes they reach.
     pub(super) edges: super::Edges<'a>,
     pub(super) terminals: &'a [Terminals],
@@ -362,6 +365,13 @@ fn tree_delays(cx: &Context<'_>, route: &Route) -> Vec<(NodeId, u64)> {
 /// of them pays on entering it: a table's `A1` is 0.39 ns of wire past its
 /// `IMUX`, and without that term a search for it settled every node of the
 /// neighbourhood nearer than that first, forty thousand and more.
+///
+/// Where the route has a lookahead ([`Timing::refine_lookahead`]) the estimate
+/// is the larger of that and the delay the table reads for the node to the
+/// targets' tile. The table knows that a wire heading past the targets' tile,
+/// or into another table's inputs, has far to go, which the flat charge does
+/// not: the searches visited a third fewer nodes
+/// (`docs/fpga-xray.md`, "The refinement's searches, read off the table").
 fn search(
     cx: &Context<'_>,
     state: &State,
@@ -382,7 +392,21 @@ fn search(
             return 0;
         }
         let (x, y) = at.nearest_tile(goal.0, goal.1);
-        TILE_PS * (u64::from(x.abs_diff(goal.0)) + u64::from(y.abs_diff(goal.1))) + least_left
+        let flat =
+            TILE_PS * (u64::from(x.abs_diff(goal.0)) + u64::from(y.abs_diff(goal.1))) + least_left;
+        // Where the lookahead has the node, the larger of the two.
+        if let Some((table, per_unit)) = cx.ahead
+            && let Some([_, delay]) = table.estimate(at.ahead, at.ahead_at, goal)
+        {
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "a delay in picoseconds, rounded down"
+            )]
+            let read = (f64::from(delay) * per_unit) as u64;
+            return flat.max(read);
+        }
+        flat
     };
     let estimate =
         |node: NodeId, least_left: u64| estimate_at(node, &cx.geometry[node as usize], least_left);

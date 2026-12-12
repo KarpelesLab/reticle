@@ -4466,6 +4466,20 @@ pub const FITTED_REFINE_ROUNDS: u32 = 3;
 /// (the route stage 50 and 46 s against 60).
 pub const FITTED_REFINE_ABOVE: f64 = 0.7;
 
+/// What the refinement's searches weigh the router's lookahead by
+/// (`route::Timing::refine_lookahead`): each search's estimate of the rest of
+/// its way is the larger of its flat 25 ps a tile and this times the delay the
+/// table reads, in picoseconds.
+///
+/// One build of each design of the timing corpus and the Apple II and NES on
+/// 2026-12-12, every piece of a wire reading the table at its interconnect
+/// piece: the refinement's searches visited 205 M nodes at 0.8 against 326 M
+/// with no table and 160 M at one, and the critical paths' geometric mean was
+/// 3.202 ns against 3.197 and 3.208. Read at each piece's own name, at one,
+/// they visited 201 M and the NES's latest path was 1.6 ns later
+/// (`docs/fpga-xray.md`, "The refinement's searches, read off the table").
+pub const FITTED_REFINE_LOOKAHEAD: f64 = 0.8;
+
 /// The criticality, after [`CRITICALITY_EXPONENT`], from which a connection's
 /// search may end on a lookup table's input another signal holds
 /// ([`route::Timing::claim_inputs`](crate::fpga::route::Timing)), as it was

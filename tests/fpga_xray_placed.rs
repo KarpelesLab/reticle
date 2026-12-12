@@ -275,9 +275,13 @@ const AWAITING_VIVADO: [(&str, &str); 5] = [
 /// Later again on 2026-12-12 every piece of a wire read the lookahead at the
 /// piece it knows best (`docs/fpga-xray.md`, "The refinement's searches, read
 /// off the table"), and `ram128x1d_probe` was routed as its entry again, so it
-/// left this list.
-const ROUTED_SINCE: [(&str, &str); 7] = [
+/// left this list, while `bufh_probe` on the XC7A35T was routed otherwise by
+/// eight interconnect pips: one signal's way east to an `IMUX_L5`, on `EE4`
+/// lines a row higher and then north, where Vivado's turned north on an
+/// `NE6`.
+const ROUTED_SINCE: [(&str, &str); 8] = [
     ("bufh_probe", "xc7a100t-ftg256"),
+    ("bufh_probe", "xc7a35t-cpg236"),
     ("bufmr_probe", "xc7a100t-ftg256"),
     ("fifo18e1_probe", "xc7a100t-ftg256"),
     ("fifo36e1_probe", "xc7a100t-ftg256"),

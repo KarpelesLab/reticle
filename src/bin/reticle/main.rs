@@ -5727,6 +5727,13 @@ fn write_xc7_bitstream(
                             0
                         },
                         refine_above: reticle::fpga::xray::FITTED_REFINE_ABOVE,
+                        // Its searches read the router's lookahead: see
+                        // `xray::FITTED_REFINE_LOOKAHEAD`.
+                        refine_lookahead: if fitted {
+                            reticle::fpga::xray::FITTED_REFINE_LOOKAHEAD
+                        } else {
+                            0.0
+                        },
                         // And every connection weighed against its group's
                         // latest path, whether the period is met or not: see
                         // `place::path_slack_against`.
