@@ -40,25 +40,8 @@
 //   The answer comes in the same clock as before, because nothing a compare
 //   in LOOK would read changes between the two clocks: a tag is written
 //   only in FILL, and the valid bits only in FILL or by an invalidation in
-//   an IDLE clock, which takes no request.
-//
-//   Tags read a clock ahead (`EARLY = 1`, the D-cache's). Read on the live
-//   address, the tags' distributed RAM put its read address, the core's
-//   `m_result`, on the read-address pins of 72 RAM64M, and the placer
-//   pulled that register beside the RAMs, away from the X stage that loads
-//   it: the cached build's latest path. With EARLY the tags are in two block RAMs written
-//   alike at a fill, read synchronously, one on `c_xaddr` (the core's X
-//   address, which is the next access's) and one on the live address, each
-//   index registered beside what it read (`pa_idx`, `pb_idx`). A request is
-//   compared on whichever read was made on its index at the last edge, and
-//   waits a clock in IDLE when neither was (`tags_ok`): an access in its
-//   first clock in M finds X's read, one later in M or a walker's PTE read
-//   finds the live read of the clock before, and only an address that
-//   changed on the edge before and was not X's waits. A read is never
-//   stale when compared: a tag is written only on the last edge of FILL,
-//   and the next compare is in IDLE, after DONE, on reads made after it.
-//
-//   The valid bits are a packed `SETS`-wide vector of flip-flops per way, because a line must be
+//   an IDLE clock, which takes no request. The valid bits are a
+//   packed `SETS`-wide vector of flip-flops per way, because a line must be
 //   invalidated in one cycle and a RAM cannot be bulk-cleared; they are the
 //   only per-line flip-flops. Replacement is a global round-robin victim,
 //   biased to fill an invalid way first; any policy is correct, this one is
@@ -129,12 +112,7 @@ module rv64imac_cache #(
     // Sets, ways and doublewords per line; powers of two.
     parameter SETS       = 64,
     parameter WAYS       = 2,
-    parameter LINE_WORDS = 4,
-    // How the tags are read; see "Tags read a clock ahead" above. 0: in
-    // distributed RAM, asynchronously on the live address. 1: in block
-    // RAM, synchronously, a clock ahead, on `c_xaddr` and on the address
-    // of the clock before.
-    parameter EARLY      = 0
+    parameter LINE_WORDS = 4
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -146,10 +124,6 @@ module rv64imac_cache #(
     input  wire        c_we,
     input  wire [7:0]  c_be,
     input  wire [63:0] c_addr,
-    // With EARLY: the address a request may carry in the next clock (the
-    // core's X stage's), whose tags are read on this clock's edge. Only a
-    // hint: a request that does not carry it waits a clock for its tags.
-    input  wire [63:0] c_xaddr,
     input  wire [63:0] c_wdata,
     output wire        c_ready,
     output wire [63:0] c_rdata,
@@ -198,23 +172,6 @@ module rv64imac_cache #(
     wire [IDX-1:0]  live_index = c_addr[3+WOFF +: IDX];
     wire [WOFF-1:0] live_word  = c_addr[3 +: WOFF];
     wire [TAG-1:0]  live_tag   = c_addr[3+WOFF+IDX +: TAG];
-    wire [IDX-1:0]  x_index    = c_xaddr[3+WOFF +: IDX];
-
-    // With EARLY, which index each port's tags were read on at the last
-    // edge, and whether either is the live request's: a request is taken
-    // only once its tags have been read (`tags_ok`).
-    reg  [IDX-1:0]  pa_idx, pb_idx;
-    wire            use_a   = (EARLY != 0) & (pa_idx == live_index);
-    wire            tags_ok = (EARLY == 0) | use_a | (pb_idx == live_index);
-    always @(posedge clk or negedge rst_n) begin
-        if (!rst_n) begin
-            pa_idx <= {IDX{1'b0}};
-            pb_idx <= {IDX{1'b0}};
-        end else begin
-            pa_idx <= x_index;
-            pb_idx <= live_index;
-        end
-    end
 
     // Lanes of `r_be` spread to the 64 data bits they cover.
     wire [63:0] be_mask = {{8{r_be[7]}}, {8{r_be[6]}}, {8{r_be[5]}}, {8{r_be[4]}},
@@ -302,29 +259,8 @@ module rv64imac_cache #(
                 data_q <= data_mem[arr_ra];
             end
 
-            // The tags: with EARLY = 0 one distributed RAM read on the
-            // live index; with EARLY = 1 two block RAMs written alike, one
-            // read on X's index and one on the live index, each a clock
-            // before the compare.
-            wire [TAG-1:0] tag_live;
-            if (EARLY == 0) begin : g_tag_async
-                always @(posedge clk) begin
-                    if (wr_fill & fill_last) tag_mem[index] <= r_tag;
-                end
-                assign tag_live = tag_mem[live_index];
-            end else begin : g_tag_early
-                reg [TAG-1:0] tag_a [0:SETS-1];
-                reg [TAG-1:0] tag_b [0:SETS-1];
-                reg [TAG-1:0] ta_q, tb_q;
-                always @(posedge clk) begin
-                    if (wr_fill & fill_last) tag_a[index] <= r_tag;
-                    ta_q <= tag_a[x_index];
-                end
-                always @(posedge clk) begin
-                    if (wr_fill & fill_last) tag_b[index] <= r_tag;
-                    tb_q <= tag_b[live_index];
-                end
-                assign tag_live = use_a ? ta_q : tb_q;
+            always @(posedge clk) begin
+                if (wr_fill & fill_last) tag_mem[index] <= r_tag;
             end
 
             always @(posedge clk or negedge rst_n) begin
@@ -338,7 +274,7 @@ module rv64imac_cache #(
             end
 
             assign way_hit_live[gw]       = vld[live_index]
-                                          & (tag_live == live_tag);
+                                          & (tag_mem[live_index] == live_tag);
             assign way_hit[gw]            = r_hit[gw];
             assign way_valid[gw]          = vld[index];
             assign way_data[gw*64 +: 64]  = data_q;
@@ -370,7 +306,7 @@ module rv64imac_cache #(
                     if (c_inval | inval_pend) begin
                         // Valids cleared by `do_inval`; take no request while
                         // one is pending, so no line is filled before it lands.
-                    end else if (c_req & tags_ok) begin
+                    end else if (c_req) begin
                         r_addr  <= c_addr;
                         r_we    <= c_we;
                         r_be    <= c_be;

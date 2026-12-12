@@ -19,7 +19,7 @@
 //! | `invalidate_drops_every_line` | after `inval` a read re-fills from memory, so a value changed behind the cache (self-modified code for the I-cache, a remap for the D-cache) is seen — the FENCE.I / SFENCE.VMA contract |
 //! | `bypass_forwards_with_its_lanes` | an uncacheable access is forwarded to memory with its byte lanes unchanged and is never cached, so device read side effects and a reservation on a device doubleword behave as without the cache |
 //! | `the_hart_side_handshake_is_the_cores` | the cache tolerates a request held for any number of cycles and answers only while one is up; the cache, as a requester to memory, never changes or withdraws a request before it is answered — both the core's own bus contract |
-//! | `a_wrong_registered_hit_is_seen` | planted faults in the registered tag compare (`r_hit`): the hit never taken (seen as extra memory reads), the compare made on the tag before, or without the valid bit; and the D-cache's tags read a clock ahead (`EARLY`): X's read taken on whatever index it was made on, a request taken before either read was made on its index, and a fill writing one copy of the tags only, each seen |
+//! | `a_wrong_registered_hit_is_seen` | planted faults in the registered tag compare (`r_hit`): the hit never taken (seen as extra memory reads), the compare made on the address before, or without the valid bit, each seen |
 //! | `the_arrays_infer_as_ram` | the tag and data arrays appear to the simulator as memories, not flattened flip-flops |
 //!
 //! What this would catch: a wrong tag compare, a stale line served after a
@@ -146,9 +146,6 @@ struct Cache<'d> {
     we: Option<NetHandle>,
     be: Option<NetHandle>,
     addr: NetHandle,
-    /// The D-cache's `dmem_xaddr`, the address the next request may carry,
-    /// whose tags it reads a clock ahead (the I-cache has none).
-    xaddr: Option<NetHandle>,
     wdata: Option<NetHandle>,
     ready: NetHandle,
     rdata: NetHandle,
@@ -203,7 +200,6 @@ impl<'d> Cache<'d> {
             we: opt(&format!("{prefix}_we")),
             be: opt(&format!("{prefix}_be")),
             addr: net(&format!("{prefix}_addr")),
-            xaddr: opt(&format!("{prefix}_xaddr")),
             wdata: opt(&format!("{prefix}_wdata")),
             ready: net(&format!("{prefix}_ready")),
             rdata: net(&format!("{prefix}_rdata")),
@@ -279,19 +275,6 @@ impl<'d> Cache<'d> {
         self.set(self.req, 1, u64::from(req));
         self.set(self.inval, 1, u64::from(inval));
         self.set(self.addr, 64, addr);
-        // The core gives X's address, which is the next request's when X
-        // holds an access and anything at all when it does not: here the
-        // request's own, or now and then a random one, so that both of the
-        // D-cache's tag reads (on this address, and on the request's own a
-        // clock later) are taken.
-        if let Some(h) = self.xaddr {
-            let x = if self.rng.below(4) == 0 {
-                self.rng.next() & !7
-            } else {
-                addr
-            };
-            self.set(h, 64, x);
-        }
         if let Some(h) = self.we {
             self.set(h, 1, u64::from(we));
         }
@@ -499,13 +482,8 @@ fn the_dcache_is_transparent() {
 /// random stream must see each one, as a read or write that is not
 /// transparent or, for a fault that only loses hits, as more memory reads
 /// than the cache as written makes: the hit not taken at all, the compare
-/// made on the tag of the request before (`r_addr`) rather than the one
-/// being taken, and the valid bit left out of it. And, since the D-cache
-/// reads its tags out of block RAM a clock ahead (`EARLY`, 2026-12-12; the
-/// compare was on `tag_mem[live_index]` before, and the second fault was
-/// planted there): X's read taken whatever index it was made on, a request
-/// taken before either read was made on its index, and a fill writing one
-/// of the two copies of the tags only.
+/// made on the address of the request before (`r_addr`) rather than the one
+/// being taken, and the valid bit left out of it.
 #[test]
 fn a_wrong_registered_hit_is_seen() {
     let Some(srcs) = sources("rv64imac_dcache") else {
@@ -528,34 +506,14 @@ fn a_wrong_registered_hit_is_seen() {
             "",
         ),
         (
-            "the tags compared with the request before's",
-            "& (tag_live == live_tag);",
-            "& (tag_live == r_tag);",
+            "the tags compared on the request before's address",
+            "& (tag_mem[live_index] == live_tag);",
+            "& (tag_mem[index] == r_tag);",
         ),
         (
             "the valid bit left out of the compare",
             "= vld[live_index]\n",
             "= 1'b1\n",
-        ),
-        (
-            "X's tags taken whatever index they were read on",
-            "use_a   = (EARLY != 0) & (pa_idx == live_index);",
-            "use_a   = (EARLY != 0);",
-        ),
-        (
-            "a request taken before its tags are read",
-            "tags_ok = (EARLY == 0) | use_a | (pb_idx == live_index);",
-            "tags_ok = 1'b1;",
-        ),
-        (
-            "a fill writing the live read's copy of the tags only",
-            "if (wr_fill & fill_last) tag_a[index] <= r_tag;",
-            "",
-        ),
-        (
-            "a fill writing X's copy of the tags only",
-            "if (wr_fill & fill_last) tag_b[index] <= r_tag;",
-            "",
         ),
     ];
     for (what, from, to) in faults {

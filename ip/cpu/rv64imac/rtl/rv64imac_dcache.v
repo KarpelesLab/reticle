@@ -23,10 +23,7 @@
 module rv64imac_dcache #(
     parameter SETS       = 64,
     parameter WAYS       = 2,
-    parameter LINE_WORDS = 4,
-    // The engine's EARLY (tags in block RAM read a clock ahead on
-    // `dmem_xaddr`); 0 is the engine as the I-cache has it.
-    parameter EARLY      = 1
+    parameter LINE_WORDS = 4
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -41,8 +38,6 @@ module rv64imac_dcache #(
     input  wire        dmem_we,
     input  wire [7:0]  dmem_be,
     input  wire [63:0] dmem_addr,
-    // The address the next request may carry (the core's X stage's).
-    input  wire [63:0] dmem_xaddr,
     input  wire [63:0] dmem_wdata,
     output wire        dmem_ready,
     output wire [63:0] dmem_rdata,
@@ -59,8 +54,7 @@ module rv64imac_dcache #(
     rv64imac_cache #(
         .SETS       (SETS),
         .WAYS       (WAYS),
-        .LINE_WORDS (LINE_WORDS),
-        .EARLY      (EARLY)
+        .LINE_WORDS (LINE_WORDS)
     ) engine (
         .clk         (clk),
         .rst_n       (rst_n),
@@ -70,7 +64,6 @@ module rv64imac_dcache #(
         .c_we        (dmem_we),
         .c_be        (dmem_be),
         .c_addr      (dmem_addr),
-        .c_xaddr     (dmem_xaddr),
         .c_wdata     (dmem_wdata),
         .c_ready     (dmem_ready),
         .c_rdata     (dmem_rdata),

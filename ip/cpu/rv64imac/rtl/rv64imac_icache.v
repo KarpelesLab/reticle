@@ -55,7 +55,6 @@ module rv64imac_icache #(
         .c_we        (1'b0),
         .c_be        (8'hFF),
         .c_addr      (imem_addr),
-        .c_xaddr     (64'd0),
         .c_wdata     (64'd0),
         .c_ready     (imem_ready),
         .c_rdata     (imem_rdata),
