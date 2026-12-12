@@ -7584,6 +7584,12 @@ placement the seed does not choose", has every number.
   (18.45 ns against a mean of 18.64), the NES (22.43 against 22.82) and
   `rv32_mcu` (7.82 against 8.07), with no spread; placement takes up to
   twice as long. One walk alone is a draw as one seed is.
+- **Then one walk again** (the same day; "A macro that displaces"): in the
+  wirelength stage a macro may move onto sites single cells hold, which move
+  onto the sites it leaves (`--place-displace`, `xray::PLACE_DISPLACE`), and
+  one such walk is the default (`xray::PLACE_WALKS`). Over three walks of
+  each design, 0.5 % earlier on average than the two walks above, in about
+  half their placement time; the NES is the one large design it routes later.
 - **`--route-attempts`** still places again with the next seed; under a
   seedless refinement the retry anneals, or it would route the same
   placement again.

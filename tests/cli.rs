@@ -1669,7 +1669,11 @@ fn verify_refutes_a_bad_design_and_writes_a_trace() {
 ///
 /// Since 2026-12-12 it also pins that `--place-refine` reaches the placer:
 /// the 7 series' default (`xray::PLACE_REFINE`) builds a different
-/// bitstream from the anneal alone.
+/// bitstream from the anneal alone; and that `--place-displace` does: the
+/// default, whose macros displace single cells (`xray::PLACE_DISPLACE`),
+/// builds a different one from `--place-displace off`. That half would not
+/// catch a displacement that is made and is worse; the placer's own
+/// `a_macro_displaces_the_single_cells_in_its_way` pins the move.
 #[test]
 fn place_effort_changes_a_seven_series_placement() {
     let dir = scratch("place_effort_xc7");
@@ -1709,6 +1713,8 @@ fn place_effort_changes_a_seven_series_placement() {
     assert_eq!(code, Some(0), "{stderr}");
     let (code, stderr, quick_bit) = build("effort1.bit", &["--place-effort", "1"]);
     assert_eq!(code, Some(0), "{stderr}");
+    let (code, stderr, kept_bit) = build("kept.bit", &["--place-displace", "off"]);
+    assert_eq!(code, Some(0), "{stderr}");
 
     let default_bytes = std::fs::read(default_bit).unwrap();
     let anneal_bytes = std::fs::read(anneal_bit).unwrap();
@@ -1720,6 +1726,11 @@ fn place_effort_changes_a_seven_series_placement() {
     assert_ne!(
         default_bytes, anneal_bytes,
         "`--place-refine anneal` built the same bitstream as the default refinement"
+    );
+    assert_ne!(
+        default_bytes,
+        std::fs::read(kept_bit).unwrap(),
+        "`--place-displace off` built the same bitstream as the default"
     );
 }
 

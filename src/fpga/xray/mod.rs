@@ -4650,15 +4650,36 @@ pub const PLACE_EFFORT: usize = 3;
 /// the earlier estimate kept ([`PLACE_WALKS`]), are 0.09 % earlier than the
 /// anneal's mean and earlier on each of the three large designs (the NES
 /// 22.43 ns against a mean of 22.82, the Apple II 18.45 against 18.64).
+/// Since the same day's evening it makes one walk, in which a macro may
+/// displace the single cells in its way ([`PLACE_WALKS`], [`PLACE_DISPLACE`]).
 pub const PLACE_REFINE: crate::fpga::place::Refine = crate::fpga::place::Refine::Sweep;
 
 /// How many walks this fabric's placement makes when `--place-walks` does not
-/// say ([`PlaceOptions::walks`](crate::fpga::place::PlaceOptions)): two, the
-/// one whose last timing estimate is the earlier kept. It doubles the
-/// placement's time. Only with [`PLACE_REFINE`] itself: a refinement named by
-/// `--place-refine` makes one walk unless `--place-walks` says otherwise, so
-/// that `--place-refine anneal` is the placement it always was.
-pub const PLACE_WALKS: u32 = 2;
+/// say ([`PlaceOptions::walks`](crate::fpga::place::PlaceOptions)): one. Only
+/// with [`PLACE_REFINE`] itself: a refinement named by `--place-refine` makes
+/// one walk unless `--place-walks` says otherwise.
+///
+/// It was two, the one whose last timing estimate was the earlier kept, for
+/// most of 2026-12-12: one walk was a draw, and choosing between two by their
+/// estimates was where the gain was. With [`PLACE_DISPLACE`] one walk is
+/// better than two were and the choice no longer helps: over three walks of
+/// each of the sixteen designs of `docs/fpga-placement.md`, "A macro that
+/// displaces", one walk routed 0.5 % earlier on average than two walks without
+/// displacing, in about half the placement's time, and the better of two
+/// displacing walks by their estimates was on average no better than one
+/// (from 1.1 % earlier to 0.3 % later than two without, by which two: the
+/// estimate kept walk 1 of walks 0 and 1 on the NES and the Apple II, and
+/// walk 1 routed later on both).
+pub const PLACE_WALKS: u32 = 1;
+
+/// Whether this fabric's default refinement lets a macro displace the single
+/// cells in its way in the wirelength stage
+/// ([`PlaceOptions::displace`](crate::fpga::place::PlaceOptions)), when
+/// `--place-displace` does not say: yes. Only with [`PLACE_REFINE`] itself, as
+/// [`PLACE_WALKS`]. See those for what it was measured to be worth; the NES
+/// for the Basys 3 is the one large design it routes later, 2.3 % over five
+/// walks.
+pub const PLACE_DISPLACE: bool = true;
 
 /// How many clocks a 7-series clock region's horizontal lines carry
 /// (`HCLK_CK_BUFHCLK0` to `11`), for

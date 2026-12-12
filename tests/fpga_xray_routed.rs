@@ -178,7 +178,8 @@ fn a_negation_on_the_carry_chain_survives_routing() {
 /// walks or the descent; would not catch a seed whose placement is worse,
 /// which is what the option is for finding out. The seedless halves are
 /// `place`'s `the_descent_gives_one_placement_whatever_the_seed` through the
-/// whole flow, whose global placement, legalisation, two walks and timing
+/// whole flow, whose global placement, legalisation, walk (two of them until
+/// the evening of 2026-12-12), displacing macros and timing
 /// rounds that test does not reach.
 ///
 /// Until 2026-12-12 the default was the seeded anneal followed by the

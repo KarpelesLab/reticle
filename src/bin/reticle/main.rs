@@ -400,14 +400,14 @@ Options:
                      chain, a table and the flip-flop it feeds) may move
                      onto sites single cells hold, moving them onto the
                      sites it leaves, as a single cell swaps with the one in
-                     its way. Off by default.
+                     its way. On under the 7 series' default refinement,
+                     off otherwise.
   --place-walks <n>  How many placements to refine from the legalised one,
                      keeping the one whose timing estimate is the earliest
                      (or, untimed, whose wirelength is the least): each
                      `sweep` walk draws its choices from its own fixed
-                     sequence, each `anneal` from the next seed. 2 under
-                     the 7 series' default refinement, 1 otherwise; each
-                     costs a placement's time.
+                     sequence, each `anneal` from the next seed. 1 by
+                     default; each costs a placement's time.
   --timing           Print how long each stage of the flow took, to
                      stderr. Wall-clock numbers, so they belong in a
                      report and never in a test.
@@ -5105,9 +5105,9 @@ fn write_xc7_bitstream(
     // `xray::PLACE_FLAT_STEPS`.
     options.flat_steps = reticle::fpga::xray::PLACE_FLAT_STEPS;
     options.flat_fraction = reticle::fpga::xray::PLACE_FLAT_FRACTION;
-    // Every design placed globally, then refined by walks that read no seed,
-    // the one whose estimate is the earliest kept: see `xray::PLACE_REFINE`
-    // and `xray::PLACE_WALKS`.
+    // Every design placed globally, then refined by a walk that reads no seed,
+    // its macros displacing the cells in their way: see `xray::PLACE_REFINE`,
+    // `xray::PLACE_WALKS` and `xray::PLACE_DISPLACE`.
     if args.option("place-global").is_none() {
         options.global_always = true;
     }
@@ -5117,6 +5117,9 @@ fn write_xc7_bitstream(
         options.refine = reticle::fpga::xray::PLACE_REFINE;
         if args.option("place-walks").is_none() {
             options.walks = reticle::fpga::xray::PLACE_WALKS;
+        }
+        if args.option("place-displace").is_none() {
+            options.displace = reticle::fpga::xray::PLACE_DISPLACE;
         }
     }
     // A pad's global buffer goes where the pad's own road reaches: see
