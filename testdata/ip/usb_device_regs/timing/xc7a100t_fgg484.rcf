@@ -1,0 +1,14 @@
+# usb_device_regs_timing on an XC7A100T-FGG484: seven pins of bank 34, the
+# 60 MHz a ULPI transceiver clocks its Link at, and 100 MHz for the
+# processor's side. Not a board: nothing here is meant to be loaded.
+set_io -io_standard LVCMOS33 clk60 R4
+set_io -io_standard LVCMOS33 clk   V4
+set_io -io_standard LVCMOS33 rst_n T1
+set_io -io_standard LVCMOS33 si    U2
+set_io -io_standard LVCMOS33 so    U3
+set_io -io_standard LVCMOS33 si60  U1
+set_io -io_standard LVCMOS33 so60  V2
+create_clock -name ulpi -period 16.667 clk60
+clock_domain ulpi clk60
+create_clock -name bus -period 10.000 clk
+clock_domain bus clk

@@ -86,6 +86,8 @@ ip/
                         rtl/usb_ctrl_ep.v  rtl/usb_device_fs.v
                         (usb_ctrl_ep.v holds four modules; see below)
     usb_device_fs_pll/  reticle.ip  rtl/usb_device_fs_pll.v
+    usb_device_regs/    reticle.ip  README.md  rtl/usb_device_regs_xing.v
+                        rtl/usb_device_regs_core.v  rtl/usb_device_regs.v
     usb_device_ulpi/    reticle.ip  README.md  rtl/usb_ulpi_link.v
                         rtl/usb_device_ulpi.v
     usb_hid_host/       reticle.ip  README.md  rtl/usb_hid_cfg.v
@@ -447,6 +449,24 @@ hub, each with what it rests on, and two paragraphs corrected with the
 wrong reading left in — a root port's reset is 50 ms and not 10, and a
 low-speed device on the port wants `XcvrSelect = 10b` and not the `11b`
 that page used to name.
+
+[`ip/usb/usb_device_regs/README.md`](../ip/usb/usb_device_regs/README.md)
+is the page of the one USB block here that is **for a processor**: a
+device at the level of packets — the address match, the toggles, the
+handshakes and four 64-byte buffers in hardware — with enumeration and
+classes left to software through a register table, which is its §2. Its
+§3 is a table of what the hardware answers to each packet, against USB
+2.0 chapter 8 row by row, and under it the four places it differs on
+purpose. Its §5 is the part no other page here has: the registers are in
+the processor's clock and the device in the transceiver's, and the page
+lists **every signal that crosses and the constraint each needs**, held
+to that list by a test that runs the crossing analysis. It has not run on
+a part, and says so first; its CHECKED is a model at the ULPI bus, and,
+once, a processor running a device stack in C
+(`examples/rv64_soc/sw/usbdev.h` and the two headers above it) through an
+enumeration as a serial port. `ip/usb/usb_device_ulpi/README.md` §10
+gained the paragraph for what the Link underneath learned for it: a
+pull-up that follows a signal, and VBUS and LineState as outputs.
 
 [`ip/crypto/sha256/README.md`](../ip/crypto/sha256/README.md) and
 [`ip/crypto/chacha20/README.md`](../ip/crypto/chacha20/README.md) are the
@@ -3485,6 +3505,14 @@ exactly what this table is for.
 | `usb_hid_host` | `usb_hid_host` | (defaults) | LUT6 | 324 x dff, 3510 x lut | 20 |
 | `usb_hid_host` | `usb_hid_host` | (defaults) | iCE40 HX1K | 404 x SB_CARRY, 1259 x SB_DFFER, 37 x SB_DFFES, 27 x SB_DFFR, 1 x SB_GB, 190 x SB_IO, 4397 x SB_LUT4 | 23 |
 | `usb_hid_host` | `usb_hid_host` | (defaults) | ECP5 45F | 263 x CCU2C, 1 x DCCA, 3910 x LUT4, 1 x MULT18X18D, 1323 x TRELLIS_FF, 190 x TRELLIS_IO | 11 |
+| `usb_device_regs` | `usb_device_regs` | (defaults) | LUT4 | 128 x dff, 1471 x lut, 4 x memory 64x8, 4 x memrd, 4 x memwr | 8 |
+| `usb_device_regs` | `usb_device_regs` | (defaults) | LUT6 | 128 x dff, 1266 x lut, 4 x memory 64x8, 4 x memrd, 4 x memwr | 7 |
+| `usb_device_regs` | `usb_device_regs` | (defaults) | iCE40 HX1K | 129 x SB_CARRY, 2048 x SB_DFFE, 868 x SB_DFFER, 37 x SB_DFFES, 40 x SB_DFFR, 3 x SB_DFFS, 2 x SB_GB, 175 x SB_IO, 5681 x SB_LUT4 | 9 |
+| `usb_device_regs` | `usb_device_regs` | (defaults) | ECP5 45F | 83 x CCU2C, 2 x DCCA, 1457 x LUT4, 32 x TRELLIS_DPR16X4, 948 x TRELLIS_FF, 175 x TRELLIS_IO | 8 |
+| `usb_device_regs` | `usb_device_regs` | CDC=0 | LUT4 | 109 x dff, 1365 x lut, 4 x memory 64x8, 4 x memrd, 4 x memwr | 8 |
+| `usb_device_regs` | `usb_device_regs` | CDC=0 | LUT6 | 109 x dff, 1177 x lut, 4 x memory 64x8, 4 x memrd, 4 x memwr | 7 |
+| `usb_device_regs` | `usb_device_regs` | CDC=0 | iCE40 HX1K | 114 x SB_CARRY, 2048 x SB_DFFE, 564 x SB_DFFER, 37 x SB_DFFES, 30 x SB_DFFR, 3 x SB_DFFS, 1 x SB_GB, 175 x SB_IO, 5581 x SB_LUT4 | 9 |
+| `usb_device_regs` | `usb_device_regs` | CDC=0 | ECP5 45F | 74 x CCU2C, 1 x DCCA, 1357 x LUT4, 32 x TRELLIS_DPR16X4, 634 x TRELLIS_FF, 175 x TRELLIS_IO | 8 |
 | `sha256` | `sha256_core` | (defaults) | LUT4 | 7 x dff, 3043 x lut | 39 |
 | `sha256` | `sha256_core` | (defaults) | LUT6 | 7 x dff, 2013 x lut | 33 |
 | `sha256` | `sha256_core` | (defaults) | iCE40 HX1K | 568 x SB_CARRY, 902 x SB_DFFER, 136 x SB_DFFES, 1 x SB_DFFR, 1 x SB_GB, 270 x SB_IO, 2393 x SB_LUT4 | 9 |

@@ -691,6 +691,25 @@ const VARIANTS: &[Variant] = &[
         top: "usb_hid_host",
         params: &[],
     },
+    // The device controller a processor drives: packets in hardware and
+    // nothing above them. The first row is the block as a system uses it,
+    // its registers crossed into another clock; the second is the same
+    // with the processor in the 60 MHz clock, so the difference between
+    // the two is what the crossing and its timeout cost. Beside
+    // `usb_device_ulpi`, the first row is what four buffers and a
+    // register file cost over one endpoint pair and a control endpoint
+    // that knows its own descriptors. `tests/ip_usb_device_regs.rs` is
+    // where it is simulated.
+    Variant {
+        package: "usb_device_regs",
+        top: "usb_device_regs",
+        params: &[],
+    },
+    Variant {
+        package: "usb_device_regs",
+        top: "usb_device_regs",
+        params: &[("CDC", "0")],
+    },
     // The `crypto` category: two blocks, each measured at every level it
     // offers, because the levels are the area/throughput argument. The
     // quarter round has a row of its own so that the claim "four of them

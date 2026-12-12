@@ -1,0 +1,80 @@
+# usb_device_regs: a USB 2.0 full-speed device controller for a processor.
+# The hardware is the part of a device that has to answer inside the bus's
+# turnaround — the address match, the data toggles, ACK, NAK and STALL,
+# four 64-byte packet buffers and a SETUP's eight bytes — behind a ULPI
+# transceiver; enumeration, descriptors and classes are software, through
+# a set of registers on the request/ready port `riscv_clint`, `riscv_plic`
+# and `uart16550` have.
+#
+# Three modules. `usb_device_regs_core` is the device, in the
+# transceiver's 60 MHz clock, on `usb_ulpi_link` (from `usb_device_ulpi`)
+# and `usb_pkt_rx` (from `usb_device_fs`), both reached through the
+# `depends` lines below and neither copied. `usb_device_regs_xing` is one
+# request and its answer between two clocks: two toggles through
+# `cdc_sync` and the words held still. `usb_device_regs` is the two
+# together, the registers in the processor's clock; `CDC = 0` leaves the
+# crossing out for a processor that runs at 60 MHz itself.
+#
+# Two interrupts, `irq_data` (a packet has moved) and `irq_state` (the bus
+# has changed state). `hold` keeps the controller off the bus with every
+# ULPI output released, for a design whose transceiver another core also
+# uses.
+#
+# **Nothing here has run on a part.** README.md has the register table,
+# what of USB 2.0 chapter 8 is implemented and where this differs from it,
+# every signal that crosses between the clocks and the constraint each
+# needs, and what a simulation against a model of a transceiver and a host
+# establishes. `examples/rv64_soc/sw/usbdev.h` is the registers in C, with
+# a small device stack beside it.
+name usb_device_regs
+version 0.1.0
+license MIT
+description "USB full-speed device controller at packet level behind a ULPI transceiver, register-mapped for a processor: address match, data toggles and handshakes in hardware, four 64-byte buffers with the SETUP kept apart, an interrupt endpoint that NAKs, bus reset, suspend and resume, a soft pull-up, two interrupts, and the registers crossed into the processor's clock by one handshake"
+
+top usb_device_regs
+target ice40
+target ecp5
+target xc7
+
+source rtl/usb_device_regs_xing.v
+source rtl/usb_device_regs_core.v
+source rtl/usb_device_regs.v
+
+depends usb_device_fs ^1.0.0
+depends usb_device_ulpi ^1.0.0
+depends cdc_sync ^1.0.0
+
+param CDC int 1 0..1
+param BUS_TIMEOUT int 1024 0..65535
+param RESET_CYCLES int 300 2..65535
+param SE0_CYCLES int 150 2..255
+param LINE_TRIES int 40000 1..65535
+param VENDOR_ADDR bits 6'h00
+param VENDOR_DATA bits 8'h00
+param TURNAROUND bits 7'd9
+param SUSPEND_CYCLES int 180000 2..1048575
+param BULK_OUT_EP bits 4'd1
+param BULK_IN_EP bits 4'd1
+param INT_IN_EP bits 4'd2
+
+port clk in
+port rst_n in
+port req in
+port we in
+port addr in 8
+port wdata in 64
+port be in 8
+port rdata out 64
+port ready out
+port irq_data out
+port irq_state out
+port clk60 in
+port hold in
+port active out
+port ulpi_data_i in 8
+port ulpi_data_o out 8
+port ulpi_data_oe out
+port ulpi_dir in
+port ulpi_nxt in
+port ulpi_stp out
+port ulpi_rst_n out
