@@ -7543,10 +7543,38 @@ not available. If its pblock's registers have more control sets than the
 pblock has slices, no placement fits it, and the message now says so with
 the numbers.
 
-*Not done*: the charge for opening counts a table's lane in every other
-seating too, the first pass and every design without a region. Changing it
-there changes every placement, and wants measuring on the timing corpus
-before it is the default.
+*Tried in the first pass too, measured, and not kept.* The charge for
+opening counts a table's lane in every other seating as well: the first
+pass, and every design with no region. With a group's opening judged by its
+flip-flops there too, and a tile looked through for sites that open nothing
+first, the timing corpus moved both ways (routed estimate, one build each,
+on the tree with the constants' wires decided before routing):
+
+| design | as it is | opening by the flip-flops in the first pass |
+|---|---|---|
+| `adders` | 2.07 ns | 2.07 ns |
+| `barrel` | 2.31 ns | 2.28 ns |
+| `bram_fifo` | 4.16 ns | 4.03 ns |
+| `counter64` | 3.33 ns | 3.33 ns |
+| `crc32` | 2.04 ns | 1.96 ns |
+| `fir8` | 9.17 ns | 9.17 ns |
+| `fsm` | 2.03 ns | 2.08 ns |
+| `gray_cdc` | 1.37 and 1.45 ns | 1.37 and 1.45 ns |
+| `lutram32` | 2.00 ns | 2.00 ns |
+| `mul18` | 2.07 ns | 2.07 ns |
+| `regfile_alu` | 5.47 ns | 5.47 ns |
+| `srl_delay` | 1.66 ns | 1.66 ns |
+| `widemux` | 2.62 ns | 2.62 ns |
+| `cpu5a22` harness, 11.64 ns asked | 11.44 ns | **11.80 ns** |
+| `snes_apu` harness | 10.03 ns | 9.91 ns |
+
+Four earlier, two later, and one of the two is the processor's harness
+going from met to missed by 0.16 ns. One build of each is not a
+distribution, and a seating that packs registers tighter may simply have
+moved that one placement; but a change to every placement that costs the
+largest design of the corpus its period is not one to make on this
+evidence. It stays in the pass that seats a region's cells first, where it
+is what makes the pblock fit.
 
 ### A second route only where it can matter (2026-12-03)
 
