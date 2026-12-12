@@ -34,17 +34,53 @@ use super::{
 /// [`reticle_sim_free`].
 #[cfg(feature = "sim")]
 pub struct reticle_sim {
-    /// Declared first so it is dropped first: it borrows `design`.
-    sim: crate::sim::Simulator<'static>,
-    /// Boxed, so the `Design` has a heap address that does not move when
-    /// the handle itself is moved into its `Box`.
+    /// Borrows `design`, so [`Drop`] drops it by hand before the design is
+    /// freed: a field order alone cannot say that once `reticle_sim` has a
+    /// `Drop` of its own.
+    sim: std::mem::ManuallyDrop<crate::sim::Simulator<'static>>,
+    /// The design `sim` borrows, owned through a raw pointer.
     #[allow(dead_code, reason = "owns the storage `sim` borrows")]
-    design: Box<crate::ir::Design>,
+    design: OwnedDesign,
     /// A copy of the sources, for rendering the simulator's messages after
     /// the design handle may have been freed.
     map: crate::source::SourceMap,
     /// Every net's hierarchical path and handle, in hierarchy order.
     nets: Vec<(String, crate::sim::NetHandle)>,
+}
+
+/// A heap-allocated [`crate::ir::Design`] owned through a raw pointer.
+///
+/// It used to be a `Box<Design>` field. Moving a `Box` asserts that it is
+/// the only way to reach what it points at, so moving it into the handle
+/// after the simulator had borrowed its contents invalidated that borrow:
+/// undefined behaviour under Rust's aliasing model, which Miri reports on
+/// any `reticle_sim_create`. Moving a raw pointer asserts nothing, so the
+/// borrow taken from it stays valid wherever the handle goes. Dropping
+/// this frees the design, which also covers an error or a panic in
+/// `Simulator::new` before any handle exists.
+#[cfg(feature = "sim")]
+struct OwnedDesign(std::ptr::NonNull<crate::ir::Design>);
+
+#[cfg(feature = "sim")]
+impl Drop for OwnedDesign {
+    fn drop(&mut self) {
+        // SAFETY: the pointer came from `Box::into_raw` in
+        // `reticle_sim::new` and nothing else frees it. Every borrow of the
+        // design is gone by now: `reticle_sim`'s own `Drop` has already
+        // dropped the simulator, and on an early return the simulator was
+        // never built or was dropped by `?` first.
+        drop(unsafe { Box::from_raw(self.0.as_ptr()) });
+    }
+}
+
+#[cfg(feature = "sim")]
+impl Drop for reticle_sim {
+    fn drop(&mut self) {
+        // SAFETY: `sim` is dropped exactly once, here, and never used
+        // again; the fields, `design` among them, are dropped after this
+        // returns, so the design outlives every use of the borrow.
+        unsafe { std::mem::ManuallyDrop::drop(&mut self.sim) };
+    }
 }
 
 /// The same handle in a build without the `sim` feature: it can never be
@@ -67,16 +103,18 @@ impl reticle_sim {
     ) -> Result<reticle_sim, crate::diag::Diagnostics> {
         use crate::sim::{SimOptions, Simulator};
 
-        let owned = Box::new(design.design.clone());
-        // SAFETY: `owned` is a `Box`, so the `Design` it holds lives at a
-        // fixed heap address that is not affected by later moves of the
-        // box or of the handle. The reference is stored only in `sim`,
-        // which is declared before `design` in `reticle_sim` and so is
-        // dropped first; nothing ever moves out of or reassigns `design`.
-        // The `'static` lifetime is therefore a claim about the address
-        // outliving the borrow, which the field order guarantees, and not
-        // a claim that the design lives forever.
-        let borrowed: &'static crate::ir::Design = unsafe { &*std::ptr::from_ref(owned.as_ref()) };
+        let owned = OwnedDesign(std::ptr::NonNull::from(Box::leak(Box::new(
+            design.design.clone(),
+        ))));
+        // SAFETY: `owned` points at a live heap allocation that only
+        // `OwnedDesign`'s `Drop` frees, and that drop runs after the
+        // simulator holding this reference is gone (see the two `Drop`
+        // impls). The pointer is never written through, so a shared
+        // reference to it is never aliased by a mutable one, and moving
+        // `owned` moves only the pointer. The `'static` lifetime is
+        // therefore a claim that the allocation outlives the borrow, not
+        // that the design lives forever.
+        let borrowed: &'static crate::ir::Design = unsafe { owned.0.as_ref() };
 
         let options = SimOptions {
             top: top.map(str::to_owned),
@@ -85,7 +123,7 @@ impl reticle_sim {
         let sim = Simulator::new(borrowed, options)?;
         let nets = sim.nets();
         Ok(reticle_sim {
-            sim,
+            sim: std::mem::ManuallyDrop::new(sim),
             design: owned,
             map: super::clone_source_map(&design.map),
             nets,
