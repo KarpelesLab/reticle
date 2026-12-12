@@ -3961,6 +3961,7 @@ module rv64imac #(
                 .dmem_we    (cd_we),
                 .dmem_be    (cd_be),
                 .dmem_addr  (cd_addr),
+                .dmem_xaddr (x_addr),
                 .dmem_wdata (cd_wdata),
                 .dmem_ready (cd_ready),
                 .dmem_rdata (cd_rdata),
