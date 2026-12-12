@@ -31,6 +31,7 @@
 //!    set_false_path -from rst -to *
 //!    set_multicycle_path 2 -setup -from mul_a -to mul_q
 //!    set_input_delay -clock sys 12.4 bus_rd bus_addr*
+//!    set_output_delay -clock sys 5.0 phy_stp phy_data*
 //!    set_max_delay 15 -from bus_addr_q*
 //!    set_false_path -from_clock u_pll.u_pll.out1 -to_clock u_pll.u_pll.out2
 //!    set_multicycle_path 2 -from_clock *.out3 -to_clock *.out4
@@ -461,6 +462,29 @@ pub struct InputDelay {
     pub span: Span,
 }
 
+/// How long before an edge of its clock an output port's data must be
+/// settled at the pad: SDC's `set_output_delay -max`, the setup the device
+/// outside asks for and the board's delay to it.
+///
+/// As in SDC, the data is launched on one edge of the clock and has to be
+/// there this long before the clock's next edge: the next rising one, or
+/// with [`OutputDelay::falling`] the next falling one. The delay may be
+/// negative, for a device that takes its data after the edge.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OutputDelay {
+    /// The clock, by its `create_clock` name.
+    pub clock: String,
+    /// The delay in nanoseconds.
+    pub delay_ns: f64,
+    /// Whether the delay is before the clock's falling edge
+    /// (`-clock_fall`) and not its rising one.
+    pub falling: bool,
+    /// Globs over the output ports it applies to.
+    pub ports: Vec<String>,
+    /// Where the constraint was written.
+    pub span: Span,
+}
+
 /// A named group of nets that belong to one clock domain.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClockDomain {
@@ -500,6 +524,10 @@ pub struct Constraints {
     pub max_delays: Vec<MaxDelay>,
     /// When input ports' data arrives, against their clocks.
     pub input_delays: Vec<InputDelay>,
+    /// How long before their clocks' edges output ports' data must be
+    /// settled, in the order they were stated: of two that name one port,
+    /// the later stands.
+    pub output_delays: Vec<OutputDelay>,
     /// Declared clock domains.
     pub clock_domains: Vec<ClockDomain>,
     /// Exceptions between clocks, in the order they were stated: a later one
@@ -732,6 +760,20 @@ impl Constraints {
                 self.input_delays.push(delay);
             }
         }
+        // Of two that name one port the later stands, and what is merged in
+        // gives way to what is here already, as everything else of it does:
+        // so its delays go before these.
+        let mut delays: Vec<OutputDelay> = other
+            .output_delays
+            .into_iter()
+            .filter(|delay| {
+                !self.output_delays.iter().any(|d| {
+                    d.clock == delay.clock && d.falling == delay.falling && d.ports == delay.ports
+                })
+            })
+            .collect();
+        delays.append(&mut self.output_delays);
+        self.output_delays = delays;
         for domain in other.clock_domains {
             if !self.clock_domains.iter().any(|d| d.name == domain.name) {
                 self.clock_domains.push(domain);
@@ -1421,6 +1463,26 @@ impl Constraints {
                 check_pattern(port, &inputs, "input port", delay.span, diags);
             }
         }
+        let mut outputs: Vec<String> = Vec::new();
+        for port in module.ports.iter().filter(|p| p.dir != PortDir::In) {
+            outputs.push(port.name.as_str().to_owned());
+            let width = module.nets.get(port.net).and_then(|n| n.ty.width());
+            for bit in 0..width.unwrap_or(1) {
+                outputs.push(format!("{}$io{bit}", port.name));
+            }
+        }
+        for delay in &self.output_delays {
+            if !self.clocks.iter().any(|c| c.name == delay.clock) {
+                diags.push(
+                    Diagnostic::error(format!("no clock named `{}`", delay.clock))
+                        .with_code(BAD_CLOCK)
+                        .with_span(delay.span),
+                );
+            }
+            for port in &delay.ports {
+                check_pattern(port, &outputs, "output port", delay.span, diags);
+            }
+        }
         for domain in &self.clock_domains {
             for net in &domain.nets {
                 if module.net_by_name(net).is_none() {
@@ -1752,6 +1814,16 @@ impl Constraints {
                 out,
                 "set_input_delay -clock {} -max {:.3} [get_ports {{{}}}]",
                 delay.clock,
+                delay.delay_ns,
+                delay.ports.join(" ")
+            );
+        }
+        for delay in &self.output_delays {
+            let _ = writeln!(
+                out,
+                "set_output_delay -clock {}{} -max {:.3} [get_ports {{{}}}]",
+                delay.clock,
+                if delay.falling { " -clock_fall" } else { "" },
                 delay.delay_ns,
                 delay.ports.join(" ")
             );
@@ -2589,6 +2661,7 @@ impl<'a> LineParser<'a> {
             "set_multicycle_path" => self.set_multicycle_path(out),
             "set_max_delay" => self.set_max_delay(out),
             "set_input_delay" => self.set_input_delay(out),
+            "set_output_delay" => self.set_output_delay(out),
             "clock_domain" => self.clock_domain(out),
             other => {
                 let span = self.line.tokens[0].span;
@@ -2971,6 +3044,35 @@ impl<'a> LineParser<'a> {
         });
     }
 
+    fn set_output_delay(&mut self, out: &mut Constraints) {
+        let usage = "`set_output_delay -clock <clock> [-clock_fall] [-max] <ns> <port>...`";
+        let (options, words) = self.split(&["clock"], &["max", "clock_fall"]);
+        if words.len() < 2 {
+            let span = self.line.span;
+            self.error(span, format!("expected {usage}"));
+            return;
+        }
+        let Some(clock) = options
+            .iter()
+            .find(|(name, _)| name == "clock")
+            .map(|(_, value)| value.as_str().to_owned())
+        else {
+            let span = self.line.span;
+            self.error(span, format!("`set_output_delay` needs `-clock`: {usage}"));
+            return;
+        };
+        let Some(delay_ns) = self.float(&words[0]) else {
+            return;
+        };
+        out.output_delays.push(OutputDelay {
+            clock,
+            delay_ns,
+            falling: options.iter().any(|(name, _)| name == "clock_fall"),
+            ports: words[1..].iter().map(|t| t.as_str().to_owned()).collect(),
+            span: self.line.span,
+        });
+    }
+
     fn clock_domain(&mut self, out: &mut Constraints) {
         let (_, words) = self.split(&[], &[]);
         if words.len() < 2 {
@@ -3094,6 +3196,82 @@ mod tests {
         );
         assert!(text.contains("no input port matches `q`"), "{text}");
         assert!(text.contains("no input port matches `nowhere`"), "{text}");
+    }
+
+    /// **An output delay is parsed, checked, written and merged.** It needs
+    /// a clock, names a defined one, and matches output ports: `q` is one,
+    /// `d` is an input and `nowhere` is nothing, and each of those says so.
+    /// `-clock_fall` is the falling edge's and a delay may be negative.
+    /// Merged, a file's own delay stays after the one merged in behind it,
+    /// which is the order that makes it the one that stands.
+    ///
+    /// Would catch the delay lost on the way to `output_delays`, to the
+    /// SDC or through `merge` (as the input delays once were), a missing
+    /// `-clock` let through, the edge dropped, an input accepted as an
+    /// output, and a merged delay standing over the file's. Would not catch
+    /// what the timing makes of it, which `xray::timing`'s own test is for.
+    #[test]
+    fn an_output_delay_is_parsed_checked_written_and_merged() {
+        let (c, diags, map) = parse(
+            "create_clock -name sys -period 10 clk\n\
+             set_output_delay -clock sys -max 5.0 q\n\
+             set_output_delay -clock sys -clock_fall -1.5 q[3]\n",
+        );
+        assert_eq!(diags.render(&map), "");
+        assert_eq!(c.output_delays.len(), 2);
+        assert_eq!(c.output_delays[0].clock, "sys");
+        assert!((c.output_delays[0].delay_ns - 5.0).abs() < 1e-9);
+        assert!(!c.output_delays[0].falling);
+        assert_eq!(c.output_delays[0].ports, vec!["q".to_owned()]);
+        assert!((c.output_delays[1].delay_ns + 1.5).abs() < 1e-9);
+        assert!(c.output_delays[1].falling);
+        let device = target("generic").unwrap();
+        let sdc = c.write_sdc(device);
+        assert!(
+            sdc.contains("set_output_delay -clock sys -max 5.000 [get_ports {q}]"),
+            "{sdc}"
+        );
+        assert!(
+            sdc.contains("set_output_delay -clock sys -clock_fall -max -1.500 [get_ports {q[3]}]"),
+            "{sdc}"
+        );
+        assert_eq!(
+            check(
+                "create_clock -name sys -period 10 clk\nset_output_delay -clock sys 5 q\n",
+                "generic"
+            ),
+            ""
+        );
+
+        let (_, diags, map) = parse("set_output_delay 5 q\n");
+        assert!(diags.render(&map).contains("needs `-clock`"));
+        let text = check(
+            "create_clock -name sys -period 10 clk\nset_output_delay -clock other 5 q\n",
+            "generic",
+        );
+        assert!(text.contains("no clock named `other`"), "{text}");
+        let text = check(
+            "create_clock -name sys -period 10 clk\nset_output_delay -clock sys 5 d nowhere\n",
+            "generic",
+        );
+        assert!(text.contains("no output port matches `d`"), "{text}");
+        assert!(text.contains("no output port matches `nowhere`"), "{text}");
+
+        let (mut file, _, _) =
+            parse("create_clock -name sys -period 10 clk\nset_output_delay -clock sys 5 q\n");
+        let (behind, _, _) = parse(
+            "set_output_delay -clock sys 9 q*\nset_output_delay -clock sys 5 q\n\
+             set_input_delay -clock sys 1 d\n",
+        );
+        let mut diags = Diagnostics::new();
+        file.merge(behind, &mut diags);
+        let order: Vec<(f64, &str)> = file
+            .output_delays
+            .iter()
+            .map(|d| (d.delay_ns, d.ports[0].as_str()))
+            .collect();
+        assert_eq!(order, vec![(9.0, "q*"), (5.0, "q")]);
+        assert_eq!(file.input_delays.len(), 1);
     }
 
     /// **A timing exception may name what lies below the top module.**
@@ -3284,6 +3462,7 @@ set_false_path -from d
 set_multicycle_path 2 -setup -to q
 set_max_delay 15 -from d
 set_input_delay -clock sys 12.4 d
+set_output_delay -clock sys 5.0 q
 ",
         );
         assert_eq!(diags.render(&map), "");
@@ -3292,6 +3471,7 @@ set_input_delay -clock sys 12.4 d
         merged.merge(parsed.clone(), &mut diags);
         assert_eq!(merged, parsed);
         assert_eq!(merged.input_delays.len(), 1);
+        assert_eq!(merged.output_delays.len(), 1);
     }
 
     #[test]

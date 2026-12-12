@@ -350,6 +350,9 @@ Options:
                      IO tile's register with its tiles and delay, each
                      clock's spread of arrival, a rough hold check, and
                      each clock's route to the flip-flop it reaches last.
+                     Every endpoint is listed too, on time or late, and
+                     each pad a `set_output_delay` holds with what its
+                     arrival is made of (docs/timing.md, 'Output delays').
                      UltraScale+ (with --bitstream, timing-driven or not):
                      the 200 latest endpoints by the router's model, each
                      with its path, pins, arrivals and tiles; no clocks, no
@@ -2979,6 +2982,23 @@ fn fpga(args: &Args) -> Result<Outcome, ArgError> {
             .with_span(region.span),
         );
     }
+    // An output delay is timed by the 7-series flow alone: said here for
+    // every other, where it would otherwise be read and change nothing.
+    if device.family != "xc7"
+        && let Some(delay) = constraints.output_delays.first()
+    {
+        diags.push(
+            reticle::diag::Diagnostic::warning(format!(
+                "`set_output_delay` is not honoured on `{}`: only the 7-series flow holds a pad \
+                 to an output delay, so the paths to these pads are not held to one ({} such \
+                 constraint(s))",
+                device.name,
+                constraints.output_delays.len()
+            ))
+            .with_code(reticle::fpga::xdc::XDC_NOT_HONOURED)
+            .with_span(delay.span),
+        );
+    }
     if report(&mut diags, &map) {
         return Ok(Outcome::Failed);
     }
@@ -5283,6 +5303,28 @@ fn write_xc7_bitstream(
             }
             eprintln!("warning: {}", unapplied.message);
         }
+        // An output delay that holds nothing is said too, and what the ones
+        // that do hold are made of: see `xray::output_delay_checks`.
+        for unapplied in
+            reticle::fpga::xray::unapplied_output_delays(&netlist, constraints, &timing, &names)
+        {
+            eprintln!("warning: {unapplied}");
+        }
+        for remark in reticle::fpga::xray::output_delay_clocks(&netlist, &timing) {
+            eprintln!("warning: {remark}");
+        }
+        let held = timing.output_delay.iter().filter(|d| d.is_finite()).count();
+        if held > 0 {
+            eprintln!(
+                "note: output delays: {held} pad(s) held to be settled before an edge of their \
+                 clock at the device outside. A pad's arrival is counted from the clock's edge \
+                 at the clock's own pad: the clock's way in to a register, one figure a speed \
+                 grade and not this design's own clock route; the register's clock to output; \
+                 the cells and routes to the pad; and the output buffer, one figure whatever \
+                 the pad's standard, drive and slew. Hold at the device outside is not checked \
+                 (docs/timing.md, 'Output delays')"
+            );
+        }
         // An exception between clocks that names no clock of the design is
         // one that changes nothing, which its writer did not mean.
         for (written, _) in reticle::fpga::xray::unnamed_clocks(&netlist, constraints, &names) {
@@ -6064,7 +6106,13 @@ fn write_xc7_bitstream(
                         // other edge, from a related clock, or by a
                         // constraint — is in the estimate in periods of
                         // this clock, and here as it is.
-                        let allowed = if (required - period).abs() > 0.0005 {
+                        let allowed = if let Some(delay) = paths.output_delay_of(pin.instance) {
+                            format!(
+                                " (a pad held by an output delay of {delay:.2} ns, which the \
+                                 estimate counts with the clock's way in and the output \
+                                 buffer: `routed output delays` above takes it apart)"
+                            )
+                        } else if (required - period).abs() > 0.0005 {
                             format!(
                                 " (a path allowed {required:.2} ns, which the estimate counts \
                                  in this clock's periods)"
@@ -6111,6 +6159,74 @@ fn write_xc7_bitstream(
                 reticle::fpga::xray::DelayModel::Legacy => "the legacy delay model",
             },
         ));
+        // The pads an output delay holds, each with the latest path to it,
+        // said as the constraint is written: the arrival at the pad after
+        // the clock's edge at its own pad, against the capturing edge less
+        // the delay. They are endpoints of their clocks already, counted in
+        // the lines above with the delay in their capture; a late one is one
+        // of the clock's late endpoints, and this is where it is taken apart.
+        let held =
+            reticle::fpga::xray::output_delay_checks(&netlist, paths, &wire, delay_model, grade);
+        if !held.is_empty() {
+            let late = held.iter().filter(|c| c.slack_ns() < -0.0005).count();
+            eprintln!(
+                "note: routed output delays: {} path group(s) to {} pad(s), {late} late; each \
+                 arrival is the clock from its pad to a register, the register's clock to the \
+                 pad's buffer, and the buffer:",
+                held.len(),
+                {
+                    let mut pads: Vec<&str> = held.iter().map(|c| c.pad.as_str()).collect();
+                    pads.sort_unstable();
+                    pads.dedup();
+                    pads.len()
+                }
+            );
+            let mut by_slack: Vec<&reticle::fpga::xray::OutputDelayCheck> = held.iter().collect();
+            by_slack.sort_by(|a, b| {
+                a.slack_ns()
+                    .total_cmp(&b.slack_ns())
+                    .then_with(|| a.pad.cmp(&b.pad))
+                    .then_with(|| a.role.cmp(&b.role))
+            });
+            // Every late one, and the least slack of the rest: a bus has a
+            // line for each pad in the endpoints file.
+            let shown = late.max(1).min(by_slack.len());
+            for check in &by_slack[..shown] {
+                let from = if check.launch == check.capture {
+                    String::new()
+                } else {
+                    format!(
+                        " from {}",
+                        domains.get(check.launch).map_or("?", String::as_str)
+                    )
+                };
+                eprintln!(
+                    "    {}.{} ({}{from}): {:.3} ns = {:.3} + {:.3} + {:.3}, required by \
+                     {:.3} ns (the edge less the delay of {:.3} ns), slack {:.3} ns{}",
+                    check.pad,
+                    check.role,
+                    domains.get(check.capture).map_or("?", String::as_str),
+                    check.arrival_ns(),
+                    check.clock_ns,
+                    check.data_ns,
+                    check.buffer_ns,
+                    check.required_ns,
+                    check.delay_ns,
+                    check.slack_ns(),
+                    if check.slack_ns() < -0.0005 {
+                        ", LATE"
+                    } else {
+                        ""
+                    }
+                );
+            }
+            if shown < by_slack.len() {
+                eprintln!(
+                    "    and {} more with more slack (`--timing-endpoints` lists every one)",
+                    by_slack.len() - shown
+                );
+            }
+        }
         // The paths between two clocks: timed, and counted in the line above,
         // between two outputs of one clock manager; reported and not timed
         // between any other two. See `place::clock_crossings`.
@@ -6422,6 +6538,25 @@ fn write_xc7_bitstream(
                     "endpoint {} {at:.3} {required:.3} {cell}.{}\n",
                     domains.get(domain).map_or("?", String::as_str),
                     netlist.pins[pin].role
+                ));
+            }
+            // And each pad an output delay holds, as the constraint is
+            // written: `output_delay <clock> <arrival> <required> <slack>
+            // <the clock's way in> <register to buffer> <buffer> <delay>
+            // <pad>.<role>`.
+            for check in &held {
+                text.push_str(&format!(
+                    "output_delay {} {:.3} {:.3} {:.3} {:.3} {:.3} {:.3} {:.3} {}.{}\n",
+                    domains.get(check.capture).map_or("?", String::as_str),
+                    check.arrival_ns(),
+                    check.required_ns,
+                    check.slack_ns(),
+                    check.clock_ns,
+                    check.data_ns,
+                    check.buffer_ns,
+                    check.delay_ns,
+                    check.pad,
+                    check.role
                 ));
             }
             // And each connection's own estimate, for the same comparison a

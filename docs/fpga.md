@@ -47,8 +47,8 @@ that does read its export.
 `--constraints` also takes a `.xdc`, chosen by the file's name, so a design with
 Vivado's constraints builds from them without a second file. It reads the Tcl
 that `read_xdc` reads, against the design, as Vivado reads it: lists, globs, bus
-indices, `-dict`, `create_clock`, `create_generated_clock`, path exceptions and
-input delays, pblocks, and configuration properties. What the flow cannot honour
+indices, `-dict`, `create_clock`, `create_generated_clock`, path exceptions,
+input and output delays, pblocks, and configuration properties. What the flow cannot honour
 is said at the command: an error (`F0112`) where going on could be a wrong
 bitstream, such as a pin it cannot read or a `foreach`, a warning (`F0113`) where
 only timing or placement could differ, and a note (`F0114`) where the statement
@@ -69,10 +69,13 @@ clocks in the FPGA flow's own estimate"). Other exceptions apply to whole
 cells, by one end. A path between the two edges of one clock (a register on
 `negedge clk` reading one on `posedge clk`, or the other way) is held to the
 time between the edges, half the period unless a `-waveform` says otherwise,
-and a `set_max_delay` on cells to its delay; what is honoured of each form,
-what is refused with a message, and that `set_output_delay` is not supported,
-is in `docs/timing.md`, "Maximum delays, and what else a path constraint may
-say".
+and a `set_max_delay` on cells to its delay; what is honoured of each form
+and what is refused with a message is in `docs/timing.md`, "Maximum delays,
+and what else a path constraint may say". A `set_output_delay` holds a pad
+to be settled so long before its clock's edge at the device outside, on the
+7-series alone (since 2026-12-12; a warning on every other family); what the
+figure it is checked by includes, what it leaves out, and that hold is not
+checked, is in the same document, "Output delays".
 
 How far the flow is from "nothing the vendor can do, Reticle can't" — and which
 of the three kinds each remaining gap is (a missing capability, a quality delta,

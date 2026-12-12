@@ -1095,6 +1095,7 @@ pub fn place_timing(
             max_from: Vec::new(),
             max_to: Vec::new(),
             other_edge: Vec::new(),
+            output_delay: Vec::new(),
         },
         names,
     )

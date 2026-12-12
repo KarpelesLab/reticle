@@ -100,8 +100,9 @@
 //! from a register at column 52 to a pin at column 147 was the round's
 //! latest, and untimed the median over seeds of the period Vivado's timer has
 //! that design achieve went from 6.2 ns to 4.1 (`docs/fpga-vivado-parity.md`).
-//! This flow has no `set_output_delay`, so under the fitted model no output pin
-//! is timed.
+//! An output pin is timed when a `set_output_delay` names it (until
+//! 2026-12-12 this flow had none, and under the fitted model no output pin
+//! was timed).
 //!
 //! The constraints' exceptions are honoured where they name one end: a
 //! `set_false_path -from` or `-to` takes the instances its glob matches
@@ -124,6 +125,14 @@
 //! A `set_input_delay` puts the pads it names in its clock's domain alone,
 //! launched that long after the clock's edge less [`CLOCK_INSERTION`], the
 //! clock's own way from its pad to the register the data races.
+//!
+//! A `set_output_delay` puts what ends at the pads it names in its clock's
+//! domain, on the edge it names, to be settled that long before the edge:
+//! the pad's capture is the delay, the output buffer and
+//! [`CLOCK_INSERTION`], since the register that launches the data is
+//! clocked that long after the edge the device outside counts from.
+//! [`output_delay_checks`] says what that figure holds and what it leaves
+//! out. Hold at the device outside is not checked: nothing here is.
 
 use std::collections::HashSet;
 
@@ -2020,6 +2029,80 @@ pub fn place_timing(
             }
         }
     }
+    // An output delay puts a pad's inputs in its clock's domain, to be
+    // settled that long before the clock's edge at the device outside, as
+    // that device sees it: the data leaves a register whose clock came in at
+    // a pad and through the network (`CLOCK_INSERTION`), and crosses the
+    // output buffer, so the pad's capture is the three together. With
+    // `-clock_fall` the edge is the falling one, a domain of its own, which
+    // the registers on the rising edge reach in the time the clock is high.
+    // A clock that clocks nothing here has no domain, and its delays nothing
+    // to apply to. Of two delays on one pad the later stands.
+    //
+    // What the pad carries into the fabric stays as it was: in the domain an
+    // input delay or the clock it carries gave it, or in none.
+    let mut output_delay = vec![f64::NAN; n];
+    for delay in &constraints.output_delays {
+        let falling = format!("{}{FALLING_EDGE}", delay.clock);
+        let (name, other) = if delay.falling {
+            (&falling, &delay.clock)
+        } else {
+            (&delay.clock, &falling)
+        };
+        let index = match names.iter().position(|n| n == name) {
+            Some(index) => index,
+            None => {
+                // A clock only whose other edge clocks anything here: this
+                // edge's domain is made for the pads, and the paths to them
+                // are a crossing from one edge to the other.
+                let Some(from) = names.iter().position(|n| n == other) else {
+                    continue;
+                };
+                let duty = edges[from].2;
+                let shift = if delay.falling { duty } else { -duty };
+                names.push(name.clone());
+                periods.push(periods[from]);
+                origins.push(origins[from].map(|(manager, phase)| (manager, phase + shift)));
+                edges.push((delay.clock.clone(), delay.falling, duty));
+                names.len() - 1
+            }
+        };
+        for (i, inst) in netlist.instances.iter().enumerate() {
+            if inst.kind != "io" || !delay.ports.iter().any(|g| answers(g, i)) {
+                continue;
+            }
+            // A pad nothing drives has no path to hold.
+            if !inst.pins.iter().any(|p| pins[*p] == PinTiming::End) {
+                continue;
+            }
+            capture[i] = f.output_buffer + delay.delay_ns + f.clock_insertion;
+            output_delay[i] = delay.delay_ns;
+            let was = domain[i];
+            if was == PathDomain::Clock(index) {
+                for pin in &inst.pins {
+                    if pins[*pin] == PinTiming::End {
+                        pin_domain[*pin] = None;
+                    }
+                }
+            } else if matches!(was, PathDomain::Clock(_)) {
+                // In another domain by its input delay: only what ends at
+                // the pad is in this one.
+                for pin in &inst.pins {
+                    if pins[*pin] == PinTiming::End {
+                        pin_domain[*pin] = Some(PathDomain::Clock(index));
+                    }
+                }
+            } else {
+                domain[i] = PathDomain::Clock(index);
+                for pin in &inst.pins {
+                    pin_domain[*pin] = (pins[*pin] != PinTiming::End).then_some(was);
+                }
+            }
+        }
+    }
+    if output_delay.iter().all(|d| d.is_nan()) {
+        output_delay.clear();
+    }
     // A maximum delay with one end gives the paths from or to the
     // instances it names that delay instead of what their clocks give them
     // (`PlaceTiming::max_from`, `PlaceTiming::max_to`): the time from the
@@ -2117,6 +2200,7 @@ pub fn place_timing(
             max_from,
             max_to,
             other_edge,
+            output_delay,
         },
         names,
     )
@@ -2346,6 +2430,284 @@ pub fn unapplied_exceptions(
                 " (the first of the {count} pairs of cells that constraint names)"
             ));
         }
+    }
+    out
+}
+
+/// One pad an output delay holds, as a routed or estimated design meets it:
+/// see [`output_delay_checks`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct OutputDelayCheck {
+    /// The pad's buffer, by its instance's name (`stp$io0`).
+    pub pad: String,
+    /// The pad's pin the path ends at, by its role: the data, or the
+    /// tristate's enable.
+    pub role: String,
+    /// The domain the path was launched in, and the pad's own, as indices
+    /// into the names [`place_timing`] gives.
+    pub launch: usize,
+    /// See [`OutputDelayCheck::launch`].
+    pub capture: usize,
+    /// The delay the constraint asks, ns.
+    pub delay_ns: f64,
+    /// What the clock is charged from its own pad to a register, ns:
+    /// `Figures::clock_insertion` and `Figures::clock_margin`.
+    pub clock_ns: f64,
+    /// From the launching register's clock to the pad's buffer, ns: where
+    /// the register's clock is later than the earliest
+    /// (`PlaceTiming::skew`), its clock to output, and every cell and
+    /// connection after it.
+    pub data_ns: f64,
+    /// The output buffer, ns: `Figures::output_buffer`.
+    pub buffer_ns: f64,
+    /// When the pad has to be settled, ns after the launching edge at the
+    /// clock's pad: the time between the two edges less the delay.
+    pub required_ns: f64,
+}
+
+impl OutputDelayCheck {
+    /// When the pad is settled, ns after the launching edge at the clock's
+    /// own pad.
+    #[must_use]
+    pub fn arrival_ns(&self) -> f64 {
+        self.clock_ns + self.data_ns + self.buffer_ns
+    }
+
+    /// What is left: negative when the pad is late.
+    #[must_use]
+    pub fn slack_ns(&self) -> f64 {
+        self.required_ns - self.arrival_ns()
+    }
+}
+
+/// Every pad an output delay holds (`PlaceTiming::output_delay`) with the
+/// latest path to it, each connection's delay in `wire` as
+/// [`crate::fpga::place::endpoint_checks`] takes it, taken apart into what
+/// the figure is made of; in the order of that function, a pad once for each
+/// group of paths that reaches it.
+///
+/// The analysis times such a pad as any endpoint, its capture carrying the
+/// delay, the output buffer and the clock's way in; this says the same
+/// check the way the constraint is written, the arrival at the pad against
+/// the capturing edge less the delay.
+///
+/// **What is in the arrival, and what is not.** In it: the clock from its
+/// own pad to a register as one figure a speed grade
+/// (`Figures::clock_insertion`, Vivado's for one design whose clock comes
+/// in at a pad and through a global buffer, with the margin every capture
+/// carries), where this register's clock is later than the earliest by the
+/// die's table (`PlaceTiming::clock`, for the dies measured), the register's
+/// clock to output, the cells and the routed connections to the pad, and the
+/// output buffer as one figure (`Figures::output_buffer`, Vivado's arc at
+/// `LVCMOS33`). Not in it: this design's own clock route from its pad to its
+/// buffer, which is not timed, so a clock that enters far from its buffer, or
+/// through a clock manager that takes the insertion out, is charged the same
+/// figure; the pad's own standard, drive and slew; the board. Nothing here
+/// checks the hold of what the pad drives.
+#[must_use]
+pub fn output_delay_checks(
+    netlist: &Netlist,
+    timing: &PlaceTiming,
+    wire: &[f64],
+    model: DelayModel,
+    grade: SpeedGrade,
+) -> Vec<OutputDelayCheck> {
+    if timing.output_delay.is_empty() {
+        return Vec::new();
+    }
+    let f = figures(model, grade);
+    crate::fpga::place::endpoint_checks(netlist, timing, wire)
+        .into_iter()
+        .filter_map(|check| {
+            let pin = &netlist.pins[check.pin];
+            let delay_ns = timing.output_delay_of(pin.instance)?;
+            let clock_ns = f.clock_insertion + f.clock_margin;
+            Some(OutputDelayCheck {
+                pad: netlist.instances[pin.instance].name.clone(),
+                role: pin.role.clone(),
+                launch: check.launch,
+                capture: check.capture,
+                delay_ns,
+                clock_ns,
+                data_ns: check.at - clock_ns - f.output_buffer - delay_ns,
+                buffer_ns: f.output_buffer,
+                required_ns: check.required - delay_ns,
+            })
+        })
+        .collect()
+}
+
+/// The output delays of `constraints` that [`place_timing`] applies to
+/// nothing of `netlist`, each with why, a sentence without its full stop:
+/// one whose clock times nothing here (neither of its edges is among
+/// `names`, the domains [`place_timing`] made), and one whose ports no
+/// driven pad of the placed design answers to.
+#[must_use]
+pub fn unapplied_output_delays(
+    netlist: &Netlist,
+    constraints: &Constraints,
+    timing: &PlaceTiming,
+    names: &[String],
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for delay in &constraints.output_delays {
+        let ports = delay.ports.join(" ");
+        if !names.iter().any(|n| clock_of_domain(n) == delay.clock) {
+            out.push(format!(
+                "`set_output_delay -clock {} {ports}` is not applied: no register here is on \
+                 that clock, so the pads it names are not timed (the clocks that time something \
+                 are: {}); a delay is against the clock the registers driving the pad are on, \
+                 or its other edge",
+                delay.clock,
+                if names.is_empty() {
+                    "none".to_owned()
+                } else {
+                    names.join(", ")
+                }
+            ));
+            continue;
+        }
+        let held = netlist.instances.iter().enumerate().any(|(i, inst)| {
+            inst.kind == "io"
+                && timing.output_delay_of(i).is_some()
+                && delay.ports.iter().any(|g| instance_answers(netlist, g, i))
+        });
+        if !held {
+            out.push(format!(
+                "`set_output_delay -clock {} {ports}` names no pad of the placed design that \
+                 anything drives, so it changes nothing",
+                delay.clock
+            ));
+        }
+    }
+    out
+}
+
+/// Where the clock of the registers behind a pad comes from, for
+/// [`output_delay_clocks`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum ClockWay {
+    /// Through a global or regional buffer, from a pad or the fabric.
+    Buffered,
+    /// Through no buffer: general interconnect.
+    Unbuffered,
+    /// From a clock manager's output.
+    Managed,
+}
+
+/// What [`output_delay_checks`]' one figure for the clock's way in does not
+/// fit, of the pads an output delay holds (`PlaceTiming::output_delay`),
+/// each a sentence without its full stop; nothing for a design whose held
+/// pads are all driven by registers on a clock that comes through a global
+/// buffer and no clock manager.
+///
+/// That figure (`Figures::clock_insertion`) is a clock's from its pad
+/// through a global buffer to a register. A clock no global buffer drives
+/// reaches its registers through general interconnect, by a route this
+/// timing does not count: the pad may be later than said by more than the
+/// figure, so the check does not hold. A clock manager's output reaches them
+/// with whatever of the insertion the manager's feedback takes out, so the
+/// pad is earlier than said, by up to the figure: the check errs late.
+#[must_use]
+pub fn output_delay_clocks(netlist: &Netlist, timing: &PlaceTiming) -> Vec<String> {
+    let class = |pin: usize| timing.pins.get(pin).copied().unwrap_or(PinTiming::Ignored);
+    let driver_of = |pin: usize| {
+        netlist.pins[pin]
+            .signal
+            .and_then(|s| netlist.signals[s].driver)
+    };
+    // The way of the clock on `instance`'s clock pin, if it has one.
+    let way = |instance: usize| -> Option<ClockWay> {
+        let inst = &netlist.instances[instance];
+        let clock = inst
+            .pins
+            .iter()
+            .find(|p| !netlist.pins[**p].output && is_clock(&netlist.pins[**p].role))?;
+        let mut pin = *clock;
+        let mut buffered = false;
+        for _ in 0..8 {
+            let Some(driver) = driver_of(pin) else { break };
+            let from = &netlist.instances[netlist.pins[driver].instance];
+            match from.kind.as_str() {
+                "mmcm" | "pll" => return Some(ClockWay::Managed),
+                kind if kind == "gb" || super::is_regional_kind(kind) => {
+                    buffered = true;
+                    let Some(input) = from
+                        .pins
+                        .iter()
+                        .find(|p| !netlist.pins[**p].output && netlist.pins[**p].role == "i")
+                    else {
+                        break;
+                    };
+                    pin = *input;
+                }
+                _ => break,
+            }
+        }
+        Some(if buffered {
+            ClockWay::Buffered
+        } else {
+            ClockWay::Unbuffered
+        })
+    };
+    let mut pads = [0usize; 3];
+    for (pad, inst) in netlist.instances.iter().enumerate() {
+        if timing.output_delay_of(pad).is_none() {
+            continue;
+        }
+        // Back from the pad through the cells paths pass through, to the
+        // registers that start them.
+        let mut ways: Vec<ClockWay> = Vec::new();
+        let mut seen: HashSet<usize> = HashSet::new();
+        let mut stack: Vec<usize> = inst
+            .pins
+            .iter()
+            .copied()
+            .filter(|p| class(*p) == PinTiming::End)
+            .collect();
+        while let Some(input) = stack.pop() {
+            let Some(driver) = driver_of(input) else {
+                continue;
+            };
+            let cell = netlist.pins[driver].instance;
+            match class(driver) {
+                PinTiming::Start => ways.extend(way(cell)),
+                PinTiming::Through if seen.insert(cell) => {
+                    stack.extend(
+                        netlist.instances[cell].pins.iter().copied().filter(|p| {
+                            !netlist.pins[*p].output && class(*p) == PinTiming::Through
+                        }),
+                    );
+                }
+                _ => {}
+            }
+        }
+        ways.sort_unstable();
+        ways.dedup();
+        for way in ways {
+            pads[way as usize] += 1;
+        }
+    }
+    let mut out = Vec::new();
+    if pads[ClockWay::Unbuffered as usize] > 0 {
+        out.push(format!(
+            "{} pad(s) an output delay holds are driven by registers whose clock no global \
+             buffer drives: their arrival is counted with a clock's way in on the global \
+             network, and that clock's route through general interconnect is not timed, so \
+             the pad may be later than the report says and the check does not hold for them \
+             (`--timing-endpoints` writes each clock's routed arrival at its registers)",
+            pads[ClockWay::Unbuffered as usize]
+        ));
+    }
+    if pads[ClockWay::Managed as usize] > 0 {
+        out.push(format!(
+            "{} pad(s) an output delay holds are driven by registers on a clock manager's \
+             output: their arrival is counted as if the clock came straight from its pad \
+             through a global buffer, and what of that way in the manager's feedback takes \
+             out is not known here, so the pad is earlier than the report says by up to that \
+             figure and the check errs late",
+            pads[ClockWay::Managed as usize]
+        ));
     }
     out
 }
@@ -3882,6 +4244,7 @@ mod tests {
             max_from: Vec::new(),
             max_to: Vec::new(),
             other_edge: Vec::new(),
+            output_delay: Vec::new(),
         };
         let setups = |model: DelayModel, ways: &[NodeId]| {
             let mut timing = timing.clone();
@@ -4267,6 +4630,7 @@ mod tests {
             max_from: Vec::new(),
             max_to: Vec::new(),
             other_edge: Vec::new(),
+            output_delay: Vec::new(),
         };
         let on = |model: DelayModel| {
             let mut timing = timing.clone();
@@ -5380,6 +5744,270 @@ mod tests {
         assert_eq!(fitted.domain[3], PathDomain::Untimed);
         assert_eq!(fitted.domain[2], PathDomain::Clock(0));
         assert_eq!(fitted.domain[0], PathDomain::Clock(0));
+    }
+
+    /// **An output delay holds its pad to be settled that long before the
+    /// clock's edge, as the device outside sees it.** A clock pad through a
+    /// global buffer clocks `r` on its rising edge and `n` on its falling
+    /// one. `r` drives the pads `stp` (a delay of 5 ns), `dat` (5 ns, a pad
+    /// that is read as well, by `c`), `half` (1 ns before the falling edge)
+    /// and `free` (no delay); `n` drives `back` (2 ns).
+    ///
+    /// A held pad's capture is the output buffer, the delay and the clock's
+    /// way in, so `stp`'s path is checked at the register's launch plus that
+    /// against the period of 10, and said by [`output_delay_checks`] as an
+    /// arrival of the way in, the launch and the buffer against 10 − 5.
+    /// `half` is in the falling edge's domain, made for it, and has the 5 ns
+    /// the clock is high less its delay; `back`, from the falling edge to the
+    /// rising one, the same. What `dat` carries in is not put in the clock's
+    /// domain by its output delay: untimed under the fitted model, in every
+    /// domain under the legacy one, as before. `free` is as it was. A delay
+    /// against a clock nothing is on, and one naming no pad, are each said.
+    ///
+    /// Would catch the clock's way in or the buffer left out of the capture
+    /// or counted twice, the delay taken on the wrong side, a pad's input
+    /// side timed by its output delay, `-clock_fall` held to the whole
+    /// period, a pad with no delay timed, and an unapplied delay going
+    /// quiet. Would not catch [`CLOCK_INSERTION`] or [`OUTPUT_BUFFER`] being
+    /// the wrong number for a part or a pad's standard, which only a part
+    /// says, nor anything about hold, which nothing here checks.
+    #[test]
+    fn an_output_delay_holds_its_pad_before_its_clocks_edge() {
+        let pin = |instance: usize, role: &str, output: bool, signal: usize| NetPin {
+            instance,
+            port: role.to_uppercase(),
+            bit: 0,
+            role: role.to_owned(),
+            output,
+            signal: Some(signal),
+            constant: None,
+        };
+        let instance =
+            |i: usize, name: &str, kind: &str, primitive: &str, pins: Vec<usize>| Instance {
+                cell: CellId::from_index(i),
+                name: name.to_owned(),
+                primitive: primitive.to_owned(),
+                kind: kind.to_owned(),
+                pins,
+                pin: None,
+            };
+        // Signals: 0 the clock pad, 1 the buffered clock, 2 `r`, 3 `n`,
+        // 4 what `dat` reads.
+        let pins = vec![
+            pin(0, "din", true, 0),   // 0
+            pin(1, "i", false, 0),    // 1
+            pin(1, "o", true, 1),     // 2
+            pin(2, "clk", false, 1),  // 3
+            pin(2, "q", true, 2),     // 4
+            pin(3, "clk", false, 1),  // 5
+            pin(3, "q", true, 3),     // 6
+            pin(4, "dout", false, 2), // 7: stp
+            pin(5, "dout", false, 2), // 8: dat
+            pin(5, "oe", false, 2),   // 9
+            pin(5, "din", true, 4),   // 10
+            pin(6, "clk", false, 1),  // 11
+            pin(6, "d", false, 4),    // 12: c
+            pin(7, "dout", false, 2), // 13: half
+            pin(8, "dout", false, 2), // 14: free
+            pin(9, "dout", false, 3), // 15: back
+        ];
+        let signal = |name: &str, driver: usize, sinks: Vec<usize>| Signal {
+            name: name.to_owned(),
+            driver: Some(driver),
+            sinks,
+        };
+        let netlist = Netlist {
+            instances: vec![
+                instance(0, "clk$io0", "io", "", vec![0]),
+                instance(1, "clk$gbuf", "gb", "", vec![1, 2]),
+                instance(2, "r", "ff", "FDRE", vec![3, 4]),
+                instance(3, "n", "ff", "FDRE_1", vec![5, 6]),
+                instance(4, "stp$io0", "io", "", vec![7]),
+                instance(5, "dat$io0", "io", "", vec![8, 9, 10]),
+                instance(6, "c", "ff", "FDRE", vec![11, 12]),
+                instance(7, "half$io0", "io", "", vec![13]),
+                instance(8, "free$io0", "io", "", vec![14]),
+                instance(9, "back$io0", "io", "", vec![15]),
+            ],
+            signals: vec![
+                signal("clk", 0, vec![1]),
+                signal("clk$gb", 2, vec![3, 5, 11]),
+                signal("r", 4, vec![7, 8, 9, 13, 14]),
+                signal("n", 6, vec![15]),
+                signal("dat", 10, vec![12]),
+            ],
+            pins,
+            off_fabric: Vec::new(),
+            sterilises: Vec::new(),
+            gate_inverted: Vec::new(),
+        };
+        let mut map = crate::source::SourceMap::new();
+        let file = map.add("t.rcf", "").unwrap();
+        let mut diags = crate::diag::Diagnostics::new();
+        let constraints = Constraints::parse(
+            "create_clock -name bus -period 10 clk\n\
+             set_output_delay -clock bus -max 9 stp\n\
+             set_output_delay -clock bus -max 5 stp dat\n\
+             set_output_delay -clock bus -clock_fall 1 half\n\
+             set_output_delay -clock bus 2 back\n\
+             set_output_delay -clock other 2 stp\n\
+             set_output_delay -clock bus 2 nothing\n",
+            file,
+            &mut diags,
+        );
+        assert!(!diags.has_errors());
+        let mut design = Design::new();
+        let top = design.add_module(crate::ir::Module::new(
+            "t",
+            crate::source::Span::new(file, 0, 0),
+        ));
+        let (timing, names) = place_timing(
+            &design,
+            top,
+            &netlist,
+            &constraints,
+            DelayModel::Legacy,
+            SpeedGrade::Three,
+        );
+        assert_eq!(
+            names,
+            vec!["bus".to_owned(), format!("bus{FALLING_EDGE}")],
+            "the falling edge's domain is `n`'s, and `half`'s"
+        );
+        // The later of two delays on `stp` stands.
+        let held = OUTPUT_BUFFER + 5.0 + CLOCK_INSERTION;
+        assert!((timing.capture[4] - held).abs() < 1e-9);
+        assert!((timing.capture[5] - held).abs() < 1e-9);
+        assert!((timing.capture[7] - (OUTPUT_BUFFER + 1.0 + CLOCK_INSERTION)).abs() < 1e-9);
+        assert!((timing.capture[8] - OUTPUT_BUFFER).abs() < 1e-9, "`free`");
+        assert_eq!(timing.output_delay_of(4), Some(5.0));
+        assert_eq!(timing.output_delay_of(7), Some(1.0));
+        assert_eq!(timing.output_delay_of(8), None);
+        assert_eq!(timing.output_delay_of(0), None, "the clock's own pad");
+        assert_eq!(timing.domain[4], PathDomain::Clock(0));
+        assert_eq!(timing.domain[7], PathDomain::Clock(1));
+        assert_eq!(timing.domain[9], PathDomain::Clock(0));
+        assert_eq!(timing.domain[8], PathDomain::Every, "the legacy model's");
+        // What `dat` carries in is where it was.
+        assert_eq!(timing.domain[5], PathDomain::Clock(0));
+        assert_eq!(timing.pin_domain[10], Some(PathDomain::Every));
+        assert_eq!(timing.pin_domain[8], None);
+
+        let checks = crate::fpga::place::endpoint_checks(&netlist, &timing, &[]);
+        let of = |pin: usize| -> Vec<(usize, f64, f64)> {
+            checks
+                .iter()
+                .filter(|c| c.pin == pin)
+                .map(|c| (c.launch, c.at, c.required))
+                .collect()
+        };
+        let close = |got: &[(usize, f64, f64)], want: &[(usize, f64, f64)]| {
+            got.len() == want.len()
+                && got.iter().zip(want).all(|(g, w)| {
+                    g.0 == w.0 && (g.1 - w.1).abs() < 1e-9 && (g.2 - w.2).abs() < 1e-9
+                })
+        };
+        assert!(close(&of(7), &[(0, FF_LAUNCH + held, 10.0)]), "{:?}", of(7));
+        assert!(close(&of(9), &[(0, FF_LAUNCH + held, 10.0)]), "{:?}", of(9));
+        // From the rising edge to the falling one, and back: half the period.
+        let half = FF_LAUNCH + OUTPUT_BUFFER + 1.0 + CLOCK_INSERTION;
+        assert!(close(&of(13), &[(0, half, 5.0)]), "{:?}", of(13));
+        let back = FF_LAUNCH + OUTPUT_BUFFER + 2.0 + CLOCK_INSERTION;
+        assert!(close(&of(15), &[(1, back, 5.0)]), "{:?}", of(15));
+
+        // The same as the constraint is written.
+        let said = output_delay_checks(
+            &netlist,
+            &timing,
+            &[],
+            DelayModel::Legacy,
+            SpeedGrade::Three,
+        );
+        assert_eq!(said.len(), 5, "{said:?}");
+        let stp = said.iter().find(|c| c.pad == "stp$io0").unwrap();
+        assert_eq!((stp.launch, stp.capture, stp.role.as_str()), (0, 0, "dout"));
+        assert!((stp.clock_ns - CLOCK_INSERTION).abs() < 1e-9);
+        assert!((stp.data_ns - FF_LAUNCH).abs() < 1e-9);
+        assert!((stp.buffer_ns - OUTPUT_BUFFER).abs() < 1e-9);
+        assert!((stp.required_ns - 5.0).abs() < 1e-9);
+        let arrival = CLOCK_INSERTION + FF_LAUNCH + OUTPUT_BUFFER;
+        assert!((stp.arrival_ns() - arrival).abs() < 1e-9);
+        assert!((stp.slack_ns() - (5.0 - arrival)).abs() < 1e-9);
+        let half = said.iter().find(|c| c.pad == "half$io0").unwrap();
+        assert_eq!((half.launch, half.capture), (0, 1));
+        assert!((half.required_ns - 4.0).abs() < 1e-9);
+        assert!((half.arrival_ns() - arrival).abs() < 1e-9);
+
+        let unapplied = unapplied_output_delays(&netlist, &constraints, &timing, &names);
+        assert_eq!(unapplied.len(), 2, "{unapplied:?}");
+        assert!(
+            unapplied[0].contains("`set_output_delay -clock other stp` is not applied"),
+            "{unapplied:?}"
+        );
+        assert!(
+            unapplied[1].contains("`set_output_delay -clock bus nothing` names no pad"),
+            "{unapplied:?}"
+        );
+        assert!(output_delay_clocks(&netlist, &timing).is_empty());
+
+        // Under the fitted model the capture carries the clock's margin as
+        // every capture does, a pad with no delay is not timed at all, and
+        // what `dat` carries in is not either.
+        let (fitted, _) = place_timing(
+            &design,
+            top,
+            &netlist,
+            &constraints,
+            DelayModel::Vivado,
+            SpeedGrade::Three,
+        );
+        let f = &VIVADO;
+        let held = f.output_buffer + 5.0 + f.clock_insertion + f.clock_margin;
+        assert!((fitted.capture[4] - held).abs() < 1e-9);
+        assert_eq!(fitted.domain[8], PathDomain::Untimed);
+        assert_eq!(fitted.pin_domain[10], Some(PathDomain::Untimed));
+        let checks = crate::fpga::place::endpoint_checks(&netlist, &fitted, &[]);
+        assert!(
+            checks.iter().all(|c| c.pin != 12 && c.pin != 14),
+            "{checks:?}"
+        );
+        assert_eq!(
+            checks.iter().filter(|c| c.pin == 8 || c.pin == 9).count(),
+            2
+        );
+        let said = output_delay_checks(
+            &netlist,
+            &fitted,
+            &[],
+            DelayModel::Vivado,
+            SpeedGrade::Three,
+        );
+        let stp = said.iter().find(|c| c.pad == "stp$io0").unwrap();
+        assert!((stp.clock_ns - (f.clock_insertion + f.clock_margin)).abs() < 1e-9);
+        assert!((stp.data_ns - f.ff_launch).abs() < 1e-9, "{stp:?}");
+
+        // A clock no global buffer drives is not the clock the figure is
+        // of, and a pad behind it says so.
+        let mut bare = netlist.clone();
+        for clock_pin in [3, 5, 11] {
+            bare.pins[clock_pin].signal = Some(0);
+        }
+        bare.signals[0].sinks = vec![1, 3, 5, 11];
+        bare.signals[1].sinks.clear();
+        let (timing, _) = place_timing(
+            &design,
+            top,
+            &bare,
+            &constraints,
+            DelayModel::Legacy,
+            SpeedGrade::Three,
+        );
+        let remarks = output_delay_clocks(&bare, &timing);
+        assert_eq!(remarks.len(), 1, "{remarks:?}");
+        assert!(
+            remarks[0].starts_with("4 pad(s) an output delay holds are driven by registers whose clock no global buffer drives"),
+            "{remarks:?}"
+        );
     }
 
     /// **A clock's falling edge is a domain of its own, half a period from

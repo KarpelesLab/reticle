@@ -983,14 +983,16 @@ said otherwise:
 | `create_clock -waveform {rise fall}` | applied since 2026-12-12 to the paths between the clock's two edges: the time it is high one way, the rest of the period back. When its first edge comes is not kept, a note |
 | the same with both ends, or `set_multicycle_path -from` alone | kept in `Constraints`, with a warning: the placement cannot tell the paths between two ends apart. A line with several cells at each end is a path for each pair of them (64 by 64 is 4,096), said once. Until 2026-12-12 reading and checking such a line took time quadratic in the design's cells: `get_cells -hier -filter {NAME =~ ...}` compared every cell it found with those before it, and the check looked each end of each pair up among every name of the design. On a full design on a board with an XC7A100T such lines took minutes; they are linear now (`tests/fpga_xdc.rs`) |
 | `set_input_delay -clock` on an input, against a rising edge | applied |
+| `set_output_delay -clock [-max] [-clock_fall] [-add_delay]` on an output or a bidirectional port | applied since 2026-12-12, on the 7-series: the pad is an endpoint of its clock, held to the edge less the delay as the device outside sees it, by one figure for the clock's way in and one for the output buffer (`docs/timing.md`, "Output delays", says what those leave out). **Not compared with Vivado's `report_timing` for a pad.** `-min` alone is read and not checked, a warning once a file |
 | `set_clock_groups`, `set_false_path` between clocks, anything only `-hold` | a note: the placement times no path between two clocks unless both are outputs of one clock manager, and has no hold analysis, so it holds already |
 | `set_false_path -from <clocks> -to <clocks>`, `set_clock_groups` (its three kinds; one group alone is against every other clock), `set_multicycle_path [-setup] [-start\|-end]` and `set_max_delay [-datapath_only]` between two clocks on one clock manager's `CLKOUTn` pins, derived or made by the file | applied since 2026-12-10, to the pair's relation in the placement's timing ([below](#paths-between-one-managers-clocks)): the first two leave the pair's paths untimed, the others change what they are timed against. For a few hours that day they were a warning that nothing applied them |
 | pblocks of `SLICE_` ranges | a region of the tiles at its corners, from the fabric database, and its fabric is loaded; a pblock's cells by register or by instance. Several ranges become their bounding box, with a warning |
 | `KEEP_HIERARCHY` | applied |
 
 **Warned, because only timing or placement can differ:** `-through`, `set_min_delay`,
-`set_output_delay`, an exception naming a clock other than across two, a virtual clock
-and any delay against it, `-clock_fall`, `-add_delay` for a second clock, a
+`set_output_delay -min` (once a file), an exception naming a clock other than across
+two, a virtual clock and any delay against it, an input delay's `-clock_fall`, an output
+delay's `-rise` and `-fall`, `-add_delay` for a second clock, a
 `-waveform` that is not a rise and then a fall inside one period, `-add`, a clock on a bit of a bus or of a register,
 `set_case_analysis` and the other commands that only inform analysis, `LOC` on a
 `SLICE`, `BEL`, `ASYNC_REG`, `DONT_TOUCH`, `CLOCK_DEDICATED_ROUTE`, `MAX_FANOUT`,
@@ -1056,7 +1058,8 @@ A pblock was placed on the real fabric and held every flip-flop it named, inside
 the tiles Vivado says its corners are in. NewAE's `cwhusky_100.xdc`, which is not
 committed, was read once by hand against a stub of the Husky's ports: its 94 pins
 are `examples/husky/husky.rcf`'s 94, with its `USR_ACCESS` line taken out, since
-that line is refused. It gives 38 warnings for `set_output_delay` alone.
+that line is refused. It gave 38 warnings for `set_output_delay` alone, when an
+output delay was not honoured (until 2026-12-12); it has not been read again since.
 
 **Not checked:**
 
@@ -1721,8 +1724,10 @@ each clock's median over Vivado's own flow's figure.
    `counter64` the output's register at column 52 against its pin at 147, and the
    anneal spent its pull on paths Vivado never asks about. `counter64` went from
    6.24 to 4.11 ns (three seeds), `sad`'s `clk_usb` from 3.10 to 2.68, `widemux`
-   4.15 to 3.62; the geometric mean from 1.572 to 1.526. Reticle has no
-   `set_output_delay`, so under the fitted model no output pin is timed.
+   4.15 to 3.62; the geometric mean from 1.572 to 1.526. Reticle had no
+   `set_output_delay` then, so under the fitted model no output pin was timed;
+   since 2026-12-12 one a `set_output_delay` names is (`docs/timing.md`, "Output
+   delays"), and the corpus, which has none, builds the same bitstreams.
 2. **Each routing pass charges a branch's load** (`route::Timing::branch_ps`),
    which the routed report and the next placement already did. Within a seed's
    spread either way (1.526 to 1.532); kept because the pass's analysis and the

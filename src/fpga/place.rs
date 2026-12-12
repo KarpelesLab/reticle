@@ -7166,8 +7166,12 @@ const INPUT_BUDGET_SITES: usize = 16;
 /// inverter between the pad and it — shares that distance with the cell,
 /// each kept within a third so that the two hops fit. A cell keeps at
 /// least [`INPUT_BUDGET_SITES`] sites for each cell of its kind held near
-/// that pad, the nearest, when the budget allows fewer. A design with no
-/// input delays confines nothing.
+/// that pad, the nearest, when the budget allows fewer.
+///
+/// The registers that drive a pad an output delay holds
+/// ([`PlaceTiming::output_delay`]) are confined the same way, by what the
+/// pad's time leaves after its capture. A design with no input delays and
+/// no output delays confines nothing.
 fn confine_to_input_budget(
     netlist: &Netlist,
     graph: &RoutingGraph,
@@ -7181,17 +7185,20 @@ fn confine_to_input_budget(
         let Some(site) = held.fixed else {
             continue;
         };
-        let Some(PathDomain::Clock(domain)) = timing.domain.get(pad).copied() else {
-            continue;
-        };
-        let Some(period) = timing.periods.get(domain) else {
-            continue;
-        };
         let at = graph.sites[site].tile;
         for out in &netlist.instances[pad].pins {
             if pin(*out) != PinTiming::Start {
                 continue;
             }
+            // The pin's own domain: a pad only an output delay holds is in
+            // its clock's domain for what ends at it, and starts nothing
+            // timed.
+            let Some(PathDomain::Clock(domain)) = timing.domain_of_pin(pad, *out) else {
+                continue;
+            };
+            let Some(period) = timing.periods.get(domain) else {
+                continue;
+            };
             let budget = period - timing.launch_at(pad, *out) - timing.wire.0;
             let Some(signal) = netlist.pins[*out].signal else {
                 continue;
@@ -7234,6 +7241,96 @@ fn confine_to_input_budget(
             }
         }
     }
+    // The cells held for a pad's input, which are held as they always were.
+    let for_input: BTreeSet<usize> = targets.iter().map(|(cell, _, _)| *cell).collect();
+    // And the other way: a pad an output delay holds
+    // (`PlaceTiming::output_delay`) must be settled so long before its
+    // clock's edge that the register driving it has only so much wire, which
+    // one connection among a register's many cannot ask for by weight any
+    // more than an input's can. What the pad's time leaves after its own
+    // capture (the output buffer, the delay and the clock's way in), the
+    // register's launch and a connection's fixed part is the distance; a
+    // register behind one cell shares it with the cell as above. The time is
+    // the period, or from a register on the clock's other edge or a related
+    // clock the relation between the two.
+    for (pad, held) in info.iter().enumerate() {
+        let Some(site) = held.fixed else {
+            continue;
+        };
+        if timing.output_delay_of(pad).is_none() {
+            continue;
+        }
+        let at = graph.sites[site].tile;
+        for end in &netlist.instances[pad].pins {
+            if pin(*end) != PinTiming::End {
+                continue;
+            }
+            let Some(PathDomain::Clock(domain)) = timing.domain_of_pin(pad, *end) else {
+                continue;
+            };
+            let Some(period) = timing.periods.get(domain).copied() else {
+                continue;
+            };
+            // What a path launched at `from`, an output of `cell`, has to
+            // reach the pad in.
+            let allowed = |cell: usize, from: usize| -> Option<f64> {
+                match timing.domain_of_pin(cell, from) {
+                    Some(PathDomain::Clock(d)) if d == domain => Some(period),
+                    Some(PathDomain::Clock(d)) => timing
+                        .related
+                        .iter()
+                        .find(|r| r.launch == d && r.capture == domain)
+                        .map(|r| r.setup),
+                    _ => None,
+                }
+            };
+            let driver_of = |input: usize| {
+                netlist.pins[input]
+                    .signal
+                    .and_then(|s| netlist.signals[s].driver)
+            };
+            let Some(driver) = driver_of(*end) else {
+                continue;
+            };
+            let cell = netlist.pins[driver].instance;
+            let capture = timing.capture_at(pad, *end) + timing.wire.0;
+            match pin(driver) {
+                PinTiming::Start => {
+                    if let Some(time) = allowed(cell, driver) {
+                        targets.push((
+                            cell,
+                            at,
+                            (time - capture - timing.launch_at(cell, driver)) / timing.wire.1,
+                        ));
+                    }
+                }
+                PinTiming::Through => {
+                    for input in &netlist.instances[cell].pins {
+                        if netlist.pins[*input].output || pin(*input) != PinTiming::Through {
+                            continue;
+                        }
+                        let Some(first) = driver_of(*input).filter(|d| pin(*d) == PinTiming::Start)
+                        else {
+                            continue;
+                        };
+                        let register = netlist.pins[first].instance;
+                        let Some(time) = allowed(register, first) else {
+                            continue;
+                        };
+                        let tiles = (time
+                            - capture
+                            - timing.cell[cell]
+                            - timing.wire.0
+                            - timing.launch_at(register, first))
+                            / timing.wire.1;
+                        targets.push((cell, at, tiles / 3.0));
+                        targets.push((register, at, tiles / 3.0));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     let mut confine = |cell: usize, at: (u32, u32), tiles: f64, least: usize| {
         if info[cell].fixed.is_some() {
             return;
@@ -7260,6 +7357,20 @@ fn confine_to_input_budget(
             return;
         }
         let mut allowed: Vec<usize> = near[..keep].iter().map(|(_, site)| *site).collect();
+        // A cell held for a pad's output delay that a region holds elsewhere
+        // stays the region's: the sites near the pad are none it may take,
+        // and holding it to them left it nowhere at all, which stopped the
+        // placement. Its path is as late as the region makes it, and the
+        // timing says so.
+        if !for_input.contains(&cell)
+            && let Some((rect, _)) = &info[cell].region
+            && !allowed.iter().any(|site| {
+                let (x, y) = graph.sites[*site].tile;
+                rect.holds(x, y)
+            })
+        {
+            return;
+        }
         allowed.sort_unstable();
         info[cell].allowed = Some(allowed);
         info[cell].soft = true;
@@ -11076,6 +11187,18 @@ pub struct PlaceTiming {
     /// to the registers on the other, where between two clocks of one clock
     /// manager only registers do.
     pub other_edge: Vec<Option<usize>>,
+    /// Per instance, for a pad an output delay holds
+    /// (`constraints::OutputDelay`), that delay in ns: how long before its
+    /// clock's edge at the device outside the pad must be settled. `NaN`, or
+    /// past its end, or empty, is none.
+    ///
+    /// The pad's [`PlaceTiming::capture`] carries the delay already, with the
+    /// output buffer and the clock's own way in from its pad, so no analysis
+    /// reads this to time anything. It says which pads are held: to the
+    /// placement, which keeps the registers that drive them near
+    /// (`confine_to_input_budget`), and to the reports, which name them and
+    /// take the figure apart.
+    pub output_delay: Vec<f64>,
 }
 
 /// Two related domains whose relation a constraint changed: see
@@ -11405,6 +11528,16 @@ impl PlaceTiming {
         values.sort_by(f64::total_cmp);
         values.dedup();
         values
+    }
+
+    /// The output delay `instance`, a pad, is held to
+    /// ([`PlaceTiming::output_delay`]), if it is held to one.
+    #[must_use]
+    pub fn output_delay_of(&self, instance: usize) -> Option<f64> {
+        self.output_delay
+            .get(instance)
+            .copied()
+            .filter(|d| d.is_finite())
     }
 
     /// Whether `a` and `b` are the two edges of one clock
@@ -13256,6 +13389,7 @@ mod tests {
             max_from: Vec::new(),
             max_to: Vec::new(),
             other_edge: Vec::new(),
+            output_delay: Vec::new(),
         };
         (graph, netlist, placement, timing)
     }
@@ -13352,6 +13486,7 @@ mod tests {
             max_from: Vec::new(),
             max_to: Vec::new(),
             other_edge: Vec::new(),
+            output_delay: Vec::new(),
         };
         let mut wire = vec![0.0; netlist.pins.len()];
         wire[end] = 5.6;
@@ -13477,6 +13612,7 @@ mod tests {
             max_from: Vec::new(),
             max_to: Vec::new(),
             other_edge: Vec::new(),
+            output_delay: Vec::new(),
         };
         let mut wire = vec![0.0; netlist.pins.len()];
         wire[end] = 5.6;
@@ -13651,6 +13787,7 @@ mod tests {
             max_from: Vec::new(),
             max_to: Vec::new(),
             other_edge: Vec::new(),
+            output_delay: Vec::new(),
         };
         let wire = vec![0.0; netlist.pins.len()];
         let (_, cut) = path_criticality(&netlist, &timing, &wire);
@@ -14061,6 +14198,7 @@ mod tests {
             max_from: Vec::new(),
             max_to: Vec::new(),
             other_edge: Vec::new(),
+            output_delay: Vec::new(),
         };
         let mut wire = vec![0.0; netlist.pins.len()];
         wire[netlist.signals[0].sinks[0]] = 0.5;
@@ -14188,6 +14326,7 @@ mod tests {
             max_from: Vec::new(),
             max_to: Vec::new(),
             other_edge: Vec::new(),
+            output_delay: Vec::new(),
         };
         let mut wire = vec![0.0; netlist.pins.len()];
         wire[netlist.signals[0].sinks[0]] = 0.5;
@@ -18841,6 +18980,7 @@ mod tests {
             max_from: Vec::new(),
             max_to: Vec::new(),
             other_edge: Vec::new(),
+            output_delay: Vec::new(),
         };
         let mut sites_by_kind: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         for (index, site) in graph.sites.iter().enumerate() {
@@ -18878,6 +19018,232 @@ mod tests {
         // Held for time, which the legaliser may give up rather than fail.
         assert!(info[3].soft && info[4].soft && info[5].soft);
         assert!(!info[6].soft);
+    }
+
+    /// **A register that drives a pad an output delay holds is confined to
+    /// what the pad's budget reaches.** The same row of forty tiles; `pad0`,
+    /// `pad2` and `pad3` in the first, `pad1` in the last. A held pad's
+    /// capture is 8 ns of a 10 ns period and a connection costs 0.1 ns a
+    /// tile, so the register driving `pad0` may sit 20 tiles out. `pad1` is
+    /// driven through a table of 0.5 ns, 15 tiles for the two hops, so the
+    /// table and its register each keep within 5. `pad2` is in the clock's
+    /// domain with no output delay, as a pad an input delay names is, and
+    /// confines nothing. `pad3` is held, and the register driving it is
+    /// assigned a region at the far end: it is left to its region.
+    ///
+    /// Would catch the output side not confined at all, a pad with no output
+    /// delay acted on (which would move every design with input delays), the
+    /// table's delay or the thirds left out, and a register in a region held
+    /// to sites outside it, which stopped the placement of the first design
+    /// this was tried on. Would not catch the estimate's wire costs being
+    /// wrong for a part, nor a path through more than one table, which is
+    /// left to the timing rounds' weights.
+    #[test]
+    fn a_register_driving_a_held_pad_is_confined_to_what_its_budget_reaches() {
+        let mut arch = Arch::new("t", "test", 40, 1);
+        let mut tile = TileType::new("t", "t_tile", 8, 8);
+        let mut wire = |name: String| {
+            tile.wires.push(WireDecl {
+                name: name.clone(),
+                dx: 0,
+                dy: 0,
+            });
+            WireRef::local(name)
+        };
+        let mut bels = Vec::new();
+        for n in 0..4 {
+            let mut pad = BelDecl::new(format!("pad{n}"), "io");
+            pad.pins
+                .push(("dout".to_owned(), wire(format!("pad{n}_i"))));
+            bels.push(pad);
+        }
+        for n in 0..4 {
+            let mut lut = BelDecl::new(format!("lut{n}"), "lut");
+            lut.pins.push(("i0".to_owned(), wire(format!("lut{n}_i"))));
+            lut.pins.push(("o".to_owned(), wire(format!("lut{n}_o"))));
+            bels.push(lut);
+            let mut ff = BelDecl::new(format!("ff{n}"), "ff");
+            ff.pins.push(("q".to_owned(), wire(format!("ff{n}_q"))));
+            bels.push(ff);
+        }
+        tile.bels = bels;
+        arch.tile_types.push(tile);
+        for x in 0..40 {
+            arch.set_tile(x, 0, 0);
+        }
+        let graph = arch.build_graph();
+
+        // f4 -> pad0; f5 -> table 6 -> pad1; f7 -> pad2; f8 -> pad3.
+        let kinds = ["io", "io", "io", "io", "ff", "ff", "lut", "ff", "ff"];
+        let roles: [(usize, &str, bool, usize); 10] = [
+            (4, "q", true, 0),
+            (0, "dout", false, 0),
+            (5, "q", true, 1),
+            (6, "i0", false, 1),
+            (6, "o", true, 2),
+            (1, "dout", false, 2),
+            (7, "q", true, 3),
+            (2, "dout", false, 3),
+            (8, "q", true, 4),
+            (3, "dout", false, 4),
+        ];
+        let mut netlist = Netlist {
+            instances: kinds
+                .iter()
+                .enumerate()
+                .map(|(i, kind)| Instance {
+                    cell: CellId::from_index(i),
+                    name: format!("c{i}"),
+                    primitive: String::new(),
+                    kind: (*kind).to_owned(),
+                    pins: Vec::new(),
+                    pin: None,
+                })
+                .collect(),
+            pins: Vec::new(),
+            signals: (0..5)
+                .map(|i| Signal {
+                    name: format!("s{i}"),
+                    driver: None,
+                    sinks: Vec::new(),
+                })
+                .collect(),
+            off_fabric: Vec::new(),
+            sterilises: Vec::new(),
+            gate_inverted: Vec::new(),
+        };
+        let mut pins = vec![PinTiming::Ignored; roles.len()];
+        for (index, (instance, role, output, signal)) in roles.into_iter().enumerate() {
+            netlist.pins.push(NetPin {
+                instance,
+                port: role.to_uppercase(),
+                bit: 0,
+                role: role.to_owned(),
+                output,
+                signal: Some(signal),
+                constant: None,
+            });
+            netlist.instances[instance].pins.push(index);
+            if output {
+                netlist.signals[signal].driver = Some(index);
+            } else {
+                netlist.signals[signal].sinks.push(index);
+            }
+            pins[index] = match kinds[instance] {
+                "io" => PinTiming::End,
+                "lut" => PinTiming::Through,
+                _ => PinTiming::Start,
+            };
+        }
+        let timing = PlaceTiming {
+            pins,
+            cell: vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0],
+            launch: vec![0.0; 9],
+            capture: vec![8.0, 8.0, 8.0, 8.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            domain: vec![
+                PathDomain::Clock(0),
+                PathDomain::Clock(0),
+                PathDomain::Clock(0),
+                PathDomain::Clock(0),
+                PathDomain::Clock(0),
+                PathDomain::Clock(0),
+                PathDomain::Untimed,
+                PathDomain::Clock(0),
+                PathDomain::Clock(0),
+            ],
+            periods: vec![10.0],
+            wire: (0.0, 0.1, 0.0),
+            rounds: 1,
+            weight: 8.0,
+            exponent: 3,
+            reaches: Vec::new(),
+            cycles: Vec::new(),
+            untimed_from: Vec::new(),
+            untimed_to: Vec::new(),
+            frozen: vec![false; 9],
+            pin_domain: Vec::new(),
+            pin_delays: PinDelays::default(),
+            local_wire: None,
+            local: Vec::new(),
+            clock: Vec::new(),
+            skew: Vec::new(),
+            bel_launch: Vec::new(),
+            clock_region: Vec::new(),
+            region_margin: (0.0, 0.0),
+            region: Vec::new(),
+            related: Vec::new(),
+            excepted: Vec::new(),
+            max_from: Vec::new(),
+            max_to: Vec::new(),
+            other_edge: Vec::new(),
+            output_delay: vec![
+                5.0,
+                5.0,
+                f64::NAN,
+                5.0,
+                f64::NAN,
+                f64::NAN,
+                f64::NAN,
+                f64::NAN,
+                f64::NAN,
+            ],
+        };
+        let mut sites_by_kind: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for (index, site) in graph.sites.iter().enumerate() {
+            sites_by_kind
+                .entry(site.kind.clone())
+                .or_default()
+                .push(index);
+        }
+        let mut info: Vec<Placeable> = (0..9)
+            .map(|i| Placeable {
+                fixed: (i < 4).then(|| {
+                    let x = if i == 1 { 39 } else { 0 };
+                    graph.site_index(&format!("X{x}Y0/pad{i}")).unwrap()
+                }),
+                region: (i == 8).then(|| {
+                    (
+                        Rect {
+                            x0: 30,
+                            y0: 0,
+                            x1: 39,
+                            y1: 0,
+                        },
+                        "far".to_owned(),
+                    )
+                }),
+                macro_index: None,
+                allowed: None,
+                soft: false,
+            })
+            .collect();
+        confine_to_input_budget(&netlist, &graph, &sites_by_kind, &mut info, &timing);
+        let within = |kind: &str, from: u32, tiles: u32| -> Option<Vec<usize>> {
+            Some(
+                sites_by_kind[kind]
+                    .iter()
+                    .copied()
+                    .filter(|s| graph.sites[*s].tile.0.abs_diff(from) <= tiles)
+                    .collect(),
+            )
+        };
+        assert_eq!(info[4].allowed, within("ff", 0, 20), "pad0's register");
+        assert_eq!(info[6].allowed, within("lut", 39, 5), "pad1's table");
+        assert_eq!(info[5].allowed, within("ff", 39, 5), "pad1's register");
+        assert_eq!(info[7].allowed, None, "pad2 has no output delay");
+        assert_eq!(info[8].allowed, None, "pad3's register is its region's");
+        assert!(info[4].soft && info[5].soft && info[6].soft);
+        assert!(!info[7].soft && !info[8].soft);
+
+        // With no output delay at all, nothing: as every design before.
+        let mut none = timing.clone();
+        none.output_delay.clear();
+        for held in &mut info {
+            held.allowed = None;
+            held.soft = false;
+        }
+        confine_to_input_budget(&netlist, &graph, &sites_by_kind, &mut info, &none);
+        assert!(info.iter().all(|i| i.allowed.is_none() && !i.soft));
     }
 
     /// **Buffers that feed one another are seated a cascade apart.** One

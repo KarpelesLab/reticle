@@ -450,12 +450,122 @@ rest:
 | any of them `-through` | **not applied**, a warning (`F0113`) |
 | between clocks (`get_clocks` at both ends, `-from_clock`/`-to_clock`) | the table above |
 | `set_input_delay -clock c [-max] ns <ports>` | honoured: the pad is in `c`'s rising domain, launched that long after the edge less the clock's own insertion. `-clock_fall`, `-rise`, `-fall`, `-reference_pin`, the latency flags, a virtual clock and `-add_delay` against a second clock are each a warning and dropped; `-min` is a note |
-| `set_output_delay` | **not supported**, a warning (`F0113`) at each: under the fitted delay model no output pad is timed at all, so a path from a register to a pad is in no estimate |
+| `set_output_delay -clock c [-max] [-clock_fall] ns <ports>` | honoured since 2026-12-12: what ends at the pad is in `c`'s domain, on the edge named, and must be settled that long before the edge, counted from the clock's edge at the clock's own pad ("Output delays", below). `-add_delay` against the same clock and edge keeps the longer delay; a later line without it takes an earlier one's place. `-rise`, `-fall`, `-reference_pin`, the latency flags, a virtual clock, no `-clock`, and `-add_delay` against a second clock or the other edge are each a warning (`F0113`) and dropped. `-min` alone is read and **not checked**, a warning once a file |
 
-So **delays at pads are half supported**: an input delay against a rising
-edge is, an output delay is not, and an output's path to its pad is untimed
-unless the legacy delay model is asked for, which times every pad in every
-domain against the period.
+## Output delays
+
+A register that drives a pad is read by a device outside the part, which
+counts from an edge of the clock *at the clock's pad* and asks for the
+data some time before the next edge. `set_output_delay -clock c -max d
+<ports>` says how long: the device's setup and the board's delay to it. A
+board with an XC7A100T and a ULPI PHY that supplies a 60 MHz clock (16.667
+ns) and asks 5 ns of setup on what the part drives is `set_output_delay
+-clock ulpi_clk -max 5.0 [get_ports {ulpi_stp ulpi_data[*]}]`, and leaves
+11.667 ns from the clock's edge at its pad to the data settled at its own.
+
+Until 2026-12-12 this was a warning and nothing more, and under the fitted
+delay model no path to a pad was timed at all: such a path could take any
+time and every report passed.
+
+**What the pad is held to.** The pad's inputs (its data, and its
+tristate's enable) end paths in the clock's domain, with a capture of the
+output buffer, the delay, and the clock's way in from its pad to a
+register (`fpga::xray::timing`, `place_timing`). A path to the pad is then
+an endpoint like any other: in the placement's criticalities, the
+router's, the routed estimate and its warning (`F0410`), the latest path,
+and the endpoints file. The registers that drive a held pad, directly or
+through one lookup table, are also kept to the sites its budget reaches,
+as the registers an input delay's pad feeds are
+(`place::confine_to_input_budget`); one a region holds elsewhere stays the
+region's, and is late if the region is far. With `-clock_fall` the pad is
+in the clock's falling-edge domain, and registers on the rising edge reach
+it in the time the clock is high. What the pad carries *into* the fabric
+is not put in a domain by its output delay: that takes an input delay.
+
+**What the flow prints.** Before placing, how many pads are held. After
+the route:
+
+```text
+note: routed output delays: 6 path group(s) to 4 pad(s), 1 late; each arrival is the clock from its pad to a register, the register's clock to the pad's buffer, and the buffer:
+    far$io0.dout (clk): 12.932 ns = 4.691 + 4.967 + 3.274, required by 12.000 ns (the edge less the delay of 8.000 ns), slack -0.932 ns, LATE
+    and 5 more with more slack (`--timing-endpoints` lists every one)
+```
+
+every late one, or the one with least slack when none is. A late pad makes
+its clock late: the estimate counts the pad with the delay in its capture
+(20.93 ns of 20 above), and the warning names the pad as one an output
+delay holds. The endpoints file has a line for each: `output_delay <clock>
+<arrival> <required> <slack> <the clock's way in> <register to buffer>
+<buffer> <delay> <pad>.<pin>`, beside the same paths' `endpoint` lines.
+
+**What is in the arrival, and what is not.** This is the part to read
+before trusting a slack.
+
+| Part of the arrival | Where the figure is from |
+|---|---|
+| the clock from its pad to a register | **one figure a speed grade**, `CLOCK_INSERTION`: 4.2, 4.62 and 5.27 ns at grades 3, 2 and 1 under the fitted model, with the 0.07 ns or so every capture carries for the clock's uncertainty. Grade 3's is Vivado 2026.1's clock delay to the registers of one design of the corpus (`qor/gray_cdc.v`, 4.01 to 4.30 ns: a clock that comes in at a clock-capable pad and through a global buffer on the XC7A100T), and the others that figure scaled as the same registers' clock moved. **It is not this design's clock route**: the pad's road to its buffer is not timed, so a clock that enters far from its buffer is charged the same |
+| where this register's clock is later than the earliest | the die's table of the global clock's arrival by column and clock region (`PlaceTiming::clock`), measured for the XC7A100T and the XC7A35T, up to a quarter of a nanosecond; nothing for another die |
+| the register's clock to output, the cells, the routed connections | as every path's: Vivado's arcs and the routed delays fitted to its timer |
+| the output buffer | **one figure a speed grade**, `OUTPUT_BUFFER`: 3.151, 3.274 and 3.529 ns, Vivado's arc for the corpus's `OBUF`s at `LVCMOS33` with its default drive and slew. **Not the pad's own** standard, drive or slew: a fast slew or a stronger drive is earlier than this, a weaker drive or a slower standard later |
+
+Not in it at all: the board's trace (put it in the delay), and the load on
+the pad.
+
+Three cases where the figure for the clock does not fit, each said by the
+flow as a warning when a held pad is behind such a clock:
+
+- **A clock no global buffer drives.** A clock of fewer than eight clock
+  pins is not given a global buffer, and reaches its registers through
+  general interconnect by a route this timing does not count. The pad may
+  be later than reported by more than the figure. The check does not hold
+  there; `--timing-endpoints` writes each clock's routed arrival at its
+  registers, which is what to add by hand.
+- **A clock manager's output.** The arrival is counted as if the clock
+  came straight from its pad through a global buffer. A manager whose
+  feedback takes the insertion out puts the pad earlier than reported, by
+  up to the figure: the check errs late there, and how much is not known
+  to this flow.
+- **A delay against the pad's clock when the registers are on a manager's
+  output of it** is not applied, and said: the delay is against the clock
+  the registers that drive the pad are on, or that clock's other edge. A
+  path from a register on one output of a manager to a pad held against
+  another is not timed either, as no pad's path across two clocks is.
+
+**A register in the IO tile.** This flow puts a plain register in a slice
+and never in the `OLOGIC` beside its pad, so every held path has a route
+from a slice to the pad. An `ODDR` written by name is in the `OLOGIC`, and
+its pad's delay is checked as any other's, with the `ODDR` timed as a
+slice flip-flop is (its clock to output, and no figure for when the clock
+reaches an IO tile): **the `OLOGIC`'s own clock to output is not in this
+flow's data**, since Project X-Ray's timing files have none for it and
+nothing here measured Vivado's. An `OSERDESE2` is the same.
+
+**Hold is not checked.** A `-min` delay (what the device outside needs
+the data held for, negated) is read and nothing holds a pad to it: this
+flow has no minimum-delay analysis anywhere. It is a warning, once a file.
+What can be said without one: where the clock comes straight from a pad
+through a global buffer, the data leaves the pad after the edge by the
+clock's way in, a clock to output, a route and the buffer, each of them
+positive, so a device that needs its data held for no longer than zero
+after the edge is safe by construction, and one that needs it held for
+several nanoseconds is very likely so. Behind a clock manager that takes
+the insertion out that argument is gone, and nothing here checks it.
+
+**Checked, and not.** That a held pad is an endpoint with the delay, the
+buffer and the clock's way in in its capture, that the two edges are
+told apart, that a pad's input side and a pad with no delay are left as
+they were, that a far register is reported late and a free one is placed
+in time: `fpga::xray::timing`'s and `fpga::place`'s own tests and
+`tests/fpga_xray_output_delay.rs`, against what the flow itself reports.
+**Not measured:** any of it against Vivado's `report_timing` for the same
+pad, or on a part. The two figures are Vivado's for other designs, quoted
+here for this one.
+
+So **delays at pads are supported for setup, against a clock that comes
+in at a pad**: an input delay against a rising edge, an output delay
+against either. A pad with neither is untimed unless the legacy delay
+model is asked for, which times every pad in every domain against the
+period.
 
 ## Test data
 

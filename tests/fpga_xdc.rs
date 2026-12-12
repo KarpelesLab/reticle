@@ -337,6 +337,15 @@ fn translation(dir: &Path, name: &str) -> String {
             delay.clock, delay.delay_ns, delay.ports
         ));
     }
+    for delay in &constraints.output_delays {
+        out.push_str(&format!(
+            "output_delay {}{} {:.3} {:?}\n",
+            delay.clock,
+            if delay.falling { " falling" } else { "" },
+            delay.delay_ns,
+            delay.ports
+        ));
+    }
     for region in &constraints.site_regions {
         out.push_str(&format!(
             "site_region {} {} {} {} {}\n",
@@ -420,6 +429,7 @@ fn nothing_is_dropped_in_silence() {
             .chain(constraints.multicycle_paths.iter().map(|m| m.path.span))
             .chain(constraints.max_delays.iter().map(|m| m.path.span))
             .chain(constraints.input_delays.iter().map(|d| d.span))
+            .chain(constraints.output_delays.iter().map(|d| d.span))
             .chain(constraints.clocks.iter().map(|d| d.span))
             .map(|span| line_of(&c.text, span.start))
             .collect();
@@ -430,6 +440,97 @@ fn nothing_is_dropped_in_silence() {
                 panic!("{name}:{number}: `{line}` is neither kept nor spoken of");
             }
         }
+    }
+}
+
+/// **An output delay is kept with its clock, its edge and its ports, and each
+/// form that is not says so.** Against the fixture design: a plain one and a
+/// `-max` are kept; `-clock_fall` is kept as the falling edge's; a later one
+/// on the same port stands beside the earlier (the timing takes the later);
+/// `-add_delay` against the same clock keeps the longer of the two (a note
+/// for the shorter) and against a second clock or the other edge is dropped
+/// with a warning; `-min` alone is a
+/// warning on the first and nothing on the rest; `-rise`, no `-clock` and a
+/// virtual clock are each a warning and dropped.
+///
+/// Would catch a flag read as another, the `-min` said at every pad of a
+/// bus, a delay against a clock that has no net kept, and one dropped with
+/// no word. Would not catch what the timing makes of a kept one, which
+/// `fpga::xray::timing`'s own test and `tests/fpga_xray_output_delay.rs`
+/// are for.
+#[test]
+fn an_output_delay_is_kept_or_spoken_of() {
+    let Some(dir) = fixtures() else { return };
+    let mut map = SourceMap::new();
+    let mut diags = Diagnostics::new();
+    let (design, top) = elaborate(&mut map, &[dir.join("design.v")], &mut diags);
+    assert!(!diags.has_errors(), "{}", diags.render(&map));
+    let text = "\
+create_clock -period 10 [get_ports clk]
+create_clock -period 7 -name c2 [get_ports clk2]
+create_clock -period 20 -name virt
+set_output_delay -clock clk 2 [get_ports so]
+set_output_delay -clock clk -max 5.0 [get_ports {y0 y1}]
+set_output_delay -clock clk -min -1 [get_ports {y0 y1}]
+set_output_delay -clock clk -min 0 [get_ports so]
+set_output_delay -clock clk -clock_fall -max 1.5 [get_ports y2]
+set_output_delay -clock clk -max 3 -add_delay [get_ports {y0 y1}]
+set_output_delay -clock clk -max 6 -add_delay [get_ports y1]
+set_output_delay -clock c2 -max 1 -add_delay [get_ports y0]
+set_output_delay -clock clk -clock_fall -max 1 -add_delay [get_ports y1]
+set_output_delay -clock clk -rise 1 [get_ports y3]
+set_output_delay 1 [get_ports y3]
+set_output_delay -clock virt 1 [get_ports y3]
+set_output_delay -clock clk -max 4 [get_ports io1]
+";
+    let file = map.add("t.xdc", text).expect("it fits");
+    let constraints = Constraints::parse_xdc(text, file, &design, top, &mut diags);
+    let kept: Vec<String> = constraints
+        .output_delays
+        .iter()
+        .map(|d| {
+            format!(
+                "{}:{}{} {:.1} {:?}",
+                line_of(text, d.span.start),
+                d.clock,
+                if d.falling { " falling" } else { "" },
+                d.delay_ns,
+                d.ports
+            )
+        })
+        .collect();
+    assert_eq!(
+        kept,
+        [
+            "4:clk 2.0 [\"so\"]",
+            "5:clk 5.0 [\"y0\", \"y1\"]",
+            "8:clk falling 1.5 [\"y2\"]",
+            "10:clk 6.0 [\"y1\"]",
+            "16:clk 4.0 [\"io1\"]",
+        ],
+        "{}",
+        diags.render(&map)
+    );
+    let said: Vec<(usize, String)> = diags
+        .iter()
+        .filter(|d| d.message.contains("set_output_delay"))
+        .map(|d| (line_of(text, d.labels[0].span.start), d.message.clone()))
+        .collect();
+    let lines: Vec<usize> = said.iter().map(|(line, _)| *line).collect();
+    assert_eq!(lines, [6, 9, 11, 12, 13, 14, 15], "{said:?}");
+    for (line, words) in [
+        (6, "`set_output_delay -min` is read and not checked"),
+        (9, "`set_output_delay -add_delay` of no more than the delay"),
+        (11, "`set_output_delay -add_delay` against a second clock"),
+        (12, "`set_output_delay -add_delay` against a second clock"),
+        (13, "`set_output_delay -rise` is not honoured"),
+        (14, "`set_output_delay` with no `-clock` is not honoured"),
+        (15, "`set_output_delay -clock virt` is not honoured"),
+    ] {
+        assert!(
+            said.iter().any(|(l, m)| *l == line && m.contains(words)),
+            "line {line}: no `{words}` in {said:?}"
+        );
     }
 }
 

@@ -70,8 +70,8 @@ use std::fmt::Write as _;
 
 use super::constraints::{
     ClockDef, ClockException, ClockExceptionKind, ClockName, Constraints, InputDelay, IoAttrs,
-    MaxDelay, MulticyclePath, Origin, PathSpec, PinAssignment, RegionAssignment, SiteRegion,
-    matches_glob, written_nets,
+    MaxDelay, MulticyclePath, Origin, OutputDelay, PathSpec, PinAssignment, RegionAssignment,
+    SiteRegion, matches_glob, written_nets,
 };
 use super::xc7::options::{BitstreamOptions, option_table};
 use crate::diag::{Diagnostic, Diagnostics, Severity};
@@ -752,6 +752,7 @@ impl XdcReading {
             diags,
             out: Constraints::new(),
             kept_clocks: Vec::new(),
+            min_output_said: false,
         }
         .run()
     }
@@ -4063,6 +4064,9 @@ struct Translate<'a> {
     out: Constraints,
     /// Names of the clocks that became a [`ClockDef`].
     kept_clocks: Vec<String>,
+    /// Whether a `set_output_delay -min` has been said not to be checked:
+    /// once a file, since a bus has one for every pad.
+    min_output_said: bool,
 }
 
 impl Translate<'_> {
@@ -4095,13 +4099,7 @@ impl Translate<'_> {
                      so this is dropped",
                 ),
                 "set_input_delay" => self.input_delay(read),
-                "set_output_delay" => self.warn(
-                    read.span,
-                    "`set_output_delay` is not honoured: Reticle's timing has no output delays, \
-                     so the paths to this pad are not held to one (on the 7 series they are \
-                     not timed at all, except under the legacy delay model, which holds them \
-                     to the period)",
-                ),
+                "set_output_delay" => self.output_delay(read),
                 _ => self.clock_groups(read),
             }
         }
@@ -4805,6 +4803,120 @@ impl Translate<'_> {
         self.out.input_delays.push(InputDelay {
             clock: clock.name.clone(),
             delay_ns: read.value.unwrap_or(0.0),
+            ports: names,
+            span,
+        });
+    }
+
+    /// A `set_output_delay`: how long before an edge of its clock the pads it
+    /// names must be settled ([`OutputDelay`]).
+    ///
+    /// Honoured: `-clock`, `-max` (and neither `-max` nor `-min`, which is
+    /// both), `-clock_fall`, and `-add_delay` against the clock and edge the
+    /// pad has already, where the longer delay stands. A later one without
+    /// `-add_delay` takes an earlier one's place, as Vivado has it. `-min`
+    /// alone is read and not checked, said once a file. Dropped with a
+    /// warning: no `-clock`, `-rise`, `-fall`, `-reference_pin`, the latency
+    /// flags, a clock with no net here, and `-add_delay` against a second
+    /// clock or the clock's other edge.
+    fn output_delay(&mut self, read: &TimingRead) {
+        let span = read.span;
+        let has = |flag: &str| read.flags.iter().any(|f| f == flag);
+        let Some(clock) = read.clock.first() else {
+            self.warn(
+                span,
+                "`set_output_delay` with no `-clock` is not honoured: Vivado works one out, and \
+                 Reticle does not",
+            );
+            return;
+        };
+        for flag in [
+            "-rise",
+            "-fall",
+            "-reference_pin",
+            "-network_latency_included",
+            "-source_latency_included",
+        ] {
+            if has(flag) {
+                self.warn(
+                    span,
+                    format!(
+                        "`set_output_delay {flag}` is not honoured: Reticle's holds one delay \
+                         before an edge of a clock that reaches the part at a pad, for both \
+                         ways the data may change, so this one is dropped"
+                    ),
+                );
+                return;
+            }
+        }
+        if has("-min") && !has("-max") {
+            if !self.min_output_said {
+                self.min_output_said = true;
+                self.warn(
+                    span,
+                    "`set_output_delay -min` is read and not checked: Reticle's timing has no \
+                     hold analysis, so nothing holds an output to the hold time of what it \
+                     drives (said once; every other `-min` of this file is the same)",
+                );
+            }
+            return;
+        }
+        if !self.kept_clocks.contains(&clock.name) {
+            self.warn(
+                span,
+                format!(
+                    "`set_output_delay -clock {}` is not honoured: that clock has no net here \
+                     (a virtual clock, or one dropped above), so this pad is not timed",
+                    clock.name
+                ),
+            );
+            return;
+        }
+        let falling = has("-clock_fall");
+        let delay_ns = read.value.unwrap_or(0.0);
+        let ports: Vec<&Object> = read.objects.iter().collect();
+        let mut names = self.port_names(&ports);
+        if has("-add_delay") {
+            // The delays an earlier line gave each of these pads.
+            let earlier: Vec<&OutputDelay> = self
+                .out
+                .output_delays
+                .iter()
+                .filter(|d| d.ports.iter().any(|p| names.contains(p)))
+                .collect();
+            if earlier
+                .iter()
+                .any(|d| d.clock != clock.name || d.falling != falling)
+            {
+                self.warn(
+                    span,
+                    "`set_output_delay -add_delay` against a second clock, or the other edge of \
+                     the first, is not honoured: Reticle's holds a pad to one edge of one clock, \
+                     so this one is dropped and the earlier one stands",
+                );
+                return;
+            }
+            // Against the same edge of the same clock the longer delay is
+            // the one to meet.
+            let longer: Vec<String> = earlier
+                .iter()
+                .filter(|d| d.delay_ns >= delay_ns)
+                .flat_map(|d| d.ports.iter().cloned())
+                .collect();
+            names.retain(|n| !longer.contains(n));
+            if names.is_empty() {
+                self.note(
+                    span,
+                    "`set_output_delay -add_delay` of no more than the delay these pads have \
+                     against the same edge changes nothing: the longer one is the one to meet",
+                );
+                return;
+            }
+        }
+        self.out.output_delays.push(OutputDelay {
+            clock: clock.name.clone(),
+            delay_ns,
+            falling,
             ports: names,
             span,
         });

@@ -35,9 +35,7 @@ bitstream_option CONFIG_VOLTAGE=3.3
 8: warning F0113 `set_input_delay -clock virt` is not honoured: that clock has no net here, so this pad is timed in every domain from its buffer alone
 9: warning F0113 `set_input_delay -clock_fall` is not honoured: Reticle's holds a delay after a rising edge of a clock, so this one is dropped
 11: warning F0113 `set_input_delay -add_delay` against a second clock is not honoured: Reticle's holds a pad in one domain, so this one is dropped
-15: warning F0113 `set_output_delay` is not honoured: Reticle's timing has no output delays, so the paths to this pad are not held to one (on the 7 series they are not timed at all, except under the legacy delay model, which holds them to the period)
-16: warning F0113 `set_output_delay` is not honoured: Reticle's timing has no output delays, so the paths to this pad are not held to one (on the 7 series they are not timed at all, except under the legacy delay model, which holds them to the period)
-17: warning F0113 `set_output_delay` is not honoured: Reticle's timing has no output delays, so the paths to this pad are not held to one (on the 7 series they are not timed at all, except under the legacy delay model, which holds them to the period)
+17: warning F0113 `set_output_delay -min` is read and not checked: Reticle's timing has no hold analysis, so nothing holds an output to the hold time of what it drives (said once; every other `-min` of this file is the same)
 clock clk on clk period 10.000
 clock c2 on clk2 period 7.000
 input_delay clk 2.000 ["rst"]
@@ -46,6 +44,8 @@ input_delay clk 1.000 ["a$io2"]
 input_delay clk 1.000 ["a$io3"]
 input_delay clk 1.000 ["be$io3"]
 input_delay clk 2.500 ["hi"]
+output_delay clk 2.000 ["so"]
+output_delay clk 2.000 ["y0"]
 == exceptions
 6: warning F0113 `set_false_path` with both `-from` and `-to` is kept and not applied by the timing-driven placement, which cannot tell the paths between two ends apart
 8: note F0114 `set_false_path` between clocks needs nothing done here: Reticle's placement times no path between two clocks unless both are outputs of one clock manager

@@ -473,8 +473,10 @@ fn a_maximum_delay_on_cells_is_held_after_the_route() {
 }
 
 /// **A path constraint the timing does not apply says so.** From an XDC:
-/// one naming both ends, a multicycle path by its start, a minimum delay and
-/// an output delay are each a warning (`F0113`) naming the command. From a
+/// one naming both ends, a multicycle path by its start and a minimum delay
+/// are each a warning (`F0113`) naming the command (an output delay was a
+/// fourth until 2026-12-12, and is honoured now:
+/// `tests/fpga_xray_output_delay.rs`). From a
 /// `.rcf`: one naming both ends, a multicycle path by its start, and an end
 /// that no cell of the placed design answers to, each a warning of the flow.
 /// The design is built and timed as without them.
@@ -487,14 +489,12 @@ fn a_constraint_that_is_not_applied_says_so() {
         + "set_max_delay 2.0 -from [get_cells {a_reg[*]}] -to [get_cells {p_reg[*]}]\n\
            set_multicycle_path 2 -setup -from [get_cells {a_reg[*]}]\n\
            set_min_delay 1.0 -from [get_cells {a_reg[*]}]\n\
-           set_output_delay -clock clk 2.0 [get_ports q]\n\
            set_false_path -from [get_cells {a_reg[*]}] -to [get_cells {p_reg[*]}]\n";
     let built = build(&root, "edges_refused_xdc", DESIGN, "t.xdc", &text);
     for said in [
         "`set_max_delay` with both `-from` and `-to` is kept and not applied",
         "`set_multicycle_path -from` alone is kept and not applied",
         "`set_min_delay` is not honoured",
-        "`set_output_delay` is not honoured",
         "`set_false_path` with both `-from` and `-to` is kept and not applied",
     ] {
         assert!(built.log.contains(said), "no `{said}`:\n{}", built.log);

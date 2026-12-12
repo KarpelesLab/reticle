@@ -251,8 +251,9 @@ pub use replicate::{MOST_READERS, Replication, SHARE, copies, replicate_wide_fan
 pub use sites::SiteCoverage;
 pub use thru::{RouteThroughMode, RouteThroughReport, route_through_room};
 pub use timing::{
-    FALLING_EDGE, Unapplied, bel_launch, clock_arrival, clock_arrival_ps, clock_margins,
-    clock_of_domain, place_timing, place_timing_on_sites, unapplied_exceptions, unnamed_clocks,
+    FALLING_EDGE, OutputDelayCheck, Unapplied, bel_launch, clock_arrival, clock_arrival_ps,
+    clock_margins, clock_of_domain, output_delay_checks, output_delay_clocks, place_timing,
+    place_timing_on_sites, unapplied_exceptions, unapplied_output_delays, unnamed_clocks,
 };
 pub use vivado::{
     VivadoExportError, VivadoImplementation, internal_references, vivado_implementation,

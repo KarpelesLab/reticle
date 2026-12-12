@@ -51,9 +51,9 @@
 //! # What they would not
 //!
 //! Anything on silicon. A path the analysis does not see — a clock domain
-//! crossing, an input or output pin's timing (the 7-series flow has no
-//! `set_output_delay`; the iCE40 analysis times no pin), hold — is not in
-//! these figures, and nor is the ECP5's time at all.
+//! crossing, an input or output pin's timing (the 7-series flow times a pin
+//! only when an input or output delay names it; the iCE40 analysis times no
+//! pin), hold — is not in these figures, and nor is the ECP5's time at all.
 //!
 //! Each test skips, saying why, when its fabric database is not in the
 //! cache: `reticle fetch prjxray-db`, `reticle fetch icestorm`,
