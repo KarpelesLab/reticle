@@ -121,15 +121,15 @@ pub enum CellKind {
     MemRdPort {
         /// The memory read.
         mem: MemoryId,
-        /// True when the read is registered on `clk` (with `en`).
+        /// True when the read is registered on the rising edge of `clk` (with `en`).
         clocked: bool,
     },
     /// A write port of a memory.
     MemWrPort {
         /// The memory written.
         mem: MemoryId,
-        /// True when the write happens on `clk`; otherwise whenever `en` is
-        /// high.
+        /// True when the write happens on the rising edge of `clk`,
+        /// otherwise whenever `en` is high.
         clocked: bool,
     },
     /// A k-input lookup table; `init` bit `i` is the output for input `i`.

@@ -22,7 +22,9 @@
 //!   flip-flop plus an unclocked port.
 //! - **Memory writes** (`mem[a] <= d`, `memwrite`) become `memwr` ports,
 //!   clocked in sequential processes, with the enable derived from the
-//!   path condition. Memory reads in continuous assigns become unclocked
+//!   path condition. Clocked ports sample a rising edge, so falling-edge
+//!   reads and writes share an inverted clock.
+//!   Memory reads in continuous assigns become unclocked
 //!   `memrd` ports too, so no `MemRead` expression survives.
 //! - **`initial`** blocks that only assign constants set the `init`
 //!   attribute of the nets and the initial contents of memories. A
@@ -113,6 +115,7 @@ impl Pass for ProcLower {
         let reads: Vec<BTreeSet<NetId>> = processes.values().map(|p| process_reads(m, p)).collect();
         let base_external = external_reads(m);
         let mut kept = Vec::new();
+        let mut inverted_clocks = BTreeMap::new();
         for (i, process) in processes.values().enumerate() {
             if let ProcessKind::Sensitive(nets) = &process.kind {
                 let missing: Vec<String> = reads[i]
@@ -146,6 +149,7 @@ impl Pass for ProcLower {
                 files: self.files.as_deref(),
                 external: &external,
                 kept: is_kept(&process.attrs),
+                inverted_clocks: &mut inverted_clocks,
             };
             let ok = match &process.kind {
                 ProcessKind::Initial => ctx.lower_initial(process),
@@ -215,6 +219,9 @@ struct Ctx<'a> {
     /// True when the process carries a `keep`, which then has to move onto
     /// the cells and assigns lowering leaves in its place.
     kept: bool,
+    /// The falling-edge memory ports of a clock share one clock net,
+    /// including ports from different processes.
+    inverted_clocks: &'a mut BTreeMap<NetId, (CellId, ExprId)>,
 }
 
 /// The plan for one register.
@@ -498,6 +505,30 @@ impl Ctx<'_> {
         cell
     }
 
+    /// Memory ports always sample a rising edge. Use a real net so
+    /// scalarisation, compiled simulation and mapping all see the same
+    /// clock. Flip-flops have their own polarity and keep the source net.
+    fn memory_clock(&mut self, clock: Edge, clk: ExprId, span: Span) -> ExprId {
+        if clock.polarity == Polarity::Pos {
+            return clk;
+        }
+        let (cell, inv) = *self.inverted_clocks.entry(clock.net).or_insert_with(|| {
+            let name = format!("{}$mem_inv", self.m.nets[clock.net].name);
+            let net = add_wire(self.m, &name, crate::ir::Type::bit(), span);
+            let cell = add_cell(
+                self.m,
+                &name,
+                CellKind::Not,
+                vec![("a", clk)],
+                vec![("y", net)],
+                span,
+            );
+            (cell, mk_net(self.m, net, span))
+        });
+        self.keep_cell(cell);
+        inv
+    }
+
     fn lower_seq(
         &mut self,
         process: &Process,
@@ -601,12 +632,13 @@ impl Ctx<'_> {
                 && uses.get(&data).copied().unwrap_or(0) == 1
             {
                 let en = en_expr.unwrap_or_else(|| mk_bit(self.m, true, plan.span));
+                let mem_clk = self.memory_clock(clock, clk, span);
                 let c = &mut self.m.cells[*cell];
                 let CellKind::MemRdPort { mem, .. } = c.kind else {
                     unreachable!("read port cell")
                 };
                 c.kind = CellKind::MemRdPort { mem, clocked: true };
-                c.inputs.push((crate::ir::Name::new("clk"), clk));
+                c.inputs.push((crate::ir::Name::new("clk"), mem_clk));
                 c.inputs.push((crate::ir::Name::new("en"), en));
                 c.outputs = vec![(crate::ir::Name::new("data"), plan.net)];
                 c.span = plan.span;
@@ -657,6 +689,7 @@ impl Ctx<'_> {
             stats.bump("flip-flops", 1);
         }
         for (w, reset) in mem_writes.iter().zip(mem_resets) {
+            let mem_clk = self.memory_clock(clock, clk, span);
             match reset {
                 Some((net, active_high)) => {
                     // The port's enable is the reset net itself, as it is
@@ -667,14 +700,14 @@ impl Ctx<'_> {
                     // (`refuse_async_memory_resets`).
                     let en = mk_net(self.m, net, w.span);
                     let w = MemWrite { en, ..w.clone() };
-                    let cell = self.write_port(&w, Some(clk));
+                    let cell = self.write_port(&w, Some(mem_clk));
                     self.m.cells[cell]
                         .attrs
                         .set(ASYNC_RESET_ATTR, i64::from(active_high));
                     stats.bump("asynchronous memory resets", 1);
                 }
                 None => {
-                    self.write_port(w, Some(clk));
+                    self.write_port(w, Some(mem_clk));
                 }
             }
             stats.bump("memory write ports", 1);
