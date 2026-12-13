@@ -216,12 +216,31 @@ the same snapshot of memory files. A proof therefore cannot detect a bug
 shared by those paths. Compare source and netlist simulations to check
 clock edges, memory ordering and startup behaviour.
 
+The strict equivalence check also compares matched state. An unknown
+initial bit is free on each side. For a register initialised to `2'b1x`,
+the checker can choose `11` for the reference and `10` for the result
+and report `S0031` for state at frame zero, even when both drive the
+same known high bit. Inspect the state and output columns of the trace
+separately.
+
 With `--lut` or `--gates`, the same flag also checks the mapped logic
 against the AIG it came from. `reticle fpga --verify` requests the LUT
 mapping check in the device flow. This check covers the combinational
 mapping step only. Primitive inference, placement, routing and the final
 bitstream remain outside its scope. A mapping mismatch fails synthesis.
 An inconclusive mapping check produces a warning.
+
+Check design assertions on the generic netlist before gate mapping.
+The mapping check has the library's truth tables. A later `reticle verify`
+on the emitted gate netlist can encounter an unmodelled black box such as
+`NOR2` and return `F0006`. For example, the following commands check
+both the property and the mapping of the `mutex.v` example above.
+
+```sh
+reticle synth --output mutex.rtl mutex.v
+reticle verify --expect-asserts 1 mutex.rtl
+reticle synth --gates --verify --output gates.rtl mutex.v
+```
 
 A mapper that covered one cone wrongly therefore emitted wrong logic and
 every test still passed. That happened: `ip/usb/usb_cdc_acm`'s CDC descriptor
