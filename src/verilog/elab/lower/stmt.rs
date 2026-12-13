@@ -34,6 +34,68 @@ use super::super::types::{self, Enumeration, Packed, Range, VType, bits_needed};
 use super::super::width::{self, Info};
 use super::{Ctx, Lowerer, Sink};
 
+/// A single diagnostic on failure. Ordinary elaboration has a special
+/// representation for a direct `$error(...)`. Formal lowering can also
+/// recognise the no-parentheses spelling and a plain single-statement block.
+fn error_action(stmt: &Stmt, formal: bool) -> Option<&[ast::Arg]> {
+    let stmt = match &stmt.kind {
+        AstStmt::Block(b) if formal && b.label.is_none() => {
+            let [only] = b.stmts.as_slice() else {
+                return None;
+            };
+            only
+        }
+        _ => stmt,
+    };
+    let AstStmt::Expr(e) = &stmt.kind else {
+        return None;
+    };
+    match &e.kind {
+        ExprKind::SystemIdent(id) if formal && id.name == "error" => Some(&[]),
+        ExprKind::Call { callee, args } if matches!(&callee.kind, ExprKind::SystemIdent(id) if id.name == "error") => {
+            Some(args)
+        }
+        _ => None,
+    }
+}
+
+/// The message disappears when its assertion becomes a formal property.
+/// Check it before expression lowering can inline a function or turn an
+/// increment into a separate, unconditional assignment.
+fn diagnostic_args(args: &[ast::Arg]) -> bool {
+    args.iter()
+        .all(|a| a.name.is_none() && a.value.as_ref().is_some_and(diagnostic_value))
+}
+
+fn diagnostic_value(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Literal(_) | ExprKind::Ident(_) => true,
+        ExprKind::Scoped { scope: base, .. }
+        | ExprKind::Member { base, .. }
+        | ExprKind::Unary { operand: base, .. } => diagnostic_value(base),
+        ExprKind::Index { base, index } => diagnostic_value(base) && diagnostic_value(index),
+        ExprKind::Range {
+            base, left, right, ..
+        } => diagnostic_value(base) && diagnostic_value(left) && diagnostic_value(right),
+        ExprKind::Binary { lhs, rhs, .. } => diagnostic_value(lhs) && diagnostic_value(rhs),
+        ExprKind::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+        } => diagnostic_value(cond) && diagnostic_value(then_expr) && diagnostic_value(else_expr),
+        ExprKind::Concat(elems) => elems.iter().all(diagnostic_value),
+        ExprKind::Replicate { count, elems } => {
+            diagnostic_value(count) && elems.iter().all(diagnostic_value)
+        }
+        ExprKind::Call { callee, args } => {
+            matches!(&callee.kind, ExprKind::SystemIdent(id)
+                if matches!(id.name.as_str(), "sformatf" | "signed" | "unsigned"))
+                && diagnostic_args(args)
+        }
+        _ => false,
+    }
+}
+
 /// True when `body` contains a `return` that is not its final statement,
 /// so the inlined body needs a "has returned" flag.
 pub(super) fn has_early_return(body: &[Stmt]) -> bool {
@@ -2248,39 +2310,38 @@ impl<'cx, 'ast> Lowerer<'cx, 'ast> {
                 .unsupported(span, &format!("`{}`", a.kind.as_str()));
             return;
         }
-        // The normal elaboration below loses deferral and turns action
-        // blocks into ordinary conditionals. Reject them while the source
-        // still identifies the assertion.
-        if self.env.cx.opts.lower_assertions {
+        let formal = self.env.cx.opts.lower_assertions;
+        let error_args = match &a.else_stmt {
+            None => Some(None),
+            Some(fail) => error_action(fail, formal).map(Some),
+        };
+        // The normal elaboration below loses deferral and turns general
+        // action blocks into ordinary conditionals. Check the source form
+        // before either transformation.
+        if formal {
             if a.deferred.is_some() {
                 self.env
                     .unsupported(span, "a deferred immediate assertion in formal lowering");
                 return;
             }
-            if a.then_stmt.is_some() || a.else_stmt.is_some() {
+            if a.then_stmt.is_some() || error_args.is_none() {
                 self.env.unsupported(
                     span,
-                    "an immediate assertion with actions in formal lowering",
+                    "an assertion action in formal lowering (only a failure `$error` is supported)",
+                );
+                return;
+            }
+            if let Some(Some(args)) = error_args
+                && !diagnostic_args(args)
+            {
+                self.env.unsupported(
+                    span,
+                    "a complex or potentially side-effecting `$error` argument in formal lowering",
                 );
                 return;
             }
         }
         let c = self.expr_bit(cond, &mut Sink::Proc(out));
-        // With no pass action and no fail action but `$error`, the
-        // assertion is one statement; the message with none is xsim's.
-        let error_args = match &a.else_stmt {
-            None => Some(None),
-            Some(else_stmt) => match &else_stmt.kind {
-                AstStmt::Expr(e) => match &e.kind {
-                    ExprKind::Call { callee, args } => match &callee.kind {
-                        ExprKind::SystemIdent(id) if id.name == "error" => Some(Some(args)),
-                        _ => None,
-                    },
-                    _ => None,
-                },
-                _ => None,
-            },
-        };
         if a.then_stmt.is_none()
             && let Some(args) = error_args
         {

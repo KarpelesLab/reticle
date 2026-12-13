@@ -121,7 +121,7 @@ fn the_frontend_rejects_actions_and_deferral_before_they_lose_their_identity() {
     for assertion in [
         "assert #0 (a);",
         "assert final (a);",
-        "assert (a) else $error(\"bad\");",
+        "assert (a) else begin $error(\"bad\"); y = 0; end",
         "assert (a) y = 1; else y = 0;",
     ] {
         let text = format!("module m(input a, output reg y); always_comb {assertion} endmodule");

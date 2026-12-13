@@ -102,8 +102,10 @@ pub struct ElabOptions {
     /// variable may be driven by a continuous assignment.
     pub dialect: Dialect,
     /// Reject immediate assertions whose timing or actions cannot be
-    /// retained for formal lowering. Enable together with
-    /// `SynthOptions::lower_assertions` when synthesising assertions.
+    /// retained for formal lowering. The only supported action is a
+    /// failure `$error` with side-effect-free diagnostic arguments.
+    /// Enable together with `SynthOptions::lower_assertions` when
+    /// synthesising assertions.
     pub lower_assertions: bool,
 }
 
