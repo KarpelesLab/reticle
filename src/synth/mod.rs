@@ -185,7 +185,8 @@ pub struct SynthOptions {
     /// initial contents ([`crate::ir::Memory::init`]). The library does no
     /// I/O: without a provider every such load is skipped with warning
     /// `S0018`, which names the file. The simulator reads through the same
-    /// trait ([`crate::ir::memfile`]).
+    /// trait ([`crate::ir::memfile`]). When verifying equivalence, each
+    /// file is read once per synthesis run and shared with the reference.
     pub files: Option<Rc<dyn FileProvider>>,
     /// Lift a register's hold through the net it is behind, and read what a
     /// register with an enable loads on a cycle its enable is low as a
@@ -411,6 +412,8 @@ pub fn run(design: &mut Design, options: &SynthOptions, diags: &mut Diagnostics)
         None
     };
 
+    #[cfg(feature = "formal")]
+    let options = &verify::snapshot_files(options);
     let lowered = run_pass(&proc::ProcLower::new(options), design, options, diags);
     stats.passes.push(("proc_lower".to_owned(), lowered));
 
@@ -494,7 +497,8 @@ fn verify_synthesis(
         if module.blackbox {
             continue;
         }
-        let report = verify::check_synthesis(before, design, id, &vopts);
+        let report =
+            verify::check_synthesis_with_files(before, design, id, &vopts, options.files.clone());
         if !report.passed() {
             let severity = if report.inconclusive() {
                 Diagnostic::warning(format!(

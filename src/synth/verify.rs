@@ -55,6 +55,14 @@
 //! it did, a design whose split register is not an output whole could be
 //! inconclusive here.
 //!
+//! # Memory initialisation
+//!
+//! With [`SynthOptions::verify_equivalence`], synthesis and the reference
+//! share a snapshot of each file as it is first read. A separate check of
+//! a design using `$readmemh` or `$readmemb` should pass the same contents
+//! to [`check_synthesis_with_files`]. If a load cannot be completed, the
+//! reference reports `S0018` and the verdict is inconclusive.
+//!
 //! # When the answer is not a proof
 //!
 //! [`SynthVerifyReport::inconclusive`] is true when the checker could not
@@ -90,16 +98,51 @@
 //! that assign every output on every path — which is what synthesisable
 //! RTL should do — are unaffected.
 
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::rc::Rc;
 
 use crate::diag::{Diagnostic, Diagnostics};
 use crate::formal::equiv::{EquivOptions, EquivOutcome, check_equivalent};
+use crate::ir::memfile::FileProvider;
 use crate::ir::{Design, ModuleId, Name};
 use crate::synth::proc::ProcLower;
 use crate::synth::{FsmEncoding, Pass, SynthOptions};
 
 /// Appended to the reference module's name inside the combined design.
 const REFERENCE_SUFFIX: &str = "$golden";
+
+/// The two lowerings must see the same file even if its source changes
+/// between them. Remember missing files too. The cache lives for one run.
+struct Snapshot {
+    source: Rc<dyn FileProvider>,
+    images: RefCell<BTreeMap<String, Option<String>>>,
+}
+
+impl FileProvider for Snapshot {
+    fn read_file(&self, path: &str) -> Option<String> {
+        self.images
+            .borrow_mut()
+            .entry(path.to_owned())
+            .or_insert_with(|| self.source.read_file(path))
+            .clone()
+    }
+}
+
+/// Provides a shared snapshot for verified runs only.
+pub(super) fn snapshot_files(options: &SynthOptions) -> SynthOptions {
+    let mut options = options.clone();
+    if options.verify_equivalence {
+        options.files = options.files.map(|source| {
+            Rc::new(Snapshot {
+                source,
+                images: RefCell::default(),
+            }) as Rc<dyn FileProvider>
+        });
+    }
+    options
+}
 
 /// Knobs for [`check_synthesis`].
 #[derive(Clone, Debug)]
@@ -187,6 +230,7 @@ impl SynthVerifyReport {
 ///
 /// `module` is a [`ModuleId`] of `synthesised`; the counterpart in
 /// `original` is found by name, since synthesis never renames a module.
+/// For a design that reads memory files, use [`check_synthesis_with_files`].
 /// See the module docs for what the result does and does not establish.
 pub fn check_synthesis(
     original: &Design,
@@ -194,8 +238,7 @@ pub fn check_synthesis(
     module: ModuleId,
     options: &VerifyOptions,
 ) -> SynthVerifyReport {
-    let name = synthesised.module(module).name.to_string();
-    check(original, synthesised, module, &name, options)
+    check_synthesis_with_files(original, synthesised, module, options, None)
 }
 
 /// [`check_synthesis`] with the module named rather than identified.
@@ -208,16 +251,20 @@ pub fn check_synthesis_by_name(
     options: &VerifyOptions,
 ) -> Option<SynthVerifyReport> {
     let id = synthesised.module_by_name(name)?;
-    Some(check(original, synthesised, id, name, options))
+    Some(check_synthesis(original, synthesised, id, options))
 }
 
-fn check(
+/// [`check_synthesis`] with a provider for the reference module's memory
+/// files. Pass the same file contents used by [`SynthOptions::files`].
+/// With `None`, a file load is reported as `S0018` and prevents a proof.
+pub fn check_synthesis_with_files(
     original: &Design,
     synthesised: &Design,
     module: ModuleId,
-    name: &str,
     options: &VerifyOptions,
+    files: Option<Rc<dyn FileProvider>>,
 ) -> SynthVerifyReport {
+    let name = synthesised.module(module).name.as_str();
     let mut diags = Diagnostics::new();
     let span = synthesised.module(module).span;
     let unknown = |diags: Diagnostics| SynthVerifyReport {
@@ -248,6 +295,7 @@ fn check(
         max_unroll: options.max_unroll,
         validate: false,
         verify_equivalence: false,
+        files,
         ..SynthOptions::default()
     };
     let mut lowering = Diagnostics::new();
@@ -258,11 +306,20 @@ fn check(
     // reset: sequential equivalence from reset then had no initial state
     // for it (`F0018`), and every such design was inconclusive.
     crate::synth::opt::remove_unread_registers(&mut reference);
-    // Lowering the reference re-reports whatever the real run already
-    // reported; only its errors are worth repeating, as they explain an
-    // inconclusive verdict.
-    for d in lowering.iter().filter(|d| d.is_error()) {
+    // A missing provider is a warning in synthesis, but a comparison
+    // without the requested initial contents cannot establish equivalence.
+    // Keep ordinary file-format warnings when the load did succeed.
+    for d in lowering
+        .iter()
+        .filter(|d| d.is_error() || d.code == Some("S0018"))
+    {
         diags.push(d.clone());
+    }
+    if diags
+        .iter()
+        .any(|d| d.code == Some("S0018") && (lower_options.files.is_none() || d.is_error()))
+    {
+        return unknown(diags);
     }
 
     let mut combined = synthesised.clone();
