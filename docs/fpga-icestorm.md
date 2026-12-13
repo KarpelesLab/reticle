@@ -275,9 +275,12 @@ or reset: synchronous over an enable (reset to `0101`, so both
 an enable, and synchronous with none. Removing the enable widening from
 mapping makes the first three differ at frame 2; widening by the reset's
 wire rather than its active level makes the active-low one differ at
-frame 1 (both CHECKED by mutation). What they do not see: a register's
-power-up value, because the formal engine starts a register that has a
-reset at its reset value whatever the silicon does.
+frame 1 (both CHECKED by mutation). The comparison assumes a zero
+start, matching the source's explicit initialisers. Previously the
+primitive models omitted that initial value, so the formal engine used
+the reset value at frame zero even for a set pin. The models now specify
+zero explicitly. The proof covers transitions from that start. Physical
+power-up behaviour requires a board check.
 
 ## The bits a database does not state
 

@@ -500,6 +500,10 @@ mod packing {
                        en: Option<ExprId>,
                        reset: Option<(ExprId, bool, u64)>,
                        q: reticle::ir::NetId| {
+                // This comparison starts at zero on both sides. Set
+                // the primitive's initial state explicitly so a set pin
+                // only changes Q when asserted on a later transition.
+                b.net_attr(q, "init", Const::zero(1));
                 let mut inputs = vec![(Name::new("clk"), clk), (Name::new("d"), d)];
                 if let Some(en) = en {
                     inputs.push((Name::new("en"), en));
@@ -571,9 +575,8 @@ mod packing {
                             // Q <= R ? v : D` when there is an enable, and
                             // `Q <= R ? v : D` when there is not. In the
                             // IR, whose reset wins, that is a reset of
-                            // `E & R`. (A register with a reset starts at
-                            // its reset value in the formal engine, so the
-                            // reset stays a reset, as it is in the source.)
+                            // `E & R`. The initial value is independent
+                            // of the value selected by the reset pin.
                             let r = input(&mut b, p);
                             let r = match en {
                                 Some(e) => b.and(e, r),
