@@ -119,9 +119,8 @@ that produced it, the options, and its dependencies' keys, so a re-run
 after a small edit only re-elaborates what changed. Entries live one per
 file under --dir and are plain text with a short header.
 
-Editing a file invalidates that module and every module above it in the
-hierarchy; modules below it, and unrelated ones, are read back from the
-store.
+Editing a module invalidates it and its parents. Editing a file with
+global declarations such as packages invalidates the whole build.
 
 Options:
   --dir <d>       Cache directory (default .reticle-cache)
@@ -1742,6 +1741,9 @@ fn cache_cmd(args: &Args) -> Result<Outcome, ArgError> {
         print!("{}", result.report());
     }
 
+    if failed {
+        return Ok(Outcome::Failed);
+    }
     let Some(design) = &result.design else {
         return Ok(Outcome::Failed);
     };
@@ -1761,7 +1763,7 @@ fn cache_cmd(args: &Args) -> Result<Outcome, ArgError> {
             result.misses
         );
     }
-    Ok(if failed { Outcome::Failed } else { Outcome::Ok })
+    Ok(Outcome::Ok)
 }
 
 /// Reads a registry index from one file or a directory tree of files.

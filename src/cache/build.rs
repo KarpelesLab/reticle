@@ -443,6 +443,11 @@ impl<'a> Builder<'a> {
 
     fn run(&mut self, cache: &mut Cache<'_>, diags: &mut Diagnostics) {
         self.scan_all(cache, diags);
+        if self.scans.iter().any(|s| s.outcome == Outcome::Failed) {
+            // A recovering parser can return a partial hierarchy. Neither
+            // its keys nor any products derived from it can be trusted.
+            return;
+        }
         self.cyclic = self.graph.cyclic();
         if !self.cyclic.is_empty() {
             diags.push(
@@ -515,14 +520,19 @@ impl<'a> Builder<'a> {
                         continue;
                     }
                     let id = self.units[index].id;
+                    let errors = diags.error_count();
                     let scan = scan_file(&mut self.map, id, language, diags);
-                    cache.insert(
-                        key,
-                        &format!("scan:{}", language.keyword()),
-                        self.options.created,
-                        scan.encode().into_bytes(),
-                    );
-                    (scan, Outcome::Miss)
+                    if diags.error_count() == errors {
+                        cache.insert(
+                            key,
+                            &format!("scan:{}", language.keyword()),
+                            self.options.created,
+                            scan.encode().into_bytes(),
+                        );
+                        (scan, Outcome::Miss)
+                    } else {
+                        (scan, Outcome::Failed)
+                    }
                 }
             };
             self.graph.add(index, language, &scan);
@@ -734,6 +744,7 @@ impl<'a> Builder<'a> {
             return;
         }
 
+        let errors = diags.error_count();
         let design = match self.take_cached(key, &display, cache, |_| true) {
             Some(design) => {
                 self.modules.push(ModuleBuild {
@@ -745,7 +756,7 @@ impl<'a> Builder<'a> {
                 design
             }
             None => match self.elaborate(module, &display, is_top, diags) {
-                Some(design) => {
+                Some(design) if diags.error_count() == errors => {
                     cache.insert(
                         key,
                         &format!("elab:{}", self.language_of(module).keyword()),
@@ -760,7 +771,7 @@ impl<'a> Builder<'a> {
                     });
                     design
                 }
-                None => {
+                _ => {
                     self.modules.push(ModuleBuild {
                         name: display,
                         stage: Stage::Elaborate,

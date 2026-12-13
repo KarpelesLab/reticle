@@ -243,6 +243,25 @@ mod cli {
     }
 
     #[test]
+    fn a_failed_parse_is_reported_on_every_build() {
+        let dir = fixture("cache-bad-parse");
+        fs::write(
+            dir.join("bad.v"),
+            "module bad(input a, output y);\n  assign y = a\nendmodule\n",
+        )
+        .unwrap();
+        for _ in 0..2 {
+            let (code, stdout, stderr) =
+                reticle(&dir, &["cache", "--stats", "--output", "bad.rtl", "bad.v"]);
+            assert_eq!(code, 1, "{stdout}{stderr}");
+            assert!(stderr.contains("expected"), "{stderr}");
+            assert!(stdout.contains("scan failed"), "{stdout}");
+            assert!(!dir.join("bad.rtl").exists());
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn cache_applies_top_parameters_and_rejects_malformed_overrides() {
         let dir = fixture("cache-params");
         fs::write(

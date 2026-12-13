@@ -40,10 +40,9 @@
 //! 8. The module's own name.
 //! 9. The name and full text of every source file that defines part of it,
 //!    in the order the build was given them.
-//! 10. The name and full text of every *global* source file — one that
-//!     defines no module of its own (a Verilog package or compilation-unit
-//!     item, a VHDL package, context or configuration). These are handed to
-//!     every elaboration, so they are folded into every key. That
+//! 10. The name and full text of every *global* source file, even one
+//!     that also defines a module. See [`super::scan`] for how packages
+//!     and other global declarations are recognised. That
 //!     over-invalidates (editing a package rebuilds everything) and is
 //!     deliberately the conservative direction.
 //! 11. The keys of the module's direct dependencies, each with its name,
@@ -80,7 +79,7 @@ use super::hash::{Hash128, Hasher128};
 ///
 /// Bumping it makes every existing entry unreachable, which is the correct
 /// response to a change in what a key means.
-pub const FORMAT: u32 = 2;
+pub const FORMAT: u32 = 3;
 
 /// Kind tag of a per-file dependency scan key (see [`super::scan`]).
 pub const KIND_SCAN: &str = "scan";

@@ -2,9 +2,8 @@
 //!
 //! An incremental build has to know the shape of the design before it can
 //! decide what to rebuild, and it must find that out without doing the
-//! expensive work. So each source file is scanned once for two facts: the
-//! modules (Verilog) or entities (VHDL) it defines, and the names those
-//! instantiate. That is all [`ModuleGraph`] needs.
+//! expensive work. The scan collects the modules or entities a file
+//! defines, their dependencies and whether the file also supplies globals.
 //!
 //! Scanning parses, which is why the summary is itself cached (under
 //! [`key::KIND_SCAN`](super::key::KIND_SCAN)): the *AST* is not worth
@@ -13,11 +12,12 @@
 //! are, because otherwise a build with nothing to do would still parse
 //! every file.
 //!
-//! # Files that define nothing
+//! # Global source files
 //!
-//! A file with no module or entity of its own — a Verilog package or a
-//! header of compilation-unit items, a VHDL package, context or
-//! configuration — is a **global**. It is handed to every elaboration and
+//! A file containing a package, compilation-unit item, VHDL context or
+//! configuration is a **global** even when it also defines modules or
+//! entities. A file without any modules or entities is treated the same
+//! way. A global file is handed to its frontend for every elaboration and
 //! folded into every key, so editing one invalidates the whole build. That
 //! is the conservative direction on purpose: attributing a package to the
 //! modules that import it would need name resolution, which is most of
@@ -148,13 +148,14 @@ pub struct ModuleScan {
 pub struct FileScan {
     /// The modules defined in it, in source order.
     pub modules: Vec<ModuleScan>,
+    /// Whether the file also contains a package or other global declaration.
+    pub has_globals: bool,
 }
 
 impl FileScan {
-    /// True when the file defines no module of its own; see the module
-    /// docs on globals.
+    /// True when editing this file must invalidate every elaboration.
     pub fn is_global(&self) -> bool {
-        self.modules.is_empty()
+        self.has_globals || self.modules.is_empty()
     }
 
     /// The scan as the text a cache entry holds.
@@ -169,6 +170,9 @@ impl FileScan {
     /// ```
     pub fn encode(&self) -> String {
         let mut out = String::new();
+        if self.has_globals {
+            out.push_str("global\n");
+        }
         for module in &self.modules {
             out.push_str("defines ");
             out.push_str(&escape(&module.name));
@@ -189,7 +193,9 @@ impl FileScan {
     pub fn decode(text: &str) -> Option<FileScan> {
         let mut scan = FileScan::default();
         for line in text.lines() {
-            if let Some(name) = line.strip_prefix("defines ") {
+            if line == "global" && !scan.has_globals && scan.modules.is_empty() {
+                scan.has_globals = true;
+            } else if let Some(name) = line.strip_prefix("defines ") {
                 scan.modules.push(ModuleScan {
                     name: unescape(name)?,
                     deps: Vec::new(),
@@ -271,7 +277,6 @@ impl ModuleGraph {
     pub fn add(&mut self, file: usize, language: Language, scan: &FileScan) {
         if scan.is_global() {
             self.globals.push(file);
-            return;
         }
         for module in &scan.modules {
             let key = normalise(&module.name, language);
@@ -318,7 +323,7 @@ impl ModuleGraph {
         self.nodes.get(name).map_or(&[], |n| &n.deps)
     }
 
-    /// The files that define no module and so reach every elaboration.
+    /// The files whose contents affect every elaboration key.
     pub fn globals(&self) -> &[usize] {
         &self.globals
     }
@@ -512,6 +517,8 @@ mod verilog {
                     name: module.name.name.clone(),
                     deps,
                 });
+            } else {
+                scan.has_globals = true;
             }
         }
         scan
@@ -564,8 +571,7 @@ mod vhdl {
     ///
     /// An entity is a module; an architecture contributes its
     /// instantiations to the entity it implements. Packages, package
-    /// bodies, contexts and configurations define no module, so a file of
-    /// them alone is a global.
+    /// bodies, contexts and configurations make the file global.
     pub(super) fn scan(map: &mut SourceMap, id: SourceId, diags: &mut Diagnostics) -> FileScan {
         // The standard only changes which words are reserved; scanning
         // wants the more permissive one so a 2008 file in a 93 build still
@@ -587,7 +593,7 @@ mod vhdl {
                     statements(&arch.statements, &mut deps);
                     add(&mut scan, &entity, deps);
                 }
-                _ => {}
+                _ => scan.has_globals = true,
             }
         }
         scan
@@ -711,6 +717,7 @@ mod tests {
     #[test]
     fn a_scan_round_trips_through_its_text_form() {
         let scan = FileScan {
+            has_globals: false,
             modules: vec![
                 ModuleScan {
                     name: "top".to_owned(),
@@ -733,6 +740,7 @@ mod tests {
     #[test]
     fn an_awkward_name_round_trips() {
         let scan = FileScan {
+            has_globals: false,
             modules: vec![ModuleScan {
                 name: "\\odd\nname ".to_owned(),
                 deps: vec!["back\\slash".to_owned()],
@@ -750,6 +758,7 @@ mod tests {
             0,
             Language::Verilog,
             &FileScan {
+                has_globals: false,
                 modules: vec![ModuleScan {
                     name: "top".to_owned(),
                     deps: vec!["mid".to_owned()],
@@ -760,6 +769,7 @@ mod tests {
             1,
             Language::Verilog,
             &FileScan {
+                has_globals: false,
                 modules: vec![ModuleScan {
                     name: "mid".to_owned(),
                     deps: vec!["leaf".to_owned()],
@@ -770,6 +780,7 @@ mod tests {
             2,
             Language::Verilog,
             &FileScan {
+                has_globals: false,
                 modules: vec![ModuleScan {
                     name: "leaf".to_owned(),
                     deps: Vec::new(),
@@ -800,6 +811,7 @@ mod tests {
                 i,
                 Language::Verilog,
                 &FileScan {
+                    has_globals: false,
                     modules: vec![ModuleScan {
                         name: (*name).to_owned(),
                         deps: vec![(*dep).to_owned()],
@@ -825,6 +837,7 @@ mod tests {
             0,
             Language::Verilog,
             &FileScan {
+                has_globals: false,
                 modules: vec![ModuleScan {
                     name: "top".to_owned(),
                     deps: vec!["vendor_prim".to_owned()],
@@ -843,6 +856,7 @@ mod tests {
             0,
             Language::Vhdl,
             &FileScan {
+                has_globals: false,
                 modules: vec![ModuleScan {
                     name: "Fifo".to_owned(),
                     deps: Vec::new(),
@@ -853,6 +867,7 @@ mod tests {
             1,
             Language::Vhdl,
             &FileScan {
+                has_globals: false,
                 modules: vec![ModuleScan {
                     name: "top".to_owned(),
                     deps: vec!["FIFO".to_owned()],
@@ -889,6 +904,20 @@ mod tests {
             scan.modules[0].deps,
             vec!["leaf".to_owned(), "mid".to_owned(), "other".to_owned()]
         );
+    }
+
+    #[cfg(feature = "verilog")]
+    #[test]
+    fn a_mixed_file_contributes_both_globals_and_modules_on_a_cache_hit() {
+        let scan = scan_text(
+            "mixed.sv",
+            "package p; localparam W = 8; endpackage\nmodule m; endmodule\n",
+        );
+        let decoded = FileScan::decode(&scan.encode()).unwrap();
+        let mut graph = ModuleGraph::new();
+        graph.add(0, Language::SystemVerilog, &decoded);
+        assert_eq!(graph.globals(), &[0]);
+        assert_eq!(graph.files_of("m"), &[0]);
     }
 
     #[cfg(feature = "verilog")]

@@ -55,9 +55,10 @@ An **elaborated module** key adds:
    command with `--top p` share an entry when `p` is the only root;
 8. the module's own name;
 9. the name and full text of every source file that defines part of it;
-10. the name and full text of every *global* source file — one that defines
-    no module of its own (a Verilog package or header, a VHDL package,
-    context or configuration). These reach every elaboration, so they are
+10. the name and full text of every *global* source file. This includes
+    files without modules and files containing a package, compilation-unit
+    item, VHDL context or configuration, even when they also define a
+    module or entity. These declarations can reach every elaboration and are
     folded into every key. Editing one therefore rebuilds everything: that
     is conservative on purpose, since attributing a package to the modules
     that import it would need name resolution, which is most of
@@ -269,6 +270,12 @@ drops it, so a corrupted store heals itself rather than failing every build
 from then on.
 
 ## What is cached, and what is not
+
+Only successful scans enter the cache. A parse error stops the build
+before elaboration, so running it again reports the same error. The CLI
+leaves the output file untouched on failure. Version 3 of the key format
+retires older scans and derived designs. The entry header stays at version
+2 so those entries can still be inspected, verified and evicted.
 
 **Elaborated modules**, serialised through the IR's `.rtl` text format.
 That format already round-trips exactly, so there is no new serialiser to

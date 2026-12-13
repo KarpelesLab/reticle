@@ -29,6 +29,44 @@ module t
 end
 ";
 
+#[cfg(feature = "vhdl")]
+#[test]
+fn changing_a_package_beside_an_entity_invalidates_its_consumers() {
+    let run = |storage: &mut MemoryStorage, flag: char| {
+        let sources = [
+            SourceUnit::new(
+                "mixed.vhd",
+                format!(
+                    "package cfg is constant flag : bit := '{flag}'; end package;
+                 entity unrelated is end entity;
+                 architecture rtl of unrelated is begin end architecture;"
+                ),
+            ),
+            SourceUnit::new(
+                "top.vhd",
+                "use work.cfg.all;
+                 entity top is port (y : out bit); end entity;
+                 architecture rtl of top is begin y <= flag; end architecture;",
+            ),
+        ];
+        let options = BuildOptions::new(Language::Vhdl)
+            .with_top("top")
+            .with_only_top(true);
+        let mut diags = Diagnostics::new();
+        let result = build(&sources, &options, storage, &mut diags);
+        assert!(!diags.has_errors(), "{}", diags.render(&result.sources));
+        result.design.unwrap().to_text()
+    };
+    let mut storage = MemoryStorage::new();
+    assert!(run(&mut storage, '0').contains("1'd0"));
+    let cold = run(&mut MemoryStorage::new(), '1');
+    assert!(cold.contains("1'd1"));
+    assert_eq!(run(&mut storage, '1'), cold);
+    // Even when the graph comes from cached scans the mixed file must
+    // still be a global, so this build can hit the right elaboration.
+    assert_eq!(run(&mut storage, '1'), cold);
+}
+
 #[test]
 fn an_rtl_build_hits_the_second_time() {
     let sources = vec![SourceUnit::new("d.rtl", RTL)];

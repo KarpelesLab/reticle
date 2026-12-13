@@ -70,7 +70,11 @@ use std::fmt::Write as _;
 
 use super::hash::{Hash128, hash128};
 use super::inputs::FileInput;
-use super::key::{CacheKey, FORMAT};
+use super::key::CacheKey;
+
+/// Header version. Retiring old keys leaves their entries readable for
+/// inspection and eviction as long as the header itself is unchanged.
+const ENTRY_FORMAT: u32 = 2;
 
 /// A place a [`Cache`] keeps bytes.
 ///
@@ -225,7 +229,7 @@ impl Entry {
     /// The entry as the bytes a [`Storage`] holds.
     pub fn encode(&self) -> Vec<u8> {
         let mut header = String::new();
-        let _ = writeln!(header, "reticle-cache {FORMAT}");
+        let _ = writeln!(header, "reticle-cache {ENTRY_FORMAT}");
         let _ = writeln!(header, "key {}", self.key);
         let _ = writeln!(header, "producer {}", self.producer);
         let _ = writeln!(header, "created {}", self.created);
@@ -258,7 +262,7 @@ impl Entry {
         let version = magic
             .strip_prefix("reticle-cache ")
             .ok_or(EntryError::NoHeader)?;
-        if version != FORMAT.to_string() {
+        if version != ENTRY_FORMAT.to_string() {
             return Err(EntryError::Version(version.to_owned()));
         }
 
@@ -342,7 +346,9 @@ impl fmt::Display for EntryError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             EntryError::NoHeader => write!(f, "the entry has no readable header"),
-            EntryError::Version(v) => write!(f, "the entry is in format version {v}, not {FORMAT}"),
+            EntryError::Version(v) => {
+                write!(f, "the entry is in format version {v}, not {ENTRY_FORMAT}")
+            }
             EntryError::MissingField(n) => write!(f, "the entry has no `{n}` field"),
             EntryError::BadField(n) => write!(f, "the entry's `{n}` field is unreadable"),
             EntryError::SizeMismatch { header, actual } => {
