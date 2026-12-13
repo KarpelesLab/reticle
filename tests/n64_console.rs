@@ -1393,8 +1393,8 @@ fn the_project_resolves_and_elaborates() {
         "the project does not build:\n{}",
         diags.render(resolved.source_map())
     );
-    // The five library packages, and nothing of the console's own that
-    // the tests above do not also read.
+    // All library packages including the SD host, even when the
+    // default cartridge does not need it.
     let owners: Vec<&str> = elaboration
         .sources
         .iter()
@@ -1411,6 +1411,7 @@ fn the_project_resolves_and_elaborates() {
         "n64_si",
         "n64_rsp",
         "n64_rdp",
+        "sd_host",
         "n64",
     ] {
         assert!(owners.contains(&package), "nothing came from `{package}`");
@@ -1425,6 +1426,11 @@ fn the_project_resolves_and_elaborates() {
         mine,
         [
             "rtl/n64_cart.v",
+            "rtl/n64_cart_sd.v",
+            "rtl/n64_sd_cache.v",
+            "rtl/n64_blkdev.v",
+            "rtl/n64_cartsave.v",
+            "rtl/n64_cartflash.v",
             "rtl/n64_boot.v",
             "rtl/n64_core.v",
             "rtl/n64_console.v",
@@ -1436,6 +1442,61 @@ fn the_project_resolves_and_elaborates() {
         design.top_module().expect("a top").name.as_str(),
         "n64_console"
     );
+}
+
+/// Exercise both choices of SD backend with the real host. The
+/// cartridge behavioural tests substitute a fast card model.
+#[test]
+fn the_console_top_can_select_the_optional_backends() {
+    if !example() {
+        return;
+    }
+    let mut sources = console_sources();
+    sources.extend(n64_bench::package("ip/memory/sd_host"));
+    for name in [
+        "n64_cart_sd",
+        "n64_sd_cache",
+        "n64_blkdev",
+        "n64_cartsave",
+        "n64_cartflash",
+    ] {
+        sources.push(n64_bench::file(&format!("examples/n64/rtl/{name}.v")));
+    }
+    for (mode, save, size, backend) in [
+        ("1", "SAVE_KIB", "32", "sd_extent_reader"),
+        ("2", "FLASH_KIB", "128", "n64_sd_cache"),
+    ] {
+        let design = elaborate_top(
+            &sources,
+            "n64_console",
+            &[
+                ("ROM_SOURCE", mode.into()),
+                (save, size.into()),
+                ("BLKDEV", "1".into()),
+                ("VI_FILTER", "1".into()),
+            ],
+        );
+        for name in [
+            backend,
+            "sd_host",
+            "n64_blkdev",
+            if mode == "1" {
+                "n64_cartsave"
+            } else {
+                "n64_cartflash"
+            },
+        ] {
+            assert!(
+                design
+                    .modules
+                    .values()
+                    .any(|m| m.name.as_str().starts_with(name)),
+                "missing {name}"
+            );
+        }
+        let top = n64_bench::file("examples/n64/rtl/n64_console.v").1;
+        assert!(instance(&top, "n64_core #(").contains(".VI_FILTER(VI_FILTER)"));
+    }
 }
 
 /// The files `reticle fpga` is given to build the console, relative to

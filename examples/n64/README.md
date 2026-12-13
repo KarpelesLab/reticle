@@ -8,7 +8,7 @@ The [RSP](../../ip/cpu/n64_rsp) and [RDP](../../ip/video/n64_rdp)
 are included. The RDP draws shaded and textured triangles, blends them
 with the framebuffer and checks depth. Texture level-of-detail selection
 and XBUS command fetch remain open. Scan-out is unfiltered by default.
-Set `VI_FILTER` on `n64_core` for the optional horizontal filter.
+Set `VI_FILTER` on `n64_console` or `n64_core` for the optional horizontal filter.
 See [`docs/n64.md`](../../docs/n64.md) for the design plan.
 
 **There is no game here and there will not be one.** Every commercial
@@ -33,11 +33,13 @@ below is about simulation or about what the FPGA flow reports.
 
 ```text
 examples/n64/
-  reticle.proj          the project: vr4300, sdram_burst, n64_rdram, n64_mi, n64_pi, n64_vi, n64_ai, n64_si
+  reticle.proj          console sources and IP dependencies, including the optional SD host
   rtl/n64_core.v        the console without its SDRAM controller: the map, the clock, the reset
   rtl/n64_cart.v        the cartridge bus's devices: a ROM image in SDRAM, and IS-Viewer
   rtl/n64_cart_sd.v     the same cartridge bus with the ROM streamed off an SD card (ROM_SOURCE = 1 or 2)
   rtl/n64_sd_cache.v    that card's blocks kept in the SDRAM the console does not use (ROM_SOURCE = 2)
+  rtl/n64_cartsave.v    optional save SRAM
+  rtl/n64_cartflash.v   optional save FlashRAM
   rtl/n64_blkdev.v      a block-device port on the cartridge bus: N64 software reads/writes 512-byte blocks (BLKDEV = 1)
   rtl/n64_boot.v        the reset vector: the stub and a configuration word
   rtl/n64_console.v     the board-neutral top: n64_core and sdram_burst, wired
@@ -182,7 +184,10 @@ The sequence, on the loader port of `n64_console`:
 
 1. Hold `hold` high from reset. The processor and the RCP stay in
    reset; the SDRAM controller initialises and calibrates.
-2. Wait for `sdram_ready`.
+2. Wait for `sdram_ready`. With calibration enabled (the board default),
+   require `sdram_cal_ok` as well. The controller signals ready even if
+   its tap search failed. In a simulation with calibration disabled,
+   `sdram_cal_ok` stays low.
 3. For each word: put its address on `ld_addr[23:0]` and its data on
    `ld_data[15:0]`, raise `ld_valid`, and hold all three until a cycle
    in which `ld_ready` is high; that is the word written. Then the
@@ -215,8 +220,8 @@ its ninth bits and a calibration row leave only `9F_FE00` words of the
 
 - **`ROM_SOURCE = 0` (the default)** is `n64_cart`, the ROM-in-SDRAM path.
   The console is byte-for-byte the one described above; nothing here is
-  built and the SD pins are tied off. Every test in this repository builds
-  this default.
+  built and the SD pins are tied off. The project also includes the sources for the optional backends.
+  The top-level tests elaborate both SD choices with the real `sd_host`.
 - **`ROM_SOURCE = 1`** is `n64_cart_sd` with an `sd_host`
   ([`ip/memory/sd_host`](../../ip/memory/sd_host)). A PI cartridge read at
   `1000_0000 + off` becomes a byte offset `off` into the ROM file, read two
@@ -405,8 +410,8 @@ actual device.
 - **`BLKDEV = 0` (the default)** compiles the device out entirely — the
   cartridge bus reaches the ROM cart unchanged and the `blk_*` port ties
   off — so the console is byte-for-byte the one without it, exactly as
-  `ROM_SOURCE = 0` is for the SD path. Every test in this repository builds
-  this default.
+  `ROM_SOURCE = 0` is for the SD path. The project also includes the sources for the optional backends.
+  The top-level tests elaborate both SD choices with the real `sd_host`.
 - **`BLKDEV = 1`** puts `n64_blkdev` on the cartridge bus at a 64 KiB window
   at `13FE_0000`, the page just below IS-Viewer's `13FF_0000`. Both sit in
   the top of the 64 MiB Cartridge Domain 1 Address 2 ROM region, which no
@@ -523,7 +528,7 @@ into.
 SDRAM PHY and its calibration (`SDRAM_CAL_EN` 1 and `SDRAM_PHY_RD_LAT`
 8 are the defaults, for `sdram_phy_xc7`; the tests run with an ideal
 PHY and no calibration), a 62.5 MHz clock, and `hold` kept high until
-the image is loaded and `sdram_ready` is high.
+the image is loaded and the SDRAM readiness checks above have passed.
 
 ## Booting
 

@@ -107,7 +107,9 @@ module n64_console #(
     // byte-for-byte the one without a save chip. Both nonzero is an
     // elaboration error in `n64_core`. See `n64_core`.
     parameter SAVE_KIB         = 0,
-    parameter FLASH_KIB        = 0
+    parameter FLASH_KIB        = 0,
+    // Pass the optional horizontal coverage filter through to the VI.
+    parameter VI_FILTER        = 0
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -268,6 +270,7 @@ module n64_console #(
         .COUNT_NUM(COUNT_NUM), .COUNT_DEN(COUNT_DEN),
         .VCLK_NUM(VCLK_NUM), .VCLK_DEN(VCLK_DEN), .RSP_STUB(RSP_STUB),
         .FPU(FPU), .RSP(RSP), .CACHE(CACHE), .RDP(RDP), .SS_ENABLE(SS_ENABLE),
+        .VI_FILTER(VI_FILTER),
         .PAD2(PAD2), .EEPROM(EEPROM), .RTC(RTC), .CPAK(CPAK),
         .SI_RESET(SI_RESET), .SI_WATCHDOG(SI_WATCHDOG), .WD_CYCLES(WD_CYCLES),
         .ROM_SOURCE(ROM_SOURCE), .SD_ROM_BYTES(SD_ROM_BYTES),

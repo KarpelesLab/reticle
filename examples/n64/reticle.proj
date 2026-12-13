@@ -1,14 +1,7 @@
-# A Nintendo 64 compatible console, as far as it is built: the processor,
-# RDRAM on SDRAM, the MI, PI and RI, a cartridge whose ROM image lives in
-# the same SDRAM, and a boot stub written for this example.
-#
-# The processor is `vr4300`; the memory is `n64_rdram` on `sdram_burst`;
-# `n64_mi` and `n64_pi` are the two RCP blocks that exist. All five come
-# from the Reticle IP library in this repository's ip/ directory. The HDL
-# written for the project is the map and the clocks (`n64_core`), the
-# cartridge with its IS-Viewer (`n64_cart`), the reset vector
-# (`n64_boot`), the top that adds the SDRAM controller (`n64_console`)
-# and a harness that exists to be timed (`n64_timing`).
+# A board-neutral N64 compatible console. The default cartridge uses SDRAM.
+# Include the optional SD, block-device and save backends so a wrapper can
+# select them through n64_console's parameters without a second source list.
+# reticle.proj keeps the default top. See README.md for the timing harness.
 #
 # No part of any commercial cartridge is here, nor the console's own boot
 # ROM, nor any cartridge's boot code: the program at the reset vector is
@@ -27,6 +20,11 @@ top n64_console
 device xc7a100t-fgg484
 
 source rtl/n64_cart.v
+source rtl/n64_cart_sd.v
+source rtl/n64_sd_cache.v
+source rtl/n64_blkdev.v
+source rtl/n64_cartsave.v
+source rtl/n64_cartflash.v
 source rtl/n64_boot.v
 source rtl/n64_core.v
 source rtl/n64_console.v
@@ -44,3 +42,4 @@ depends n64_ai ^0.1.0
 depends n64_si ^0.1.0
 depends n64_rsp ^0.1.0
 depends n64_rdp ^0.1.0
+depends sd_host ^0.1.0
