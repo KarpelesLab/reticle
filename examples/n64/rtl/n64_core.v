@@ -56,7 +56,10 @@
 //   cartridge's ROM, and port 2 the loader `ld_*`, through which a
 //   board writes a ROM image a word at a time while `hold` is high.
 //   `hold` high holds the processor and the RCP in reset and leaves
-//   the loader working.
+//   the loader working. A warm reset finishes pending RDRAM transfers
+//   and SDRAM cartridge reads before restarting the console. RDRAM
+//   writes keep the beats accepted through the edge that sampled hold
+//   high, with any missing beats masked.
 //
 //   Text. A program writes to the IS-Viewer device on the cartridge
 //   bus and the bytes come out of `text_*`; a board puts a UART behind
@@ -358,13 +361,13 @@ module n64_core #(
     // Whole-console save-state (built only when SS_ENABLE = 1)
     //
     // Two halves, as the SNES and NES consoles have. The wire vector
-    // `ss_o`/`ss_i` carries every console flip-flop that is not in a
-    // block RAM: each core's own `ss_o`, in the fixed order of the `SS_*`
-    // localparams below, then this file's own timing and handshake flops.
+    // `ss_o`/`ss_i` carries each core's own `ss_o`, in the fixed order of
+    // the `SS_*` localparams below, then this file's timing and handshake
+    // flops for a console with the SDRAM interface idle.
     // Reading `ss_o` is combinational, so a host paused with `pause` high
     // samples the whole vector in one instant. To restore, drive `ss_i`
     // with a value previously read and raise `ss_we` (with `pause` high):
-    // every core and every glue flop loads from `ss_i` on each edge while
+    // each saved flop loads from `ss_i` on every rising clock edge while
     // it is held, so the last edge leaves the whole console at `ss_i`.
     //
     // The writable on-chip memories cannot ride a wire, so they share one
@@ -389,8 +392,10 @@ module n64_core #(
     //
     // The immutable boot ROM and cartridge image are not here, and the
     // external RDRAM is streamed over the SDRAM bus by the board, not
-    // through this port. Width is the body localparam `SS_W` (9770 without
-    // the caches, 10839 with them — the processor's pipelined front end
+    // through this port. The outstanding transfer counters below belong
+    // to the SDRAM interface and are zero at a save or restore boundary.
+    // Width is the body localparam `SS_W` (9770 without the caches,
+    // 10839 with them — the processor's pipelined front end
     // adds 1069 to its region, see `SS_CPU_W`); a port cannot see a body
     // localparam, so it is spelled out here as the same expression over the
     // parameters it depends on. Besides `CACHE`, the SI's save vector
@@ -575,13 +580,15 @@ module n64_core #(
     // ------------------------------------------------------------------
     // Reset and time
     // ------------------------------------------------------------------
-    // The reset of everything but the loader: a register, low while
-    // `rst_n` is or `hold` is high.
+    // A warm reset leaves the loader and SDRAM controller running.
+    // Even a short hold pulse must keep the old responses away from
+    // the restarted clients.
+    wire draining;
     reg core_rst_n;
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n)            core_rst_n <= 1'b0;
         else if (ss_restore)   core_rst_n <= ss_i_g[SS_CRST];
-        else if (!ss_frozen)   core_rst_n <= !hold;
+        else if (!ss_frozen)   core_rst_n <= !hold && !draining;
     end
 
     // The accumulator holds less than COUNT_DEN; the sum may reach
@@ -1428,11 +1435,49 @@ module n64_core #(
     assign l_cmd_ready = s_cmd_ready[2];
     assign l_wr_ready  = s_wr_ready[2];
 
+    // RDRAM can have one command outstanding on port 0. The plain
+    // SDRAM cartridge can have one read on port 1. The SD cache already
+    // drains its own transfers across hold, and the loader never stops.
+    // Track obligations to the controller across a core reset. The
+    // controller itself resets on rst_n and then owes no responses.
+    reg [4:0] write_left;
+    reg       read_pending, rom_pending;
+    wire      write_pending = (write_left != 5'd0);
+    wire      pad_write = !core_rst_n && write_pending;
+    assign draining = !core_rst_n && (read_pending || rom_pending || write_pending);
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            write_left   <= 5'd0;
+            read_pending <= 1'b0;
+            rom_pending  <= 1'b0;
+        end else begin
+            if (m_cmd_valid && m_cmd_ready && m_cmd_we)
+                write_left <= {1'b0, m_cmd_len} + 5'd1;
+            else if (m_wr_ready && (m_wr_valid || pad_write))
+                write_left <= write_left - 5'd1;
+
+            if (m_cmd_valid && m_cmd_ready && !m_cmd_we)
+                read_pending <= 1'b1;
+            else if (m_rd_valid && m_rd_last)
+                read_pending <= 1'b0;
+
+            if (ROM_SOURCE == 0 && k_cmd_valid && k_cmd_ready)
+                rom_pending <= 1'b1;
+            else if (k_rd_valid && k_rd_last)
+                rom_pending <= 1'b0;
+        end
+    end
+
+    // After reset the original writer cannot supply the rest of its
+    // burst. Send masked beats so the controller can collect the next
+    // write (including a new cartridge image), preserving all earlier
+    // beats and the untouched bytes of the abandoned tail.
     assign s_cmd_valid = {ld_state == 2'd1, k_cmd_valid, m_cmd_valid};
     assign s_cmd_we    = {1'b1, k_cmd_we, m_cmd_we};
     assign s_cmd_addr  = {ld_addr, k_cmd_addr, m_cmd_addr};
     assign s_cmd_len   = {4'd0, k_cmd_len, m_cmd_len};
-    assign s_wr_valid  = {ld_state == 2'd2, k_wr_valid, m_wr_valid};
+    assign s_wr_valid  = {ld_state == 2'd2, k_wr_valid, m_wr_valid || pad_write};
     assign s_wr_data   = {ld_data, k_wr_data, m_wr_data};
-    assign s_wr_be     = {2'b11, 2'b11, m_wr_be};
+    assign s_wr_be     = {2'b11, 2'b11, pad_write ? 2'b00 : m_wr_be};
 endmodule
