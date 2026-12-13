@@ -1,7 +1,7 @@
 // n64_rdp — the Nintendo 64's rasteriser, as far as it is built.
 //
 // What is here: the DP registers and the transfer they start; the fetch
-// of a command list from RDRAM and the decode of every command's length;
+// of a command list from RDRAM or DMEM and the decode of its commands;
 // the attribute commands this stage uses; the edge walker with scissor
 // and coverage; fill mode; TMEM, its three loads and the tile
 // descriptors; copy mode from a 16-bit texel to a 16-bit image; and
@@ -15,7 +15,7 @@
 // and 32-bit images with the ninth bits, in bursts.
 //
 // What is not, and README.md lists it: level of detail, noise, alpha
-// dither, XBUS, an 8-bit image outside fill mode.
+// dither, an 8-bit image outside fill mode.
 //
 // The specification is the executor's RDP, tests/n64/rdp.rs, rule for
 // rule; where each rule was read, and which of them a console's
@@ -623,6 +623,13 @@ module n64_rdp #(
     output reg         dp_ready,
     output reg  [31:0] dp_rdata,
 
+    // Command words from the RSP's DMEM. Hold the request and address
+    // through the cycle with xbus_ready high and the 64-bit word valid.
+    output wire        xbus_req,
+    output wire [11:3] xbus_addr,
+    input  wire        xbus_ready,
+    input  wire [63:0] xbus_data,
+
     // The console's RDRAM port.
     output wire        cmd_valid,
     input  wire        cmd_ready,
@@ -733,6 +740,8 @@ module n64_rdp #(
     localparam [4:0] S_LTL   = 5'd20;
     localparam [4:0] S_RREQ  = 5'd21;
     localparam [4:0] S_RDAT  = 5'd22;
+    localparam [4:0] S_XREQ  = 5'd23;
+    localparam [4:0] S_XDROP = 5'd24;
 
     reg [4:0] state;
 
@@ -746,6 +755,7 @@ module n64_rdp #(
     wire        a_we    = cpu_act ? reg_we : dp_we;
     wire [2:0]  a_addr  = cpu_act ? reg_addr[4:2] : dp_addr;
     wire [31:0] a_wd    = cpu_act ? reg_wdata : dp_wdata;
+    wire        restart = act && a_we && a_addr == 3'd1 && start_pend;
 
     // CBUF_READY always; GCLK is PIPE_BUSY here, nothing stalls it.
     wire [31:0] status = {21'd0, start_pend, 2'b00, 1'b1, 1'b0, pipe_busy,
@@ -2597,6 +2607,12 @@ module n64_rdp #(
                     : {r_cur[22:3], 2'b00};
     assign cmd_len  = img_rw ? blen_m[3:0] : state == S_LRQ ? l_len_m[3:0] : 4'd3;
 
+    // Only the DMEM address wraps at 4 KiB. Until the word arrives its
+    // register holds the requested offset, stable even if a new START
+    // and END replace CURRENT. Both it and the state are in SS_MAIN.
+    assign xbus_req  = !ss_load && (state == S_XREQ || state == S_XDROP);
+    assign xbus_addr = word[11:3];
+
     wire want = !freeze && (flush ? (r_cur != r_end || have != 5'd0) : r_cur < r_end);
     assign busy = state != S_IDLE || want;
 
@@ -2691,8 +2707,28 @@ module n64_rdp #(
                     if (!freeze && flush) begin
                         r_cur <= r_end;
                         have  <= 5'd0;
-                    end else if (want) begin
-                        state <= S_FREQ;
+                    end else if (want && !restart) begin
+                        if (xbus) begin
+                            word[11:3] <= r_cur[11:3];
+                            state <= S_XREQ;
+                        end else
+                            state <= S_FREQ;
+                    end
+                end
+                S_XREQ, S_XDROP: begin
+                    // A replacement list cannot cancel an outstanding
+                    // read at the RSP. Drain its response before fetching
+                    // from the new CURRENT. An END extension keeps it.
+                    if (xbus_ready) begin
+                        if (state == S_XDROP || restart)
+                            state <= S_IDLE;
+                        else begin
+                            word  <= xbus_data;
+                            r_cur <= r_cur + 21'd1;
+                            state <= S_DEC;
+                        end
+                    end else if (restart) begin
+                        state <= S_XDROP;
                     end
                 end
                 S_FREQ: begin
