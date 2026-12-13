@@ -50,6 +50,11 @@
 //! induction step starts with free state, and every subsequent state
 //! comparison remains a property to prove.
 //!
+//! For a split register, the assumption needs stronger evidence than the
+//! name used for a state equality property. The original net must still
+//! be driven by a single concatenation of flip-flop outputs, with the
+//! name of every piece matching its position in that concatenation.
+//!
 //! The sequential case does not sweep yet: its bounded search and
 //! induction solve the unrolled miter directly.
 //!
@@ -58,6 +63,8 @@
 //! of both modules constrain the shared inputs. Their own `assert`
 //! properties are not checked here.
 
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::fmt::Write;
 
 use super::blast::{
@@ -93,9 +100,10 @@ pub struct EquivOptions {
     /// same-named memories with identical dimensions and element types.
     /// Use this only when those names identify the same storage in two
     /// versions of a design. Requires [`Self::match_state_by_name`] and
-    /// [`InitMode::Reset`]. Inferred splits, clocked read ports, `z` bits,
-    /// and values loaded on a later reset or clock edge remain independent.
-    /// Defaults to false.
+    /// [`InitMode::Reset`]. A split register qualifies when the original
+    /// net reassembles its parts directly at the expected offsets.
+    /// Clocked read ports, `z` bits and values loaded on a later reset or
+    /// clock edge remain independent. Defaults to false.
     pub couple_initial_x: bool,
     /// Conflicts allowed per SAT call before giving up.
     pub conflict_limit: Option<u64>,
@@ -279,6 +287,33 @@ fn part_offset(whole: &str, part: &str) -> Option<usize> {
     Some(lo)
 }
 
+/// Offsets in each whole register, indexed by the other side's part
+/// slot. Check a concatenation only once per whole, even for wide banks.
+type SplitOffsets = BTreeMap<(Ordering, usize), BTreeMap<usize, usize>>;
+
+/// Check the actual offsets of all the pieces. Require direct names
+/// (`r$8`), so no part can be identified as belonging to two different
+/// whole registers via nested suffixes.
+fn verified_parts(whole: &StateSlot, split: &Blaster) -> BTreeMap<usize, usize> {
+    let Some(parts) = split.register_parts(&whole.name, whole.width) else {
+        return BTreeMap::new();
+    };
+    let mut offsets = BTreeMap::new();
+    let mut lo = 0;
+    for id in parts {
+        let piece = &split.state_slots()[id];
+        if piece.width == 0 || piece.name != format!("{}${lo}", whole.name) {
+            return BTreeMap::new();
+        }
+        offsets.insert(id, lo);
+        lo += piece.width as usize;
+    }
+    if lo != whole.width as usize {
+        return BTreeMap::new();
+    }
+    offsets
+}
+
 impl<'a> Miter<'a> {
     /// Builds the miter of `a` and `b`, reporting interface mismatches.
     /// State matching happens only when `match_state` is set.
@@ -397,7 +432,9 @@ impl<'a> Miter<'a> {
                     let (x, y) = (&sa[ia], &sb[ib]);
                     if let Some(lo) = part_offset(&x.name, &y.name)
                         && y.width > 0
-                        && lo + y.width as usize <= x.width as usize
+                        && lo
+                            .checked_add(y.width as usize)
+                            .is_some_and(|end| end <= x.width as usize)
                     {
                         states.push(StatePair {
                             name: format!("{}[{}:{lo}]", x.name, lo + y.width as usize - 1),
@@ -409,7 +446,9 @@ impl<'a> Miter<'a> {
                         });
                     } else if let Some(lo) = part_offset(&y.name, &x.name)
                         && x.width > 0
-                        && lo + x.width as usize <= y.width as usize
+                        && lo
+                            .checked_add(x.width as usize)
+                            .is_some_and(|end| end <= y.width as usize)
                     {
                         states.push(StatePair {
                             name: format!("{}[{}:{lo}]", y.name, lo + x.width as usize - 1),
@@ -455,9 +494,27 @@ impl<'a> Miter<'a> {
     /// Matching trace labels alone cannot identify memory storage. A
     /// register could also be named `mem[0]`, and two memories could
     /// share a prefix of word names despite differing depths.
-    fn corresponding_state(&self, x: &StateSlot, y: &StateSlot) -> bool {
+    fn corresponding_state(&self, pair: &StatePair, splits: &mut SplitOffsets) -> bool {
+        let x = &self.a.state_slots()[pair.a];
+        let y = &self.b.state_slots()[pair.b];
         match (&x.kind, &y.kind) {
-            (StateKind::Dff(_), StateKind::Dff(_)) => x.name == y.name && x.width == y.width,
+            (StateKind::Dff(_), StateKind::Dff(_)) => match x.width.cmp(&y.width) {
+                Ordering::Equal => x.name == y.name,
+                Ordering::Greater => {
+                    splits
+                        .entry((Ordering::Greater, pair.a))
+                        .or_insert_with(|| verified_parts(x, self.b))
+                        .get(&pair.b)
+                        == Some(&pair.lo_a)
+                }
+                Ordering::Less => {
+                    splits
+                        .entry((Ordering::Less, pair.b))
+                        .or_insert_with(|| verified_parts(y, self.a))
+                        .get(&pair.a)
+                        == Some(&pair.lo_b)
+                }
+            },
             (StateKind::MemWord(ma, i), StateKind::MemWord(mb, j)) => {
                 let a = &self.a.module().memories[*ma];
                 let b = &self.b.module().memories[*mb];
@@ -500,18 +557,25 @@ impl Transition for Miter<'_> {
         let mut a = self.a.initial_state(cnf, mode);
         let mut b = self.b.initial_state(cnf, mode);
         if self.couple_initial_x && mode == InitMode::Reset {
+            let mut splits = SplitOffsets::new();
             for pair in &self.states {
                 let x = &self.a.state_slots()[pair.a];
                 let y = &self.b.state_slots()[pair.b];
-                if !self.corresponding_state(x, y) {
-                    continue;
-                }
                 let (Some(left), Some(right)) = (&x.init, &y.init) else {
                     continue;
                 };
-                for bit in 0..x.width {
-                    if left.bit(bit) == Bit::X && right.bit(bit) == Bit::X {
-                        b[pair.b][bit as usize] = a[pair.a][bit as usize];
+                if left.is_fully_known()
+                    || right.is_fully_known()
+                    || !self.corresponding_state(pair, &mut splits)
+                {
+                    continue;
+                }
+                let index = |i: usize| u32::try_from(i).expect("bit within a state slot");
+                for bit in 0..pair.width {
+                    let ia = pair.lo_a + bit;
+                    let ib = pair.lo_b + bit;
+                    if left.bit(index(ia)) == Bit::X && right.bit(index(ib)) == Bit::X {
+                        b[pair.b][ib] = a[pair.a][ia];
                     }
                 }
             }

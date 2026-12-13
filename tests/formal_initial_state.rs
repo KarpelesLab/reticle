@@ -99,3 +99,90 @@ fn synthesis_checks_the_same_initial_memory_image() {
     let design = check_synthesis(&memory("mem", "2'b1x 2'b0x", "%a"));
     assert_eq!(design.module(design.top.unwrap()).memories.len(), 1);
 }
+
+const WHOLE: &str = "  net %clk u1 wire
+  attr init = 4'b1xx0
+  net %q u4 wire
+  port clk in %clk
+  port q out %q
+  cell ff dff pos (clk=%clk, d=4'd0) -> (q=%q)";
+
+const PARTS: &str = "  net %clk u1 wire
+  net %q u4 wire
+  attr init = 2'b1x
+  net %q$2 u2 wire
+  attr init = 2'bx0
+  net %q$0 u2 wire
+  port clk in %clk
+  port q out %q
+  assign %q = {%q$2, %q$0}
+  cell hi dff pos (clk=%clk, d=2'd0) -> (q=%q$2)
+  cell lo dff pos (clk=%clk, d=2'd0) -> (q=%q$0)";
+
+#[test]
+fn split_initial_bits_follow_the_proven_wiring_in_either_direction() {
+    for (a, b) in [(WHOLE, PARTS), (PARTS, WHOLE)] {
+        different_at_start(a, b, false);
+        let result = compare(a, b, true);
+        assert!(matches!(result, EquivOutcome::Equivalent(_)), "{result:?}");
+    }
+    different_at_start(WHOLE, &PARTS.replace("2'b1x", "2'b0x"), true);
+    let changed = PARTS.replace("d=2'd0", "d=2'd1");
+    assert!(matches!(
+        compare(WHOLE, &changed, true),
+        EquivOutcome::Different { frame: 1, .. }
+    ));
+}
+
+#[test]
+fn names_alone_cannot_couple_an_unrelated_register() {
+    // Both outputs are constant zero. An unjustified initial pairing
+    // would hide the mismatch in the internal states.
+    let whole = WHOLE.replace(
+        "port q out %q",
+        "net %y u4 wire\n  port q out %y\n  assign %y = 4'd0",
+    );
+    let split = PARTS.replace(
+        "port q out %q",
+        "net %y u4 wire\n  port q out %y\n  assign %y = 4'd0",
+    );
+    // Even a matching numerical sum of nested suffixes is ambiguous.
+    different_at_start(&whole, &split.replace("q$2", "q$1$1"), true);
+    for wrong in ["{%q$0, %q$2}", "{%q$2, %q$2}", "4'd0"] {
+        different_at_start(&whole, &split.replace("{%q$2, %q$0}", wrong), true);
+    }
+}
+
+#[test]
+fn an_oversized_suffix_cannot_wrap_into_a_match() {
+    let name = format!("q${}", usize::MAX);
+    let split = PARTS.replace("q$2", &name);
+    different_at_start(WHOLE, &split, true);
+}
+
+#[cfg(feature = "synth")]
+#[test]
+fn synthesis_checks_the_initial_bits_of_independently_enabled_parts() {
+    let design = check_synthesis(
+        "  net %clk u1 wire
+  net %en u2 wire
+  net %d u4 wire
+  net %q u4 reg
+  port clk in %clk
+  port en in %en
+  port d in %d
+  port q out %q
+  process initial
+    %q = 4'b1xx0
+  end
+  process seq posedge %clk
+    if %en[1:1]
+      %q[3:2] <= %d[3:2]
+    end
+    if %en[0:0]
+      %q[1:0] <= %d[1:0]
+    end
+  end",
+    );
+    assert!(design.to_text().contains("assign %q = {%q$2, %q$0}"));
+}

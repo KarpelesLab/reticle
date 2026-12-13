@@ -397,6 +397,47 @@ impl<'a> Blaster<'a> {
         &self.state
     }
 
+    /// The flip-flop slots directly concatenated into a single-driver
+    /// net, least significant first. A cast may change signedness only.
+    pub(super) fn register_parts(&self, name: &str, width: u32) -> Option<Vec<usize>> {
+        let m = self.module;
+        let net = m.net_by_name(name)?;
+        let [Driver::Assign(index)] = self.drivers[net.index()].as_slice() else {
+            return None;
+        };
+        let assign = &m.assigns[*index];
+        if !matches!(assign.target, Lvalue::Net(n) if n == net)
+            || assign.delay.is_some()
+            || m.nets[net].ty.width() != Some(width)
+            || self.state_of_net[net.index()].is_some()
+            || self.inputs.iter().any(|s| s.net == net)
+        {
+            return None;
+        }
+        let mut value = m.expr(assign.value);
+        if let ExprKind::Resize { expr, .. } = value.kind {
+            value = m.expr(expr);
+        }
+        let ExprKind::Concat(parts) = &value.kind else {
+            return None;
+        };
+        if parts.len() < 2 || value.ty.width() != Some(width) {
+            return None;
+        }
+        parts
+            .iter()
+            .rev()
+            .map(|part| {
+                let n = m.expr(*part).as_net()?;
+                let slot = self.state_of_net[n.index()]?;
+                (matches!(self.state[slot].kind, StateKind::Dff(_))
+                    && self.drivers[n.index()].is_empty()
+                    && !self.inputs.iter().any(|s| s.net == n))
+                .then_some(slot)
+            })
+            .collect()
+    }
+
     /// The inputs, in frame order.
     pub fn input_slots(&self) -> &[InputSlot] {
         &self.inputs
