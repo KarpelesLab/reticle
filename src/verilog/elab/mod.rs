@@ -101,9 +101,11 @@ pub struct ElabOptions {
     /// differ between Verilog-2005 and SystemVerilog, such as whether a
     /// variable may be driven by a continuous assignment.
     pub dialect: Dialect,
-    /// Reject immediate assertions whose timing or actions cannot be
-    /// retained for formal lowering. The only supported action is a
-    /// failure `$error` with side-effect-free diagnostic arguments.
+    /// Prepare immediate assertions and fixed-cycle concurrent assertions
+    /// for formal lowering. A module-level `assert property` can sample a
+    /// Boolean expression or a single `|->` or `|=>` implication on one
+    /// clock edge, with a fixed delay up to 1024 ticks. The only supported
+    /// action is a failure `$error` with side-effect-free arguments.
     /// Enable together with `SynthOptions::lower_assertions` when
     /// synthesising assertions.
     pub lower_assertions: bool,

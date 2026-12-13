@@ -12,9 +12,10 @@
 //! statements.
 
 use super::super::ast::{
-    AssertKind, AssertSpec, Assertion, Assign, Block, Case, CaseItem, CaseKind, Deferred, Delay,
-    Edge, EventControl, EventControlKind, EventExpr, Expr, ExprKind, For, ForInit, Foreach, Ident,
-    If, Item, ItemKind, JoinKind, Qualifier, Stmt, StmtKind, TimingControl, TimingKind, VarDecl,
+    AssertKind, AssertSpec, Assertion, Assign, Block, Case, CaseItem, CaseKind, ClockedProperty,
+    Deferred, Delay, Edge, EventControl, EventControlKind, EventExpr, Expr, ExprKind, For, ForInit,
+    Foreach, Ident, If, Item, ItemKind, JoinKind, Qualifier, Stmt, StmtKind, TimingControl,
+    TimingKind, VarDecl,
 };
 use super::super::token::{Keyword, Punct, TokenKind};
 use super::expr::assign_op;
@@ -747,6 +748,59 @@ impl Parser<'_> {
         })
     }
 
+    /// Parse the supported property grammar on a private cursor over the
+    /// original tokens. Unsupported sequences stay verbatim, with no
+    /// speculative parse diagnostics or changes to the main cursor.
+    fn clocked_property(&mut self) -> Option<ClockedProperty> {
+        let clock = self.parse_event_control().ok()?;
+        // A property may have parentheses around the implication itself.
+        while self.at_punct(Punct::LParen) && self.matching_close(self.pos)? + 1 == self.limit {
+            self.bump();
+            self.limit -= 1;
+        }
+        let mut antecedent = None;
+        let mut non_overlapping = false;
+        if !self.at_punct(Punct::HashHash) {
+            let first = self.parse_expr().ok()?;
+            if self.at_eof() {
+                return Some(ClockedProperty {
+                    clock,
+                    antecedent,
+                    non_overlapping,
+                    delay: None,
+                    consequent: first,
+                });
+            }
+            non_overlapping = self.eat_punct(Punct::ImplyNext).is_some();
+            if !non_overlapping {
+                self.eat_punct(Punct::ImplyOverlap)?;
+            }
+            antecedent = Some(first);
+        }
+        let delay = if self.eat_punct(Punct::HashHash).is_some() {
+            if self.eat_punct(Punct::LParen).is_some() {
+                let expr = self.parse_expr().ok()?;
+                self.eat_punct(Punct::RParen)?;
+                Some(expr)
+            } else if self.at_ident() || matches!(self.kind(), TokenKind::Number { .. }) {
+                // In `##N (a && b)`, N is the entire delay, not a function.
+                Some(self.with_limit(self.pos + 1, |p| p.parse_expr()).ok()?)
+            } else {
+                return None;
+            }
+        } else {
+            None
+        };
+        let consequent = self.parse_expr().ok()?;
+        self.at_eof().then_some(ClockedProperty {
+            clock,
+            antecedent,
+            non_overlapping,
+            delay,
+            consequent,
+        })
+    }
+
     /// `assert`, `assume`, `cover` or `restrict`, immediate or
     /// `property`/`sequence`, with its action block; cursor on the
     /// keyword. `label` is the `name :` an item-level assertion had.
@@ -760,7 +814,9 @@ impl Parser<'_> {
         };
         self.bump();
         let mut deferred = None;
-        let spec = if self.at_kw(Keyword::Property) || self.at_kw(Keyword::Sequence) {
+        let mut clocked = None;
+        let property = self.at_kw(Keyword::Property);
+        let spec = if property || self.at_kw(Keyword::Sequence) {
             self.bump();
             let open = self.pos;
             self.expect_punct(Punct::LParen)?;
@@ -768,6 +824,14 @@ impl Parser<'_> {
                 return Err(self.expected("`)`"));
             };
             let raw = self.raw_tokens(open + 1, close);
+            if property && self.pos < close {
+                let mut probe = Parser::new(&self.tokens[self.pos..close], self.dialect);
+                if let Some(parsed) = probe.clocked_property()
+                    && !probe.diags.has_errors()
+                {
+                    clocked = Some(Box::new(parsed));
+                }
+            }
             while self.pos < close {
                 self.bump();
             }
@@ -809,6 +873,7 @@ impl Parser<'_> {
             kind,
             deferred,
             spec,
+            clocked,
             then_stmt,
             else_stmt,
         })

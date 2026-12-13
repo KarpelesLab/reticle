@@ -59,6 +59,7 @@ mod patterns;
 mod proc;
 mod stmt;
 mod strings;
+mod temporal;
 mod udp;
 
 use crate::diag::{Diagnostic, Diagnostics, Severity};
@@ -1414,6 +1415,9 @@ impl<'cx, 'ast> Lowerer<'cx, 'ast> {
                 ItemKind::GenCase(g) => self.gen_case(g, item.span),
                 ItemKind::GenFor(g) => self.gen_for(g, item.span),
                 ItemKind::GenBlock(b) => self.gen_block(b, None),
+                ItemKind::Assertion(a) if self.env.cx.opts.lower_assertions => {
+                    self.clocked_assertion(a, item);
+                }
                 ItemKind::Assertion(a) => {
                     self.env
                         .unsupported(item.span, &format!("concurrent `{}`", a.kind.as_str()));

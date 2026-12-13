@@ -64,28 +64,42 @@ fn error_action(stmt: &Stmt, formal: bool) -> Option<&[ast::Arg]> {
 /// increment into a separate, unconditional assignment.
 fn diagnostic_args(args: &[ast::Arg]) -> bool {
     args.iter()
-        .all(|a| a.name.is_none() && a.value.as_ref().is_some_and(diagnostic_value))
+        .all(|a| a.name.is_none() && a.value.as_ref().is_some_and(side_effect_free_value))
 }
 
-fn diagnostic_value(e: &Expr) -> bool {
+/// Expression forms that can be sampled without introducing statements
+/// or invoking an arbitrary function.
+pub(super) fn side_effect_free_value(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::Literal(_) | ExprKind::Ident(_) => true,
         ExprKind::Scoped { scope: base, .. }
         | ExprKind::Member { base, .. }
-        | ExprKind::Unary { operand: base, .. } => diagnostic_value(base),
-        ExprKind::Index { base, index } => diagnostic_value(base) && diagnostic_value(index),
+        | ExprKind::Unary { operand: base, .. } => side_effect_free_value(base),
+        ExprKind::Index { base, index } => {
+            side_effect_free_value(base) && side_effect_free_value(index)
+        }
         ExprKind::Range {
             base, left, right, ..
-        } => diagnostic_value(base) && diagnostic_value(left) && diagnostic_value(right),
-        ExprKind::Binary { lhs, rhs, .. } => diagnostic_value(lhs) && diagnostic_value(rhs),
+        } => {
+            side_effect_free_value(base)
+                && side_effect_free_value(left)
+                && side_effect_free_value(right)
+        }
+        ExprKind::Binary { lhs, rhs, .. } => {
+            side_effect_free_value(lhs) && side_effect_free_value(rhs)
+        }
         ExprKind::Ternary {
             cond,
             then_expr,
             else_expr,
-        } => diagnostic_value(cond) && diagnostic_value(then_expr) && diagnostic_value(else_expr),
-        ExprKind::Concat(elems) => elems.iter().all(diagnostic_value),
+        } => {
+            side_effect_free_value(cond)
+                && side_effect_free_value(then_expr)
+                && side_effect_free_value(else_expr)
+        }
+        ExprKind::Concat(elems) => elems.iter().all(side_effect_free_value),
         ExprKind::Replicate { count, elems } => {
-            diagnostic_value(count) && elems.iter().all(diagnostic_value)
+            side_effect_free_value(count) && elems.iter().all(side_effect_free_value)
         }
         ExprKind::Call { callee, args } => {
             matches!(&callee.kind, ExprKind::SystemIdent(id)
@@ -2298,18 +2312,14 @@ impl<'cx, 'ast> Lowerer<'cx, 'ast> {
         }
     }
 
-    /// An immediate assertion.
-    fn assertion(&mut self, a: &'ast ast::Assertion, span: Span, out: &mut BlockBuilder) {
-        let ast::AssertSpec::Expr(cond) = &a.spec else {
-            self.env
-                .unsupported(span, "a concurrent assertion with a property");
-            return;
-        };
-        if a.kind != ast::AssertKind::Assert {
-            self.env
-                .unsupported(span, &format!("`{}`", a.kind.as_str()));
-            return;
-        }
+    /// A diagnostic-only failure action, shared by immediate and
+    /// fixed-cycle assertions. In formal mode all other actions are errors.
+    pub(super) fn assertion_message(
+        &mut self,
+        a: &'ast ast::Assertion,
+        span: Span,
+        out: &mut BlockBuilder,
+    ) -> Option<Vec<ExprId>> {
         let formal = self.env.cx.opts.lower_assertions;
         let error_args = match &a.else_stmt {
             None => Some(None),
@@ -2322,14 +2332,14 @@ impl<'cx, 'ast> Lowerer<'cx, 'ast> {
             if a.deferred.is_some() {
                 self.env
                     .unsupported(span, "a deferred immediate assertion in formal lowering");
-                return;
+                return None;
             }
             if a.then_stmt.is_some() || error_args.is_none() {
                 self.env.unsupported(
                     span,
                     "an assertion action in formal lowering (only a failure `$error` is supported)",
                 );
-                return;
+                return None;
             }
             if let Some(Some(args)) = error_args
                 && !diagnostic_args(args)
@@ -2338,20 +2348,38 @@ impl<'cx, 'ast> Lowerer<'cx, 'ast> {
                     span,
                     "a complex or potentially side-effecting `$error` argument in formal lowering",
                 );
-                return;
+                return None;
             }
         }
+        if a.then_stmt.is_some() {
+            return None;
+        }
+        Some(match error_args? {
+            Some(args) => self.syscall_args(args, out),
+            None => self.violation(span),
+        })
+    }
+
+    /// An immediate assertion.
+    fn assertion(&mut self, a: &'ast ast::Assertion, span: Span, out: &mut BlockBuilder) {
+        let ast::AssertSpec::Expr(cond) = &a.spec else {
+            self.env
+                .unsupported(span, "a concurrent assertion with a property");
+            return;
+        };
+        if a.kind != ast::AssertKind::Assert {
+            self.env
+                .unsupported(span, &format!("`{}`", a.kind.as_str()));
+            return;
+        }
         let c = self.expr_bit(cond, &mut Sink::Proc(out));
-        if a.then_stmt.is_none()
-            && let Some(args) = error_args
-        {
-            let message = match args {
-                Some(args) => self.syscall_args(args, out),
-                None => self.violation(span),
-            };
+        if let Some(message) = self.assertion_message(a, span, out) {
             out.span = span;
             out.assert(c, ReportSeverity::Error, message);
             return;
+        }
+        if self.env.cx.opts.lower_assertions {
+            return; // Unsupported action already diagnosed.
         }
         // Otherwise the pass action runs when the condition is true and
         // the fail action, or the default error, when it is false or

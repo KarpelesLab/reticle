@@ -873,10 +873,30 @@ pub struct Assertion {
     pub deferred: Option<Deferred>,
     /// What is asserted.
     pub spec: AssertSpec,
+    /// The fixed-cycle subset of a concurrent property, parsed alongside
+    /// the verbatim specification. Unsupported SVA stays available to the
+    /// formatter and other tools through [`AssertSpec::Property`].
+    pub clocked: Option<Box<ClockedProperty>>,
     /// The pass statement.
     pub then_stmt: Option<Box<Stmt>>,
     /// The `else` fail statement.
     pub else_stmt: Option<Box<Stmt>>,
+}
+
+/// A sampled expression, optionally guarded by a single expression at
+/// an earlier or coincident clock tick.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClockedProperty {
+    /// The sampling event.
+    pub clock: EventControl,
+    /// Left side of `|->` or `|=>`, absent for an unconditional property.
+    pub antecedent: Option<Expr>,
+    /// Whether `|=>` contributes one extra tick.
+    pub non_overlapping: bool,
+    /// Additional constant delay in clock ticks, as in `##2`.
+    pub delay: Option<Expr>,
+    /// The expression checked at the due tick.
+    pub consequent: Expr,
 }
 
 /// The assertion keywords.
