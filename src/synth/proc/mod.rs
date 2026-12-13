@@ -282,6 +282,9 @@ impl Ctx<'_> {
             }
             exec.diags.push(d);
         }
+        // Non-blocking writes commit after every blocking write, even
+        // when they were scheduled earlier in the same process.
+        exec.mem_writes.append(&mut exec.mem_nba);
         Ok(exec)
     }
 

@@ -9,10 +9,11 @@
 //! through [`Exec::subst`]); non-blocking ones only feed the final value.
 //!
 //! Constant conditions select a branch statically, loops with constant
-//! bounds are unrolled, and memory reads become read-port cells on the
-//! spot. The driver in the parent module turns the finished trees into
-//! flip-flops, latches or assigns through [`Exec::extract`], which splits a
-//! tree into an enable condition and a data value.
+//! bounds are unrolled, and memory reads combine the stored word with
+//! the process's earlier blocking writes. The driver in the parent module
+//! turns the finished trees into flip-flops, latches or assigns through
+//! [`Exec::extract`], which splits a tree into an enable condition and a
+//! data value.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -29,8 +30,9 @@ use crate::synth::eval::{Env, NoEnv, eval};
 use crate::synth::opt::const_fold::simplify;
 use crate::synth::opt::replace_operands;
 use crate::synth::util::{
-    add_cell, add_wire, coerce, mk, mk_and, mk_binary, mk_bit, mk_concat, mk_const, mk_mux, mk_net,
-    mk_not, mk_or, mk_or_tree, mk_slice, mk_unary, mk_undef, same_expr,
+    add_cell, add_wire, coerce, const_bit, mk, mk_and, mk_binary, mk_bit, mk_blend, mk_concat,
+    mk_const, mk_mux, mk_net, mk_not, mk_or, mk_or_tree, mk_resize, mk_slice, mk_unary, mk_undef,
+    same_expr,
 };
 
 /// Index of a node in the symbolic-value arena.
@@ -153,8 +155,11 @@ pub(super) struct Exec<'a> {
     /// Nets whose previous value was read on some path (only meaningful
     /// for blocking assignments in combinational processes).
     pub read_unassigned: BTreeSet<NetId>,
-    /// Memory writes in statement order.
+    /// Blocking writes in statement order while executing. The deferred
+    /// writes follow them once the body is complete.
     pub mem_writes: Vec<MemWrite>,
+    /// Non-blocking writes, invisible to reads inside the process.
+    pub mem_nba: Vec<MemWrite>,
     /// Read-port cells created for `MemRead` expressions, by data net.
     pub rd_ports: BTreeMap<NetId, CellId>,
     /// Cells created while executing (for rollback on failure).
@@ -232,6 +237,7 @@ impl<'a> Exec<'a> {
             nba: BTreeMap::new(),
             read_unassigned: BTreeSet::new(),
             mem_writes: Vec::new(),
+            mem_nba: Vec::new(),
             rd_ports: BTreeMap::new(),
             created_cells: Vec::new(),
             dropped: Vec::new(),
@@ -362,7 +368,7 @@ impl<'a> Exec<'a> {
             }
             ExprKind::MemRead { mem, addr } => {
                 let addr = self.subst(*addr);
-                self.read_port(*mem, addr, expr.span)
+                self.read_memory(*mem, addr, expr.span)
             }
             _ => {
                 let ops = operands(&expr.kind);
@@ -399,6 +405,78 @@ impl<'a> Exec<'a> {
             blocking: &self.blocking,
         };
         eval(self.m, e, &mut env)
+    }
+
+    /// A blocking write changes the value of a later read of that word.
+    /// Start with the last unconditional replacement, or the stored value
+    /// if there was none. Apply subsequent writes in order, using the same
+    /// path conditions and per-bit enables as their physical write ports.
+    fn read_memory(&mut self, mem: MemoryId, addr: ExprId, span: Span) -> ExprId {
+        if !self.mem_writes.iter().any(|w| w.mem == mem) {
+            return self.read_port(mem, addr, span);
+        }
+        let elem = self.m.memories[mem].elem.clone();
+        let size = self.m.memories[mem].size;
+        let width = self.m.expr(addr).ty.width().unwrap_or(1);
+        // A write past the end changes nothing, even at the read address.
+        let valid = if let Some(a) = self.m.expr(addr).as_const().and_then(Const::to_u64) {
+            mk_bit(self.m, a < size, span)
+        } else if width < 64 && (1u64 << width) <= size {
+            mk_bit(self.m, true, span)
+        } else {
+            let index = mk_resize(self.m, addr, width, false, span);
+            let bound = mk_const(self.m, Const::from_u64(size, width), span);
+            let test = mk_binary(self.m, BinaryOp::Lt, index, bound, span);
+            simplify(self.m, test)
+        };
+        let full = self.mem_writes.iter().rposition(|w| {
+            w.mem == mem
+                && const_bit(self.m, valid) == Some(true)
+                && const_bit(self.m, w.en) == Some(true)
+                && same_expr(self.m, addr, w.addr, 32)
+        });
+        let (start, mut value) = match full {
+            Some(i) => (i + 1, self.mem_writes[i].data),
+            None => (0, self.read_port(mem, addr, span)),
+        };
+        for w in self.mem_writes[start..].iter().filter(|w| w.mem == mem) {
+            let hit = if same_expr(self.m, addr, w.addr, 32) {
+                valid
+            } else {
+                // Memory indices are unsigned bit patterns, even when an
+                // unsized Verilog constant gave one a signed type.
+                let common = width.max(self.m.expr(w.addr).ty.width().unwrap_or(1));
+                let r = mk_resize(self.m, addr, common, false, span);
+                let w = mk_resize(self.m, w.addr, common, false, span);
+                let eq = mk_binary(self.m, BinaryOp::Eq, r, w, span);
+                let eq = simplify(self.m, eq);
+                mk_and(self.m, valid, eq, span)
+            };
+            if const_bit(self.m, hit) == Some(false) {
+                continue;
+            }
+            let lanes = self.m.expr(w.en).ty.width().unwrap_or(1);
+            value = if lanes == 1 {
+                let en = mk_and(self.m, hit, w.en, span);
+                mk_mux(self.m, en, w.data, value, span)
+            } else {
+                let mask = if const_bit(self.m, hit) == Some(true) {
+                    w.en
+                } else {
+                    let hits = mk(
+                        self.m,
+                        ExprKind::Replicate {
+                            expr: hit,
+                            count: lanes,
+                        },
+                        span,
+                    );
+                    mk_binary(self.m, BinaryOp::And, hits, w.en, span)
+                };
+                mk_blend(self.m, mask, w.data, value, span)
+            };
+        }
+        coerce(self.m, value, &elem, span)
     }
 
     /// Creates an unclocked read port for `mem[addr]` and returns its
@@ -608,7 +686,8 @@ impl<'a> Exec<'a> {
             }
             Lvalue::MemElem { mem, addr } => {
                 let addr = self.subst(*addr);
-                self.mem_write(*mem, addr, value, None, span);
+                let en = self.path_cond();
+                self.mem_write(*mem, addr, value, en, kind, span);
             }
             Lvalue::MemPart {
                 mem,
@@ -618,7 +697,9 @@ impl<'a> Exec<'a> {
             } => {
                 let addr = self.subst(*addr);
                 let offset = self.subst(*offset);
-                self.mem_write_part(*mem, addr, offset, value, *width, span);
+                if let Some((data, en)) = self.mem_write_part(*mem, offset, value, *width, span) {
+                    self.mem_write(*mem, addr, data, en, kind, span);
+                }
             }
         }
         Ok(())
@@ -634,15 +715,14 @@ impl<'a> Exec<'a> {
     fn mem_write_part(
         &mut self,
         mem: MemoryId,
-        addr: ExprId,
         offset: ExprId,
         value: ExprId,
         width: u32,
         span: Span,
-    ) {
+    ) -> Option<(ExprId, ExprId)> {
         let ew = self.m.memories[mem].elem.width().unwrap_or(0);
         if ew == 0 || width == 0 {
-            return;
+            return None;
         }
         let path = self.path_cond();
         let zeros = |m: &mut Module, n: u32| mk_const(m, Const::zero(n), span);
@@ -652,14 +732,14 @@ impl<'a> Exec<'a> {
                 let start = lo.max(0);
                 let end = lo.saturating_add(i64::from(width)).min(i64::from(ew));
                 if start >= end {
-                    return;
+                    return None;
                 }
                 let (Ok(s), Ok(e), Ok(from)) = (
                     u32::try_from(start),
                     u32::try_from(end),
                     u32::try_from(start - lo),
                 ) else {
-                    return;
+                    return None;
                 };
                 let piece = mk_slice(self.m, value, from + (e - s) - 1, from, span);
                 let piece = simplify(self.m, piece);
@@ -734,15 +814,7 @@ impl<'a> Exec<'a> {
         };
         let data = simplify(self.m, data);
         let en = simplify(self.m, en);
-        self.mem_writes.push(MemWrite {
-            mem,
-            addr,
-            data,
-            en,
-            span,
-            head: self.path.first().copied(),
-            depth: self.path.len(),
-        });
+        Some((data, en))
     }
 
     /// `r[x*S +: P] <= v`, which the Verilog frontend hands over as `P`
@@ -1124,14 +1196,11 @@ impl<'a> Exec<'a> {
         mem: MemoryId,
         addr: ExprId,
         data: ExprId,
-        enable: Option<ExprId>,
+        en: ExprId,
+        kind: AssignKind,
         span: Span,
     ) {
-        let mut en = self.path_cond();
-        if let Some(e) = enable {
-            en = mk_and(self.m, en, e, span);
-        }
-        self.mem_writes.push(MemWrite {
+        let write = MemWrite {
             mem,
             addr,
             data,
@@ -1139,7 +1208,14 @@ impl<'a> Exec<'a> {
             span,
             head: self.path.first().copied(),
             depth: self.path.len(),
-        });
+        };
+        match kind {
+            AssignKind::Blocking => {
+                self.mem_writes.push(write);
+                self.subst_memo.clear();
+            }
+            AssignKind::NonBlocking => self.mem_nba.push(write),
+        }
     }
 
     // --- statements ------------------------------------------------------------
@@ -1285,8 +1361,12 @@ impl<'a> Exec<'a> {
             } => {
                 let addr = self.subst(*addr);
                 let data = self.subst(*value);
-                let en = enable.map(|e| self.subst(e));
-                self.mem_write(*mem, addr, data, en, span);
+                let mut en = self.path_cond();
+                if let Some(e) = enable {
+                    let cond = self.subst(*e);
+                    en = mk_and(self.m, en, cond, span);
+                }
+                self.mem_write(*mem, addr, data, en, AssignKind::NonBlocking, span);
                 Ok(Flow::Next)
             }
             StmtKind::Break => Ok(Flow::Break),
@@ -1373,10 +1453,11 @@ impl<'a> Exec<'a> {
             );
         }
         let addr_width = (64 - size.saturating_sub(1).leading_zeros()).max(1);
+        let en = self.path_cond();
         for (addr, word) in loaded.words {
             let a = mk_const(self.m, Const::from_u64(addr, addr_width), span);
             let d = mk_const(self.m, word, span);
-            self.mem_write(mem, a, d, None, span);
+            self.mem_write(mem, a, d, en, AssignKind::Blocking, span);
         }
         self.stats.bump("memory files loaded", 1);
         Ok(())

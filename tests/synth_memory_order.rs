@@ -89,3 +89,87 @@ fn falling_edge_writes_and_registered_reads_survive_scalarisation_and_emission()
         assert_eq!(trace(&round_trip, &samples), wanted, "{verilog}");
     }
 }
+
+/// The same process runs for five cycles. Each read can see writes made
+/// earlier in that invocation and the final memory state of the last one.
+fn check_order(body: &str, expected: [u64; 5]) {
+    let text = format!(
+        "module mem(input clk, input [1:0] a, input [3:0] d, output reg [3:0] q);
+           reg [3:0] m[0:3];
+           initial m[1] = 4'd2;
+           always @(posedge clk) begin {body} end
+         endmodule"
+    );
+    let (design, map) = elaborate(&text);
+    let samples: Vec<_> = [5, 14, 9, 11, 1]
+        .into_iter()
+        .flat_map(|v| [(true, v), (false, v)])
+        .collect();
+    let wanted = trace(&design, &samples);
+    assert_eq!(
+        wanted,
+        expected
+            .into_iter()
+            .flat_map(|v| [Some(v); 2])
+            .collect::<Vec<_>>(),
+        "source: {body}"
+    );
+    let netlist = synthesise(design, &map);
+    assert_eq!(trace(&netlist, &samples), wanted, "netlist: {body}");
+    let verilog = reticle::ir::emit::emit_verilog(&netlist).unwrap();
+    let (round_trip, _) = elaborate(&verilog);
+    assert_eq!(trace(&round_trip, &samples), wanted, "{verilog}");
+}
+
+#[test]
+fn reads_see_only_earlier_blocking_writes() {
+    check_order("m[a] <= d; q <= m[a];", [2, 5, 14, 9, 11]);
+    check_order("m[a] = d; q <= m[a];", [5, 14, 9, 11, 1]);
+    check_order("m[1] = d; q <= m[a]; m[a] = 0;", [5, 14, 9, 11, 1]);
+}
+
+#[test]
+fn forwarding_checks_the_guard_and_address() {
+    check_order("if (d[3]) m[d[1:0]] = d; q <= m[a];", [2, 2, 9, 9, 9]);
+    check_order(
+        "if (d[3]) m[d[1:0]][3:2] = d[3:2]; q <= m[a];",
+        [2, 2, 10, 10, 10],
+    );
+}
+
+#[test]
+fn forwarding_applies_overlapping_masks_in_order() {
+    check_order(
+        "if (d[3]) m[a][3:2] = 2'b11;
+         m[a][2:1] = d[2:1];
+         m[a][d[1:0]] = d[2];
+         q <= m[a];",
+        [6, 14, 8, 2, 0],
+    );
+}
+
+#[test]
+fn nonblocking_writes_commit_after_blocking_writes() {
+    check_order(
+        "m[a] <= ~d; if (d[2]) m[a][1:0] = d[1:0]; q <= m[a];",
+        [1, 10, 1, 6, 4],
+    );
+}
+
+#[test]
+fn an_out_of_range_write_cannot_supply_a_read() {
+    let (design, map) = elaborate(
+        "module mem(input clk, input [1:0] a, input [3:0] d, output reg [3:0] q);
+           reg [3:0] m[0:2];
+           always @(posedge clk) begin
+             m[d[1:0]] = d;
+             q <= m[d[1:0]];
+           end
+         endmodule",
+    );
+    let samples = [(true, 5), (false, 0), (true, 7)];
+    let wanted = trace(&design, &samples);
+    assert_eq!(wanted, [Some(5), Some(5), None]);
+    let netlist = synthesise(design, &map);
+    assert_eq!(trace(&netlist, &samples), wanted);
+}
