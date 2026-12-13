@@ -951,13 +951,14 @@ data:
 /// expects the stored value back after 0 and 10 and the cartridge's
 /// own word after 110, every time (`cart_memory/write.rs`). The clocks
 /// from the store to the load are printed: they are what `n64_pi`'s
-/// `IO_HOLD` has to fall between.
+/// `IO_HOLD` has to fall between. This covers the cached instruction
+/// loop and its cold start, but not contention from active scanout.
 #[test]
 fn a_word_written_to_the_cartridge_is_read_back_until_it_decays() {
     if !example() {
         return;
     }
-    const STORES: [&str; 3] = ["sw", "sh", "sb"];
+    const STORES: [&str; 4] = ["sw", "sh", "sb", "sd"];
     const LOOPS: [u32; 3] = [0, 10, 110];
     let mut blocks = String::new();
     for store in STORES {
@@ -1043,7 +1044,17 @@ data:   .word 0x01234567
             for (time, (s, l)) in stores.iter().zip(loads).enumerate() {
                 let clocks = l.0 - s.0;
                 let value = l.1 & 0xFFFF_FFFF;
-                let gone = value == 0x0123_4567;
+                // Subword stores occupy the high lanes. For SD the PI
+                // latches the first word (the sign extension of a2) and
+                // drops the second while busy.
+                let expected = match (store, n) {
+                    (_, 110) => 0x0123_4567,
+                    ("sw", _) => 0xbadc_0ffe,
+                    ("sh", _) => 0x0ffe_0000,
+                    ("sb", _) => 0xfe00_0000,
+                    ("sd", _) => 0xffff_ffff,
+                    _ => unreachable!(),
+                };
                 println!(
                     "{store} then {n:3} loops, {}: the load {clocks:4} clocks after the store \
                      read {value:#010x}",
@@ -1053,8 +1064,10 @@ data:   .word 0x01234567
                         "from cache"
                     }
                 );
-                if gone != (n == 110) {
-                    wrong.push(format!("{store} then {n} loops, run {time}: {value:#010x}"));
+                if value != expected {
+                    wrong.push(format!(
+                        "{store} then {n} loops, run {time}: {value:#010x}, expected {expected:#010x}"
+                    ));
                 }
             }
         }
