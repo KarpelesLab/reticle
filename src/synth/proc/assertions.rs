@@ -2,7 +2,7 @@
 //! executor captures the path and the condition together at each assertion,
 //! before a branch merges or a loop updates its induction variable.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::diag::{Diagnostic, Diagnostics};
 use crate::ir::expr::operands;
@@ -17,11 +17,12 @@ use crate::synth::util::{FreshNames, add_wire_in};
 
 /// On rejection retain the processes so a later formal check cannot
 /// mistake a module missing its assertions for a successful proof.
-pub(super) fn validate(m: &Module, diags: &mut Diagnostics) -> bool {
+/// Returns whether a dependency check is needed after process lowering.
+pub(super) fn validate(m: &Module, diags: &mut Diagnostics) -> Result<bool, super::Failed> {
     let clocks = if super::has_clocked_assertions(m) {
         check_clocks(m, diags)
     } else {
-        Ok(())
+        Ok(false)
     };
     let mut valid = true;
     for process in m.processes.values() {
@@ -34,7 +35,7 @@ pub(super) fn validate(m: &Module, diags: &mut Diagnostics) -> bool {
             continue;
         };
         let result = match process.kind {
-            ProcessKind::Sequential { .. } => clocks.and_then(|()| check(m, true, &statements)),
+            ProcessKind::Sequential { .. } => clocks.and_then(|_| check(m, true, &statements)),
             // The executor checks explicit sensitivity against the
             // actual reads after substituting blocking temporaries.
             ProcessKind::Comb | ProcessKind::Sensitive(_) => check(m, false, &statements),
@@ -52,17 +53,21 @@ pub(super) fn validate(m: &Module, diags: &mut Diagnostics) -> bool {
             valid = false;
         }
     }
-    valid
+    if valid {
+        Ok(clocks.unwrap_or(false))
+    } else {
+        Err(super::Failed)
+    }
 }
 
 /// One frame has one simultaneous state update. Clock polarity and clock
 /// signals themselves are not modelled. Refuse domains, races and events
 /// that do not fit this interpretation before optimisation hides them.
-fn check_clocks(m: &Module, diags: &mut Diagnostics) -> Result<(), &'static str> {
+fn check_clocks(m: &Module, diags: &mut Diagnostics) -> Result<bool, &'static str> {
     if !m.instances.is_empty() {
         return Err("flatten instances before checking the clock domain");
     }
-    let mut edge = None;
+    let mut edges = HashSet::new();
     let mut asynchronous = None;
     let mut blocking = BTreeMap::new();
     for (id, process) in m.processes.iter() {
@@ -76,9 +81,10 @@ fn check_clocks(m: &Module, diags: &mut Diagnostics) -> Result<(), &'static str>
             check_reset(m, process, resets)?;
             asynchronous.get_or_insert(process.span);
         }
-        if clk.polarity == Polarity::Any || edge.replace(*clk).is_some_and(|e| e != *clk) {
-            return Err("all clocked processes must use the same clock and edge");
+        if clk.polarity == Polarity::Any {
+            return Err("a clock edge is required");
         }
+        edges.insert(*clk);
         walk_block(&process.body, &mut |stmt| {
             if matches!(
                 stmt.kind,
@@ -93,20 +99,41 @@ fn check_clocks(m: &Module, diags: &mut Diagnostics) -> Result<(), &'static str>
             }
         });
     }
-    let Some(edge) = edge else {
-        return Err("a clock edge is required");
-    };
-    if !m
-        .ports
-        .iter()
-        .any(|p| p.dir == PortDir::In && p.net == edge.net)
-    {
-        return Err("the clock must be a direct input port");
-    }
     let mut roots = Vec::new();
+    for cell in m.cells.values() {
+        let rising = match &cell.kind {
+            CellKind::Dff { clk_pos, reset, .. } => {
+                if reset.as_ref().is_some_and(|r| r.asynchronous) {
+                    asynchronous.get_or_insert(cell.span);
+                }
+                Some(*clk_pos)
+            }
+            CellKind::MemRdPort { clocked: true, .. }
+            | CellKind::MemWrPort { clocked: true, .. } => Some(true),
+            _ => None,
+        };
+        if let Some(pos) = rising {
+            let Some(net) = cell.input("clk").and_then(|e| m.expr(e).as_net()) else {
+                return Err("a cell clock must be a direct input port");
+            };
+            edges.insert(if pos { Edge::pos(net) } else { Edge::neg(net) });
+        }
+        for (port, value) in &cell.inputs {
+            if rising.is_none() || port.as_str() != "clk" {
+                roots.push(*value);
+            }
+        }
+    }
+    let clock_nets: BTreeSet<_> = edges.iter().map(|e| e.net).collect();
+    if !clock_nets
+        .iter()
+        .all(|n| m.ports.iter().any(|p| p.dir == PortDir::In && p.net == *n))
+    {
+        return Err("each clock must be a direct input port");
+    }
     for (id, process) in m.processes.iter() {
         let reads = super::process_reads(m, process);
-        if reads.contains(&edge.net) {
+        if !reads.is_disjoint(&clock_nets) {
             return Err("the clock cannot also be read as data");
         }
         // Even a combinational process can forward a blocking write
@@ -122,35 +149,11 @@ fn check_clocks(m: &Module, diags: &mut Diagnostics) -> Result<(), &'static str>
         roots.push(assign.value);
         lvalue_exprs(&assign.target, &mut |e| roots.push(e));
     }
-    for cell in m.cells.values() {
-        let rising = match &cell.kind {
-            CellKind::Dff { clk_pos, reset, .. } => {
-                if reset.as_ref().is_some_and(|r| r.asynchronous) {
-                    asynchronous.get_or_insert(cell.span);
-                }
-                Some(*clk_pos)
-            }
-            CellKind::MemRdPort { clocked: true, .. }
-            | CellKind::MemWrPort { clocked: true, .. } => Some(true),
-            _ => None,
-        };
-        if let Some(pos) = rising
-            && (pos != (edge.polarity == Polarity::Pos)
-                || cell.input("clk").and_then(|e| m.expr(e).as_net()) != Some(edge.net))
-        {
-            return Err("all clocked cells must use the same clock and edge as the assertion");
-        }
-        for (port, value) in &cell.inputs {
-            if rising.is_none() || port.as_str() != "clk" {
-                roots.push(*value);
-            }
-        }
-    }
     let mut seen = BTreeSet::new();
     while let Some(id) = roots.pop() {
         if seen.insert(id) {
             if let Some(net) = m.expr(id).as_net() {
-                if net == edge.net {
+                if clock_nets.contains(&net) {
                     return Err("the clock cannot also be read as data");
                 }
                 if blocking.contains_key(&net) {
@@ -170,7 +173,7 @@ fn check_clocks(m: &Module, diags: &mut Diagnostics) -> Result<(), &'static str>
                 .with_note("a sampled reset affects the next frame. Pulses entirely between edges are outside this model"),
         );
     }
-    Ok(())
+    Ok(edges.len() > 1)
 }
 
 /// An immediate assertion on a reset event would require another
@@ -317,14 +320,22 @@ fn check(m: &Module, clocked: bool, statements: &[&Stmt]) -> Result<(), &'static
 /// One property per executed assertion, including each unrolled iteration.
 /// Allocate names together after lowering so they cannot clash with any
 /// process's generated wires.
-pub(super) fn emit(m: &mut Module, properties: Vec<(ExprId, Span)>, stats: &mut PassStats) {
+pub(super) fn emit(
+    m: &mut Module,
+    properties: Vec<(ExprId, Span, Option<Edge>)>,
+    stats: &mut PassStats,
+) -> Vec<(crate::ir::NetId, Edge)> {
+    let mut samples = Vec::new();
     if properties.is_empty() {
-        return;
+        return samples;
     }
     let mut names = FreshNames::nets(m);
-    for (index, (value, span)) in properties.into_iter().enumerate() {
+    for (index, (value, span, edge)) in properties.into_iter().enumerate() {
         let ty = m.expr(value).ty.clone();
         let net = add_wire_in(m, &mut names, &format!("assert${}", index + 1), ty, span);
+        if let Some(edge) = edge {
+            samples.push((net, edge));
+        }
         m.nets[net].attrs.set("formal_assert", 1);
         m.assigns.push(Assign {
             target: Lvalue::Net(net),
@@ -336,4 +347,5 @@ pub(super) fn emit(m: &mut Module, properties: Vec<(ExprId, Span)>, stats: &mut 
         stats.bump("assertions lowered", 1);
         stats.bump("assigns", 1);
     }
+    samples
 }

@@ -83,6 +83,7 @@
 //! | `S0047` | A combinational loop: a net bit that reads itself through logic alone, with no flip-flop, latch or memory on the way (see [`loops`]) |
 //! | `S0055` | An assertion cannot be checked in the current process or clock domain |
 //! | `S0056` | Formal checking samples an asynchronous reset at clock edges |
+//! | `S0057` | Independent clock domains advance together in each formal frame |
 
 use std::fmt;
 use std::rc::Rc;
@@ -187,12 +188,12 @@ pub struct SynthOptions {
     /// the `formal` feature; without it, asking for the check is a warning
     /// (`S0033`).
     pub verify_equivalence: bool,
-    /// Convert error-severity assertions in combinational or single-clock
+    /// Convert error-severity assertions in combinational and clocked
     /// processes into guarded `formal_assert` nets. Off by default.
     /// Enable `lower_assertions` on the frontend's `ElabOptions` too.
     /// SystemVerilog checks timing and actions at source, and VHDL
     /// distinguishes assertions from standalone reports there.
-    /// See [`proc`] for the supported subset and diagnostics `S0055` and `S0056`.
+    /// See [`proc`] for the supported subset and diagnostics `S0055`–`S0057`.
     pub lower_assertions: bool,
     /// Where the files `$readmemh` / `$readmemb` name in an `initial`
     /// block are read from, so that their words become the memory's
@@ -366,8 +367,8 @@ fn run_pass(
 }
 
 /// Check clock domains while the assertion statements and their edges
-/// are still visible. Looking at one module at a time would miss two
-/// instances of the same monitor connected to different clocks.
+/// are still visible. Parent connections can make a monitor read a
+/// different domain even if its own module only names one clock.
 fn inline_clocked_assertions(design: &mut Design, diags: &mut Diagnostics) -> bool {
     if !design.modules.values().any(proc::has_clocked_assertions) {
         return true;

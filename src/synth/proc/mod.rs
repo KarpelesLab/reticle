@@ -60,11 +60,16 @@
 //! Expressions must use bit vectors without calls, memory reads or
 //! `x`/`z` literals. Each local must be assigned before it is read.
 //!
-//! A single-clock process can also assign whole nets non-blockingly.
+//! Each clocked process can also assign whole nets non-blockingly.
 //! The formal engine samples one active edge per frame, before the
-//! non-blocking updates of that edge. Both rising and falling edges work
-//! provided the entire flattened module uses the same edge of the same
-//! input clock. The clock cannot double as data. Clocked blocking writes
+//! non-blocking updates of that edge. In a multi-clock module, each
+//! property may depend on at most one input clock and edge, including
+//! its own sampling edge. The check follows data, guard and control
+//! dependencies through state and whole memories. Separate domains
+//! advance together (`S0057`). Assumptions that constrain the joint trace
+//! are unsupported in this mode.
+//!
+//! The clock cannot double as data. Clocked blocking writes
 //! must stay local to their process because a read elsewhere can race a
 //! write at the same edge. Explicit combinational sensitivity lists must
 //! cover the inputs read on every path. Incomplete lists and unsupported
@@ -76,6 +81,7 @@
 //! entirely between edges is invisible to this model.
 
 mod assertions;
+mod domains;
 mod exec;
 mod split;
 mod write_ports;
@@ -98,7 +104,7 @@ use crate::synth::{Pass, PassStats, SynthOptions};
 
 use exec::{En, Exec, Failed, Flow, HOLD, MemWrite, Mode, SId};
 
-/// Whether lowering this module needs a single clock across its hierarchy.
+/// Whether lowering this module needs to inspect clock dependencies across its hierarchy.
 pub(crate) fn has_clocked_assertions(m: &Module) -> bool {
     m.processes
         .values()
@@ -144,9 +150,17 @@ impl Pass for ProcLower {
 
     fn run(&self, m: &mut Module, diags: &mut Diagnostics) -> PassStats {
         let mut stats = PassStats::default();
-        if self.lower_assertions && !assertions::validate(m, diags) {
-            return stats;
-        }
+        // Only a multi-clock module needs a second check. Its exact
+        // dependencies become visible once guards and temporaries have
+        // been substituted. Preserve the original on rejection.
+        let original = if self.lower_assertions {
+            let Ok(multiple) = assertions::validate(m, diags) else {
+                return stats;
+            };
+            multiple.then(|| m.clone())
+        } else {
+            None
+        };
         let mut processes = std::mem::take(&mut m.processes);
         if processes.is_empty()
             && !has_continuous_mem_read(m)
@@ -227,12 +241,16 @@ impl Pass for ProcLower {
             match ok {
                 Ok(()) => {
                     stats.bump("processes lowered", 1);
-                    properties.append(&mut captured);
+                    let edge = match &process.kind {
+                        ProcessKind::Sequential { clocks, .. } => clocks.first().copied(),
+                        _ => None,
+                    };
+                    properties.extend(captured.into_iter().map(|(e, span)| (e, span, edge)));
                 }
                 Err(Failed) => kept.push(process.clone()),
             }
         }
-        assertions::emit(m, properties, &mut stats);
+        let samples = assertions::emit(m, properties, &mut stats);
         for p in kept {
             m.processes.push(p);
         }
@@ -261,6 +279,13 @@ impl Pass for ProcLower {
         }
         stats.bump("delays ignored", delays);
         regs_to_wires(m, &mut stats);
+        if let Some(original) = original
+            && (!m.processes.is_empty()
+                || !domains::independent(m, samples, &inverted_clocks, diags))
+        {
+            *m = original;
+            return PassStats::default();
+        }
         stats
     }
 }

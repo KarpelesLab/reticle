@@ -347,8 +347,8 @@ fn an_assertion_only_monitor_can_watch_other_registers_on_the_same_edge() {
 #[test]
 fn reject_clocks_and_races_that_the_single_frame_model_cannot_represent() {
     for body in [
-        "always @(posedge clk) assert (d); always @(negedge clk) q <= d;",
-        "always @(posedge clk) assert (d); always @(posedge other) q <= d;",
+        "always @(posedge clk) assert (q); always @(negedge clk) q <= d;",
+        "always @(posedge clk) assert (q); always @(posedge other) q <= d;",
         "always @(posedge clk or negedge other) if (!other) assert (d); else q <= d;",
         "always @(posedge clk or negedge other) if (!other) q <= d; else assert (d);",
         "always @(posedge clk or negedge other) if (other) q <= 0; else assert (d);",
@@ -407,5 +407,73 @@ fn asynchronous_reset_is_checked_only_at_the_sampled_clock() {
             matches!(report.outcome, BmcOutcome::Safe { .. }),
             "{report:?}"
         );
+    }
+}
+
+#[test]
+fn independent_clocks_and_opposite_edges_sample_each_monitor_separately() {
+    for second in ["negedge clk", "posedge other"] {
+        let source = format!(
+            "module m(input clk, other, d, output reg p, q);
+                 initial begin p = 0; q = 0; end
+                 always @(posedge clk) begin p <= d; assert (p == p); end
+                 always @({second}) begin q <= 1; assert (!q); end
+             endmodule"
+        );
+        let (design, diags) = synthesise(&source, true);
+        assert!(!diags.has_errors(), "{diags:?}");
+        assert!(diags.iter().any(|d| d.code == Some("S0057")));
+        let report = bmc(&design, design.top.unwrap(), &BmcOptions::default());
+        assert_eq!(report.assert_count, 2);
+        assert!(
+            matches!(report.outcome, BmcOutcome::Failed { frame: 1, properties, .. }
+            if properties == ["assert$2"])
+        );
+    }
+}
+
+#[test]
+fn an_unrelated_crossing_cannot_disqualify_an_independent_property() {
+    let source = "module m(input clk, other, d, output reg p, q);
+        initial begin p = 0; q = 0; end
+        always @(posedge clk) begin p <= d; assert (!p); end
+        always @(posedge other) q <= p;
+    endmodule";
+    let (design, diags) = synthesise(source, true);
+    assert!(!diags.has_errors(), "{diags:?}");
+    assert!(diags.iter().any(|d| d.code == Some("S0057")));
+    let report = bmc(&design, design.top.unwrap(), &BmcOptions::default());
+    assert!(matches!(
+        report.outcome,
+        BmcOutcome::Failed { frame: 1, .. }
+    ));
+}
+
+#[test]
+fn reject_dependencies_across_domains_before_optimisation() {
+    for extra in [
+        "always @(posedge clk) if (q) assert (d);",
+        "wire x = q ^ d; always @(posedge clk) assert (x);",
+        "reg x; always @(posedge clk) begin x <= q; assert (x); end",
+        "reg x; always @(posedge clk) begin if (q) x <= d; assert (x); end",
+        "(* formal_assert = 1 *) wire both = p == q;",
+        "(* formal_assume = 1 *) wire constrain = d;",
+        "always_comb assert (p == q);",
+    ] {
+        let source = format!(
+            "module m(input clk, other, d, output reg p, q);
+                always @(posedge clk) begin p <= d; assert (p == p); end
+                always @(posedge other) q <= d;
+                {extra}
+            endmodule"
+        );
+        let (design, diags) = synthesise(&source, true);
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.is_error() && d.code == Some("S0055")),
+            "{extra}: {diags:?}"
+        );
+        assert!(!design.module(design.top.unwrap()).processes.is_empty());
     }
 }
