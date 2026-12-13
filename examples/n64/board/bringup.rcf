@@ -1,0 +1,6 @@
+# Input clocks of n64_bringup_xc7. Provide the board pin assignments,
+# I/O standards and board-specific timing constraints separately.
+create_clock -name sys -period 16.0 clk
+create_clock -name ref -period 5.0 clk_ref
+clock_domain sys clk
+clock_domain ref clk_ref

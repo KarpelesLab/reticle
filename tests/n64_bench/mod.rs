@@ -671,6 +671,12 @@ impl<'d> Console<'d> {
 
     /// One clock of both halves.
     pub fn clock(&mut self) {
+        self.clock_with_capture(|dq| dq);
+    }
+
+    /// As in [`Self::clock`], with a board-specific read pipeline
+    /// between the SDRAM data pins and the rising-edge capture input.
+    pub fn clock_with_capture(&mut self, capture: impl FnOnce(u64) -> u64) {
         let m = self.cycle;
         // The wires of `n64_console.v`: the controller's registered
         // answers into the core, then what the core shows for them
@@ -690,7 +696,8 @@ impl<'d> Console<'d> {
             Some(o) if o.masked == 0 => u64::from(o.value),
             _ => 0xDEAD,
         };
-        self.ctl.set(self.n.dq_rise, Logic::from_u64(dq, 16));
+        self.ctl
+            .set(self.n.dq_rise, Logic::from_u64(capture(dq), 16));
 
         // What this cycle shows, before its edge.
         for i in 0..self.watches.len() {
