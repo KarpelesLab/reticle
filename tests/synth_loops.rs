@@ -31,12 +31,12 @@
 #![cfg(all(feature = "synth", feature = "verilog"))]
 
 use reticle::diag::Diagnostics;
+use reticle::ir::Design;
 use reticle::source::SourceMap;
 use reticle::synth::{SynthOptions, run as synth};
 use reticle::verilog::{Dialect, ElabOptions, NoIncludes, elaborate, parse_source};
 
-/// The `S0047` messages synthesising `text` reports, with `options`.
-fn loops_with(text: &str, options: &SynthOptions) -> Vec<String> {
+fn synthesize(text: &str, options: &SynthOptions) -> (Design, Diagnostics) {
     let mut map = SourceMap::new();
     let mut diags = Diagnostics::new();
     let id = map.add("t.v", text).expect("fits");
@@ -57,6 +57,12 @@ fn loops_with(text: &str, options: &SynthOptions) -> Vec<String> {
     let mut synth_diags = Diagnostics::new();
     synth(&mut design, options, &mut synth_diags);
     assert!(!synth_diags.has_errors(), "{}", synth_diags.render(&map));
+    (design, synth_diags)
+}
+
+/// The `S0047` messages synthesising `text` reports, with `options`.
+fn loops_with(text: &str, options: &SynthOptions) -> Vec<String> {
+    let (_, synth_diags) = synthesize(text, options);
     let found: Vec<String> = synth_diags
         .iter()
         .filter(|d| d.code == Some("S0047"))
@@ -247,6 +253,41 @@ fn feedback_through_a_memory_is_no_loop() {
 }
 
 // ---- loops that are meant ---------------------------------------------
+
+#[test]
+fn an_allowed_loop_leaves_a_separate_loop_on_another_bit_visible() {
+    let text = r#"module t(input a, input b, output [1:0] y);
+            (* ALLOW_COMBINATORIAL_LOOPS = "TRUE" *) wire ring;
+            assign ring = ~y[0];
+            assign y[0] = ring & a;
+            assign y[1] = y[1] ^ b;
+        endmodule"#;
+    let (design, diags) = synthesize(text, &SynthOptions::default());
+    let mut warnings = diags.iter().filter(|d| d.code == Some("S0047"));
+    let warning = warnings.next().expect("the loop through y[1]");
+    assert!(warnings.next().is_none());
+    assert!(warning.message.contains("`y[1]`"), "{}", warning.message);
+    assert!(!warning.message.contains("ring"), "{}", warning.message);
+    let span = warning.primary_span().unwrap();
+    assert!(text[span.start as usize..span.end as usize].contains("y[1]"));
+
+    // Callers asking for all loops still get the grouped vector and ring.
+    let module = design.module(design.module_by_name("t").unwrap());
+    let all = reticle::synth::loops::find_loops(module);
+    assert_eq!(all.len(), 1);
+    assert!(
+        all[0]
+            .nets
+            .iter()
+            .any(|(n, bits)| module.nets[*n].name.as_str() == "y" && bits == &[0, 1])
+    );
+    assert!(
+        all[0]
+            .nets
+            .iter()
+            .any(|(n, _)| module.nets[*n].name.as_str() == "ring")
+    );
+}
 
 #[test]
 fn a_loop_its_author_allows_is_not_reported() {

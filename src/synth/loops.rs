@@ -58,7 +58,8 @@
 //! `ALLOW_COMBINATORIAL_LOOPS = "TRUE"`, and the same attribute on any net
 //! of a loop, written in the source as `(* ALLOW_COMBINATORIAL_LOOPS =
 //! "TRUE" *) wire ...`, silences this check for that loop
-//! ([`allows_loops`]).
+//! ([`allows_loops`]). The exemption applies before grouping, so a separate
+//! loop on another bit of a shared vector remains visible.
 //!
 //! # What is reported
 //!
@@ -106,10 +107,9 @@ pub fn check_design(design: &Design, diags: &mut Diagnostics) {
 pub fn check_module(m: &Module, diags: &mut Diagnostics) {
     let mut graph = Graph::new(m);
     graph.build();
-    for found in graph.loops() {
-        if found.nets.iter().any(|(n, _)| allows_loops(m, *n)) {
-            continue;
-        }
+    let mut components = graph.cyclic_components();
+    components.retain(|c| !c.nets.iter().any(|(n, _)| allows_loops(m, *n)));
+    for found in merge_by_net(components) {
         diags.push(graph.diagnostic(&found));
     }
 }
@@ -133,11 +133,12 @@ pub fn allows_loops(m: &Module, n: NetId) -> bool {
     })
 }
 
-/// The combinational loops of `m`, sorted by their first net bit.
+/// The combinational loops of `m`, including allowed loops, grouped by
+/// shared nets and sorted by their first net bit.
 pub fn find_loops(m: &Module) -> Vec<CombLoop> {
     let mut graph = Graph::new(m);
     graph.build();
-    graph.loops()
+    merge_by_net(graph.cyclic_components())
 }
 
 /// The dependency of a result bit on its operands' bits.
@@ -168,8 +169,8 @@ struct Graph<'m> {
     edges: Vec<(u32, u32)>,
     /// The bits of each expression evaluated so far.
     memo: Vec<Option<Rc<[u32]>>>,
-    /// Where each net's driver was written.
-    driver: Vec<Option<Span>>,
+    /// Drivers of slices and concatenations, which can differ per bit.
+    partial_drivers: BTreeMap<NetId, Vec<(u32, u32, Span)>>,
     /// What drives each net whole, for [`Graph::selects_cover`].
     source: Vec<Option<Source>>,
 }
@@ -211,7 +212,7 @@ impl<'m> Graph<'m> {
             net_nodes: nodes,
             edges: Vec::new(),
             memo: vec![None; m.exprs.len()],
-            driver: vec![None; m.nets.len()],
+            partial_drivers: BTreeMap::new(),
             source,
         }
     }
@@ -587,14 +588,32 @@ impl<'m> Graph<'m> {
         }
     }
 
-    fn drive(&mut self, net: NetId, span: Span) {
-        self.driver[net.index()].get_or_insert(span);
+    fn driver(&self, net: NetId, bit: u32) -> Option<Span> {
+        if let Some(parts) = self.partial_drivers.get(&net)
+            && let Some((_, _, span)) = parts.iter().find(|(lo, hi, _)| *lo <= bit && bit <= *hi)
+        {
+            return Some(*span);
+        }
+        match self.source[net.index()]? {
+            Source::Assign(index) => Some(self.m.assigns[index].span),
+            Source::Cell(id) => Some(self.m.cells[id].span),
+        }
     }
 
     fn build(&mut self) {
         let m = self.m;
         for assign in &m.assigns {
             let value = self.bits(assign.value);
+            let mut parts = Vec::new();
+            if !matches!(assign.target, Lvalue::Net(_)) {
+                lvalue_parts(&assign.target, &mut parts);
+                for &(net, lo, hi) in &parts {
+                    self.partial_drivers
+                        .entry(net)
+                        .or_default()
+                        .push((lo, hi, assign.span));
+                }
+            }
             let mut target = Vec::new();
             if self.target_bits(&assign.target, &mut target) {
                 for (t, v) in target.iter().zip(value.iter()) {
@@ -609,24 +628,14 @@ impl<'m> Graph<'m> {
                 let mut all: Vec<&[u32]> = index.iter().map(|b| &b[..]).collect();
                 all.push(&value);
                 let hub = self.hub(&all);
-                let mut nets = Vec::new();
-                lvalue_nets(&assign.target, &mut nets);
-                for n in nets {
+                for (n, _, _) in parts {
                     for bit in self.net_bits(n).collect::<Vec<_>>() {
                         self.edge(bit, hub);
                     }
                 }
             }
-            let mut nets = Vec::new();
-            lvalue_nets(&assign.target, &mut nets);
-            for n in nets {
-                self.drive(n, assign.span);
-            }
         }
         for cell in m.cells.values() {
-            for (_, n) in &cell.outputs {
-                self.drive(*n, cell.span);
-            }
             let combinational = cell.kind.is_combinational()
                 || matches!(cell.kind, CellKind::MemRdPort { clocked: false, .. });
             if !combinational {
@@ -713,7 +722,7 @@ impl<'m> Graph<'m> {
 
     /// Every strongly connected component that holds a cycle, by Tarjan's
     /// algorithm without recursion.
-    fn loops(&self) -> Vec<CombLoop> {
+    fn cyclic_components(&self) -> Vec<CombLoop> {
         let n = self.nodes as usize;
         let mut start = vec![0u32; n + 1];
         for &(from, _) in &self.edges {
@@ -802,11 +811,6 @@ impl<'m> Graph<'m> {
                 }
             }
         }
-        let mut found = merge_by_net(found);
-        found.sort_by(|a, b| {
-            let key = |l: &CombLoop| (l.nets[0].0, l.nets[0].1[0]);
-            key(a).cmp(&key(b))
-        });
         found
     }
 
@@ -839,7 +843,7 @@ impl<'m> Graph<'m> {
                 .with_code("S0047");
         let spans: Vec<Span> = shown
             .iter()
-            .filter_map(|(n, _)| self.driver[n.index()])
+            .filter_map(|(n, bits)| self.driver(*n, bits[0]))
             .collect();
         let mut seen: Vec<Span> = Vec::new();
         for span in spans {
@@ -931,7 +935,7 @@ fn merge_by_net(loops: Vec<CombLoop>) -> Vec<CombLoop> {
             group.entry(net).or_default().extend(bits);
         }
     }
-    groups
+    let mut found: Vec<CombLoop> = groups
         .into_values()
         .map(|nets| CombLoop {
             nets: nets
@@ -943,16 +947,17 @@ fn merge_by_net(loops: Vec<CombLoop>) -> Vec<CombLoop> {
                 })
                 .collect(),
         })
-        .collect()
+        .collect();
+    found.sort_by_key(|l| (l.nets[0].0, l.nets[0].1[0]));
+    found
 }
 
-/// The nets an lvalue writes.
-fn lvalue_nets(target: &Lvalue, out: &mut Vec<NetId>) {
+/// The nets and inclusive ranges an lvalue may write.
+fn lvalue_parts(target: &Lvalue, out: &mut Vec<(NetId, u32, u32)>) {
     match target {
-        Lvalue::Net(n) | Lvalue::Slice { net: n, .. } | Lvalue::Index { net: n, .. } => {
-            out.push(*n)
-        }
-        Lvalue::Concat(parts) => parts.iter().for_each(|p| lvalue_nets(p, out)),
+        Lvalue::Net(n) | Lvalue::Index { net: n, .. } => out.push((*n, 0, u32::MAX)),
+        Lvalue::Slice { net, lo, hi } => out.push((*net, *lo, *hi)),
+        Lvalue::Concat(parts) => parts.iter().for_each(|p| lvalue_parts(p, out)),
         Lvalue::MemElem { .. } | Lvalue::MemPart { .. } => {}
     }
 }
