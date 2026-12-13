@@ -8,8 +8,8 @@ use crate::diag::{Diagnostic, Diagnostics};
 use crate::ir::expr::operands;
 use crate::ir::walk::{lvalue_exprs, stmt_exprs, stmt_nets, walk_block};
 use crate::ir::{
-    Assign, AssignKind, Attrs, CaseQualifier, CellKind, ExprId, ExprKind, Lvalue, Module, Polarity,
-    PortDir, ProcessKind, ReportSeverity, Stmt, StmtKind,
+    Assign, AssignKind, Attrs, CaseQualifier, CellKind, Edge, ExprId, ExprKind, Lvalue, Module,
+    Polarity, PortDir, Process, ProcessKind, ReportSeverity, Stmt, StmtKind,
 };
 use crate::source::Span;
 use crate::synth::PassStats;
@@ -19,7 +19,7 @@ use crate::synth::util::{FreshNames, add_wire_in};
 /// mistake a module missing its assertions for a successful proof.
 pub(super) fn validate(m: &Module, diags: &mut Diagnostics) -> bool {
     let clocks = if super::has_clocked_assertions(m) {
-        check_clocks(m)
+        check_clocks(m, diags)
     } else {
         Ok(())
     };
@@ -58,11 +58,12 @@ pub(super) fn validate(m: &Module, diags: &mut Diagnostics) -> bool {
 /// One frame has one simultaneous state update. Clock polarity and clock
 /// signals themselves are not modelled. Refuse domains, races and events
 /// that do not fit this interpretation before optimisation hides them.
-fn check_clocks(m: &Module) -> Result<(), &'static str> {
+fn check_clocks(m: &Module, diags: &mut Diagnostics) -> Result<(), &'static str> {
     if !m.instances.is_empty() {
         return Err("flatten instances before checking the clock domain");
     }
     let mut edge = None;
+    let mut asynchronous = None;
     let mut blocking = BTreeMap::new();
     for (id, process) in m.processes.iter() {
         let ProcessKind::Sequential { clocks, resets } = &process.kind else {
@@ -72,7 +73,8 @@ fn check_clocks(m: &Module) -> Result<(), &'static str> {
             return Err("each clocked process must have a single clock edge");
         };
         if !resets.is_empty() {
-            return Err("asynchronous reset events cannot be sampled once per frame");
+            check_reset(m, process, resets)?;
+            asynchronous.get_or_insert(process.span);
         }
         if clk.polarity == Polarity::Any || edge.replace(*clk).is_some_and(|e| e != *clk) {
             return Err("all clocked processes must use the same clock and edge");
@@ -124,7 +126,7 @@ fn check_clocks(m: &Module) -> Result<(), &'static str> {
         let rising = match &cell.kind {
             CellKind::Dff { clk_pos, reset, .. } => {
                 if reset.as_ref().is_some_and(|r| r.asynchronous) {
-                    return Err("asynchronous reset events cannot be sampled once per frame");
+                    asynchronous.get_or_insert(cell.span);
                 }
                 Some(*clk_pos)
             }
@@ -159,6 +161,73 @@ fn check_clocks(m: &Module) -> Result<(), &'static str> {
             }
             roots.extend(operands(&m.expr(id).kind));
         }
+    }
+    if let Some(span) = asynchronous {
+        diags.push(
+            Diagnostic::warning("formal checking samples asynchronous reset only at active clock edges")
+                .with_code("S0056")
+                .with_span(span)
+                .with_note("a sampled reset affects the next frame. Pulses entirely between edges are outside this model"),
+        );
+    }
+    Ok(())
+}
+
+/// An immediate assertion on a reset event would require another
+/// observation between formal frames. Require the reset arm to contain
+/// only constant register updates, so every assertion runs on a clock.
+fn check_reset(m: &Module, process: &Process, resets: &[Edge]) -> Result<(), &'static str> {
+    let [reset] = resets else {
+        return Err("only one asynchronous reset is supported");
+    };
+    if reset.polarity == Polarity::Any
+        || !m
+            .ports
+            .iter()
+            .any(|p| p.dir == PortDir::In && p.net == reset.net)
+    {
+        return Err("an asynchronous reset must be an edge of an input port");
+    }
+    let mut body = &process.body;
+    while let [
+        Stmt {
+            kind: StmtKind::Block { body: nested, .. },
+            ..
+        },
+    ] = body.as_slice()
+    {
+        body = nested;
+    }
+    let [
+        Stmt {
+            kind: StmtKind::If { cond, then_, .. },
+            ..
+        },
+    ] = body.as_slice()
+    else {
+        return Err("an asynchronous reset must guard the whole process");
+    };
+    let (signal, high) = super::reset_polarity(m, *cond);
+    if m.expr(signal).as_net() != Some(reset.net) || high != (reset.polarity == Polarity::Pos) {
+        return Err("the first branch must test the active level of the asynchronous reset");
+    }
+    let mut valid = true;
+    walk_block(then_, &mut |s| {
+        valid &= match s.kind {
+            StmtKind::Block { .. } => true,
+            StmtKind::Assign {
+                target: Lvalue::Net(_),
+                value,
+                delay: None,
+                ..
+            } => crate::synth::eval::eval_closed(m, value).is_some_and(|v| v.is_fully_known()),
+            _ => false,
+        };
+    });
+    if !valid {
+        return Err(
+            "the asynchronous reset branch may only assign known constants. Assertions must run on a clock edge",
+        );
     }
     Ok(())
 }

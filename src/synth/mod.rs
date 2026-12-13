@@ -82,6 +82,7 @@
 //! | `S0034` | A `keep` attribute that cannot be honoured where it was written, or a spelling that reads like one and is not honoured (see [`keep`]) |
 //! | `S0047` | A combinational loop: a net bit that reads itself through logic alone, with no flip-flop, latch or memory on the way (see [`loops`]) |
 //! | `S0055` | An assertion cannot be checked in the current process or clock domain |
+//! | `S0056` | Formal checking samples an asynchronous reset at clock edges |
 
 use std::fmt;
 use std::rc::Rc;
@@ -191,7 +192,7 @@ pub struct SynthOptions {
     /// Enable `lower_assertions` on the frontend's `ElabOptions` too.
     /// SystemVerilog checks timing and actions at source, and VHDL
     /// distinguishes assertions from standalone reports there.
-    /// See [`proc`] for the supported subset and diagnostic `S0055`.
+    /// See [`proc`] for the supported subset and diagnostics `S0055` and `S0056`.
     pub lower_assertions: bool,
     /// Where the files `$readmemh` / `$readmemb` name in an `initial`
     /// block are read from, so that their words become the memory's

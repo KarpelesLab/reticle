@@ -67,8 +67,13 @@
 //! input clock. The clock cannot double as data. Clocked blocking writes
 //! must stay local to their process because a read elsewhere can race a
 //! write at the same edge. Explicit combinational sensitivity lists must
-//! cover the inputs read on every path. Incomplete lists, asynchronous
-//! resets and unsupported timing are errors (`S0055`).
+//! cover the inputs read on every path. Incomplete lists and unsupported
+//! timing are errors (`S0055`).
+//!
+//! One asynchronous reset may guard the process. Its active branch may
+//! assign constants, with assertions only in the other branch. The
+//! checker samples reset once per active clock edge (`S0056`). A pulse
+//! entirely between edges is invisible to this model.
 
 mod assertions;
 mod exec;
@@ -830,17 +835,17 @@ impl Ctx<'_> {
 /// Only `Eq` and `Ne` against a one-bit constant are peeled, not the
 /// case-equality operators, whose result differs when the tested net is
 /// `x` or `z`.
-fn reset_polarity(exec: &Exec<'_>, cond: ExprId) -> (ExprId, bool) {
+fn reset_polarity(m: &Module, cond: ExprId) -> (ExprId, bool) {
     let mut expr = cond;
     let mut active_high = true;
     // Bounded: a reset condition is a handful of nodes, and a cycle in the
     // expression arena would be a bug elsewhere.
     for _ in 0..8 {
-        match exec.m.expr(expr).kind {
+        match m.expr(expr).kind {
             ExprKind::Unary {
                 op: UnaryOp::Not | UnaryOp::LogicNot,
                 expr: inner,
-            } if exec.m.expr(inner).ty.is_bit() => {
+            } if m.expr(inner).ty.is_bit() => {
                 active_high = !active_high;
                 expr = inner;
             }
@@ -851,14 +856,14 @@ fn reset_polarity(exec: &Exec<'_>, cond: ExprId) -> (ExprId, bool) {
             } => {
                 // One side must be a one-bit constant; the other is the net.
                 let (net_side, constant) = match (
-                    exec.m.expr(lhs).as_const().cloned(),
-                    exec.m.expr(rhs).as_const().cloned(),
+                    m.expr(lhs).as_const().cloned(),
+                    m.expr(rhs).as_const().cloned(),
                 ) {
                     (None, Some(c)) => (lhs, c),
                     (Some(c), None) => (rhs, c),
                     _ => break,
                 };
-                if constant.width() != 1 || !exec.m.expr(net_side).ty.is_bit() {
+                if constant.width() != 1 || !m.expr(net_side).ty.is_bit() {
                     break;
                 }
                 let Some(bit) = constant.to_u64() else {
@@ -902,7 +907,7 @@ fn split_reset(
     if value.width() != width {
         return (None, sid, false);
     }
-    let (rst, active_high) = reset_polarity(exec, cond);
+    let (rst, active_high) = reset_polarity(exec.m, cond);
     let rst_net = exec.m.expr(rst).as_net();
     let asynchronous = match rst_net.and_then(|n| resets.iter().find(|e| e.net == n)) {
         Some(edge) => {
@@ -972,7 +977,7 @@ fn reset_write(exec: &mut Exec<'_>, w: &MemWrite, resets: &[Edge]) -> Option<(Ne
     if resets.is_empty() {
         return None;
     }
-    let (rst, active_high) = reset_polarity(exec, head);
+    let (rst, active_high) = reset_polarity(exec.m, head);
     let net = exec.m.expr(rst).as_net()?;
     let edge = resets.iter().find(|e| e.net == net)?;
     let expected = if active_high {

@@ -349,7 +349,10 @@ fn reject_clocks_and_races_that_the_single_frame_model_cannot_represent() {
     for body in [
         "always @(posedge clk) assert (d); always @(negedge clk) q <= d;",
         "always @(posedge clk) assert (d); always @(posedge other) q <= d;",
-        "always @(posedge clk or negedge other) if (!other) q <= 0; else assert (d);",
+        "always @(posedge clk or negedge other) if (!other) assert (d); else q <= d;",
+        "always @(posedge clk or negedge other) if (!other) q <= d; else assert (d);",
+        "always @(posedge clk or negedge other) if (other) q <= 0; else assert (d);",
+        "always @(posedge clk or negedge other) begin if (!other) q <= 0; assert (d); end",
         "wire gated = clk & d; always @(posedge gated) assert (d);",
         "wire alias_clk = clk; always @(posedge clk) assert (alias_clk);",
         "always @(posedge clk) q = d; always @(posedge clk) assert (q == d);",
@@ -367,5 +370,42 @@ fn reject_clocks_and_races_that_the_single_frame_model_cannot_represent() {
             text.find("assert").unwrap()
         );
         assert!(!design.module(design.top.unwrap()).processes.is_empty());
+    }
+}
+
+#[test]
+fn asynchronous_reset_is_checked_only_at_the_sampled_clock() {
+    for (edge, active) in [("negedge", "!rst"), ("posedge", "rst")] {
+        let source = format!(
+            "module m(input clk, rst, output reg q);
+                initial q = 1'b0;
+                always @(posedge clk or {edge} rst) begin
+                    if ({active}) q <= 1'b0;
+                    else begin
+                        assert (!q);
+                        q <= 1'b1;
+                    end
+                end
+            endmodule"
+        );
+        let (design, diags) = synthesise(&source, true);
+        assert!(!diags.has_errors(), "{diags:?}");
+        assert!(diags.iter().any(|d| d.code == Some("S0056")));
+        let report = bmc(&design, design.top.unwrap(), &BmcOptions::default());
+        assert_eq!(report.assert_count, 1);
+        assert!(
+            matches!(report.outcome, BmcOutcome::Failed { frame: 1, .. }),
+            "{report:?}"
+        );
+
+        let guarded = source.replace("assert (!q)", &format!("assert (!({active}))"));
+        let (design, diags) = synthesise(&guarded, true);
+        assert!(!diags.has_errors(), "{diags:?}");
+        let report = bmc(&design, design.top.unwrap(), &BmcOptions::default());
+        assert_eq!(report.assert_count, 1);
+        assert!(
+            matches!(report.outcome, BmcOutcome::Safe { .. }),
+            "{report:?}"
+        );
     }
 }
