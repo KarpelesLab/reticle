@@ -22,6 +22,21 @@ path. A separate run streams the same image from a simulated SD host.
 The second command exercises the XC7 PHY against simulated pins.
 None of these tests measures a board's signal timing.
 
+### Replay XBUS after mapping
+
+For a slower check, simulate the exported RDP with the XC7 primitive
+models. This compares the three DMEM list placements and a register test
+with the reference executor. It checks the mapped datapath before routing.
+
+```sh
+cargo build --locked --bin reticle
+mkdir -p target/n64/rdp
+target/debug/reticle fpga ip/video/n64_rdp/rtl/n64_rdp.v --top n64_rdp \
+    --device xc7a100t-fgg484 --speed-grade 2 --output-dir target/n64/rdp --verify
+RETICLE_RDP_NETLIST="$PWD/target/n64/rdp/n64_rdp.v" RETICLE_RDP_CASES=xbus,registers \
+    cargo test --locked --all-features --test ip_n64_rdp -- --exact the_mapped_netlist_runs_the_corpus --nocapture
+```
+
 ## Use an existing cartridge loader
 
 To make a 4 KiB, big-endian `.z64` file, run this from the repository root.

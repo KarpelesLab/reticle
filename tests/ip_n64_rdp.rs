@@ -2198,7 +2198,7 @@ module n64_rdp_mapped (
 endmodule
 ";
 
-/// The corpus again, on what the flow *maps* the RDP to: lookup tables,
+/// The XBUS lists and corpus again, on what the flow *maps* the RDP to: lookup tables,
 /// carry cells, flip-flops and DSP48E1s with the registers the mapper
 /// moved into them, each simulated by the flow's own model of the
 /// primitive. This is the check that the mapping kept the design — a
@@ -2268,12 +2268,18 @@ fn the_mapped_netlist_runs_the_corpus() {
     // of their names, with commas between; and a case gets no longer to
     // come to rest than the RTL took for all of it.
     let only = std::env::var("RETICLE_RDP_CASES").ok();
+    let selected = |name: &str| {
+        only.as_ref()
+            .is_none_or(|o| o.split(',').any(|part| name.contains(part)))
+    };
     let mut ran = 0;
+    if selected("xbus") {
+        check_xbus_lists(&design, true);
+        println!("xbus: all three DMEM placements agree with the executor");
+        ran += 3;
+    }
     for case in committed_cases() {
-        if only
-            .as_ref()
-            .is_some_and(|o| !o.split(',').any(|part| case.name.contains(part)))
-        {
+        if !selected(&case.name) {
             continue;
         }
         let (_, _, clocks) = differences_on(Rdp::new(rdp_design()), case, 2_000_000);
@@ -2290,6 +2296,7 @@ fn the_mapped_netlist_runs_the_corpus() {
         );
         ran += 1;
     }
+    assert!(ran > 0, "RETICLE_RDP_CASES selected no cases: {only:?}");
     println!("{ran} cases, the executor's on the mapped netlist");
 }
 
@@ -2544,6 +2551,10 @@ fn xbus_answer(r: &mut Rdp, word: u64) {
 /// timed out at 0xa9 because the RDP fetched from RDRAM instead.
 #[test]
 fn xbus_lists_run_from_dmem_and_wrap() {
+    check_xbus_lists(rdp_design(), false);
+}
+
+fn check_xbus_lists(design: &Design, mapped: bool) {
     use n64::machine::Machine;
     use n64::rsp::Host;
 
@@ -2559,7 +2570,7 @@ fn xbus_lists_run_from_dmem_and_wrap() {
     ];
     let len = 8 * list.len() as u32;
     for start in [0, 0x1000 - len, 0xff0] {
-        let mut r = Rdp::new(rdp_design());
+        let mut r = Rdp::with_engine(design, mapped);
         let mut bus = Machine::with_rdram(&[], 0x2000).bus;
         for (i, byte) in list.iter().flat_map(|w| w.to_be_bytes()).enumerate() {
             bus.set_dmem(start + i as u32, byte);
