@@ -245,8 +245,6 @@ module axil_xbar
   net %mgr_arprot u3 wire
   net %mgr_arvalid u1 wire
   net %mgr_rready u1 wire
-  net %no_addr_yet u1 wire
-  net %no_data_yet u1 wire
   net %write_complete u1 wire
   net %sub_awready u1 wire
   net %sub_wready u1 wire
@@ -358,21 +356,19 @@ module axil_xbar
   assign %mgr_arprot = mux(eq(%grant, 1'd0), %s0_arprot, mux(eq(%grant, 1'd1), %s1_arprot, 3'd0))
   assign %mgr_arvalid = mux(eq(%grant, 1'd0), %s0_arvalid, mux(eq(%grant, 1'd1), %s1_arvalid, 1'd0))
   assign %mgr_rready = mux(eq(%grant, 1'd0), %s0_rready, mux(eq(%grant, 1'd1), %s1_rready, 1'd0))
-  assign %no_addr_yet = lnot(%addr_done)
-  assign %no_data_yet = lnot(%w_done)
   assign %write_complete = and(%addr_done, %w_done)
-  assign %sub_awready = mux(eq(%sel, 2'd0), %m0_awready, mux(eq(%sel, 2'd1), %m1_awready, %no_addr_yet))
-  assign %sub_wready = mux(eq(%sel, 2'd0), %m0_wready, mux(eq(%sel, 2'd1), %m1_wready, %no_data_yet))
+  assign %sub_awready = mux(eq(%sel, 2'd0), %m0_awready, mux(eq(%sel, 2'd1), %m1_awready, 1'd1))
+  assign %sub_wready = mux(eq(%sel, 2'd0), %m0_wready, mux(eq(%sel, 2'd1), %m1_wready, 1'd1))
   assign %sub_bvalid = mux(eq(%sel, 2'd0), %m0_bvalid, mux(eq(%sel, 2'd1), %m1_bvalid, %write_complete))
   assign %sub_bresp = mux(eq(%sel, 2'd0), %m0_bresp, mux(eq(%sel, 2'd1), %m1_bresp, 2'd3))
-  assign %sub_arready = mux(eq(%sel, 2'd0), %m0_arready, mux(eq(%sel, 2'd1), %m1_arready, %no_addr_yet))
+  assign %sub_arready = mux(eq(%sel, 2'd0), %m0_arready, mux(eq(%sel, 2'd1), %m1_arready, 1'd1))
   assign %sub_rvalid = mux(eq(%sel, 2'd0), %m0_rvalid, mux(eq(%sel, 2'd1), %m1_rvalid, %addr_done))
   assign %sub_rdata = mux(eq(%sel, 2'd0), %m0_rdata, mux(eq(%sel, 2'd1), %m1_rdata, 32'd0))
   assign %sub_rresp = mux(eq(%sel, 2'd0), %m0_rresp, mux(eq(%sel, 2'd1), %m1_rresp, 2'd3))
-  assign %m0_awvalid = and(and(%in_write, %sel_is0), %mgr_awvalid)
-  assign %m0_wvalid = and(and(%in_write, %sel_is0), %mgr_wvalid)
+  assign %m0_awvalid = and(and(and(%in_write, lnot(%addr_done)), %sel_is0), %mgr_awvalid)
+  assign %m0_wvalid = and(and(and(%in_write, lnot(%w_done)), %sel_is0), %mgr_wvalid)
   assign %m0_bready = and(and(%in_write, %sel_is0), %mgr_bready)
-  assign %m0_arvalid = and(and(%in_read, %sel_is0), %mgr_arvalid)
+  assign %m0_arvalid = and(and(and(%in_read, lnot(%addr_done)), %sel_is0), %mgr_arvalid)
   assign %m0_rready = and(and(%in_read, %sel_is0), %mgr_rready)
   assign %m0_awaddr = %mgr_awaddr
   assign %m0_awprot = %mgr_awprot
@@ -380,10 +376,10 @@ module axil_xbar
   assign %m0_wstrb = %mgr_wstrb
   assign %m0_araddr = %mgr_araddr
   assign %m0_arprot = %mgr_arprot
-  assign %m1_awvalid = and(and(%in_write, %sel_is1), %mgr_awvalid)
-  assign %m1_wvalid = and(and(%in_write, %sel_is1), %mgr_wvalid)
+  assign %m1_awvalid = and(and(and(%in_write, lnot(%addr_done)), %sel_is1), %mgr_awvalid)
+  assign %m1_wvalid = and(and(and(%in_write, lnot(%w_done)), %sel_is1), %mgr_wvalid)
   assign %m1_bready = and(and(%in_write, %sel_is1), %mgr_bready)
-  assign %m1_arvalid = and(and(%in_read, %sel_is1), %mgr_arvalid)
+  assign %m1_arvalid = and(and(and(%in_read, lnot(%addr_done)), %sel_is1), %mgr_arvalid)
   assign %m1_rready = and(and(%in_read, %sel_is1), %mgr_rready)
   assign %m1_awaddr = %mgr_awaddr
   assign %m1_awprot = %mgr_awprot
@@ -391,18 +387,18 @@ module axil_xbar
   assign %m1_wstrb = %mgr_wstrb
   assign %m1_araddr = %mgr_araddr
   assign %m1_arprot = %mgr_arprot
-  assign %s0_awready = and(and(%in_write, %grant_is0), %sub_awready)
-  assign %s0_wready = and(and(%in_write, %grant_is0), %sub_wready)
+  assign %s0_awready = and(and(and(%in_write, lnot(%addr_done)), %grant_is0), %sub_awready)
+  assign %s0_wready = and(and(and(%in_write, lnot(%w_done)), %grant_is0), %sub_wready)
   assign %s0_bvalid = and(and(%in_write, %grant_is0), %sub_bvalid)
-  assign %s0_arready = and(and(%in_read, %grant_is0), %sub_arready)
+  assign %s0_arready = and(and(and(%in_read, lnot(%addr_done)), %grant_is0), %sub_arready)
   assign %s0_rvalid = and(and(%in_read, %grant_is0), %sub_rvalid)
   assign %s0_bresp = %sub_bresp
   assign %s0_rdata = %sub_rdata
   assign %s0_rresp = %sub_rresp
-  assign %s1_awready = and(and(%in_write, %grant_is1), %sub_awready)
-  assign %s1_wready = and(and(%in_write, %grant_is1), %sub_wready)
+  assign %s1_awready = and(and(and(%in_write, lnot(%addr_done)), %grant_is1), %sub_awready)
+  assign %s1_wready = and(and(and(%in_write, lnot(%w_done)), %grant_is1), %sub_wready)
   assign %s1_bvalid = and(and(%in_write, %grant_is1), %sub_bvalid)
-  assign %s1_arready = and(and(%in_read, %grant_is1), %sub_arready)
+  assign %s1_arready = and(and(and(%in_read, lnot(%addr_done)), %grant_is1), %sub_arready)
   assign %s1_rvalid = and(and(%in_read, %grant_is1), %sub_rvalid)
   assign %s1_bresp = %sub_bresp
   assign %s1_rdata = %sub_rdata

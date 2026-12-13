@@ -427,14 +427,6 @@ impl Crossbar {
         }
 
         // --- the selected subordinate's side, with the error responder ----
-        let not_addr_done = b.add_net("no_addr_yet", Type::bit());
-        let v = b.net(addr_done);
-        let value = b.lnot(v);
-        b.assign(not_addr_done, value);
-        let not_w_done = b.add_net("no_data_yet", Type::bit());
-        let v = b.net(w_done);
-        let value = b.lnot(v);
-        b.assign(not_w_done, value);
         let both_done = b.add_net("write_complete", Type::bit());
         let a1 = b.net(addr_done);
         let a2 = b.net(w_done);
@@ -444,11 +436,11 @@ impl Crossbar {
         let decerr = b.const_u64(2, DECERR);
         let zero_data = b.const_u64(d, 0);
         let error_arm: BTreeMap<&str, ExprId> = BTreeMap::from([
-            ("awready", b.net(not_addr_done)),
-            ("wready", b.net(not_w_done)),
+            ("awready", b.const_bit(true)),
+            ("wready", b.const_bit(true)),
             ("bvalid", b.net(both_done)),
             ("bresp", decerr),
-            ("arready", b.net(not_addr_done)),
+            ("arready", b.const_bit(true)),
             ("rvalid", b.net(addr_done)),
             ("rdata", zero_data),
             ("rresp", decerr),
@@ -474,20 +466,31 @@ impl Crossbar {
             from_subordinate.insert(signal, net);
         }
 
+        // Each request channel transfers once per grant. Close both its
+        // VALID and READY paths after that edge, even if the subordinate
+        // stays ready and the manager already presents another request.
+        let writing = b.net(in_write);
+        let reading = b.net(in_read);
+        let addr = b.net(addr_done);
+        let no_addr = b.lnot(addr);
+        let data = b.net(w_done);
+        let no_data = b.lnot(data);
+        let aw_open = b.and(writing, no_addr);
+        let w_open = b.and(writing, no_data);
+        let ar_open = b.and(reading, no_addr);
+
         // --- drive the subordinates ---------------------------------------
         for (j, ports) in sub.iter().enumerate() {
-            let gated: [(&str, NetId, NetId); 5] = [
-                ("awvalid", from_manager["awvalid"], in_write),
-                ("wvalid", from_manager["wvalid"], in_write),
-                ("bready", from_manager["bready"], in_write),
-                ("arvalid", from_manager["arvalid"], in_read),
-                ("rready", from_manager["rready"], in_read),
-            ];
-            for (signal, source, phase) in gated {
-                let phase = b.net(phase);
+            for (signal, phase) in [
+                ("awvalid", aw_open),
+                ("wvalid", w_open),
+                ("bready", writing),
+                ("arvalid", ar_open),
+                ("rready", reading),
+            ] {
                 let chosen = b.net(sel_is[j]);
                 let both = b.and(phase, chosen);
-                let value = b.net(source);
+                let value = b.net(from_manager[signal]);
                 let value = b.and(both, value);
                 b.assign(ports[signal], value);
             }
@@ -499,20 +502,18 @@ impl Crossbar {
 
         // --- drive the managers -------------------------------------------
         for (i, ports) in mgr.iter().enumerate() {
-            let gated: [(&str, &str, NetId); 5] = [
-                ("awready", "awready", in_write),
-                ("wready", "wready", in_write),
-                ("bvalid", "bvalid", in_write),
-                ("arready", "arready", in_read),
-                ("rvalid", "rvalid", in_read),
-            ];
-            for (port, signal, phase) in gated {
-                let phase = b.net(phase);
+            for (signal, phase) in [
+                ("awready", aw_open),
+                ("wready", w_open),
+                ("bvalid", writing),
+                ("arready", ar_open),
+                ("rvalid", reading),
+            ] {
                 let mine = b.net(grant_is[i]);
                 let both = b.and(phase, mine);
                 let value = b.net(from_subordinate[signal]);
                 let value = b.and(both, value);
-                b.assign(ports[port], value);
+                b.assign(ports[signal], value);
             }
             for signal in ["bresp", "rdata", "rresp"] {
                 let value = b.net(from_subordinate[signal]);
@@ -1518,6 +1519,102 @@ endmodule
             let mut txns = [Txn::new(manager, Op::Read { addr })];
             self.run(&mut txns);
             (txns[0].data, txns[0].resp)
+        }
+    }
+
+    /// Keep READY high even while the subordinate owes a response. A
+    /// manager may already be presenting the next request at that point.
+    fn pipelined_targets() -> Design {
+        let mut map = SourceMap::new();
+        let span = Span::new(map.add("test", "").unwrap(), 0, 0);
+        let ranges = vec![
+            AddressRange::new(0, 0x1000),
+            AddressRange::new(0x1000, 0x1000),
+        ];
+        let mut design = Design::new();
+        design.top = Some(design.add_module(Crossbar::new("top", 1, ranges, span).build()));
+        design
+    }
+
+    #[test]
+    fn a_second_read_waits_for_the_first_response_before_decoding() {
+        let design = pipelined_targets();
+        let mut b = Bench::new(&design, 1);
+        b.put("m0_arready", 1, 1);
+        b.put("m1_arready", 1, 1);
+        b.put("m0_rvalid", 1, 0);
+        b.put("s0_rready", 1, 1);
+        b.put("s0_arvalid", 1, 1);
+        b.sim.run_for(b.half);
+        b.step(); // grant address 0
+        assert_eq!(b.get("s0_arready"), 1);
+        assert_eq!(b.get("m0_arvalid"), 1);
+        b.step(); // first address accepted
+        b.put("s0_araddr", 32, 0x1000);
+        b.sim.run_for(b.half);
+        assert_eq!(b.get("s0_arready"), 0);
+        assert_eq!(b.get("m0_arvalid"), 0);
+        assert_eq!(b.get("m1_arvalid"), 0);
+        b.step();
+        b.put("m0_rvalid", 1, 1);
+        b.sim.run_for(b.half);
+        assert_eq!(b.get("s0_rvalid"), 1);
+        assert_eq!(b.get("s0_arready"), 0);
+        b.step(); // first response accepted
+        b.step(); // grant address 0x1000
+        assert_eq!(b.get("s0_arready"), 1);
+        assert_eq!(b.get("m0_arvalid"), 0);
+        assert_eq!(b.get("m1_arvalid"), 1);
+        assert_eq!(b.get("m1_araddr"), 0x1000);
+    }
+
+    #[test]
+    fn write_address_and_data_each_handshake_only_once_before_the_response() {
+        let design = pipelined_targets();
+        for (first, last) in [("aw", "w"), ("w", "aw")] {
+            let mut b = Bench::new(&design, 1);
+            b.put(&format!("m0_{first}ready"), 1, 1);
+            b.put(&format!("m0_{last}ready"), 1, 0);
+            b.put("m1_awready", 1, 1);
+            b.put("m1_wready", 1, 1);
+            b.put("m0_bvalid", 1, 0);
+            b.put("s0_bready", 1, 1);
+            b.put("s0_awvalid", 1, 1);
+            b.put("s0_wvalid", 1, 1);
+            b.sim.run_for(b.half);
+            b.step(); // grant address 0
+            assert_eq!(b.get(&format!("s0_{first}ready")), 1);
+            assert_eq!(b.get(&format!("m0_{first}valid")), 1);
+            b.step();
+            if first == "aw" {
+                b.put("s0_awaddr", 32, 0x1000);
+            } else {
+                b.put("s0_wdata", 32, 42);
+            }
+            b.put(&format!("m0_{last}ready"), 1, 1);
+            b.sim.run_for(b.half);
+            assert_eq!(b.get(&format!("s0_{first}ready")), 0);
+            assert_eq!(b.get(&format!("m0_{first}valid")), 0);
+            assert_eq!(b.get(&format!("s0_{last}ready")), 1);
+            assert_eq!(b.get(&format!("m0_{last}valid")), 1);
+            b.step();
+            b.put("s0_awaddr", 32, 0x1000);
+            b.put("s0_wdata", 32, 42);
+            b.sim.run_for(b.half);
+            for channel in ["aw", "w"] {
+                assert_eq!(b.get(&format!("s0_{channel}ready")), 0);
+                assert_eq!(b.get(&format!("m0_{channel}valid")), 0);
+                assert_eq!(b.get(&format!("m1_{channel}valid")), 0);
+            }
+            b.put("m0_bvalid", 1, 1);
+            b.sim.run_for(b.half);
+            assert_eq!(b.get("s0_bvalid"), 1);
+            b.step(); // first response accepted
+            b.step(); // grant address 0x1000
+            assert_eq!(b.get("m1_awvalid"), 1);
+            assert_eq!(b.get("m1_awaddr"), 0x1000);
+            assert_eq!(b.get("m1_wvalid"), 1);
+            assert_eq!(b.get("m1_wdata"), 42);
         }
     }
 
