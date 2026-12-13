@@ -303,13 +303,15 @@ mod cli {
         assert_eq!(code, 0, "{stderr}");
         assert!(stdout.contains("misses: 0"), "{stdout}");
 
-        // The frontend alone knows about the action. A cached ordinary
-        // elaboration would bypass its diagnostic.
-        source("assert (a) else $error(\"bad\");");
+        // The frontend alone knows about the deferral. A cached ordinary
+        // elaboration would silently turn this into an immediate assertion.
+        source("assert #0 (a) else $error(\"bad\");");
         assert_eq!(plain().0, 0);
-        let (code, _, stderr) = lower();
-        assert_eq!(code, 1, "{stderr}");
-        assert!(stderr.contains("V0013"), "{stderr}");
+        for _ in 0..2 {
+            let (code, _, stderr) = lower();
+            assert_eq!(code, 1, "{stderr}");
+            assert!(stderr.contains("V0013"), "{stderr}");
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 
