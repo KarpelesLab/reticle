@@ -2248,6 +2248,23 @@ impl<'cx, 'ast> Lowerer<'cx, 'ast> {
                 .unsupported(span, &format!("`{}`", a.kind.as_str()));
             return;
         }
+        // The normal elaboration below loses deferral and turns action
+        // blocks into ordinary conditionals. Reject them while the source
+        // still identifies the assertion.
+        if self.env.cx.opts.lower_assertions {
+            if a.deferred.is_some() {
+                self.env
+                    .unsupported(span, "a deferred immediate assertion in formal lowering");
+                return;
+            }
+            if a.then_stmt.is_some() || a.else_stmt.is_some() {
+                self.env.unsupported(
+                    span,
+                    "an immediate assertion with actions in formal lowering",
+                );
+                return;
+            }
+        }
         let c = self.expr_bit(cond, &mut Sink::Proc(out));
         // With no pass action and no fail action but `$error`, the
         // assertion is one statement; the message with none is xsim's.

@@ -47,7 +47,18 @@
 //! one is treated as synchronous (`S0013`). Simulation-only statements are
 //! dropped with note `S0014`, and so is a memory file task anywhere else
 //! (`$writememh`, or `$readmemh` outside an `initial` block).
+//!
+//! With [`SynthOptions::lower_assertions`], an unconditional `assert error`
+//! in a combinational process becomes a one-bit `formal_assert` net.
+//! The process can also contain plain blocks and undelayed blocking
+//! assignments to whole nets. Expressions must use bit vectors without
+//! calls, memory reads or `x`/`z` literals. Each local must be assigned
+//! before it is read. The property checks the value at its statement in
+//! each formal frame without modelling simulator events. Unsupported
+//! assertions are errors (`S0055`), including those under control flow or
+//! in clocked processes.
 
+mod assertions;
 mod exec;
 mod split;
 mod write_ports;
@@ -72,6 +83,7 @@ use exec::{En, Exec, Failed, Flow, HOLD, MemWrite, Mode, SId};
 
 /// The process-lowering pass; see the module docs.
 pub struct ProcLower {
+    lower_assertions: bool,
     max_unroll: u32,
     files: Option<Rc<dyn FileProvider>>,
 }
@@ -80,6 +92,7 @@ impl ProcLower {
     /// A pass configured from the synthesis options.
     pub fn new(options: &SynthOptions) -> Self {
         ProcLower {
+            lower_assertions: options.lower_assertions,
             max_unroll: options.max_unroll,
             files: options.files.clone(),
         }
@@ -100,6 +113,10 @@ impl Pass for ProcLower {
     fn run(&self, m: &mut Module, diags: &mut Diagnostics) -> PassStats {
         let mut stats = PassStats::default();
         let mut processes = std::mem::take(&mut m.processes);
+        if self.lower_assertions && !assertions::lower(m, &mut processes, &mut stats, diags) {
+            m.processes = processes;
+            return stats;
+        }
         if processes.is_empty()
             && !has_continuous_mem_read(m)
             && m.assigns.iter().all(|a| a.delay.is_none())

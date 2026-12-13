@@ -28,7 +28,6 @@ use super::types::VType;
 /// State shared by every module elaboration of one run.
 pub(crate) struct Context<'ast> {
     /// The caller's options.
-    #[allow(dead_code, reason = "kept for options that later passes will read")]
     pub opts: ElabOptions,
     /// Every diagnostic produced so far.
     pub diags: Diagnostics,

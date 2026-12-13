@@ -101,6 +101,10 @@ pub struct ElabOptions {
     /// differ between Verilog-2005 and SystemVerilog, such as whether a
     /// variable may be driven by a continuous assignment.
     pub dialect: Dialect,
+    /// Reject immediate assertions whose timing or actions cannot be
+    /// retained for formal lowering. Enable together with
+    /// `SynthOptions::lower_assertions` when synthesising assertions.
+    pub lower_assertions: bool,
 }
 
 impl ElabOptions {
@@ -110,6 +114,7 @@ impl ElabOptions {
             top: None,
             params: Vec::new(),
             dialect,
+            lower_assertions: false,
         }
     }
 

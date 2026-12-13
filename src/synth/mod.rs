@@ -60,7 +60,7 @@
 //! - `x` is a don't-care: `mux(c, v, 'x)` folds to `v`. The self-check in
 //!   the test suite therefore treats `x` bits of the reference as
 //!   matching anything.
-//! - Simulation-only statements (`$display`, assertions, `$finish`) are
+//! - Simulation-only statements (`$display`, assertions by default, `$finish`) are
 //!   dropped with a note; `initial` blocks that do more than assign
 //!   constants, and processes with waits, are reported as unsynthesisable
 //!   and left in place.
@@ -81,6 +81,7 @@
 //! | `S0033` | `verify_equivalence` without the `formal` feature            |
 //! | `S0034` | A `keep` attribute that cannot be honoured where it was written, or a spelling that reads like one and is not honoured (see [`keep`]) |
 //! | `S0047` | A combinational loop: a net bit that reads itself through logic alone, with no flip-flop, latch or memory on the way (see [`loops`]) |
+//! | `S0055` | An immediate assertion cannot be lowered to a combinational property |
 
 use std::fmt;
 use std::rc::Rc;
@@ -180,6 +181,12 @@ pub struct SynthOptions {
     /// the `formal` feature; without it, asking for the check is a warning
     /// (`S0033`).
     pub verify_equivalence: bool,
+    /// Convert unconditional, error-severity assertions in straight-line
+    /// combinational processes into `formal_assert` nets. Off by default.
+    /// Set `verilog::ElabOptions::lower_assertions` too for SystemVerilog,
+    /// so deferred assertions and action blocks are diagnosed at source.
+    /// See [`proc`] for the supported subset and diagnostic `S0055`.
+    pub lower_assertions: bool,
     /// Where the files `$readmemh` / `$readmemb` name in an `initial`
     /// block are read from, so that their words become the memory's
     /// initial contents ([`crate::ir::Memory::init`]). The library does no
@@ -205,6 +212,7 @@ impl fmt::Debug for SynthOptions {
             .field("max_unroll", &self.max_unroll)
             .field("validate", &self.validate)
             .field("verify_equivalence", &self.verify_equivalence)
+            .field("lower_assertions", &self.lower_assertions)
             .field("files", &self.files.is_some())
             .field("register_loads", &self.register_loads)
             .finish()
@@ -221,6 +229,7 @@ impl Default for SynthOptions {
             max_unroll: 1 << 16,
             validate: cfg!(debug_assertions),
             verify_equivalence: false,
+            lower_assertions: false,
             files: None,
             register_loads: false,
         }
