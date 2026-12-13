@@ -65,6 +65,7 @@ reticle emit    --format verilog netlist.rtl
 reticle sim     --vcd waves.vcd --coverage cov.info testbench.v counter.v
 reticle sim     --interactive testbench.v counter.v
 reticle verify  --depth 20 --trace cex.vcd design.rtl
+reticle verify  --lower-assertions --expect-asserts 1 monitor.sv
 reticle fpga    --device ice40-hx1k-tq144 --constraints pins.rcf blinky.v
 reticle asic    --liberty cells.lib --verilog netlist.v counter.v
 reticle timing  --constraints clocks.rcf design.v
@@ -73,6 +74,12 @@ reticle cache   --top top --output design.rtl leaf.v mid.v top.v
 reticle viewer  --synth --output-dir docs/design counter.v
 reticle lsp     # started by an editor, speaks the Language Server Protocol
 ```
+
+Use `reticle verify --lower-assertions` to check combinational or
+single-clock assertions directly in SystemVerilog or VHDL. Use
+`reticle synth --verify` to check that synthesis preserves behaviour.
+[The verification guide](docs/equivalence.md#checking-design-assertions)
+covers sampling, property counts and the treatment of unknown initial bits.
 
 `reticle fpga` runs the whole target flow and writes the netlist and
 constraints the next tool reads, checking first that every cell is a

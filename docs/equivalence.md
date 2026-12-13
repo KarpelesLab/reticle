@@ -233,8 +233,8 @@ with only combinational assertions retain their module boundaries.
 SystemVerilog accepts a plain immediate assertion or a diagnostic
 `else $error(...);` with side-effect-free arguments. Deferred assertions,
 pass actions and other failure actions produce `V0013`. VHDL accepts
-concurrent assertions and assertions in `process(all)` or a recognised
-clocked process. Use the default severity or `severity error`. For example,
+concurrent assertions and assertions in combinational or recognised
+clocked processes. Use the default severity or `severity error`. For example,
 in a VHDL architecture with a bit input `a`, this checks one property.
 
 ```vhdl
@@ -251,8 +251,13 @@ and simulation timing in an assertion produce `V0701`.
 Use one-bit conditions and bit-vector expressions without calls, memory
 reads or literal X or Z bits. Write whole nets without delays. In
 combinational processes use blocking assignments and assign locals before
-reading them. Unsupported process forms produce `S0055`. The check does
-not model simulator event ordering, transient glitches or temporal SVA.
+reading them. An explicit sensitivity list such as `@(a or en)` or
+`process(a, en)` must cover all external reads, including branch guards.
+A temporary assigned before each read can be omitted. Incomplete lists
+and unsupported process forms produce `S0055`. A VHDL process missing its
+clock from the sensitivity list is rejected at elaboration with `V0701`.
+The check does not model simulator event ordering, transient glitches or
+temporal SVA.
 
 For library callers, enable `lower_assertions` on the frontend
 (`verilog::ElabOptions` or `vhdl::ElabOptions`) and on
@@ -285,7 +290,7 @@ Library synthesis callers can set `SynthOptions::couple_initial_x` to
 choices by default. Enable `EquivOptions::couple_initial_x` only when
 matching names identify the same storage in both designs.
 
-With `--lut` or `--gates`, the same flag also checks the mapped logic
+With `--lut` or `--gates`, `synth --verify` also checks the mapped logic
 against the AIG it came from. `reticle fpga --verify` requests the LUT
 mapping check in the device flow. This check covers the combinational
 mapping step only. Primitive inference, placement, routing and the final
