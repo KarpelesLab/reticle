@@ -219,12 +219,20 @@ the same snapshot of memory files. A proof therefore cannot detect a bug
 shared by those paths. Compare source and netlist simulations to check
 clock edges, memory ordering and startup behaviour.
 
-The strict equivalence check also compares matched state. An unknown
-initial bit is free on each side. For a register initialised to `2'b1x`,
-the checker can choose `11` for the reference and `10` for the result
-and report `S0031` for state at frame zero, even when both drive the
-same known high bit. Inspect the state and output columns of the trace
-separately.
+Synthesis compares two versions of the same design. For a flip-flop
+with the same name and width on both sides, `synth --verify` shares each
+initial bit that is explicitly X on both sides. For `2'b1x` it checks
+both versions starting at `10` and both starting at `11`. A mismatch on
+a known bit still fails. This applies only at frame zero, never to later
+resets, next-state logic, memory contents or inferred register splits.
+
+Use `synth --verify --independent-init-x` to include different initial
+choices such as `10` against `11`. That stronger check can report
+`S0031` for state alone, even if both versions drive the same output.
+Library synthesis callers can set `SynthOptions::couple_initial_x` to
+`false`. The general `formal::check_equivalent` API keeps independent
+choices by default. Enable `EquivOptions::couple_initial_x` only when
+matching names identify the same storage in both designs.
 
 With `--lut` or `--gates`, the same flag also checks the mapped logic
 against the AIG it came from. `reticle fpga --verify` requests the LUT

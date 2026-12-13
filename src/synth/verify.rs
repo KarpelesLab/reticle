@@ -55,6 +55,14 @@
 //! it did, a design whose split register is not an output whole could be
 //! inconclusive here.
 //!
+//! # Unknown initial bits
+//!
+//! When checking two versions of one source, the default is to share
+//! initial X bits of matching flip-flops. The proof must hold for either
+//! value of each shared bit. Set [`EquivOptions::couple_initial_x`] to
+//! false to require agreement for independent initial choices as well.
+//! Subsequent clock edges and reset events never share unknown values.
+//!
 //! # Memory initialisation
 //!
 //! With [`SynthOptions::verify_equivalence`], synthesis and the reference
@@ -85,7 +93,7 @@
 //! cheapest: `mux(c, v, 'x)` folds to `v`, and the shifter
 //! [`crate::synth::cellify`] builds for a variable select reads an
 //! out-of-range index as `0` rather than `x`. The bit-blaster, by
-//! contrast, models every `x` bit as a *free* value
+//! contrast, models each `x` bit as a *free* value
 //! ([`crate::formal::blast::const_lits`]), because that is the right
 //! reading for a property check. The reference still holds the `x` the
 //! source wrote, the result holds the value synthesis chose, and the
@@ -148,8 +156,9 @@ pub(super) fn snapshot_files(options: &SynthOptions) -> SynthOptions {
 #[derive(Clone, Debug)]
 pub struct VerifyOptions {
     /// Options handed to [`check_equivalent`]. The default has
-    /// [`EquivOptions::match_state_by_name`] on, which is what makes the
-    /// induction strong enough for a registered design.
+    /// [`EquivOptions::match_state_by_name`] and
+    /// [`EquivOptions::couple_initial_x`] on. This assumes matching
+    /// flip-flop names identify the same initial state in both designs.
     pub equiv: EquivOptions,
     /// Loop-unrolling bound used while lowering the reference copy;
     /// mirrors [`SynthOptions::max_unroll`].
@@ -158,9 +167,18 @@ pub struct VerifyOptions {
 
 impl Default for VerifyOptions {
     fn default() -> Self {
-        VerifyOptions {
-            equiv: EquivOptions::default(),
-            max_unroll: SynthOptions::default().max_unroll,
+        Self::for_synthesis(&SynthOptions::default())
+    }
+}
+
+impl VerifyOptions {
+    pub(super) fn for_synthesis(options: &SynthOptions) -> Self {
+        Self {
+            equiv: EquivOptions {
+                couple_initial_x: options.couple_initial_x,
+                ..EquivOptions::default()
+            },
+            max_unroll: options.max_unroll,
         }
     }
 }

@@ -175,6 +175,11 @@ pub struct SynthOptions {
     /// Validate the design after every pass and panic on a violation.
     /// Defaults to true in debug builds and false in release builds.
     pub validate: bool,
+    /// During equivalence checking, use the same free initial value for
+    /// corresponding X bits of the same named, same-width flip-flop.
+    /// On by default because the two designs come from the same source.
+    /// Set this to false to check all independent initial choices.
+    pub couple_initial_x: bool,
     /// Check every synthesised module against a minimally lowered copy of
     /// the input with [`verify::check_synthesis`]. Off by default: it runs
     /// a SAT-based equivalence proof per module, which is expensive. Needs
@@ -211,6 +216,7 @@ impl fmt::Debug for SynthOptions {
             .field("max_iterations", &self.max_iterations)
             .field("max_unroll", &self.max_unroll)
             .field("validate", &self.validate)
+            .field("couple_initial_x", &self.couple_initial_x)
             .field("verify_equivalence", &self.verify_equivalence)
             .field("lower_assertions", &self.lower_assertions)
             .field("files", &self.files.is_some())
@@ -228,6 +234,7 @@ impl Default for SynthOptions {
             max_iterations: 8,
             max_unroll: 1 << 16,
             validate: cfg!(debug_assertions),
+            couple_initial_x: true,
             verify_equivalence: false,
             lower_assertions: false,
             files: None,
@@ -497,10 +504,7 @@ fn verify_synthesis(
     diags: &mut Diagnostics,
 ) {
     let Some(before) = before else { return };
-    let vopts = verify::VerifyOptions {
-        max_unroll: options.max_unroll,
-        ..verify::VerifyOptions::default()
-    };
+    let vopts = verify::VerifyOptions::for_synthesis(options);
     for id in design.modules.ids() {
         let module = design.module(id);
         if module.blackbox {

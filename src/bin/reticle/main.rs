@@ -560,6 +560,9 @@ Options:
                       combinational processes into formal_assert nets
   --verify            Compare optimised and minimally lowered netlists.
                       With --lut or --gates, also check the mapping (slow).
+  --independent-init-x
+                      With --verify, choose initial X bits independently
+                      instead of sharing them across matching flip-flops
   --report            Print the pass log and cell counts to stderr
   --quiet             Suppress the summary line
 ";
@@ -991,6 +994,7 @@ fn spec_for(usage: &str) -> Spec {
                 "quiet",
                 "gates",
                 "verify",
+                "independent-init-x",
                 "lower-assertions",
             ],
             repeated: &["param", "define", "include-dir"],
@@ -2572,6 +2576,11 @@ fn synth(args: &Args) -> Result<Outcome, ArgError> {
             "--lut and --gates are different targets; pick one".into(),
         ));
     }
+    if args.flag("independent-init-x") && !args.flag("verify") {
+        return Ok(Outcome::Usage(
+            "`--independent-init-x` requires `--verify`".into(),
+        ));
+    }
 
     let (mut design, map) = match load_design(args)? {
         Ok(pair) => pair,
@@ -2580,6 +2589,7 @@ fn synth(args: &Args) -> Result<Outcome, ArgError> {
 
     let mut options = SynthOptions {
         lower_assertions: args.flag("lower-assertions"),
+        couple_initial_x: !args.flag("independent-init-x"),
         ..synth_options(args.positionals())
     };
     if let Some(name) = args.option("fsm") {

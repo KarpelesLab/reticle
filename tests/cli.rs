@@ -1634,6 +1634,34 @@ fn assertion_lowering_rejects_ambiguous_vhdl_reports() {
 }
 
 #[test]
+fn synth_compares_the_same_unknown_initial_bits_unless_asked_for_independent_choices() {
+    let dir = scratch("verify_unknown_init");
+    let file = dir.join("partial.v");
+    std::fs::write(
+        &file,
+        "module partial(input clk, output y);
+             reg [1:0] q;
+             initial q = 2'b1x;
+             always @(posedge clk) q <= 2'b00;
+             assign y = q[1];
+         endmodule",
+    )
+    .unwrap();
+    let path = file.to_str().unwrap();
+    let (code, _, stderr) = run(&["synth", "--verify", "--report", path]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stderr.contains("EQUIVALENT"), "{stderr}");
+
+    let (code, _, stderr) = run(&["synth", "--verify", "--independent-init-x", path]);
+    assert_eq!(code, 1, "{stderr}");
+    assert!(
+        stderr.contains("S0031") && stderr.contains("state q"),
+        "{stderr}"
+    );
+    assert_eq!(run(&["synth", "--independent-init-x", path]).0, 2);
+}
+
+#[test]
 fn verify_can_lower_immediate_assertions_in_the_inlined_source() {
     let dir = scratch("verify_source");
     let file = dir.join("check.sv");

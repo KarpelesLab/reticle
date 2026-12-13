@@ -1182,6 +1182,11 @@ fn synth_key(elaboration: CacheKey, options: &crate::synth::SynthOptions) -> Cac
         .number("max-unroll", u64::from(options.max_unroll))
         .flag("verify-equivalence", options.verify_equivalence)
         .flag("files", options.files.is_some());
+    // A proof from matching starting values cannot satisfy a request
+    // for a proof from independently chosen initial X bits.
+    if options.verify_equivalence && options.couple_initial_x {
+        builder.flag("couple-initial-x", true);
+    }
     // Folded in only when on, so that every key made before it existed is
     // the key it was.
     if options.register_loads {
@@ -1338,6 +1343,21 @@ mod tests {
         assert_ne!(
             synth_key(base, &SynthOptions::default()),
             synth_key(base, &c)
+        );
+        let independent = SynthOptions {
+            couple_initial_x: false,
+            ..c.clone()
+        };
+        assert_ne!(synth_key(base, &c), synth_key(base, &independent));
+        assert_eq!(
+            first,
+            synth_key(
+                base,
+                &SynthOptions {
+                    verify_equivalence: false,
+                    ..independent
+                }
+            )
         );
 
         // Whether there is a file provider is, since it decides whether
