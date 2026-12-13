@@ -247,6 +247,11 @@ pub struct ElabOptions {
     /// generics, reports every other entity's missing generic alongside the
     /// one design asked for.
     pub only_top: bool,
+    /// Prepare error-severity assertions for `SynthOptions::lower_assertions`.
+    /// Ordinary simulation also represents a standalone `report` as an
+    /// assertion that fails unconditionally. This option skips such reports
+    /// with a diagnostic while the source still distinguishes the two.
+    pub lower_assertions: bool,
 }
 
 impl ElabOptions {

@@ -104,6 +104,20 @@ impl<'a> Lowerer<'a, '_> {
             ast::SequentialKind::Assertion(a) => self.assertion(a, out),
             ast::SequentialKind::Report { message, severity } => {
                 let sev = self.severity_of(severity.as_ref(), ReportSeverity::Note);
+                if self.cx.opts.lower_assertions {
+                    // Simulation represents a report as a failing assertion.
+                    // Keep even an error report out of the formal properties.
+                    if self.diagnostic_message(message).is_some() {
+                        self.report(
+                            Diagnostic::note(
+                                "standalone `report` omitted during assertion lowering",
+                            )
+                            .with_code(codes::REPORT_OMITTED)
+                            .with_span(s.span),
+                        );
+                    }
+                    return;
+                }
                 let msg = self.report_args(message, out);
                 self.b.span = s.span;
                 let cond = self.b.const_bit(false);
@@ -132,10 +146,26 @@ impl<'a> Lowerer<'a, '_> {
 
     // --- individual statements ----------------------------------------------
 
-    fn assertion(&mut self, a: &'a ast::Assertion, out: &mut BlockBuilder) {
+    /// Sequential assertions and formal concurrent assertions share the
+    /// same severity checks, source location and single-bit condition.
+    pub(crate) fn assertion(&mut self, a: &'a ast::Assertion, out: &mut BlockBuilder) {
         let cond = self.cond(&a.condition, &mut Sink::Proc(out));
         let sev = self.severity_of(a.severity.as_ref(), ReportSeverity::Error);
+        if self.cx.opts.lower_assertions && sev != ReportSeverity::Error {
+            self.error(
+                codes::UNSUPPORTED,
+                a.span,
+                "formal lowering supports only assertions with severity `error`",
+            );
+            return;
+        }
         let msg = match &a.report {
+            Some(m) if self.cx.opts.lower_assertions => {
+                let Some(args) = self.diagnostic_message(m) else {
+                    return;
+                };
+                args
+            }
             Some(m) => self.report_args(m, out),
             None => {
                 // xsim prints `Assertion violation` for an assertion with
@@ -147,6 +177,24 @@ impl<'a> Lowerer<'a, '_> {
         };
         out.span = a.span;
         out.assert(cond, sev, msg);
+    }
+
+    /// Message expressions disappear in formal lowering. A function
+    /// inlined here could contain assignments or assertions of its own.
+    /// Never discard them or splice them unconditionally into the process.
+    fn diagnostic_message(&mut self, e: &'a ast::Expr) -> Option<Vec<ExprId>> {
+        let mut block = self.b.block();
+        block.span = e.span();
+        let args = self.report_args(e, &mut block);
+        if !block.finish().is_empty() {
+            self.error(
+                codes::UNSUPPORTED,
+                e.span(),
+                "formal lowering cannot discard statements evaluated in a report message",
+            );
+            return None;
+        }
+        Some(args)
     }
 
     /// The report arguments of an assertion: one expression, usually a
@@ -170,7 +218,16 @@ impl<'a> Lowerer<'a, '_> {
             Some(1) => ReportSeverity::Warning,
             Some(2) => ReportSeverity::Error,
             Some(3) => ReportSeverity::Failure,
-            _ => default,
+            _ => {
+                if self.cx.opts.lower_assertions {
+                    self.error(
+                        codes::UNSUPPORTED,
+                        e.span(),
+                        "formal lowering requires a static severity",
+                    );
+                }
+                default
+            }
         }
     }
 

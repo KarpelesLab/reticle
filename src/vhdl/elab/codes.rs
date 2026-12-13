@@ -24,6 +24,7 @@
 //! | `V0712` | An unrolled loop or generate exceeded its limit                |
 //! | `V0713` | A value does not fit the object it is assigned to              |
 //! | `V0714` | An entity has no architecture                                  |
+//! | `V0715` | A standalone report was omitted during assertion lowering       |
 
 /// `V0700`: no top entity, or the requested top does not exist.
 pub const TOP: &str = "V0700";
@@ -55,3 +56,5 @@ pub const LIMIT: &str = "V0712";
 pub const WIDTH: &str = "V0713";
 /// `V0714`: an entity has no architecture.
 pub const NO_ARCHITECTURE: &str = "V0714";
+/// `V0715`: a standalone report was omitted during assertion lowering.
+pub const REPORT_OMITTED: &str = "V0715";

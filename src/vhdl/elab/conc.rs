@@ -79,7 +79,7 @@ impl<'a> Lowerer<'a, '_> {
             ast::ConcurrentKind::SignalAssignment(csa) => {
                 self.concurrent_assign(&csa.assignment);
             }
-            ast::ConcurrentKind::ProcedureCall { call, .. } => {
+            ast::ConcurrentKind::ProcedureCall { call, postponed } => {
                 let index = self.b.module().processes.len();
                 let outer = self.driver;
                 self.driver = DriverKey::Process(index);
@@ -87,32 +87,44 @@ impl<'a> Lowerer<'a, '_> {
                 p.span = s.span;
                 self.procedure_call(call, &mut p);
                 let pid = self.b.end_process(p);
+                self.check_assertion_timing(pid, *postponed);
                 self.attribute_drivers(pid);
                 self.driver = outer;
             }
-            ast::ConcurrentKind::Assertion { assertion, .. } => {
+            ast::ConcurrentKind::Assertion {
+                assertion,
+                postponed,
+            } => {
                 let index = self.b.module().processes.len();
                 let outer = self.driver;
                 self.driver = DriverKey::Process(index);
-                let kind = if self.eval(&assertion.condition).is_some() {
+                // A static assertion runs once in simulation. As a formal
+                // invariant the same constant holds or fails in every frame.
+                let formal = self.cx.opts.lower_assertions;
+                let kind = if !formal && self.eval(&assertion.condition).is_some() {
                     ProcessKind::Initial
                 } else {
                     ProcessKind::Comb
                 };
                 let mut p = self.b.process(label.as_deref(), kind);
                 p.span = s.span;
-                let cond = self.cond(&assertion.condition, &mut Sink::Proc(&mut p));
-                let sev = self.severity_of(assertion.severity.as_ref(), ReportSeverity::Error);
-                let msg = match &assertion.report {
-                    Some(m) => match self.expr(m, &mut Sink::Proc(&mut p)) {
-                        Some((id, _)) => vec![id],
+                if formal {
+                    self.assertion(assertion, &mut p);
+                } else {
+                    let cond = self.cond(&assertion.condition, &mut Sink::Proc(&mut p));
+                    let sev = self.severity_of(assertion.severity.as_ref(), ReportSeverity::Error);
+                    let msg = match &assertion.report {
+                        Some(m) => match self.expr(m, &mut Sink::Proc(&mut p)) {
+                            Some((id, _)) => vec![id],
+                            None => Vec::new(),
+                        },
                         None => Vec::new(),
-                    },
-                    None => Vec::new(),
-                };
-                p.span = s.span;
-                p.assert(cond, sev, msg);
-                self.b.end_process(p);
+                    };
+                    p.span = s.span;
+                    p.assert(cond, sev, msg);
+                }
+                let pid = self.b.end_process(p);
+                self.check_assertion_timing(pid, *postponed);
                 self.driver = outer;
             }
             ast::ConcurrentKind::Instantiation(inst) => {
@@ -174,10 +186,56 @@ impl<'a> Lowerer<'a, '_> {
             }
         }
         let pid = self.b.end_process(proc);
+        self.check_assertion_timing(pid, p.postponed);
         self.attribute_drivers(pid);
         self.prefix = saved;
         self.pop_scope();
         self.driver = outer;
+    }
+
+    /// Postponement is absent from the IR. Simulation attributes such as
+    /// `'event` become ordinary-looking nets, including in a branch guard
+    /// around an assertion. Reject both before synthesis loses that context.
+    fn check_assertion_timing(&mut self, pid: crate::ir::ProcessId, postponed: bool) {
+        use crate::ir::walk::{stmt_exprs, walk_block};
+        if !self.cx.opts.lower_assertions || (!postponed && self.shadows.is_empty()) {
+            return;
+        }
+        let m = self.b.module();
+        let mut assertion = None;
+        let mut roots = Vec::new();
+        walk_block(&m.processes[pid].body, &mut |s| {
+            if matches!(s.kind, crate::ir::StmtKind::Assert { .. }) {
+                assertion.get_or_insert(s.span);
+            }
+            stmt_exprs(s, &mut |e| roots.push(e));
+        });
+        let Some(span) = assertion else { return };
+        if postponed {
+            self.error(
+                codes::UNSUPPORTED,
+                span,
+                "formal lowering cannot preserve postponed assertion timing",
+            );
+            return;
+        }
+        let mut seen = std::collections::HashSet::new();
+        while let Some(e) = roots.pop() {
+            if !seen.insert(e) {
+                continue;
+            }
+            if let Some(n) = m.expr(e).as_net()
+                && m.nets[n].attrs.get("vhdl_shadow").is_some()
+            {
+                self.error(
+                    codes::UNSUPPORTED,
+                    span,
+                    "formal lowering cannot preserve signal timing attributes in an assertion process",
+                );
+                return;
+            }
+            roots.extend(crate::ir::expr::operands(&m.expr(e).kind));
+        }
     }
 
     /// The kind of a process and which statements make up its body.
