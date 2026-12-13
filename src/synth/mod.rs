@@ -179,7 +179,8 @@ pub struct SynthOptions {
     /// Defaults to true in debug builds and false in release builds.
     pub validate: bool,
     /// During equivalence checking, use the same free initial value for
-    /// corresponding X bits of the same named, same-width flip-flop.
+    /// corresponding X bits in matching flip-flops, directly reassembled
+    /// register parts and matching retained memory words.
     /// On by default because the two designs come from the same source.
     /// Set this to false to check all independent initial choices.
     pub couple_initial_x: bool,

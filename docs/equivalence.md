@@ -221,14 +221,26 @@ at its explicit initial value when present. Otherwise its reset value
 supplies the starting state if available. A reset asserted at an edge
 affects the next frame. Use `--init free` to leave all starting bits free.
 
-All clocked logic must use the same edge of one input clock. Both rising
-and falling edges work. Asynchronous resets, generated clocks, reading
-the clock as data and sharing a clocked blocking write with another
-process can invalidate this model and produce `S0055`. With clocked
-assertions, synthesis inlines instances in the affected hierarchy to
-check the clock connections. A black box or `keep_hierarchy` boundary
-that prevents this check produces `S0055`. Ordinary synthesis and designs
-with only combinational assertions retain their module boundaries.
+Each assertion can depend on **one input clock edge**, including its own
+sampling edge. Rising and falling edges both work. Separate properties
+may use different clocks. In that case the checker advances every domain
+once per frame (`S0057`). The trace gives no information about their
+relative timing. A property on `clk_b` that reads a register updated on
+`clk_a` is rejected even if the path crosses another register, a memory
+or a branch guard. Multi-clock checks also reject formal assumptions that
+could couple the traces.
+
+One asynchronous reset input can guard the whole process. Test its
+active level in the first branch and assign only known constants there.
+Put assertions in the other branch. The checker samples reset only on
+active clock edges (`S0056`). It misses pulses between edges and cannot
+check assertions triggered by reset itself.
+
+Synthesis inlines instances for clocked assertions and for combinational
+procedural assertions that may observe multiple clocked processes or cells.
+A black box or `keep_hierarchy` boundary that prevents this check produces
+`S0055`. This diagnostic also covers generated clocks, using a clock as
+data and sharing a clocked blocking write with another process.
 
 SystemVerilog accepts a plain immediate assertion or a diagnostic
 `else $error(...);` with side-effect-free arguments. Deferred assertions,
@@ -256,8 +268,35 @@ reading them. An explicit sensitivity list such as `@(a or en)` or
 A temporary assigned before each read can be omitted. Incomplete lists
 and unsupported process forms produce `S0055`. A VHDL process missing its
 clock from the sensitivity list is rejected at elaboration with `V0701`.
-The check does not model simulator event ordering, transient glitches or
-temporal SVA.
+The check does not model simulator event ordering or transient glitches.
+
+### Fixed-cycle SystemVerilog properties
+
+With `--lower-assertions`, a module-level `assert property` can check
+one expression at an input clock edge or start an obligation on each
+matching sample. This example checks every request two edges later,
+including requests on consecutive edges.
+
+```systemverilog
+module response(input clk, rst, request, ready);
+  assert property (@(posedge clk) disable iff ($sampled(rst))
+                   request |-> ##2 ready) else $error("late response");
+endmodule
+```
+
+`|->` starts the consequent on the current sample. `|=>` starts it on the
+next one, so `request |=> ##1 ready` has the same delay. A leading `##N`
+without an implication starts an attempt on every edge. The total delay
+must be a constant from 0 through 1024. The pending bits start clear
+under the default initialisation. With `--init free` they can start set,
+so a failure can precede the first request in the trace.
+
+A disabled sample cancels all pending attempts, skips checks due now
+and starts none. Use `disable iff ($sampled(expr))` for a pre-edge value.
+For a one-bit input, `disable iff (rst)` or `disable iff (!rst_n)` also
+works with warning `V0026` because pulses between edges go unseen.
+Unsampled internal disables, delay ranges, chained sequences, `$past`
+and unsupported actions produce `V0013`.
 
 For library callers, enable `lower_assertions` on the frontend
 (`verilog::ElabOptions` or `vhdl::ElabOptions`) and on
@@ -279,8 +318,16 @@ Synthesis compares two versions of the same design. For a flip-flop
 with the same name and width on both sides, `synth --verify` shares each
 initial bit that is explicitly X on both sides. For `2'b1x` it checks
 both versions starting at `10` and both starting at `11`. A mismatch on
-a known bit still fails. This applies only at frame zero, never to later
-resets, next-state logic, memory contents or inferred register splits.
+a known bit still fails. Two other cases qualify for the same treatment.
+
+* A split register qualifies if a single concatenation of flip-flop
+  outputs directly reassembles the original net and every part's name
+  agrees with its bit offset.
+* A retained memory word qualifies if the memory name, dimensions,
+  element type and word index agree on both sides.
+
+Sharing applies only at frame zero. Clocked read-port state, Z bits,
+later resets and next-state logic keep independent unknown values.
 
 Use `synth --verify --independent-init-x` to include different initial
 choices such as `10` against `11`. That stronger check can report

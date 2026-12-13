@@ -58,8 +58,9 @@
 //! # Unknown initial bits
 //!
 //! When checking two versions of one source, the default is to share
-//! initial X bits of matching flip-flops. The proof must hold for either
-//! value of each shared bit. Set [`EquivOptions::couple_initial_x`] to
+//! initial X bits of matching flip-flops, directly reassembled register
+//! parts and corresponding retained memory words. The proof must hold for
+//! either value of each shared bit. Set [`EquivOptions::couple_initial_x`] to
 //! false to require agreement for independent initial choices as well.
 //! Subsequent clock edges and reset events never share unknown values.
 //!
@@ -158,7 +159,7 @@ pub struct VerifyOptions {
     /// Options handed to [`check_equivalent`]. The default has
     /// [`EquivOptions::match_state_by_name`] and
     /// [`EquivOptions::couple_initial_x`] on. This assumes matching
-    /// flip-flop names identify the same initial state in both designs.
+    /// register and memory names identify the same storage in both designs.
     pub equiv: EquivOptions,
     /// Loop-unrolling bound used while lowering the reference copy;
     /// mirrors [`SynthOptions::max_unroll`].

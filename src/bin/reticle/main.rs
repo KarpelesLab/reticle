@@ -129,7 +129,7 @@ Options:
   --output <f>    Write the resulting design here as .rtl
   --synth         Also synthesise, caching the netlists separately
   --lower-assertions
-                  With --synth, retain combinational and single-clock assertions
+                  With --synth, retain combinational and clocked assertions
   --only-top      Build just the top module, not every module
   --max-size <n>  Evict least-recently-used entries past n bytes
   --stats         Print what hit and what missed, module by module
@@ -556,13 +556,13 @@ Options:
   --max-iterations <n>  Optimisation-loop cap (default 8)
   --lut <k>           Also map the logic onto k-input lookup tables (2..8)
   --gates             Also map the logic onto the generic gate library
-  --lower-assertions  Turn combinational or single-clock assertions into
+  --lower-assertions  Turn combinational or clocked assertions into
                       guarded formal_assert nets
   --verify            Compare optimised and minimally lowered netlists.
                       With --lut or --gates, also check the mapping (slow).
   --independent-init-x
                       With --verify, choose initial X bits independently
-                      instead of sharing them across matching flip-flops
+                      for matching registers and memory words
   --report            Print the pass log and cell counts to stderr
   --quiet             Suppress the summary line
 ";
@@ -691,7 +691,7 @@ Options:
   --max-k <n>      Largest induction depth to try (default 10)
   --init <mode>    reset, zero or free (default reset)
   --lower-assertions
-                   Lower processes and check immediate assertions in source
+                   Lower processes and check supported source assertions
   --require-asserts
                    Fail if there are no assertions after inlining
   --expect-asserts <n>

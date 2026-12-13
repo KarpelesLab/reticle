@@ -1609,7 +1609,7 @@ fn timing_survives_a_combinational_loop() {
 }
 
 #[test]
-fn verify_requires_one_clock_across_the_whole_assertion_hierarchy() {
+fn verify_checks_clock_dependencies_across_the_whole_assertion_hierarchy() {
     let dir = scratch("verify_domains");
     let source = dir.join("domains.sv");
     let file = source.to_str().unwrap();
@@ -1633,31 +1633,38 @@ fn verify_requires_one_clock_across_the_whole_assertion_hierarchy() {
         vec!["synth", "--verify", "--report", "--output", saved],
         vec!["cache", "--dir", store, "--synth", "--output", saved],
     ];
-    std::fs::write(&source, source_text).unwrap();
-    for mut command in commands.clone() {
-        command.extend(["--top", "top", "--lower-assertions", file]);
-        let (code, stdout, stderr) = run(&command);
-        assert_eq!(code, 0, "{command:?}: {stdout}{stderr}");
-        if command[0] == "synth" {
-            assert!(
-                stderr.contains("EQUIVALENT") && !stderr.contains("S0032"),
-                "{stderr}"
-            );
+    let independent = source_text.replace("second(clk", "second(other");
+    for (text, separate) in [(source_text, false), (&independent, true)] {
+        std::fs::write(&source, text).unwrap();
+        for mut command in commands.clone() {
+            command.extend(["--top", "top", "--lower-assertions", file]);
+            let (code, stdout, stderr) = run(&command);
+            assert_eq!(code, 0, "{command:?}: {stdout}{stderr}");
+            assert_eq!(stderr.contains("S0057"), separate, "{command:?}: {stderr}");
+            if command[0] == "synth" {
+                assert!(
+                    stderr.contains("EQUIVALENT") && !stderr.contains("S0032"),
+                    "{stderr}"
+                );
+            }
+            let (code, stdout, stderr) = if command[0] == "verify" {
+                (code, stdout, stderr)
+            } else {
+                run(&["verify", "--expect-asserts", "3", saved])
+            };
+            assert_eq!(code, 0, "{stdout}{stderr}");
+            assert!(stdout.contains("PROVED"), "{stdout}");
         }
-        let (code, stdout, stderr) = if command[0] == "verify" {
-            (code, stdout, stderr)
-        } else {
-            run(&["verify", "--expect-asserts", "3", saved])
-        };
-        assert_eq!(code, 0, "{stdout}{stderr}");
-        assert!(stdout.contains("PROVED"), "{stdout}");
     }
     for text in [
-        // Each child in isolation is valid. Only the parent connects
-        // the same monitor to two different clocks.
-        source_text
-            .replace("second(clk", "second(other")
-            .replace("always @(posedge clk) assert (!a || a);", ""),
+        // The second monitor now samples a register of the first domain.
+        independent
+            .replace(
+                "wrapper first",
+                "reg q; always @(posedge clk) q <= a; wrapper first",
+            )
+            .replace("second(other, a)", "second(other, q)")
+            .replace("assert (a == a)", "assert (a)"),
         // A clocked property hidden behind a boundary must not vanish.
         source_text.replace("wrapper second", "(* keep_hierarchy = 1 *) wrapper second"),
     ] {
@@ -1715,6 +1722,57 @@ fn verify_samples_explicit_init_before_a_guarded_constant_update() {
                 "{command:?}: {stdout}{stderr}"
             );
         }
+    }
+}
+
+#[test]
+fn fixed_delay_property_keeps_its_first_due_frame_on_cache_hits() {
+    let dir = scratch("verify_temporal");
+    let source = dir.join("late.sv");
+    std::fs::write(
+        &source,
+        "module late(input clk, input a);
+           assert property (@(posedge clk) a |=> ##1 1'b0);
+         endmodule",
+    )
+    .unwrap();
+    let file = source.to_str().unwrap();
+    let check = |args: &[&str]| {
+        let (code, stdout, stderr) = run(args);
+        assert_eq!(code, 1, "{args:?}: {stdout}{stderr}");
+        assert!(
+            stdout.contains("violated at frame 2"),
+            "{args:?}: {stdout}{stderr}"
+        );
+    };
+    check(&[
+        "verify",
+        "--lower-assertions",
+        "--expect-asserts",
+        "1",
+        file,
+    ]);
+    let store = dir.join("cache");
+    for result in ["miss", "hit"] {
+        let out = dir.join(format!("{result}.rtl"));
+        let saved = out.to_str().unwrap();
+        let (code, stdout, stderr) = run(&[
+            "cache",
+            "--dir",
+            store.to_str().unwrap(),
+            "--stats",
+            "--synth",
+            "--lower-assertions",
+            "--output",
+            saved,
+            file,
+        ]);
+        assert_eq!(code, 0, "{stdout}{stderr}");
+        assert!(
+            stdout.contains(&format!("late: synthesise, {result}")),
+            "{stdout}{stderr}"
+        );
+        check(&["verify", "--expect-asserts", "1", saved]);
     }
 }
 

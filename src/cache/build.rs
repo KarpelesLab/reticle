@@ -620,9 +620,9 @@ impl<'a> Builder<'a> {
         builder.params(if is_top { &self.options.params } else { &[] });
         #[cfg(feature = "synth")]
         if self.lower_assertions() {
-            // Retire summaries that predate guarded properties,
-            // separate VHDL reports or cross-instance clock checks.
-            builder.option("lower-assertions", "3");
+            // Do not reuse the older frontend's assertion or domain
+            // checks. Ordinary elaboration keys stay unchanged.
+            builder.option("lower-assertions", "4");
         }
 
         if self.cyclic.contains(&module.to_owned()) {
@@ -1181,6 +1181,9 @@ fn synth_key(elaboration: CacheKey, options: &crate::synth::SynthOptions) -> Cac
         // Retire proofs that used reset values ahead of explicit init.
         builder.flag("explicit-init-first", true);
         builder.flag("couple-initial-x", options.couple_initial_x);
+        if options.couple_initial_x {
+            builder.option("initial-x-matching", "registers-splits-memories");
+        }
     }
     // Folded in only when on, so that every key made before it existed is
     // the key it was.

@@ -75,8 +75,9 @@ reticle viewer  --synth --output-dir docs/design counter.v
 reticle lsp     # started by an editor, speaks the Language Server Protocol
 ```
 
-Use `reticle verify --lower-assertions` to check combinational or
-single-clock assertions directly in SystemVerilog or VHDL. Use
+Use `reticle verify --lower-assertions` to check combinational and clocked
+assertions in SystemVerilog or VHDL, including independent clock domains.
+SystemVerilog also supports fixed-cycle implications. Use
 `reticle synth --verify` to check that synthesis preserves behaviour.
 [The verification guide](docs/equivalence.md#checking-design-assertions)
 covers sampling, property counts and the treatment of unknown initial bits.
