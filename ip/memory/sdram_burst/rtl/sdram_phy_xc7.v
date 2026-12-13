@@ -79,8 +79,6 @@ module sdram_phy_xc7 #(
     output wire [1:0]  sdram_dqm,
     inout  wire [15:0] sdram_dq
 );
-    localparam real REF = REFCLK_MHZ;
-
     IDELAYCTRL ctl (.REFCLK(clk_ref), .RST(ref_rst), .RDY(dly_rdy));
 
     ODDR #(.DDR_CLK_EDGE("SAME_EDGE"), .INIT(1'b0)) o_clk (
@@ -120,7 +118,9 @@ module sdram_phy_xc7 #(
                 .DELAY_SRC("IDATAIN"),
                 .IDELAY_VALUE(0),
                 .HIGH_PERFORMANCE_MODE("TRUE"),
-                .REFCLK_FREQUENCY(REF),
+                // Keep the integer MHz value numeric when exporting
+                // structural Verilog. The primitive converts it to real.
+                .REFCLK_FREQUENCY(REFCLK_MHZ),
                 .SIGNAL_PATTERN("DATA")
             ) d (
                 .IDATAIN(sdram_dq[i]), .DATAOUT(dly), .C(clk), .CE(1'b0), .INC(1'b0),
