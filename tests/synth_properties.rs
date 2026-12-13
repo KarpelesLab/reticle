@@ -108,3 +108,39 @@ fn an_undriven_property_still_gets_a_diagnostic() {
             .is_some()
     );
 }
+
+#[test]
+fn child_properties_are_distinct_even_on_one_parent_input() {
+    for connection in ["a", "~~a"] {
+        let mut design = parse(&format!(
+            "module child((* formal_assert = 1 *) input a, output y);
+                 assign y = a;
+             endmodule
+             module parent(input a, output x, output y, (* formal_assert = 1 *) output ok);
+                 assign ok = 1'b1;
+                 child u (.a(a), .y(x));
+                 child v (.a({connection}), .y(y));
+             endmodule"
+        ));
+        let top = design.top.unwrap();
+        design.flatten(top, &Default::default()).unwrap();
+        let check_children = |design: &Design| {
+            let report = check(design);
+            assert_eq!(report.assert_count, 3);
+            let BmcOutcome::Failed {
+                frame,
+                mut properties,
+                ..
+            } = report.outcome
+            else {
+                panic!("expected both child assertions to fail");
+            };
+            assert_eq!(frame, 0);
+            properties.sort();
+            assert_eq!(properties, ["u.a", "v.a"]);
+        };
+        check_children(&design);
+        synthesise(&mut design);
+        check_children(&design);
+    }
+}

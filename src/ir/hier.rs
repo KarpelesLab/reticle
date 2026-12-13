@@ -30,6 +30,10 @@
 //! | `InOut` | a constant slice or bit of a net, as wide | the port is those bits of the parent's net |
 //! | `InOut` | a concatenation of nets and constant slices, as wide | the port is those pieces, the first the most significant |
 //!
+//! A connected input carrying a formal property gets its own net and an
+//! assignment. Each instance then retains its own property name and source
+//! span, even when several observe the same parent net.
+//!
 //! Merging keeps the parent's net, so a chain of direct connections through
 //! several levels collapses onto the top-level net and adds nothing. An
 //! output connected to an expression that is not an lvalue, and an inout
@@ -420,6 +424,16 @@ impl<'a> Flattener<'a> {
             let Some(conn) = inst.connection(port.name.as_str()) else {
                 continue;
             };
+            // Keep the input's property under this instance's path. Let
+            // the explicit input assignment below connect it to the parent.
+            if port.dir == PortDir::In
+                && child
+                    .nets
+                    .get(port.net)
+                    .is_some_and(|net| net.attrs.has_formal_property())
+            {
+                continue;
+            }
             let parent = self.flat.exprs.get(conn).and_then(Expr::as_net);
             let same_type = match (
                 parent.and_then(|n| self.flat.nets.get(n)),
