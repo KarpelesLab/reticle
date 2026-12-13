@@ -24,7 +24,9 @@
 //!    discrete cells, so the design can be written as a netlist. It runs
 //!    after the loop because the optimiser is most effective on the
 //!    expression form.
-//! 4. With [`SynthOptions::verify_equivalence`] and the `formal` feature,
+//! 4. [`loops::check_design`] reports every combinational loop left in
+//!    the result, bit by bit, as warning `S0047`.
+//! 5. With [`SynthOptions::verify_equivalence`] and the `formal` feature,
 //!    [`verify::check_synthesis`] proves every module equivalent to a
 //!    minimally lowered copy of the input.
 //!
@@ -78,6 +80,7 @@
 //! | `S0032` | The post-synthesis equivalence check is inconclusive         |
 //! | `S0033` | `verify_equivalence` without the `formal` feature            |
 //! | `S0034` | A `keep` attribute that cannot be honoured where it was written, or a spelling that reads like one and is not honoured (see [`keep`]) |
+//! | `S0047` | A combinational loop: a net bit that reads itself through logic alone, with no flip-flop, latch or memory on the way (see [`loops`]) |
 
 use std::fmt;
 use std::rc::Rc;
@@ -91,6 +94,7 @@ pub mod cellify;
 pub mod eval;
 pub mod fsm;
 pub mod keep;
+pub mod loops;
 pub(crate) mod membits;
 pub mod opt;
 pub mod proc;
@@ -459,6 +463,11 @@ pub fn run(design: &mut Design, options: &SynthOptions, diags: &mut Diagnostics)
             stats.passes.push((pass.name().to_owned(), s));
         }
     }
+
+    // What was built is what is checked: a loop the optimiser folded away
+    // (`a = b & 0`) is not one, and the nets the netlist ends with are the
+    // ones a loop in it runs through.
+    loops::check_design(design, diags);
 
     verify_synthesis(design, &before, options, &mut stats, diags);
 
