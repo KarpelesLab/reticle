@@ -1719,6 +1719,73 @@ fn verify_samples_explicit_init_before_a_guarded_constant_update() {
 }
 
 #[test]
+fn vhdl_clocked_checks_sample_before_signal_updates_on_cache_hits_too() {
+    let dir = scratch("verify_vhdl_edges");
+    let source = dir.join("sampled.vhd");
+    let store = dir.join("cache");
+    let check = |args: &[&str]| {
+        let (code, stdout, stderr) = run(args);
+        assert_eq!(code, 1, "{args:?}: {stdout}{stderr}");
+        assert!(
+            stdout.contains("violated at frame 1"),
+            "{args:?}: {stdout}{stderr}"
+        );
+    };
+    for edge in ["rising_edge", "falling_edge"] {
+        std::fs::write(
+            &source,
+            format!(
+                r#"library ieee; use ieee.std_logic_1164.all;
+               entity sampled is port(clk, en : in std_logic; o : out std_logic); end entity;
+               architecture rtl of sampled is
+                 signal q : std_logic := '0';
+               begin
+                 o <= q;
+                 process(clk) begin
+                   if {edge}(clk) then
+                     if en = '1' then
+                       q <= not q;
+                       assert q = '0' report "expected zero";
+                     end if;
+                   end if;
+                 end process;
+               end architecture;"#
+            ),
+        )
+        .unwrap();
+        let file = source.to_str().unwrap();
+        check(&[
+            "verify",
+            "--lower-assertions",
+            "--expect-asserts",
+            "1",
+            file,
+        ]);
+        for result in ["miss", "hit"] {
+            let out = dir.join(format!("{edge}-{result}.rtl"));
+            let saved = out.to_str().unwrap();
+            let (code, stdout, stderr) = run(&[
+                "cache",
+                "--dir",
+                store.to_str().unwrap(),
+                "--stats",
+                "--synth",
+                "--lower-assertions",
+                "--output",
+                saved,
+                file,
+            ]);
+            assert_eq!(code, 0, "{stdout}{stderr}");
+            assert!(
+                stdout.contains(&format!("sampled: synthesise, {result}")),
+                "{stdout}{stderr}"
+            );
+            check(&["verify", "--expect-asserts", "1", saved]);
+        }
+    }
+}
+
+#[test]
 fn vhdl_reports_do_not_turn_into_false_assertions_in_the_cli_or_cache() {
     let dir = scratch("verify_report");
     let source = dir.join("status.vhd");
