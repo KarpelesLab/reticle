@@ -44,7 +44,7 @@ fn synthesise(body: &str) -> (Design, Diagnostics) {
 }
 
 #[test]
-fn concurrent_and_combinational_assertions_become_properties() {
+fn concurrent_guarded_and_clocked_assertions_become_properties() {
     for (body, fails) in [
         ("assert false report \"always fails\";", true),
         ("assert true;", false),
@@ -53,6 +53,22 @@ fn concurrent_and_combinational_assertions_become_properties() {
             true,
         ),
         ("process(all) begin assert a = '0'; end process;", true),
+        (
+            "process(all) begin if a = '1' then assert a = '1'; end if; end process;",
+            false,
+        ),
+        (
+            "process(all) begin if a = '1' then assert false; end if; end process;",
+            true,
+        ),
+        (
+            "process(a) begin if a'event and a = '0' then assert false; end if; end process;",
+            true,
+        ),
+        (
+            "process(a) begin if a'event and a = '1' then assert true; end if; end process;",
+            false,
+        ),
         (
             "process(all) variable v : boolean;
           begin v := a = '0'; assert v = (a = '0'); end process;",
