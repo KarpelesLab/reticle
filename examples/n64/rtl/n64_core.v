@@ -937,6 +937,11 @@ module n64_core #(
     wire        rsp_dp_req, rsp_dp_we, rsp_dp_ready;
     wire [2:0]  rsp_dp_addr;
     wire [31:0] rsp_dp_wdata, rsp_dp_rdata;
+    // The DP can fetch command words from SP DMEM. Only this address
+    // wraps at 4 KiB. DPC_CURRENT and DPC_END retain the high bits.
+    wire        xbus_req, xbus_ready;
+    wire [11:3] xbus_addr;
+    wire [63:0] xbus_data;
 
     generate
         if (RSP != 0) begin : g_rsp
@@ -964,13 +969,14 @@ module n64_core #(
                 .wr_data(s_wr_data_sp), .wr_be(s_wr_be_sp),
                 .rd_valid(r_rd_valid[P_SP]), .rd_data(r_rd_data[P_SP * 18 +: 18]),
                 .rd_last(r_rd_last[P_SP]),
-                // DMEM for the RDP's XBUS: tied off until `n64_rdp` has
-                // the other end. It has none yet: it keeps the XBUS bit
-                // and fetches its list from RDRAM whatever the bit says.
-                .xbus_req(1'b0), .xbus_addr(9'd0), .xbus_ready(), .xbus_data(),
+                .xbus_req(xbus_req), .xbus_addr(xbus_addr),
+                .xbus_ready(xbus_ready), .xbus_data(xbus_data),
                 .dbg_step(), .dbg_pc(), .dbg_reg(), .dbg_data()
             );
         end else begin : g_no_rsp
+            // Without an SP there is no DMEM. Answer with a no-op.
+            assign xbus_ready     = 1'b1;
+            assign xbus_data      = 64'd0;
             assign rsp_ss_o       = {SS_RSP_W{1'b0}};
             assign rsp_imem_rd    = 32'd0;
             assign rsp_dmem_rd    = 32'd0;
@@ -1009,6 +1015,8 @@ module n64_core #(
                 .dp_req(rsp_dp_req), .dp_we(rsp_dp_we), .dp_addr(rsp_dp_addr),
                 .dp_wdata(rsp_dp_wdata),
                 .dp_ready(rsp_dp_ready), .dp_rdata(rsp_dp_rdata),
+                .xbus_req(xbus_req), .xbus_addr(xbus_addr),
+                .xbus_ready(xbus_ready), .xbus_data(xbus_data),
                 .cmd_valid(d_cmd_valid), .cmd_ready(r_cmd_ready[P_DP]),
                 .cmd_we(d_cmd_we), .cmd_addr(d_cmd_addr), .cmd_len(d_cmd_len),
                 .wr_valid(d_wr_valid), .wr_ready(r_wr_ready[P_DP]),
@@ -1018,6 +1026,8 @@ module n64_core #(
                 .busy()
             );
         end else begin : g_no_rdp
+            assign xbus_req   = 1'b0;
+            assign xbus_addr  = 9'd0;
             assign rdp_ss_o   = {SS_RDP_W{1'b0}};
             assign rdp_tmem_rd = 48'd0;
             assign rdp_tile_rd = 95'd0;
