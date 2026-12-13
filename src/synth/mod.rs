@@ -186,8 +186,8 @@ pub struct SynthOptions {
     /// the `formal` feature; without it, asking for the check is a warning
     /// (`S0033`).
     pub verify_equivalence: bool,
-    /// Convert error-severity assertions in combinational processes
-    /// into guarded `formal_assert` nets. Off by default.
+    /// Convert error-severity assertions in combinational or single-clock
+    /// processes into guarded `formal_assert` nets. Off by default.
     /// Set `verilog::ElabOptions::lower_assertions` too for SystemVerilog,
     /// so deferred assertions and action blocks are diagnosed at source.
     /// See [`proc`] for the supported subset and diagnostic `S0055`.

@@ -2,14 +2,14 @@
 //! executor captures the path and the condition together at each assertion,
 //! before a branch merges or a loop updates its induction variable.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::diag::{Diagnostic, Diagnostics};
 use crate::ir::expr::operands;
-use crate::ir::walk::{stmt_exprs, walk_block};
+use crate::ir::walk::{lvalue_exprs, stmt_exprs, stmt_nets, walk_block};
 use crate::ir::{
-    Arena, Assign, AssignKind, Attrs, CaseQualifier, ExprId, ExprKind, Lvalue, Module, Process,
-    ProcessId, ProcessKind, ReportSeverity, Stmt, StmtKind,
+    Assign, AssignKind, Attrs, CaseQualifier, CellKind, ExprId, ExprKind, Lvalue, Module, Polarity,
+    PortDir, ProcessKind, ReportSeverity, Stmt, StmtKind,
 };
 use crate::source::Span;
 use crate::synth::PassStats;
@@ -17,13 +17,14 @@ use crate::synth::util::{FreshNames, add_wire_in};
 
 /// On rejection retain the processes so a later formal check cannot
 /// mistake a module missing its assertions for a successful proof.
-pub(super) fn validate(
-    m: &Module,
-    processes: &Arena<ProcessId, Process>,
-    diags: &mut Diagnostics,
-) -> bool {
+pub(super) fn validate(m: &Module, diags: &mut Diagnostics) -> bool {
+    let clocks = if super::has_clocked_assertions(m) {
+        check_clocks(m)
+    } else {
+        Ok(())
+    };
     let mut valid = true;
-    for process in processes.values() {
+    for process in m.processes.values() {
         let mut statements = Vec::new();
         walk_block(&process.body, &mut |s| statements.push(s));
         let mut assertions = statements
@@ -32,7 +33,14 @@ pub(super) fn validate(
         let Some(first) = assertions.next() else {
             continue;
         };
-        if let Err(reason) = check(m, &process.kind, &statements) {
+        let result = match process.kind {
+            ProcessKind::Sequential { .. } => clocks.and_then(|()| check(m, true, &statements)),
+            ProcessKind::Comb => check(m, false, &statements),
+            _ => Err(
+                "expected a combinational process with implicit sensitivity or a single clock edge",
+            ),
+        };
+        if let Err(reason) = result {
             let mut diagnostic =
                 Diagnostic::error(format!("cannot lower immediate assertion: {reason}"))
                     .with_code("S0055")
@@ -47,12 +55,109 @@ pub(super) fn validate(
     valid
 }
 
+/// One frame has one simultaneous state update. Clock polarity and clock
+/// signals themselves are not modelled. Refuse domains, races and events
+/// that do not fit this interpretation before optimisation hides them.
+fn check_clocks(m: &Module) -> Result<(), &'static str> {
+    if !m.instances.is_empty() {
+        return Err("flatten instances before checking the clock domain");
+    }
+    let mut edge = None;
+    let mut blocking = BTreeMap::new();
+    for (id, process) in m.processes.iter() {
+        let ProcessKind::Sequential { clocks, resets } = &process.kind else {
+            continue;
+        };
+        let [clk] = clocks.as_slice() else {
+            return Err("each clocked process must have a single clock edge");
+        };
+        if !resets.is_empty() {
+            return Err("asynchronous reset events cannot be sampled once per frame");
+        }
+        if clk.polarity == Polarity::Any || edge.replace(*clk).is_some_and(|e| e != *clk) {
+            return Err("all clocked processes must use the same clock and edge");
+        }
+        walk_block(&process.body, &mut |stmt| {
+            if matches!(
+                stmt.kind,
+                StmtKind::Assign {
+                    kind: AssignKind::Blocking,
+                    ..
+                } | StmtKind::For { .. }
+            ) {
+                stmt_nets(stmt, &mut |net| {
+                    blocking.insert(net, id);
+                });
+            }
+        });
+    }
+    let Some(edge) = edge else {
+        return Err("a clock edge is required");
+    };
+    if !m
+        .ports
+        .iter()
+        .any(|p| p.dir == PortDir::In && p.net == edge.net)
+    {
+        return Err("the clock must be a direct input port");
+    }
+    let mut roots = Vec::new();
+    for (id, process) in m.processes.iter() {
+        let reads = super::process_reads(m, process);
+        if reads.contains(&edge.net) {
+            return Err("the clock cannot also be read as data");
+        }
+        if matches!(process.kind, ProcessKind::Sequential { .. })
+            && reads
+                .iter()
+                .any(|n| blocking.get(n).is_some_and(|writer| *writer != id))
+        {
+            return Err("a blocking write races a read in another clocked process");
+        }
+    }
+    for assign in &m.assigns {
+        roots.push(assign.value);
+        lvalue_exprs(&assign.target, &mut |e| roots.push(e));
+    }
+    for cell in m.cells.values() {
+        let rising = match &cell.kind {
+            CellKind::Dff { clk_pos, reset, .. } => {
+                if reset.as_ref().is_some_and(|r| r.asynchronous) {
+                    return Err("asynchronous reset events cannot be sampled once per frame");
+                }
+                Some(*clk_pos)
+            }
+            CellKind::MemRdPort { clocked: true, .. }
+            | CellKind::MemWrPort { clocked: true, .. } => Some(true),
+            _ => None,
+        };
+        if let Some(pos) = rising
+            && (pos != (edge.polarity == Polarity::Pos)
+                || cell.input("clk").and_then(|e| m.expr(e).as_net()) != Some(edge.net))
+        {
+            return Err("all clocked cells must use the same clock and edge as the assertion");
+        }
+        for (port, value) in &cell.inputs {
+            if rising.is_none() || port.as_str() != "clk" {
+                roots.push(*value);
+            }
+        }
+    }
+    let mut seen = BTreeSet::new();
+    while let Some(id) = roots.pop() {
+        if seen.insert(id) {
+            if m.expr(id).as_net() == Some(edge.net) {
+                return Err("the clock cannot also be read as data");
+            }
+            roots.extend(operands(&m.expr(id).kind));
+        }
+    }
+    Ok(())
+}
+
 /// Reject unsupported statements even inside a dead branch. The executor
 /// checks loop bounds, flow control and reads of unwritten locals.
-fn check(m: &Module, kind: &ProcessKind, statements: &[&Stmt]) -> Result<(), &'static str> {
-    if !matches!(kind, ProcessKind::Comb) {
-        return Err("the process is not combinational with implicit sensitivity");
-    }
+fn check(m: &Module, clocked: bool, statements: &[&Stmt]) -> Result<(), &'static str> {
     let mut stack = Vec::new();
     for stmt in statements {
         match stmt.kind {
@@ -70,12 +175,18 @@ fn check(m: &Module, kind: &ProcessKind, statements: &[&Stmt]) -> Result<(), &'s
             }
             StmtKind::Assign {
                 target: Lvalue::Net(_),
-                kind: AssignKind::Blocking,
+                kind,
                 delay: None,
                 ..
-            } => {}
+            } if clocked || kind == AssignKind::Blocking => {}
+            StmtKind::Assign {
+                kind: AssignKind::NonBlocking,
+                ..
+            } if !clocked => {
+                return Err("non-blocking assignments need a single-clock process");
+            }
             StmtKind::Assign { .. } => {
-                return Err("only undelayed blocking assignments to whole nets are supported");
+                return Err("only undelayed assignments to whole nets are supported");
             }
             StmtKind::Case {
                 qualifier: CaseQualifier::Unique,

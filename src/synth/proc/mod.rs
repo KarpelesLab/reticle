@@ -59,7 +59,13 @@
 //! bounded loops and undelayed blocking assignments to whole nets.
 //! Expressions must use bit vectors without calls, memory reads or
 //! `x`/`z` literals. Each local must be assigned before it is read.
-//! Unsupported forms are errors (`S0055`), including clocked assertions.
+//!
+//! A single-clock process can also assign whole nets non-blockingly.
+//! The formal engine samples one active edge per frame, before the
+//! non-blocking updates of that edge. Both rising and falling edges work
+//! provided the entire flattened module uses the same edge of the same
+//! input clock. The clock cannot double as data. Asynchronous resets,
+//! explicit sensitivity lists and unsupported timing are errors (`S0055`).
 
 mod assertions;
 mod exec;
@@ -83,6 +89,20 @@ use crate::synth::util::{add_cell, add_wire, is_port, mk_bit, mk_net};
 use crate::synth::{Pass, PassStats, SynthOptions};
 
 use exec::{En, Exec, Failed, Flow, HOLD, MemWrite, Mode, SId};
+
+/// Whether lowering this module needs a single clock across its hierarchy.
+pub(crate) fn has_clocked_assertions(m: &Module) -> bool {
+    m.processes.values().any(|p| {
+        if !matches!(p.kind, ProcessKind::Sequential { .. }) {
+            return false;
+        }
+        let mut found = false;
+        walk_block(&p.body, &mut |s| {
+            found |= matches!(s.kind, crate::ir::StmtKind::Assert { .. })
+        });
+        found
+    })
+}
 
 /// The process-lowering pass; see the module docs.
 pub struct ProcLower {
@@ -115,11 +135,10 @@ impl Pass for ProcLower {
 
     fn run(&self, m: &mut Module, diags: &mut Diagnostics) -> PassStats {
         let mut stats = PassStats::default();
-        let mut processes = std::mem::take(&mut m.processes);
-        if self.lower_assertions && !assertions::validate(m, &processes, diags) {
-            m.processes = processes;
+        if self.lower_assertions && !assertions::validate(m, diags) {
             return stats;
         }
+        let mut processes = std::mem::take(&mut m.processes);
         if processes.is_empty()
             && !has_continuous_mem_read(m)
             && m.assigns.iter().all(|a| a.delay.is_none())

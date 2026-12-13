@@ -256,3 +256,85 @@ fn an_unbounded_loop_cannot_leave_a_partial_set_of_properties() {
             .any(|n| n.attrs.is_set("formal_assert"))
     );
 }
+
+#[test]
+fn a_clocked_assertion_samples_state_before_the_nonblocking_update() {
+    for edge in ["posedge", "negedge"] {
+        let source = format!(
+            "module m(input clk, output reg q);
+                 initial q = 1'b0;
+                 always @({edge} clk) begin
+                     q <= 1'b1;
+                     assert (!q);
+                 end
+             endmodule"
+        );
+        // The update at the first edge becomes visible in the next frame.
+        assert!(matches!(
+            checked(&source, 1),
+            BmcOutcome::Failed { frame: 1, .. }
+        ));
+    }
+}
+
+#[test]
+fn clocked_guards_and_blocking_temporaries_see_the_current_sample() {
+    let source = "module m(input clk, en, output reg q);
+        reg t;
+        initial q = 1'b0;
+        always @(posedge clk) begin
+            if (en) begin
+                t = q;
+                q <= ~q;
+                assert (en && t == q);
+                t = ~t;
+                assert (t != q);
+            end else begin
+                assert (!en);
+            end
+        end
+    endmodule";
+    assert!(matches!(checked(source, 3), BmcOutcome::Safe { .. }));
+    let bad = source.replace("t != q", "t == q");
+    assert!(
+        matches!(checked(&bad, 3), BmcOutcome::Failed { frame: 0, properties, .. }
+        if properties == ["assert$2"])
+    );
+}
+
+#[test]
+fn an_assertion_only_monitor_can_watch_other_registers_on_the_same_edge() {
+    let source = "module m(input clk, output reg q);
+        initial q = 1'b0;
+        always @(posedge clk) q <= 1'b1;
+        always @(posedge clk) assert (!q);
+    endmodule";
+    assert!(matches!(
+        checked(source, 1),
+        BmcOutcome::Failed { frame: 1, .. }
+    ));
+}
+
+#[test]
+fn reject_clocks_and_races_that_the_single_frame_model_cannot_represent() {
+    for body in [
+        "always @(posedge clk) assert (d); always @(negedge clk) q <= d;",
+        "always @(posedge clk) assert (d); always @(posedge other) q <= d;",
+        "always @(posedge clk or negedge other) if (!other) q <= 0; else assert (d);",
+        "wire gated = clk & d; always @(posedge gated) assert (d);",
+        "wire alias_clk = clk; always @(posedge clk) assert (alias_clk);",
+        "always @(posedge clk) q = d; always @(posedge clk) assert (q == d);",
+    ] {
+        let text = format!("module m(input clk, d, other, output reg q); {body} endmodule");
+        let (design, diags) = synthesise(&text, true);
+        let d = diags
+            .iter()
+            .find(|d| d.is_error() && d.code == Some("S0055"))
+            .unwrap_or_else(|| panic!("{text}: {diags:?}"));
+        assert_eq!(
+            d.labels[0].span.start as usize,
+            text.find("assert").unwrap()
+        );
+        assert!(!design.module(design.top.unwrap()).processes.is_empty());
+    }
+}
