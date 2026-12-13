@@ -1634,6 +1634,51 @@ fn assertion_lowering_rejects_ambiguous_vhdl_reports() {
 }
 
 #[test]
+fn verify_can_lower_immediate_assertions_in_the_inlined_source() {
+    let dir = scratch("verify_source");
+    let file = dir.join("check.sv");
+    std::fs::write(
+        &file,
+        "module child(input a); always_comb assert (a); endmodule
+         module parent(input a); child u(a); child v(a); endmodule",
+    )
+    .unwrap();
+    let path = file.to_str().unwrap();
+    let (code, stdout, stderr) = run(&[
+        "verify",
+        "--top",
+        "parent",
+        "--lower-assertions",
+        "--expect-asserts",
+        "2",
+        path,
+    ]);
+    assert_eq!(code, 1, "{stdout}{stderr}");
+    assert!(
+        stdout.contains("FAIL") && !stderr.contains("expected exactly"),
+        "{stdout}{stderr}"
+    );
+    assert!(
+        stdout.contains("assert$1") && stdout.contains("assert$2"),
+        "{stdout}"
+    );
+
+    // Timing information is lost during ordinary elaboration. The
+    // verifier must request the same frontend checks as synthesis.
+    std::fs::write(
+        &file,
+        "module m(input a); always_comb assert #0 (a); endmodule",
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(&["verify", "--lower-assertions", path]);
+    assert_eq!(code, 1, "{stdout}{stderr}");
+    assert!(
+        stderr.contains("V0013") && !stdout.contains("PROVED"),
+        "{stdout}{stderr}"
+    );
+}
+
+#[test]
 fn verify_checks_an_immediate_assertion_after_opt_in_synthesis() {
     let dir = scratch("verify_immediate");
     let source = dir.join("imm.sv");

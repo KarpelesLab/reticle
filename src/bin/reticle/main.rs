@@ -687,6 +687,8 @@ Options:
   --depth <n>      Bounded-check depth (default 20)
   --max-k <n>      Largest induction depth to try (default 10)
   --init <mode>    reset, zero or free (default reset)
+  --lower-assertions
+                   Lower processes and check immediate assertions in source
   --require-asserts
                    Fail if there are no assertions after inlining
   --expect-asserts <n>
@@ -1133,7 +1135,7 @@ fn spec_for(usage: &str) -> Spec {
     } else {
         Spec {
             options: &["top", "depth", "max-k", "init", "trace", "expect-asserts"],
-            flags: &["sv", "require-asserts"],
+            flags: &["sv", "require-asserts", "lower-assertions"],
             repeated: &["param", "define", "include-dir"],
         }
     }
@@ -7757,6 +7759,21 @@ fn verify(args: &Args) -> Result<Outcome, ArgError> {
         let flattened = design.flatten(module, &reticle::ir::FlattenOptions::default());
         if let Err(mut diags) = flattened {
             report(&mut diags, &map);
+            return Ok(Outcome::Failed);
+        }
+    }
+
+    if args.flag("lower-assertions") {
+        // Work on the selected, inlined module only. Keep the property at
+        // its source span and check it before synthesis optimisations.
+        use reticle::synth::{Pass, proc::ProcLower};
+        let mut diags = reticle::ir::validate::validate_module(&design.modules[module]);
+        if !diags.has_errors() {
+            let mut synth = synth_options(args.positionals());
+            synth.lower_assertions = true;
+            ProcLower::new(&synth).run(&mut design.modules[module], &mut diags);
+        }
+        if report(&mut diags, &map) {
             return Ok(Outcome::Failed);
         }
     }

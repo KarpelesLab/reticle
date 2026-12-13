@@ -169,7 +169,9 @@ assumptions and covers. A count cannot detect one property replacing another.
 
 ### Immediate assertions
 
-Use `synth --lower-assertions` to turn a simple immediate assertion into
+Use `verify --lower-assertions` to check source directly. The verifier
+inlines the selected top and lowers processes before running the solver.
+To save a reusable netlist, use `synth --lower-assertions` to turn an assertion into
 a property at the point where it appears. For example, save this as
 `invert.sv`.
 
@@ -183,6 +185,7 @@ endmodule
 ```
 
 ```sh
+reticle verify --lower-assertions --expect-asserts 1 invert.sv
 reticle synth --lower-assertions --output invert.rtl invert.sv
 reticle verify --expect-asserts 1 invert.rtl
 ```
