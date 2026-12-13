@@ -4,12 +4,12 @@ A console that boots a cartridge image out of SDRAM, runs it on a
 VR4300 from RDRAM, prints what the program writes to its debug port,
 scans a framebuffer the program drew out as a pixel stream, plays the
 samples it queues, and tells it what one controller's buttons are.
-The RSP is in it, and **the first stage of the RDP**: a display list
-that fills rectangles and flat triangles is drawn, and one that wants a
-texture, shading, blending or depth is not. The picture is the
-unfiltered one. These are steps 3 to 5 of the plan in
-[`docs/n64.md`](../../docs/n64.md), the RSP of step 6 and the beginning
-of step 7.
+The [RSP](../../ip/cpu/n64_rsp) and [RDP](../../ip/video/n64_rdp)
+are included. The RDP draws shaded and textured triangles, blends them
+with the framebuffer and checks depth. Texture level-of-detail selection
+and XBUS command fetch remain open. Scan-out is unfiltered by default.
+Set `VI_FILTER` on `n64_core` for the optional horizontal filter.
+See [`docs/n64.md`](../../docs/n64.md) for the design plan.
 
 **There is no game here and there will not be one.** Every commercial
 N64 cartridge is copyrighted. So is the boot ROM in the console's PIF
@@ -49,7 +49,8 @@ ip/cpu/vr4300           the processor: integer core, CP0 and, as a parameter, th
 ip/memory/n64_rdram     RDRAM on SDRAM, the arbiter, the RI registers
 ip/bus/n64_mi           interrupt flags and masks
 ip/bus/n64_pi           the cartridge bus: registers, direct access, DMA
-ip/video/n64_vi         the raster and the framebuffer's scan-out, unfiltered
+ip/video/n64_vi         the raster and the framebuffer's scan-out, optional filter
+ip/video/n64_rdp        the display list, rasteriser and pixel pipeline
 ip/audio/n64_ai         the audio DMA and its sample stream
 ip/bus/n64_si           the SI, PIF RAM and its command byte, a controller
 ip/cpu/n64_rsp          the RSP: its core, vector unit, two memories, registers and DMA
@@ -96,9 +97,9 @@ port, raises the DP interrupt into `n64_mi`, and has it cleared by
 MI_MODE's bit 11. **Its ninth bits are stored**: it writes them on bits
 17 and 16 of its port and `n64_rdram` keeps them, a byte of SDRAM for
 each word, where the RDP's port and the VI's read them back and nobody
-else's does. (This said they went nowhere, and until `n64_rdram` had
-its two parameters they did.) Nothing reads them yet: the RDP's image
-read and the VI's filter are not built. `RDP` 0 leaves it out.
+else's does. The RDP uses those bits for coverage when reading 16-bit
+pixels, as does the VI when filtering is enabled. `RDP` 0 leaves the
+rasteriser out.
 
 **The stub.** The RDP's span registers at `0420_0000` are answered by a
 stub so that a program which touches them does not hang: every word
@@ -1509,7 +1510,7 @@ written there and assembled by `tests/n64_asm`.
 | `a_console_without_the_expansion_pak_says_four_megabytes` | the 4 MiB build's memory probe, and `RI_ERROR` as the probe leaves it | |
 | `a_program_boots_from_a_card_cached_in_the_sdram` | the same boot and the same text at `ROM_SOURCE = 2`, with and without the Expansion Pak: the image on the card of a host that is not `sd_host`, nothing loaded into the SDRAM, and afterwards the ROM's words in the SDRAM from the first word of the cache's area and nothing written past it | a card that fails; a ROM bigger than the cache; RDRAM's ninth bits where they move to without the Expansion Pak, which the program does not read |
 | `a_program_copies_a_block_by_pi_dma_and_checks_it` | a DMA of 300 bytes landing wrong, by the program's own comparison with direct reads of the ROM *and* by reading RDRAM out of the SDRAM model; the PI's interrupt not reaching `Cause` through MI's mask; its clear; the open bus | the misaligned and odd cases, which are `tests/ip_n64_pi.rs`'s |
-| `a_program_draws_a_framebuffer_and_it_is_scanned_out` | a program's pixels not coming out of `vid_*` where and when the VI's registers say, each compared by cycle with a frame the test computes; the VI's interrupt not reaching `Cause`; the framebuffer not being in RDRAM | a raster of a real size: this one is 100 pixels by 10 lines so that it takes seconds. The filter, which is not built |
+| `a_program_draws_a_framebuffer_and_it_is_scanned_out` | a program's pixels not coming out of `vid_*` where and when the VI's registers say, each compared by cycle with a frame the test computes; the VI's interrupt not reaching `Cause`; the framebuffer not being in RDRAM | a raster of a real size: this one is 100 pixels by 10 lines so that it takes seconds. The optional filter is disabled in this test |
 | `the_rdp_fills_a_rectangle_and_it_is_scanned_out` | the RDP not on the processor's register port, not fetching its list from RDRAM, not writing its pixels there, its interrupt not reaching `Cause` through MI or not cleared by MI_MODE; a framebuffer that differs in any of sixty pixels from the one the executor's RDP draws from the same ROM, or a rectangle that is not where the list put it; a pixel out of `vid_*` that is not that framebuffer's | anything but one fill rectangle in a 16-bit image; the RSP's port to the RDP, which no program here uses; the ninth bits, which are not stored |
 | `a_full_width_line_is_fetched_inside_its_line` | a row of 640 pixels, of sixteen bits or of thirty-two, not fetched within a line of NTSC's length — which is what happened to every 32-bit row while the VI asked for the ninth bits of every word (4 700 clocks of 3 972). As built a 16-bit row, with its ninth bits, is 2 294 clocks from first grant to last and a 32-bit row, without, 2 406 | the same with anything else on RDRAM: the processor sits in a cached loop. An RDP or a DMA taking a transaction between each two of the VI's has about 1 600 clocks of a line to do it in, which this does not try |
 | `a_program_reads_a_controller_and_finds_the_rsp_halted` | a joybus frame built by a program, copied both ways by SI DMA, not coming back with the pad wires' state; SP_STATUS not reading halted; the RDP's status at reset; the span registers' stub hanging; the PIF's ROM lockout | a second controller, an accessory, EEPROM |
@@ -1596,10 +1597,7 @@ interrupt line cut; the 4 MiB limit removed.
   `LRV`, `SWV` and `STV` (1 509 events) — each pinned to halfwords or
   bytes worked out by hand. `LTV` and the table-driven reciprocal of any
   other input are still swept only in `tests/ip_n64_rsp.rs`.)*
-* **The VI's filter**, so the picture is not a console's unless the
-  program asked for none.
-* *(The **VI's filter** was listed above as not built into the console.
-  That went stale on 2026-12-12, when `n64_core` gained a `VI_FILTER`
+* *(On 2026-12-12, `n64_core` gained a `VI_FILTER`
   parameter that passes through to `n64_vi`'s `FILTER`, and
   `the_console_filter_reworks_a_framebuffer_as_it_is_scanned_out`
   (`tests/n64_console.rs`) built the console with it on, drew a
@@ -1643,8 +1641,8 @@ interrupt line cut; the 4 MiB limit removed.
   `cycle_pixel` does. Held to the executor's RDP across the corpus
   (`the_rdp_runs_the_corpus_as_the_executor_does`), where
   `a_broken_rdp_does_not_pass` catches dropping the ninth bits on the
-  read (`tests/ip_n64_rdp.rs`). The VI's filter, the other thing the
-  ninth bits are for, is still not built — see the bullet above.)*
+  read (`tests/ip_n64_rdp.rs`). The optional VI filter also reads
+  coverage, as described above.)*
 * **The ROM's cache tests on this console.** The caches are the
   processor's own (`CACHE` 1, the default; 0 leaves them out), held to
   their model in `tests/ip_vr4300.rs`. Here they are held to directed

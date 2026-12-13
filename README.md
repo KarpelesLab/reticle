@@ -266,10 +266,11 @@ typed at:
   [`ip/bus/n64_si`](ip/bus/n64_si). It boots a cartridge image through a
   boot stub written for the example, prints what the program writes to
   its debug port, scans out a framebuffer the program draws, plays its
-  samples and reads a controller. The RSP and the first stage of the RDP
-  support display lists that fill rectangles and flat triangles. The
-  picture is unfiltered. Textures, shading, blending and depth remain
-  open. No game, third-party boot ROM or cartridge boot code is included.
+  samples and reads a controller. The console includes the
+  [RSP](ip/cpu/n64_rsp) and the [RDP](ip/video/n64_rdp), which draws
+  shaded and textured triangles with blending and depth testing.
+  Video filtering is off by default. No game, third-party boot ROM or
+  cartridge boot code is included.
   See [`docs/n64.md`](docs/n64.md) for the plan through step 7.
 
 ### Somebody else's VHDL
