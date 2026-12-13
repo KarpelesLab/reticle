@@ -1609,28 +1609,62 @@ fn timing_survives_a_combinational_loop() {
 }
 
 #[test]
-fn assertion_lowering_rejects_ambiguous_vhdl_reports() {
+fn vhdl_reports_do_not_turn_into_false_assertions_in_the_cli_or_cache() {
     let dir = scratch("verify_report");
-    let source = dir.join("report.vhd");
+    let source = dir.join("status.vhd");
     std::fs::write(
         &source,
-        "entity e is end; architecture rtl of e is begin end;",
+        "entity e is port (a : in bit); end entity;
+         architecture rtl of e is begin
+           process(all) begin
+             report \"status\" severity error;
+             assert a = a report \"real assertion\";
+           end process;
+         end architecture;",
     )
     .unwrap();
     let file = source.to_str().unwrap();
-    let (code, _, stderr) = run(&["synth", "--lower-assertions", file]);
-    assert_eq!(code, 2, "{stderr}");
-    assert!(stderr.contains("VHDL reports"), "{stderr}");
-    let (code, _, stderr) = run(&[
-        "cache",
-        "--dir",
-        dir.to_str().unwrap(),
-        "--synth",
+    let (code, stdout, stderr) = run(&[
+        "verify",
         "--lower-assertions",
+        "--expect-asserts",
+        "1",
         file,
     ]);
-    assert_eq!(code, 1, "{stderr}");
-    assert!(stderr.contains("VHDL reports"), "{stderr}");
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert!(
+        stdout.contains("PROVED") && stderr.contains("V0715"),
+        "{stdout}{stderr}"
+    );
+
+    let output = dir.join("status.rtl");
+    let output = output.to_str().unwrap();
+    let store = dir.join("cache");
+    let store = store.to_str().unwrap();
+    // Warm the ordinary elaboration first. Reusing it would translate
+    // the standalone report to a second, always-failing property.
+    let (code, _, stderr) = run(&["cache", "--dir", store, file]);
+    assert_eq!(code, 0, "{stderr}");
+    for command in [
+        vec!["synth", "--lower-assertions", "--output", output, file],
+        vec![
+            "cache",
+            "--dir",
+            store,
+            "--synth",
+            "--lower-assertions",
+            "--output",
+            output,
+            file,
+        ],
+    ] {
+        let (code, _, stderr) = run(&command);
+        assert_eq!(code, 0, "{stderr}");
+        assert!(stderr.contains("V0715"), "{stderr}");
+        let (code, stdout, stderr) = run(&["verify", "--expect-asserts", "1", output]);
+        assert_eq!(code, 0, "{stdout}{stderr}");
+        assert!(stdout.contains("PROVED"), "{stdout}");
+    }
 }
 
 #[test]

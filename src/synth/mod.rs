@@ -188,8 +188,9 @@ pub struct SynthOptions {
     pub verify_equivalence: bool,
     /// Convert error-severity assertions in combinational or single-clock
     /// processes into guarded `formal_assert` nets. Off by default.
-    /// Set `verilog::ElabOptions::lower_assertions` too for SystemVerilog,
-    /// so deferred assertions and action blocks are diagnosed at source.
+    /// Enable `lower_assertions` on the frontend's `ElabOptions` too.
+    /// SystemVerilog checks timing and actions at source, and VHDL
+    /// distinguishes assertions from standalone reports there.
     /// See [`proc`] for the supported subset and diagnostic `S0055`.
     pub lower_assertions: bool,
     /// Where the files `$readmemh` / `$readmemb` name in an `initial`

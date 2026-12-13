@@ -129,7 +129,7 @@ Options:
   --output <f>    Write the resulting design here as .rtl
   --synth         Also synthesise, caching the netlists separately
   --lower-assertions
-                  With --synth, retain simple combinational assertions
+                  With --synth, retain combinational and single-clock assertions
   --only-top      Build just the top module, not every module
   --max-size <n>  Evict least-recently-used entries past n bytes
   --stats         Print what hit and what missed, module by module
@@ -556,8 +556,8 @@ Options:
   --max-iterations <n>  Optimisation-loop cap (default 8)
   --lut <k>           Also map the logic onto k-input lookup tables (2..8)
   --gates             Also map the logic onto the generic gate library
-  --lower-assertions  Turn simple immediate assertions in straight-line
-                      combinational processes into formal_assert nets
+  --lower-assertions  Turn combinational or single-clock assertions into
+                      guarded formal_assert nets
   --verify            Compare optimised and minimally lowered netlists.
                       With --lut or --gates, also check the mapping (slow).
   --independent-init-x
@@ -1534,11 +1534,6 @@ fn load_design_with(
     }
 
     if kinds[0] == Input::Vhdl {
-        if args.flag("lower-assertions") {
-            return Ok(Err(Outcome::Usage(
-                "`--lower-assertions` cannot distinguish VHDL reports from assertions".into(),
-            )));
-        }
         // VHDL analyses against the bundled std and ieee libraries, then
         // elaborates the analysed tree.
         use reticle::vhdl::sema::Design as VhdlDesign;
@@ -1568,6 +1563,7 @@ fn load_design_with(
         let mut options = reticle::vhdl::ElabOptions::new();
         options.top = args.option("top").map(str::to_string);
         options.generics = param_overrides(args)?;
+        options.lower_assertions = args.flag("lower-assertions");
         let mut diags = Diagnostics::new();
         let design = reticle::vhdl::elaborate(&analysis, &options, &mut diags);
         let failed = report(&mut diags, &map);

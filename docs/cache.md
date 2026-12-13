@@ -73,9 +73,10 @@ given a file provider (`SynthOptions::files`) at all. It cannot cover the
 are handled.
 
 `reticle cache --synth --lower-assertions` also changes the elaboration
-key. Verilog elaboration must check for unsupported assertion forms
-before they lose their timing or action blocks in the IR. A previous
-build with ordinary synthesis cannot satisfy this request.
+key. SystemVerilog checks assertion timing and diagnostic actions before
+they disappear from the IR. VHDL distinguishes standalone reports from
+assertions at this stage. An ordinary build or a cached result from the
+earlier, more restrictive assertion mode cannot satisfy this request.
 
 Point 11 is what makes the dependency direction work. A dependency's key
 already covers its sources and its own dependencies, so:

@@ -445,19 +445,6 @@ impl<'a> Builder<'a> {
     }
 
     fn run(&mut self, cache: &mut Cache<'_>, diags: &mut Diagnostics) {
-        #[cfg(feature = "synth")]
-        if self.lower_assertions()
-            && let Some(unit) = self.units.iter().find(|u| u.language == Language::Vhdl)
-        {
-            diags.push(
-                Diagnostic::error(
-                    "assertion lowering cannot distinguish VHDL reports from assertions",
-                )
-                .with_code(UNSUPPORTED_LANGUAGE)
-                .with_span(crate::source::Span::new(unit.id, 0, 0)),
-            );
-            return;
-        }
         self.scan_all(cache, diags);
         if self.scans.iter().any(|s| s.outcome == Outcome::Failed) {
             // A recovering parser can return a partial hierarchy. Neither
@@ -606,7 +593,7 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// Assertion lowering enables stricter checks in Verilog elaboration,
+    /// Assertion lowering changes both Verilog and VHDL elaboration,
     /// so the cache must distinguish it before either stage can hit.
     #[cfg(feature = "synth")]
     fn lower_assertions(&self) -> bool {
@@ -633,7 +620,9 @@ impl<'a> Builder<'a> {
         builder.params(if is_top { &self.options.params } else { &[] });
         #[cfg(feature = "synth")]
         if self.lower_assertions() {
-            builder.flag("lower-assertions", true);
+            // Earlier summaries predate guarded properties and the
+            // distinction between VHDL assertions and standalone reports.
+            builder.option("lower-assertions", "2");
         }
 
         if self.cyclic.contains(&module.to_owned()) {
@@ -1065,6 +1054,10 @@ impl<'a> Builder<'a> {
         let mut options = ElabOptions::new();
         options.top = Some(display.to_owned());
         options.library = self.options.library.clone();
+        #[cfg(feature = "synth")]
+        if self.lower_assertions() {
+            options.lower_assertions = true;
+        }
         if is_top {
             options.generics = self.options.params.clone();
         }

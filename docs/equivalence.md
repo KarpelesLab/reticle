@@ -159,7 +159,7 @@ reticle verify --expect-asserts 1 mutex.rtl
 Synthesis retains the marked nets and their drivers. Each instance of a
 child property counts separately, even when two instances share an input.
 Ordinary synthesis drops procedural assertions as simulation statements
-with note `S0014`. For designs with processes, synthesise before checking.
+with note `S0014`. To check processes directly, use `--lower-assertions`.
 
 By default a design with no assertions reports `NO ASSERTS` and can still
 succeed, for example when checking cover properties alone. In CI, use
@@ -190,26 +190,67 @@ reticle synth --lower-assertions --output invert.rtl invert.sv
 reticle verify --expect-asserts 1 invert.rtl
 ```
 
-Each property observes the values of preceding blocking assignments in
-that formal frame. This checks a combinational relation. Simulator event
-ordering and transient glitches are outside its scope.
+Each property observes the values of preceding blocking assignments.
+In an `if` or ordinary `case` arm, it checks the condition only when that
+arm runs. Each iteration of a statically unrolled loop gets a separate
+property. A branch skipped at elaboration or on a constant condition
+contributes none. The count from `--expect-asserts` reflects these rules.
 
-Use an unconditional, one-bit, error-severity assertion in a straight-line
-`always_comb` or `always @*` block. Assign whole nets with undelayed
-blocking assignments before reading them. Use bit-vector expressions
-without calls, memory reads or literal X or Z bits. Clocked processes,
-explicit sensitivity lists, control flow and other unsupported IR forms
-produce `S0055`. The SystemVerilog frontend rejects deferred assertions
-and explicit pass or fail actions in this mode.
+A clocked assertion samples the state **before** the nonblocking updates
+of the current edge. For example, save this as `sampled.sv`.
 
-For library callers, enable both `verilog::ElabOptions::lower_assertions`
-and `synth::SynthOptions::lower_assertions`. The first checks source forms
-before elaboration can discard timing or actions. The second converts
-supported IR statements. The CLI and cache reject VHDL source in this
-mode because an error-severity `report` can elaborate to the same IR as
-a constant-false assertion. When reading existing `.rtl`, only the IR
-checks are available. Enable this option only for IR whose assertion
-statements are intended to be checked as properties.
+```systemverilog
+module sampled(input clk, input en, output reg q);
+  initial q = 1'b0;
+  always @(posedge clk) begin
+    if (en) begin
+      q <= ~q;
+      assert (!q) else $error("expected zero");
+    end
+  end
+endmodule
+```
+
+Running `reticle verify --lower-assertions --expect-asserts 1 sampled.sv`
+finds a failure at frame 1. With `en` high on two successive edges, the
+first assertion sees zero and the second sees one. Each frame represents
+one active edge. The value of the clock input in the trace is immaterial.
+All clocked logic must use the same edge of one input clock. Both rising
+and falling edges work. Asynchronous resets, generated clocks, reading
+the clock as data and sharing a clocked blocking write with another
+process can invalidate this model and produce `S0055`.
+
+SystemVerilog accepts a plain immediate assertion or a diagnostic
+`else $error(...);` with side-effect-free arguments. Deferred assertions,
+pass actions and other failure actions produce `V0013`. VHDL accepts
+concurrent assertions and assertions in `process(all)` or a recognised
+clocked process. Use the default severity or `severity error`. For example,
+in a VHDL architecture with a bit input `a`, this checks one property.
+
+```vhdl
+process(all) begin
+  report "status" severity error;
+  assert a = a report "real assertion";
+end process;
+```
+
+A standalone VHDL `report` is omitted with note `V0715`. Ordinary
+simulation still executes it. Unsupported severity, postponed execution
+and simulation timing in an assertion produce `V0701`.
+
+Use one-bit conditions and bit-vector expressions without calls, memory
+reads or literal X or Z bits. Write whole nets without delays. In
+combinational processes use blocking assignments and assign locals before
+reading them. Unsupported process forms produce `S0055`. The check does
+not model simulator event ordering, transient glitches or temporal SVA.
+
+For library callers, enable `lower_assertions` on the frontend
+(`verilog::ElabOptions` or `vhdl::ElabOptions`) and on
+`synth::SynthOptions`. The frontend checks source forms before elaboration
+can discard timing, actions or the distinction between VHDL reports and
+assertions. When reading existing `.rtl`, only the IR checks are available.
+Enable this option only for IR whose assertion statements are intended to
+be checked as properties.
 
 ## Across the technology-mapping boundary
 
