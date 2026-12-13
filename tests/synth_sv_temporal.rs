@@ -92,6 +92,11 @@ fn ordinary_elaboration_and_unsupported_forms_keep_a_diagnostic() {
         "assert property (a |-> b);",
         "assert property (@(clk) a |=> b);",
         "assert property (@(posedge clk iff a) b);",
+        "assert property (@(posedge clk or negedge rst) a |-> b);",
+        "assert property (@(posedge clk) disable iff ($sampled(a++)) a |-> b);",
+        "assert property (@(posedge clk) disable iff ($sampled(a,b)) a |-> b);",
+        "assert property (@(posedge clk) a |-> ##(-1) b);",
+        "assert property (@(posedge clk) a |-> ##(4'bx) b);",
         "assert property (@(posedge clk) a |-> ##[1:2] b);",
         "assert property (@(posedge clk) a |-> ##a b);",
         "assert property (@(posedge clk) a |=> ##999999 b);",
@@ -113,4 +118,57 @@ fn ordinary_elaboration_and_unsupported_forms_keep_a_diagnostic() {
             diags.render(&map)
         );
     }
+}
+
+#[test]
+fn a_disabled_tick_cancels_every_pending_attempt_and_starts_none() {
+    // A new check starts every tick. Disabling on tick 2 must cancel
+    // both earlier attempts (including the check due now), and the
+    // first new check starts on tick 3. It is due on tick 5.
+    let source = "reg [2:0] count = 0;
+        always @(posedge clk) count <= count + 1;
+        assert property (@(posedge clk) disable iff ($sampled(count == 2))
+                         1'b1 |-> ##2 1'b0);";
+    assert_eq!(first_failure(source, 1), Some(5));
+    let no_disable = source.replace("disable iff ($sampled(count == 2))", "");
+    assert_eq!(first_failure(&no_disable, 1), Some(2));
+    assert_eq!(
+        first_failure(
+            "assert property (@(posedge clk) disable iff ($sampled(a)) !a);",
+            1
+        ),
+        None
+    );
+}
+
+#[test]
+fn an_external_disable_is_sampled_explicitly() {
+    let source = "assert property (@(posedge clk) disable iff (!rst) !rst |=> 1'b0);";
+    let (_, diags, map) = elaborate(source, true);
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.code == Some("V0026") && !d.is_error()),
+        "{}",
+        diags.render(&map)
+    );
+    assert_eq!(first_failure(source, 1), None);
+    assert_eq!(
+        first_failure(
+            "assert property (@(posedge clk) disable iff (rst) !rst);",
+            1
+        ),
+        None
+    );
+    let bad = "reg reset; always @(posedge clk) reset <= rst;
+               assert property (@(posedge clk) disable iff (reset) a |=> b);";
+    let (design, diags, map) = elaborate(bad, true);
+    assert!(
+        design.is_none()
+            && diags
+                .iter()
+                .any(|d| d.code == Some("V0013") && d.message.contains("disable iff")),
+        "{}",
+        diags.render(&map)
+    );
 }

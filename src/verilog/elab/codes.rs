@@ -31,6 +31,7 @@
 //! | `V0023` | Instantiated module is not in the source (warning, blackbox) |
 //! | `V0024` | Internal error: the lowered IR failed validation             |
 //! | `V0025` | A value has a type the construct does not accept             |
+//! | `V0026` | A property disable input is sampled at clock ticks (warning)  |
 
 /// `V0001`: identifier not found in scope.
 pub const UNDEFINED: &str = "V0001";
@@ -82,3 +83,5 @@ pub const BLACKBOX: &str = "V0023";
 pub const INTERNAL: &str = "V0024";
 /// `V0025`: a value has a type the construct does not accept.
 pub const TYPE: &str = "V0025";
+/// `V0026`: an external property disable is modelled at clock ticks.
+pub const SAMPLED_DISABLE: &str = "V0026";

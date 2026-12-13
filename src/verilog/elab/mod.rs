@@ -104,8 +104,10 @@ pub struct ElabOptions {
     /// Prepare immediate assertions and fixed-cycle concurrent assertions
     /// for formal lowering. A module-level `assert property` can sample a
     /// Boolean expression or a single `|->` or `|=>` implication on one
-    /// clock edge, with a fixed delay up to 1024 ticks. The only supported
-    /// action is a failure `$error` with side-effect-free arguments.
+    /// clock edge, with a fixed delay up to 1024 ticks. A sampled
+    /// `disable iff` abandons pending attempts and skips the current tick.
+    /// The only supported action is a failure `$error` with side-effect-free
+    /// arguments.
     /// Enable together with `SynthOptions::lower_assertions` when
     /// synthesising assertions.
     pub lower_assertions: bool,

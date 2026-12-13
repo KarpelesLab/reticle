@@ -5,12 +5,17 @@
 //! owes a check. Its zero initial value means that no attempt predates
 //! frame zero. Nonblocking updates preserve the sampled values seen by
 //! the assertion and allow a new match every tick.
+//!
+//! A disabled tick abandons all active attempts and starts none. The
+//! formal frame cannot see pulses between ticks or values after the
+//! sampled edge, so require explicit sampling for internal signals.
 
+use super::super::{codes, scope::Symbol};
 use super::stmt::side_effect_free_value;
 use super::{DriverKey, Evaluator, Lowerer, Sink, VType, Value};
-use crate::ir::{AssignKind, AttrValue, Const, ProcessKind, ReportSeverity};
+use crate::ir::{AssignKind, AttrValue, Const, PortDir, ProcessKind, ReportSeverity};
 use crate::verilog::ast::{
-    AssertKind, Assertion, ClockedProperty, Edge, EventControlKind, ExprKind, Item,
+    AssertKind, Assertion, ClockedProperty, Edge, EventControlKind, Expr, ExprKind, Item, UnaryOp,
 };
 
 /// Bound the state one property can add before synthesis or bit blasting.
@@ -62,6 +67,19 @@ impl<'cx, 'ast> Lowerer<'cx, 'ast> {
             );
             return;
         }
+        let disable = match &prop.disable {
+            None => None,
+            Some(e) => {
+                let Some(sampled) = self.property_disable(e) else {
+                    self.env.unsupported(
+                        e.span,
+                        "`disable iff` needs a one-bit input, its inversion or `$sampled(expression)`",
+                    );
+                    return;
+                };
+                Some(sampled)
+            }
+        };
         let clocks = self.event_edges(&prop.clock);
         if clocks.len() != 1 {
             self.env
@@ -87,6 +105,7 @@ impl<'cx, 'ast> Lowerer<'cx, 'ast> {
             None => self.b.const_bit(true),
         };
         let check = self.expr_bit(&prop.consequent, &mut Sink::Proc(&mut p));
+        let disable = disable.map(|e| self.expr_bit(e, &mut Sink::Proc(&mut p)));
         self.b.span = span;
         let due = if delay == 0 {
             start
@@ -108,15 +127,64 @@ impl<'cx, 'ast> Lowerer<'cx, 'ast> {
                 let recent = self.b.slice(old, delay - 2, 0);
                 self.b.concat(vec![recent, start])
             };
+            let next = match disable {
+                Some(disable) => {
+                    let zero = self.b.constant(Const::zero(delay));
+                    self.b.mux(disable, zero, shifted)
+                }
+                None => shifted,
+            };
             p.span = span;
-            p.assign(net, shifted, AssignKind::NonBlocking);
+            p.assign(net, next, AssignKind::NonBlocking);
             self.b.slice(old, delay - 1, delay - 1)
         };
         let vacuous = self.b.lnot(due);
-        let cond = self.b.lor(vacuous, check);
+        let skip = match disable {
+            Some(disable) => self.b.lor(disable, vacuous),
+            None => vacuous,
+        };
+        let cond = self.b.lor(skip, check);
         p.span = span;
         p.assert(cond, ReportSeverity::Error, message);
         self.b.end_process(p);
+    }
+
+    /// An internal net can change on the very edge that checks the
+    /// property. An unsampled disable there would observe a different
+    /// value from its pre-edge expression.
+    fn property_disable(&mut self, e: &'ast Expr) -> Option<&'ast Expr> {
+        if let ExprKind::Call { callee, args } = &e.kind
+            && matches!(&callee.kind, ExprKind::SystemIdent(id) if id.name == "sampled")
+            && let [a] = args.as_slice()
+            && a.name.is_none()
+        {
+            return a.value.as_ref().filter(|v| side_effect_free_value(v));
+        }
+        let input = match &e.kind {
+            ExprKind::Unary {
+                op: UnaryOp::LogicNot | UnaryOp::BitNot,
+                operand,
+            } => operand,
+            _ => e,
+        };
+        if matches!(input.kind, ExprKind::Ident(_))
+            && let Some(Symbol::Net { net, .. }) = self.env.probe(|env| env.resolve_path(input))
+            && self.net_width(net) == 1
+            && self
+                .b
+                .module()
+                .ports
+                .iter()
+                .any(|p| p.net == net && p.dir == PortDir::In)
+        {
+            self.env.warning(
+                codes::SAMPLED_DISABLE,
+                e.span,
+                "sampling `disable iff` on the property clock ignores changes between ticks",
+            );
+            return Some(e);
+        }
+        None
     }
 
     /// `a |=> ##N b` checks b one tick later than `a |-> ##N b`.

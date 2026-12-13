@@ -889,6 +889,8 @@ pub struct Assertion {
 pub struct ClockedProperty {
     /// The sampling event.
     pub clock: EventControl,
+    /// Predicate in `disable iff (...)`, if any.
+    pub disable: Option<Expr>,
     /// Left side of `|->` or `|=>`, absent for an unconditional property.
     pub antecedent: Option<Expr>,
     /// Whether `|=>` contributes one extra tick.

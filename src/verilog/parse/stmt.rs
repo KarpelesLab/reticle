@@ -753,6 +753,15 @@ impl Parser<'_> {
     /// speculative parse diagnostics or changes to the main cursor.
     fn clocked_property(&mut self) -> Option<ClockedProperty> {
         let clock = self.parse_event_control().ok()?;
+        let disable = if self.eat_kw(Keyword::Disable).is_some() {
+            self.eat_kw(Keyword::Iff)?;
+            self.eat_punct(Punct::LParen)?;
+            let cond = self.parse_expr().ok()?;
+            self.eat_punct(Punct::RParen)?;
+            Some(cond)
+        } else {
+            None
+        };
         // A property may have parentheses around the implication itself.
         while self.at_punct(Punct::LParen) && self.matching_close(self.pos)? + 1 == self.limit {
             self.bump();
@@ -765,6 +774,7 @@ impl Parser<'_> {
             if self.at_eof() {
                 return Some(ClockedProperty {
                     clock,
+                    disable,
                     antecedent,
                     non_overlapping,
                     delay: None,
@@ -794,6 +804,7 @@ impl Parser<'_> {
         let consequent = self.parse_expr().ok()?;
         self.at_eof().then_some(ClockedProperty {
             clock,
+            disable,
             antecedent,
             non_overlapping,
             delay,
