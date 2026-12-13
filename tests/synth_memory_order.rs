@@ -173,3 +173,31 @@ fn an_out_of_range_write_cannot_supply_a_read() {
     let netlist = synthesise(design, &map);
     assert_eq!(trace(&netlist, &samples), wanted);
 }
+
+#[test]
+fn partial_initial_writes_preserve_the_other_bits_of_a_word() {
+    for (width, updates, read) in [
+        (4, "m[1][0] = 0;", "m[a]"),
+        (
+            80,
+            "m[1][0] = 0; m[1][78:77] = 0;",
+            "{m[a][79], m[a][77], m[a][1:0]}",
+        ),
+    ] {
+        let (design, map) = elaborate(&format!(
+            "module mem(input clk, input [1:0] a, input [3:0] d, output reg [3:0] q);
+               reg [{width}-1:0] m[0:3];
+               initial begin
+                 m[1] = -1;
+                 {updates}
+               end
+               always @(posedge clk) q <= {read};
+             endmodule"
+        ));
+        let samples = [(true, 0)];
+        let wanted = trace(&design, &samples);
+        assert_eq!(wanted, [Some(if width == 4 { 14 } else { 10 })]);
+        let netlist = synthesise(design, &map);
+        assert_eq!(trace(&netlist, &samples), wanted, "{updates}");
+    }
+}

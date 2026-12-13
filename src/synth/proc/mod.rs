@@ -362,15 +362,20 @@ impl Ctx<'_> {
                 }
             }
         }
-        let mut mem_inits: Vec<(crate::ir::MemoryId, u64, Const)> = Vec::new();
-        for w in exec.mem_writes.clone() {
-            let en = eval_closed(exec.m, w.en).and_then(|c| c.to_u64());
+        let mut mem_inits = Vec::new();
+        for w in std::mem::take(&mut exec.mem_writes) {
+            let en = eval_closed(exec.m, w.en);
             let addr = eval_closed(exec.m, w.addr).and_then(|c| c.to_u64());
             let data = eval_closed(exec.m, w.data);
             match (en, addr, data) {
-                (Some(0), _, _) => {}
-                (Some(1), Some(a), Some(d)) if a < exec.m.memories[w.mem].size => {
-                    mem_inits.push((w.mem, a, d));
+                (Some(en), _, _) if en.is_zero() => {}
+                (Some(en), Some(a), Some(d))
+                    if en.is_fully_known() && a < exec.m.memories[w.mem].size =>
+                {
+                    // A one-bit enable writes a whole word. The same
+                    // value in a wider enable writes only the low bit.
+                    let mask = (en.width() > 1).then_some(en);
+                    mem_inits.push((w.mem, a, d, mask));
                 }
                 _ => {
                     let name = exec.m.memories[w.mem].name.clone();
@@ -391,8 +396,8 @@ impl Ctx<'_> {
             self.m.nets[net].attrs.set("init", AttrValue::Const(c));
             self.stats.bump("init values", 1);
         }
-        for (mem, addr, data) in mem_inits {
-            set_mem_init(&mut self.m.memories[mem], addr, data);
+        for (mem, addr, data, mask) in mem_inits {
+            set_mem_init(&mut self.m.memories[mem], addr, data, mask.as_ref());
             self.stats.bump("memory init values", 1);
         }
         Ok(())
@@ -915,15 +920,24 @@ fn reset_write(exec: &mut Exec<'_>, w: &MemWrite, resets: &[Edge]) -> Option<(Ne
     None
 }
 
-/// Writes `data` at `addr` of a memory's initial contents.
-fn set_mem_init(mem: &mut Memory, addr: u64, data: Const) {
+/// Writes the enabled bits of `data` at `addr` of a memory's initial
+/// contents. Unwritten bits keep earlier assignments or their initial X.
+fn set_mem_init(mem: &mut Memory, addr: u64, data: Const, mask: Option<&Const>) {
     let init = mem.init.get_or_insert_with(Vec::new);
     let width = mem.elem.width().unwrap_or(0);
     let idx = usize::try_from(addr).unwrap_or(usize::MAX);
     while init.len() <= idx {
         init.push(Const::x(width));
     }
-    init[idx] = data;
+    if let Some(mask) = mask {
+        for bit in 0..width {
+            if mask.bit(bit) == crate::logic::Bit::One {
+                init[idx].set_bit(bit, data.bit(bit));
+            }
+        }
+    } else {
+        init[idx] = data;
+    }
 }
 
 /// The net a register's `d` loads from directly, seen through a
