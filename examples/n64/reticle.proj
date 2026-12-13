@@ -9,9 +9,8 @@
 #
 # `top` below is `n64_console`, which is board-neutral: it has no pins.
 # `device` is the part it is meant for and measured on; there are no
-# `constraints` because there is no board here — the board top with a
-# display lives in another repository. board/timing.rcf goes with
-# `n64_timing` and README.md has the command.
+# `constraints` for this top. board/timing.rcf goes with `n64_timing`.
+# BRINGUP.md describes a separate XC7 diagnostic with SDRAM pins.
 name n64
 top n64_console
 

@@ -6,8 +6,9 @@ scans a framebuffer the program drew out as a pixel stream, plays the
 samples it queues, and tells it what one controller's buttons are.
 The [RSP](../../ip/cpu/n64_rsp) and [RDP](../../ip/video/n64_rdp)
 are included. The RDP draws shaded and textured triangles, blends them
-with the framebuffer and checks depth. Texture level-of-detail selection
-and XBUS command fetch remain open. Scan-out is unfiltered by default.
+with the framebuffer and checks depth. It fetches display lists from
+RDRAM or from RSP DMEM over XBUS. Texture level-of-detail selection
+remains open. Scan-out is unfiltered by default.
 Set `VI_FILTER` on `n64_console` or `n64_core` for the optional horizontal filter.
 See [`docs/n64.md`](../../docs/n64.md) for the design plan.
 
@@ -25,9 +26,12 @@ machine, and this is an implementation of them from that documentation.
 **No emulator's source and no other FPGA core's source was read**, for
 any part of it.
 
-**Nothing here has run on a board.** There is no board top in this
-repository — the one with a display lives elsewhere — and every claim
-below is about simulation or about what the FPGA flow reports.
+**Start with the [color bar diagnostic](BRINGUP.md).** It boots without
+an external cartridge, runs a program in RDRAM and checks the graphics
+and text outputs. The standalone XC7 wrapper needs a board pinout and
+clocks. A separate board with a display ran an earlier revision on
+10 December 2026. The [design notes](../../docs/n64.md) record three
+XBUS failures in that run. The new connection has simulation coverage.
 
 ## What is here
 
@@ -43,6 +47,11 @@ examples/n64/
   rtl/n64_blkdev.v      a block-device port on the cartridge bus: N64 software reads/writes 512-byte blocks (BLKDEV = 1)
   rtl/n64_boot.v        the reset vector: the stub and a configuration word
   rtl/n64_console.v     the board-neutral top: n64_core and sdram_burst, wired
+  rtl/n64_bringup.v     autonomous loader and text and pixel checks
+  rtl/n64_bringup_xc7.v the diagnostic, the console and the 7-series SDRAM PHY
+  board/build.sh        map the diagnostic for the XC7A100T
+  board/bringup.rcf     its two input clock periods
+  sw/bringup.s          original cartridge program, assembled in bringup.hex
   rtl/n64_timing.v      the top behind four pins, to be timed
   board/timing.rcf      those four pins and the clock
   sw/boot.s             the boot stub, in MIPS assembly
@@ -198,10 +207,12 @@ The sequence, on the loader port of `n64_console`:
 
 How long a word takes was not measured; the ROM's reads the other way
 take about seventeen cycles each, which would make twenty megabytes a few seconds
-at 62.5 MHz. Raising `hold` again resets the console; the SDRAM keeps
-its contents, RDRAM included, so a warm start finds the old RDRAM. The
-loader may write any SDRAM word, RDRAM's too, which is how a board
-could preload memory; the stub does not clear RDRAM.
+at 62.5 MHz. Raising `hold` again resets the console while preserving
+SDRAM. A warm reset waits for outstanding RDRAM and SDRAM cartridge
+reads to finish before restarting. A partially accepted RDRAM write
+keeps its accepted beats and masks the rest, freeing the controller for
+the loader. The loader may write any SDRAM word, including RDRAM.
+The stub leaves the rest of RDRAM intact.
 
 **Everything is big-endian in its word**, RDRAM as well: the byte at
 the lower address is bits 15:8.
@@ -791,20 +802,21 @@ or still readable, `n64_pi`'s `IO_HOLD` clocks after it.
 ## Size
 
 `reticle fpga <files> --top n64_console --device xc7a100t-fgg484
---speed-grade 2 --report`, with no constraints — every port an unplaced
-pin — from this directory (the files are the twenty-two
-`the_console_synthesises_for_the_xc7a100t` lists):
+--speed-grade 2 --report` from this directory, with every port unplaced.
+`the_console_synthesises_for_the_xc7a100t` measures the default console.
+The [standalone diagnostic](BRINGUP.md) includes a PHY and a cartridge ROM.
 
 | | used | of the XC7A100T |
 |---|---|---|
-| LUT6 | 39 870 | 63 400 (63%) |
-| flip-flops | 11 910 | 126 800 |
-| CARRY4 | 1 789 | |
+| LUT6 | 38 587 | 63 400 (61%) |
+| flip-flops | 12 069 | 126 800 |
+| CARRY4 | 1 790 | |
 | DSP48E1 | 40 | 240 |
 | block RAM | 7 RAMB36E1 and 31 RAMB18E1 | 135 RAMB36 |
 
-That is with the processor's caches and the RDP as far as `n64_rdp`
-is built, the defaults. How it got there, each measured when that block went in:
+This includes the CPU caches, XBUS and support for a warm reset during
+an SDRAM burst. Both the RTL and the mapper have changed since the
+following measurements.
 
 | | LUT6 | flip-flops |
 |---|---|---|
@@ -1803,4 +1815,5 @@ interrupt line cut; the 4 MiB limit removed.
   it reports no failure in them but the decay test that 256 clocks of
   hold then passed ("Booting"). Its last tests are some hundreds of millions of clocks
   further, and have not been run.
-* **A board.**
+* **A new board run.** Recheck the three XBUS cases on hardware with
+  the connected RSP and RDP and record the full test ROM's verdict.
