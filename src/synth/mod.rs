@@ -163,9 +163,9 @@ pub struct SynthOptions {
     pub cellify: bool,
     /// How state registers are re-encoded.
     pub fsm_encoding: FsmEncoding,
-    /// Reserved for the flattening step of a later phase: when true,
-    /// module boundaries are preserved. The current pipeline never
-    /// flattens, so the flag has no effect yet.
+    /// Reserved for general flattening. Ordinary synthesis preserves
+    /// boundaries. Clocked assertion checks require inlining regardless
+    /// of this flag and reject explicit `keep_hierarchy` boundaries.
     pub keep_hierarchy: bool,
     /// Upper bound on optimisation-loop iterations.
     pub max_iterations: u32,
@@ -364,6 +364,56 @@ fn run_pass(
     total
 }
 
+/// Check clock domains while the assertion statements and their edges
+/// are still visible. Looking at one module at a time would miss two
+/// instances of the same monitor connected to different clocks.
+fn inline_clocked_assertions(design: &mut Design, diags: &mut Diagnostics) -> bool {
+    if !design.modules.values().any(proc::has_clocked_assertions) {
+        return true;
+    }
+    let order = match design.topological_order() {
+        Ok(ids) => ids,
+        Err(id) => {
+            diags.push(
+                Diagnostic::error("cannot check clocked assertions in a recursive hierarchy")
+                    .with_code("S0055")
+                    .with_span(design.modules[id].span),
+            );
+            return false;
+        }
+    };
+    // Children come first, so an inlined descendant's checks are
+    // already visible in its parent. Leave unrelated subtrees alone.
+    for id in order {
+        let module = &design.modules[id];
+        if module.instances.is_empty()
+            || !(proc::has_clocked_assertions(module)
+                || design
+                    .children(id)
+                    .iter()
+                    .any(|child| proc::has_clocked_assertions(&design.modules[*child])))
+        {
+            continue;
+        }
+        if let Err(mut errors) = design.flatten(id, &crate::ir::FlattenOptions::default()) {
+            diags.append(&mut errors);
+            return false;
+        }
+        if let Some(instance) = design.modules[id].instances.values().next() {
+            diags.push(
+                Diagnostic::error(format!(
+                    "cannot check the clock domain across unflattened instance `{}`",
+                    instance.name
+                ))
+                .with_code("S0055")
+                .with_span(instance.span),
+            );
+            return false;
+        }
+    }
+    true
+}
+
 /// Runs the default synthesis pipeline on `design`.
 ///
 /// The design is validated first; an invalid design is left untouched and
@@ -413,7 +463,7 @@ pub fn run(design: &mut Design, options: &SynthOptions, diags: &mut Diagnostics)
             refused = true;
         }
     }
-    if refused {
+    if refused || (options.lower_assertions && !inline_clocked_assertions(design, diags)) {
         return stats;
     }
 
@@ -431,8 +481,14 @@ pub fn run(design: &mut Design, options: &SynthOptions, diags: &mut Diagnostics)
 
     #[cfg(feature = "formal")]
     let options = &verify::snapshot_files(options);
+    let errors = diags.error_count();
     let lowered = run_pass(&proc::ProcLower::new(options), design, options, diags);
     stats.passes.push(("proc_lower".to_owned(), lowered));
+    if options.lower_assertions && diags.error_count() > errors {
+        // Rejected processes still hold their assertions. Do not try
+        // to optimise them or report equivalence on a partial lowering.
+        return stats;
+    }
 
     let mut loop_passes: Vec<Box<dyn Pass>> = vec![
         Box::new(opt::ConstFold),

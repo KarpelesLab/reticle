@@ -224,7 +224,11 @@ affects the next frame. Use `--init free` to leave all starting bits free.
 All clocked logic must use the same edge of one input clock. Both rising
 and falling edges work. Asynchronous resets, generated clocks, reading
 the clock as data and sharing a clocked blocking write with another
-process can invalidate this model and produce `S0055`.
+process can invalidate this model and produce `S0055`. With clocked
+assertions, synthesis inlines instances in the affected hierarchy to
+check the clock connections. A black box or `keep_hierarchy` boundary
+that prevents this check produces `S0055`. Ordinary synthesis and designs
+with only combinational assertions retain their module boundaries.
 
 SystemVerilog accepts a plain immediate assertion or a diagnostic
 `else $error(...);` with side-effect-free arguments. Deferred assertions,

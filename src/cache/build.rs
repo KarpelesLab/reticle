@@ -620,9 +620,9 @@ impl<'a> Builder<'a> {
         builder.params(if is_top { &self.options.params } else { &[] });
         #[cfg(feature = "synth")]
         if self.lower_assertions() {
-            // Earlier summaries predate guarded properties and the
-            // distinction between VHDL assertions and standalone reports.
-            builder.option("lower-assertions", "2");
+            // Retire summaries that predate guarded properties,
+            // separate VHDL reports or cross-instance clock checks.
+            builder.option("lower-assertions", "3");
         }
 
         if self.cyclic.contains(&module.to_owned()) {

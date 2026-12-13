@@ -163,6 +163,9 @@ pub struct VerifyOptions {
     /// Loop-unrolling bound used while lowering the reference copy;
     /// mirrors [`SynthOptions::max_unroll`].
     pub max_unroll: u32,
+    /// Retain assertion reads in the reference like the optimised design.
+    /// Mirrors [`SynthOptions::lower_assertions`].
+    pub lower_assertions: bool,
 }
 
 impl Default for VerifyOptions {
@@ -179,6 +182,7 @@ impl VerifyOptions {
                 ..EquivOptions::default()
             },
             max_unroll: options.max_unroll,
+            lower_assertions: options.lower_assertions,
         }
     }
 }
@@ -311,6 +315,7 @@ pub fn check_synthesis_with_files(
         cellify: false,
         fsm_encoding: FsmEncoding::None,
         max_unroll: options.max_unroll,
+        lower_assertions: options.lower_assertions,
         validate: false,
         verify_equivalence: false,
         files,

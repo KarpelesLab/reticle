@@ -1609,6 +1609,72 @@ fn timing_survives_a_combinational_loop() {
 }
 
 #[test]
+fn verify_requires_one_clock_across_the_whole_assertion_hierarchy() {
+    let dir = scratch("verify_domains");
+    let source = dir.join("domains.sv");
+    let file = source.to_str().unwrap();
+    let cache = dir.join("cache");
+    let store = cache.to_str().unwrap();
+    let netlist = dir.join("domains.rtl");
+    let saved = netlist.to_str().unwrap();
+    let source_text = "module monitor(input clk, input a);
+      always @(posedge clk) assert (a == a);
+    endmodule
+    module wrapper(input clk, input a);
+      monitor check_a(clk, a);
+    endmodule
+    module top(input clk, input other, input a);
+      wrapper first(clk, a);
+      wrapper second(clk, a);
+      always @(posedge clk) assert (!a || a);
+    endmodule";
+    let commands = [
+        vec!["verify", "--expect-asserts", "3"],
+        vec!["synth", "--verify", "--report", "--output", saved],
+        vec!["cache", "--dir", store, "--synth", "--output", saved],
+    ];
+    std::fs::write(&source, source_text).unwrap();
+    for mut command in commands.clone() {
+        command.extend(["--top", "top", "--lower-assertions", file]);
+        let (code, stdout, stderr) = run(&command);
+        assert_eq!(code, 0, "{command:?}: {stdout}{stderr}");
+        if command[0] == "synth" {
+            assert!(
+                stderr.contains("EQUIVALENT") && !stderr.contains("S0032"),
+                "{stderr}"
+            );
+        }
+        let (code, stdout, stderr) = if command[0] == "verify" {
+            (code, stdout, stderr)
+        } else {
+            run(&["verify", "--expect-asserts", "3", saved])
+        };
+        assert_eq!(code, 0, "{stdout}{stderr}");
+        assert!(stdout.contains("PROVED"), "{stdout}");
+    }
+    for text in [
+        // Each child in isolation is valid. Only the parent connects
+        // the same monitor to two different clocks.
+        source_text
+            .replace("second(clk", "second(other")
+            .replace("always @(posedge clk) assert (!a || a);", ""),
+        // A clocked property hidden behind a boundary must not vanish.
+        source_text.replace("wrapper second", "(* keep_hierarchy = 1 *) wrapper second"),
+    ] {
+        std::fs::write(&source, text).unwrap();
+        for mut command in commands.clone() {
+            command.extend(["--top", "top", "--lower-assertions", file]);
+            let (code, stdout, stderr) = run(&command);
+            assert_eq!(code, 1, "{command:?}: {stdout}{stderr}");
+            assert!(
+                stderr.contains("S0055") && !stderr.contains("S0032"),
+                "{command:?}: {stdout}{stderr}"
+            );
+        }
+    }
+}
+
+#[test]
 fn verify_samples_explicit_init_before_a_guarded_constant_update() {
     let dir = scratch("verify_first_sample");
     let source = dir.join("sampled.sv");
