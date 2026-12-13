@@ -85,12 +85,13 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use super::device::{Device, PinName};
+use super::device::{BelKind, BelRole, Device, PinName};
 use super::text::{Line, Token, tokenize};
 use crate::diag::{Diagnostic, Diagnostics, Severity};
 use crate::ir::expr::operands;
 use crate::ir::{
-    AttrValue, Attrs, CellKind, Design, ExprId, Module, ModuleId, PortDir, ProcessKind, StmtKind,
+    AttrValue, Attrs, CellKind, Design, ExprId, Module, ModuleId, ModuleRef, NetId, PortDir,
+    ProcessKind, StmtKind,
 };
 use crate::source::{SourceId, Span};
 
@@ -1388,7 +1389,10 @@ impl Constraints {
                     .with_span(clock.span),
                 );
             } else if !inside
-                && !clock_reaches_a_sink(design, module, device, &clock.net, &clock_nets, 0)
+                && !matches!(
+                    trace_clock(design, module, device, &clock.net, &clock_nets, 0),
+                    ClockReach::Sink
+                )
                 && !self
                     .pins
                     .iter()
@@ -2165,10 +2169,66 @@ fn reaches_input_port(module: &Module, name: &str) -> bool {
         .is_some_and(|p| p.dir == PortDir::In)
 }
 
-/// Whether the net named `name` reaches a clock sink of `module` (one of
-/// `sinks`, its [`clock_driven_nets`]) directly, through continuous
-/// assignments, or through an input port of an instance into the module it
-/// instantiates.
+/// A device primitive can be a black box or a library module specialised
+/// to `<primitive>$<params>` during elaboration.
+fn primitive_name<'a>(design: &'a Design, target: &'a ModuleRef) -> Option<&'a str> {
+    let name = match target {
+        ModuleRef::Resolved(id) => design.modules.get(*id)?.name.as_str(),
+        ModuleRef::Unresolved(name) => name.as_str(),
+    };
+    Some(name.split('$').next().unwrap_or(name))
+}
+
+fn clock_buffer<'a>(
+    design: &Design,
+    device: &'a Device,
+    target: &ModuleRef,
+) -> Option<&'a BelKind> {
+    let bel = device.bel_named(primitive_name(design, target)?)?;
+    matches!(
+        bel.role,
+        BelRole::GlobalBuffer
+            | BelRole::HorizontalBuffer
+            | BelRole::RegionalBuffer
+            | BelRole::IoClockBuffer
+            | BelRole::MultiRegionBuffer
+    )
+    .then_some(bel)
+}
+
+/// Clock buffers forward their clock inputs to the output. Their enable
+/// and select pins are controls, and the buffer itself is no clock sink.
+fn clock_buffer_edges(design: &Design, module: &Module, device: &Device) -> Vec<(NetId, NetId)> {
+    let mut edges = Vec::new();
+    for (_, instance) in module.instances.iter() {
+        let Some(bel) = clock_buffer(design, device, &instance.module) else {
+            continue;
+        };
+        let connection = |role| bel.port(role).and_then(|port| instance.connection(port));
+        let Some(output) = connection("o") else {
+            continue;
+        };
+        let mut outputs = Vec::new();
+        collect_net_ids(module, output, &mut outputs);
+        let mut inputs = Vec::new();
+        for input in ["i", "i1"].into_iter().filter_map(connection) {
+            collect_net_ids(module, input, &mut inputs);
+        }
+        for src in inputs {
+            edges.extend(outputs.iter().map(|&dst| (src, dst)));
+        }
+    }
+    edges
+}
+
+/// A clock reaches a sink here or below, or it can still emerge at
+/// these output ports and reach a sink in the parent.
+enum ClockReach<'a> {
+    Sink,
+    Outputs(Vec<&'a str>),
+}
+
+/// Trace the clock through assignments, device clock buffers and hierarchy.
 ///
 /// The check runs on the elaborated design, before anything merges an alias
 /// into the net it copies or flattens the hierarchy, so a clock constrained
@@ -2183,22 +2243,35 @@ fn reaches_input_port(module: &Module, name: &str) -> bool {
 ///
 /// `depth` bounds the descent: elaboration refuses recursive instantiation,
 /// and this only keeps a malformed design from recursing without end.
-fn clock_reaches_a_sink(
+fn trace_clock<'a>(
     design: &Design,
-    module: &Module,
+    module: &'a Module,
     device: &Device,
     name: &str,
     sinks: &[String],
     depth: usize,
-) -> bool {
+) -> ClockReach<'a> {
     let Some(start) = module.net_by_name(name) else {
-        return false;
+        return ClockReach::Outputs(Vec::new());
     };
     let mut reached = vec![false; module.nets.len()];
     mark_net(start, &mut reached);
-    // Continuous assignments, to a fixed point: an alias of an alias.
+    let buffers = clock_buffer_edges(design, module, device);
+    // An output may feed a sibling or loop back to the same instance.
+    // Each reached input of each instance needs tracing just once.
+    let mut visited = std::collections::BTreeSet::new();
+    // Both kinds of edge can occur on either side of the other.
     loop {
         let mut grew = false;
+        for &(src, dst) in &buffers {
+            if reached.get(src.index()) == Some(&true)
+                && let Some(dst) = reached.get_mut(dst.index())
+                && !*dst
+            {
+                *dst = true;
+                grew = true;
+            }
+        }
         for assign in &module.assigns {
             let mut read = Vec::new();
             collect_net_ids(module, assign.value, &mut read);
@@ -2217,45 +2290,71 @@ fn clock_reaches_a_sink(
                 }
             }
         }
-        if !grew {
+        if grew {
+            continue;
+        }
+        let is_reached = |id: NetId| reached.get(id.index()) == Some(&true);
+        if module
+            .nets
+            .iter()
+            .any(|(id, net)| is_reached(id) && sinks.iter().any(|s| s == net.name.as_str()))
+        {
+            return ClockReach::Sink;
+        }
+        if depth >= 64 {
             break;
         }
-    }
-    let is_reached = |id: crate::ir::NetId| reached.get(id.index()).copied().unwrap_or(false);
-    if module
-        .nets
-        .iter()
-        .any(|(id, net)| is_reached(id) && sinks.iter().any(|s| s == net.name.as_str()))
-    {
-        return true;
-    }
-    if depth >= 64 {
-        return false;
-    }
-    for (_, instance) in module.instances.iter() {
-        let Some(child) = instance.module.id().and_then(|id| design.modules.get(id)) else {
-            continue;
-        };
-        let mut child_sinks: Option<Vec<String>> = None;
-        for (port, expr) in &instance.connections {
-            let mut read = Vec::new();
-            collect_net_ids(module, *expr, &mut read);
-            if !read.into_iter().any(is_reached) {
+        let mut returned = Vec::new();
+        for (id, instance) in module.instances.iter() {
+            let Some(child) = instance.module.id().and_then(|id| design.modules.get(id)) else {
+                continue;
+            };
+            // For a library model, follow only the clock pins above.
+            if clock_buffer(design, device, &instance.module).is_some() {
                 continue;
             }
-            let Some(port) = child.port(port.as_str()).filter(|p| p.dir != PortDir::Out) else {
-                continue;
-            };
-            let Some(net) = child.nets.get(port.net) else {
-                continue;
-            };
-            let sinks = child_sinks.get_or_insert_with(|| clock_driven_nets(design, child, device));
-            if clock_reaches_a_sink(design, child, device, net.name.as_str(), sinks, depth + 1) {
-                return true;
+            let mut child_sinks = None;
+            for (port, expr) in &instance.connections {
+                let Some(port) = child.port(port.as_str()).filter(|p| p.dir != PortDir::Out) else {
+                    continue;
+                };
+                let mut read = Vec::new();
+                collect_net_ids(module, *expr, &mut read);
+                if !read.into_iter().any(is_reached) || !visited.insert((id, port.net)) {
+                    continue;
+                }
+                let Some(net) = child.nets.get(port.net) else {
+                    continue;
+                };
+                let sinks =
+                    child_sinks.get_or_insert_with(|| clock_driven_nets(design, child, device));
+                let ClockReach::Outputs(outputs) =
+                    trace_clock(design, child, device, net.name.as_str(), sinks, depth + 1)
+                else {
+                    return ClockReach::Sink;
+                };
+                for output in outputs {
+                    if let Some(expr) = instance.connection(output) {
+                        collect_net_ids(module, expr, &mut returned);
+                    }
+                }
             }
         }
+        if returned.iter().all(|&net| is_reached(net)) {
+            break;
+        }
+        for net in returned {
+            mark_net(net, &mut reached);
+        }
     }
-    false
+    ClockReach::Outputs(
+        module
+            .ports
+            .iter()
+            .filter(|port| port.dir != PortDir::In && reached.get(port.net.index()) == Some(&true))
+            .map(|port| port.name.as_str())
+            .collect(),
+    )
 }
 
 fn clock_driven_nets(design: &Design, module: &Module, device: &Device) -> Vec<String> {
@@ -2294,16 +2393,9 @@ fn clock_driven_nets(design: &Design, module: &Module, device: &Device) -> Vec<S
     // wrapper the device also names, `MMCME2_BASE`).
     let manager_clock_ports = device.manager_clock_input_ports();
     for (_, instance) in module.instances.iter() {
-        let target = match &instance.module {
-            crate::ir::ModuleRef::Resolved(id) => {
-                design.modules.get(*id).map(|m| m.name.as_str().to_owned())
-            }
-            crate::ir::ModuleRef::Unresolved(name) => Some(name.as_str().to_owned()),
+        let Some(base) = primitive_name(design, &instance.module) else {
+            continue;
         };
-        let Some(target) = target else { continue };
-        // A parametrised instance is specialised to a module named
-        // `<primitive>$<params>`, so match the name up to the first `$`.
-        let base = target.split('$').next().unwrap_or(&target);
         for (port, expr) in &instance.connections {
             if manager_clock_ports
                 .iter()

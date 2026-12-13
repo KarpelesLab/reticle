@@ -1,7 +1,7 @@
 //! A clock constraint on a pin whose net reaches its flip-flops under
 //! another name: through a continuous assignment (`assign sys_clk = clk`),
-//! or through an instance's port. The constraint check (`F0212`, "net
-//! `clk` does not clock anything") runs on the elaborated design, before
+//! a device clock buffer, or an instance's port. The constraint check
+//! (`F0212`, "net `clk` does not clock anything") runs on the elaborated design, before
 //! an alias is merged or the hierarchy flattened, and once compared the
 //! constrained net's *name* with the flip-flops' clock names only. That
 //! warned on `examples/rv32_mcu` built for the Basys 3 with
@@ -11,9 +11,8 @@
 //! # What these would catch
 //!
 //! The warning back on a clock that reaches a flip-flop through an alias,
-//! an alias of an alias, or a submodule's input port (each failed before
-//! the fix, checked 2026-12-10); and the check going quiet altogether — a
-//! clock that reaches no flip-flop, under any name, still warns.
+//! a device buffer or a submodule's ports. A clock manager also counts as
+//! a sink. Unused buffers and control pins still deserve a warning.
 //!
 //! # What they would not
 //!
@@ -31,6 +30,10 @@ use reticle::source::SourceMap;
 
 /// The constraint check's diagnostics for `verilog` under `rcf`, rendered.
 fn check(verilog: &str, rcf: &str) -> String {
+    check_on("ice40-hx1k-tq144", verilog, rcf)
+}
+
+fn check_on(device: &str, verilog: &str, rcf: &str) -> String {
     let mut map = SourceMap::new();
     let source = map.add("top.v", verilog).unwrap();
     let rcf_file = map.add("top.rcf", rcf).unwrap();
@@ -52,11 +55,100 @@ fn check(verilog: &str, rcf: &str) -> String {
     let top = design.top.unwrap();
     let mut constraints = Constraints::parse(rcf, rcf_file, &mut diags);
     constraints.merge_attrs(&design, top, &mut diags);
-    constraints.check(&design, target("ice40-hx1k-tq144").unwrap(), &mut diags);
+    constraints.check(&design, target(device).unwrap(), &mut diags);
     diags.render(&map)
 }
 
 const RCF: &str = "create_clock -name sys -period 10 clk\n";
+
+#[test]
+fn a_global_buffer_forwards_the_clock_through_aliases() {
+    let text = check_on(
+        "xc7a100t-fgg484",
+        "module top(input clk, input d, output reg q);
+           wire raw = clk, buffered;
+           BUFG b(.I(raw), .O(buffered));
+           wire local_clk = buffered;
+           always @(posedge local_clk) q <= d;
+         endmodule\n",
+        RCF,
+    );
+    assert!(!text.contains("F0212"), "{text}");
+}
+
+#[test]
+fn a_buffer_feeds_a_clock_manager_inside_a_child() {
+    let text = check_on(
+        "xc7a100t-fgg484",
+        "module child(input c, output locked);
+           wire buffered;
+           BUFG b(.I(c), .O(buffered));
+           MMCME2_BASE m(.CLKIN1(buffered), .LOCKED(locked));
+         endmodule
+         module top(input clk, output ok);
+           child u(.c(clk), .locked(ok));
+         endmodule\n",
+        RCF,
+    );
+    assert!(!text.contains("F0212"), "{text}");
+}
+
+#[test]
+fn a_buffer_can_return_a_clock_to_its_parent() {
+    let text = check_on(
+        "xc7a100t-fgg484",
+        "module wrap(input c, output out);
+           BUFG b(.I(c), .O(out));
+         endmodule
+         module top(input clk, input other, output reg q);
+           wire active, data;
+           wrap a(.c(clk), .out(active));
+           wrap b(.c(other), .out(data));
+           always @(posedge active) q <= data;
+         endmodule\n",
+        "create_clock -period 10 clk\ncreate_clock -period 20 other\n",
+    );
+    assert!(
+        text.contains("net `other` does not clock anything"),
+        "{text}"
+    );
+    assert_eq!(text.matches("F0212").count(), 1, "{text}");
+}
+
+#[test]
+fn an_ice40_buffer_uses_its_own_clock_ports() {
+    let text = check(
+        "module top(input clk, input d, output reg q);
+           wire buffered;
+           SB_GB g(.USER_SIGNAL_TO_GLOBAL_BUFFER(clk), .GLOBAL_BUFFER_OUTPUT(buffered));
+           always @(posedge buffered) q <= d;
+         endmodule\n",
+        RCF,
+    );
+    assert!(!text.contains("F0212"), "{text}");
+}
+
+#[test]
+fn a_buffer_alone_and_an_enable_do_not_count_as_clock_sinks() {
+    // A specialised library model may read CE in an assignment. The
+    // device still identifies only I as the clock input.
+    let text = check_on(
+        "xc7a100t-fgg484",
+        "module BUFGCE #(parameter INVERT=0) (input I, input CE, output O);
+           assign O = I & (CE ^ INVERT);
+         endmodule
+         module top(input clk, input other, input en, output reg q);
+           wire unused, active;
+           BUFG b(.I(clk), .O(unused));
+           BUFGCE #(.INVERT(1)) g(.I(other), .CE(en), .O(active));
+           always @(posedge active) q <= clk;
+         endmodule\n",
+        "create_clock -period 10 clk\ncreate_clock -period 20 en\ncreate_clock -period 30 other\n",
+    );
+    assert!(text.contains("net `clk` does not clock anything"), "{text}");
+    assert!(text.contains("net `en` does not clock anything"), "{text}");
+    assert_eq!(text.matches("F0212").count(), 2, "{text}");
+}
 
 /// **A clock reaching its flip-flop through `assign` clocks it.** The
 /// shape of `rv32_mcu_top` at `SYS_DIV = 1`: the port `clk`, `sys_clk`
