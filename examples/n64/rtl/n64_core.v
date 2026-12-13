@@ -182,6 +182,8 @@ module n64_core #(
     // clock. They do nothing at ROM_SOURCE = 0 — the SD half is not built
     // — so the default core is unchanged.
     parameter [31:0] SD_ROM_BYTES = 32'h0200_0000,
+    // Also bound reads by the file's block count supplied at reset.
+    parameter SD_LIMIT_BLOCKS  = 0,
     parameter SD_CACHE_BITS    = 4,
     parameter SD_CNT_W         = 24,
     parameter SD_CLK_HZ        = 62500000,
@@ -322,7 +324,7 @@ module n64_core #(
     // so the console is byte-for-byte the one without it.
     input  wire        reset_btn,
 
-    // The SD card the ROM is streamed from, when ROM_SOURCE = 1; held in
+    // The SD card the ROM is streamed from, when ROM_SOURCE = 1 or 2; held in
     // reset and tied off otherwise, so the default build never drives it.
     // `rom_base_lba` is the ROM file's first 512-byte block on the card,
     // which the board works out and drives in (no file system is parsed
@@ -330,6 +332,9 @@ module n64_core #(
     // CMD pad and `sd_dat_i` from the four DAT pads; DAT3 must be pulled
     // up, or a card enters SPI mode (`sd_host`).
     input  wire [31:0] rom_base_lba,
+    // SD_LIMIT_BLOCKS only: number of 512-byte blocks, rounded up.
+    // Set alongside rom_base_lba while held and keep stable until reset.
+    input  wire [19:0] rom_blocks,
     output wire        sd_clk,
     output wire        sd_cmd_o,
     output wire        sd_cmd_oe,
@@ -1352,14 +1357,15 @@ module n64_core #(
         wire [3:0]          hh_err;
 
         n64_cart_sd #(
-            .ROM_BYTES(SD_ROM_BYTES), .CNT_W(SD_CNT_W),
+            .ROM_BYTES(SD_ROM_BYTES), .LIMIT_BLOCKS(SD_LIMIT_BLOCKS),
+            .CNT_W(SD_CNT_W),
             .CACHE_BITS(SD_CACHE_BITS),
             .SDRAM_CACHE(ROM_SOURCE == 2),
             .SDRAM_BASE(CACHE_AT), .SDRAM_WORDS(SDRAM_END - CACHE_AT),
             .SDRAM_RUN(SD_RUN), .SDRAM_PREFETCH(SD_PREFETCH)
         ) cart (
             .clk(clk), .rst_n(core_rst_n), .s_rst_n(rst_n),
-            .rom_base_lba(rom_base_lba),
+            .rom_base_lba(rom_base_lba), .rom_blocks(rom_blocks),
             .cart_req(cs_req), .cart_we(cs_we), .cart_addr(cs_addr),
             .cart_wdata(cs_wdata), .cart_ready(cs_ready),
             .cart_none(cs_none), .cart_rdata(cs_rdata),

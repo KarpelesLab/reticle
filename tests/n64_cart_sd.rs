@@ -1310,12 +1310,14 @@ module cart_sdc_tb #(
     parameter [23:0] SDRAM_WORDS = 24'h9FFE00,
     parameter        RUN         = 8,
     parameter        PREFETCH    = 1,
+    parameter        LIMIT_BLOCKS = 0,
     parameter        FAKE        = 1
 ) (
     input  wire        clk,
     input  wire        rst_n,
     input  wire        hold,
     input  wire [31:0] rom_base_lba,
+    input  wire [19:0] rom_blocks,
     input  wire        cart_req,
     input  wire        cart_we,
     input  wire [31:1] cart_addr,
@@ -1374,10 +1376,10 @@ module cart_sdc_tb #(
     n64_cart_sd #(
         .ROM_BYTES(ROM_BYTES), .CNT_W(CNT_W), .SDRAM_CACHE(1),
         .SDRAM_BASE(SDRAM_BASE), .SDRAM_WORDS(SDRAM_WORDS),
-        .SDRAM_RUN(RUN), .SDRAM_PREFETCH(PREFETCH)
+        .SDRAM_RUN(RUN), .SDRAM_PREFETCH(PREFETCH), .LIMIT_BLOCKS(LIMIT_BLOCKS)
     ) cart (
         .clk(clk), .rst_n(core_rst_n), .s_rst_n(rst_n),
-        .rom_base_lba(rom_base_lba),
+        .rom_base_lba(rom_base_lba), .rom_blocks(rom_blocks),
         .cart_req(cart_req), .cart_we(cart_we), .cart_addr(cart_addr),
         .cart_wdata(cart_wdata), .cart_ready(cart_ready),
         .cart_none(cart_none), .cart_rdata(cart_rdata),
@@ -1469,6 +1471,10 @@ struct Shape {
 }
 
 fn cached_design(shape: Shape) -> Design {
+    cached_design_with_limit(shape, false)
+}
+
+fn cached_design_with_limit(shape: Shape, limit: bool) -> Design {
     let all = [
         read("examples/n64/rtl/n64_cart_sd.v"),
         read("examples/n64/rtl/n64_sd_cache.v"),
@@ -1493,6 +1499,7 @@ fn cached_design(shape: Shape) -> Design {
     assert!(!diags.has_errors(), "{}", diags.render(&map));
     let options = ElabOptions::new(Dialect::Verilog2005)
         .with_top("cart_sdc_tb")
+        .with_param("LIMIT_BLOCKS", if limit { "1" } else { "0" })
         .with_param("ROM_BYTES", (shape.blocks * 512).to_string().as_str())
         .with_param("SDRAM_WORDS", (shape.slots * 256).to_string().as_str())
         .with_param("RUN", shape.run.to_string().as_str())
@@ -1805,6 +1812,69 @@ fn the_cache_returns_the_cards_words_when_blocks_share_slots() {
     // Past the cap nothing answers, as without the cache.
     let (w, _) = c.read(bytes);
     assert!(w.none && w.data == 0, "the cap is open bus");
+    c.clean();
+}
+
+/// A single build serves files of different lengths. Count the blocks
+/// actually requested, including idle read-ahead, and check the first word
+/// of every block so an omitted block cannot hide an extra one.
+#[test]
+fn the_extent_bounds_demand_reads_and_read_ahead() {
+    let shape = Shape {
+        blocks: 32,
+        slots: 37,
+        run: 8,
+        prefetch: true,
+        fake: true,
+    };
+    let d = cached_design_with_limit(shape, true);
+    let mut c = Cached::new(&d, shape, None, 77);
+    let limit = c.s.net("rom_blocks");
+    for supplied in [13u64, 0, 1, 33] {
+        c.s.set(c.hold, 1, 1);
+        c.step();
+        c.s.set(limit, 20, supplied);
+        c.hold_for(4);
+        let blocks = supplied.min(u64::from(shape.blocks));
+        let before = c.asked().1;
+        if blocks > 0 {
+            // The first miss must stop at the very next block.
+            c.check(blocks * 512 - 2);
+            assert_eq!(c.asked().1 - before, 1);
+        }
+        c.settle();
+        assert_eq!(c.asked().1 - before, blocks);
+        for block in 0..blocks {
+            c.check(block * 512);
+        }
+        assert!(c.read(blocks * 512).0.none);
+        assert_eq!(c.asked().1 - before, blocks);
+        c.clean();
+    }
+}
+
+#[test]
+fn the_cached_extent_can_cross_32_mib() {
+    // Size the tags for 64 MiB, then supply a file just over 32 MiB.
+    // Its final block must be distinct from block zero.
+    let shape = Shape {
+        blocks: 1 << 17,
+        slots: 40958,
+        run: 8,
+        prefetch: false,
+        fake: true,
+    };
+    let d = cached_design_with_limit(shape, true);
+    let mut c = Cached::new(&d, shape, None, 77);
+    c.s.set(c.hold, 1, 1);
+    c.step();
+    c.s.set(c.s.net("rom_blocks"), 20, (1 << 16) + 1);
+    c.hold_for(4);
+    c.check(0);
+    c.check(32 << 20);
+    c.check((32 << 20) + 510);
+    assert!(c.read((32 << 20) + 512).0.none);
+    assert_eq!(c.asked(), (2, 9));
     c.clean();
 }
 

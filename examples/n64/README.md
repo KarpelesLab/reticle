@@ -258,6 +258,15 @@ lookup, a partition entry, a fixed place — and hands in the block number;
 contiguous run of blocks (a fragmented file would need the offset-to-block
 mapping done in front of `sd_extent_reader`, which is out of scope here).
 
+For either SD source, set `SD_LIMIT_BLOCKS = 1` to use the file length
+at run time. Drive `rom_blocks[19:0]` with the file size rounded **up** to
+512-byte blocks while `hold` is high. Keep it stable until the next reset.
+A zero count selects an empty extent. A read beyond the extent sees open
+bus, and neither a miss nor background read-ahead can request a block
+past it. The last block includes its padding. `SD_ROM_BYTES` remains the
+upper bound and sizes the cache tags. With the default `SD_LIMIT_BLOCKS = 0`
+the input is ignored and the caller must reserve the full extent.
+
 **SD is slow, and that is correct.** `sd_extent_reader` keeps a small block
 cache: a cache miss is a 512-byte block read off the card (CMD17), tens of
 thousands of `clk` cycles; a hit is a couple. A PI-DMA burst is a run of
@@ -344,9 +353,8 @@ of it as there are slots, in the SDRAM. A read that arrives while a run is
 in flight waits for the run to end — `sd_host`'s port has no way to cut a
 request short — which is at most one run, and is why the read-ahead waits
 for a quiet bus: begun between two words of a DMA it would make every word
-wait. It does not know how long the file is: it reads up to
-`SD_ROM_BYTES`, past the end of a shorter file, into slots nothing else
-would have used.
+wait. Previously this always walked to `SD_ROM_BYTES`, even for a shorter
+file. With `SD_LIMIT_BLOCKS` enabled the walk wraps at the supplied extent.
 
 **The host need not honour `rd_ready`.** A byte is taken in the cycle the
 host shows it. `rd_ready` falls only when the FIFO is full — the SDRAM kept
@@ -384,6 +392,7 @@ datasheet, behind a host that ignores `rd_ready` and, once, behind
 | `the_cache_returns_the_cards_words_when_blocks_share_slots` | a word that is not the card's, over 64 blocks in 23 slots: runs of sequential reads and single ones across blocks, lines and the last slot, with eviction throughout |
 | `a_rom_that_fits_is_read_from_the_card_once` | a block read twice or evicted when the ROM fits; a card access, or a wait of a hundred cycles, on a second read |
 | `a_stream_of_reads_does_not_wait_for_read_ahead` | read-ahead begun between the words of a DMA (it was, at first: every word waited for a run) |
+| `the_extent_bounds_demand_reads_and_read_ahead` | a final run extending past the file, read-ahead crossing its end, or the cartridge answering beyond it, including empty and oversized extents |
 | `a_miss_reads_a_run_that_stops_at_what_is_held` | a run of the wrong length: past a held block, past the end of the ROM |
 | `a_new_base_block_or_a_reset_empties_the_cache` | a block served from another file's, or from before a reset |
 | `a_reset_in_the_middle_of_a_read_leaves_the_sdram_port_whole` | a burst cut short by `hold`, which leaves the controller waiting for words: nothing answered afterwards, or wrong words. It counts the resets that fell inside a burst and fails if they are few |
@@ -490,7 +499,7 @@ part.
 | `sdram_*`, `dq_rise`, `dq_fall`, `dly_*` | the SDRAM as `sdram_burst` hands it to a PHY — [`sdram_phy_xc7`](../../ip/memory/sdram_burst) on a 7-series part — or instantiate `n64_core` beside `sdram_burst_xc7`, which is the controller with those pins on it |
 | `sdram_ready`, `sdram_cal_ok` | the controller's `init_done` and whether calibration found a window |
 | `ld_valid`, `ld_ready`, `ld_addr[23:0]`, `ld_data[15:0]` | the loader |
-| `rom_base_lba[31:0]`, `sd_clk`, `sd_cmd_o`, `sd_cmd_oe`, `sd_cmd_i`, `sd_dat_i[3:0]` | the SD card, only when `ROM_SOURCE` is 1 or 2 ("ROM on an SD card", above); the board drives `rom_base_lba` with the ROM file's first block and wraps `sd_cmd_o`/`sd_cmd_oe` into the CMD pad with `sd_dat_i` from the four DAT pads (DAT3 pulled up). Tied off at the default `ROM_SOURCE = 0` |
+| `rom_base_lba[31:0]`, `rom_blocks[19:0]`, `sd_clk`, `sd_cmd_o`, `sd_cmd_oe`, `sd_cmd_i`, `sd_dat_i[3:0]` | the SD card, only when `ROM_SOURCE` is 1 or 2 ("ROM on an SD card", above); the board drives `rom_base_lba` with the ROM file's first block and wraps `sd_cmd_o`/`sd_cmd_oe` into the CMD pad with `sd_dat_i` from the four DAT pads (DAT3 pulled up). Tied off at the default `ROM_SOURCE = 0` |
 | `blk_req`, `blk_lba[31:0]`, `blk_count[7:0]`, `blk_write`, `blk_ack`, `blk_wdata[7:0]`, `blk_wvalid`, `blk_wready`, `blk_rdata[7:0]`, `blk_rvalid`, `blk_rready`, `blk_done`, `blk_err` | the external block device, only when `BLKDEV = 1` ("A block device on the cartridge bus", above); the board connects storage to it, both directions — an SD card through `sd_block`/`sd_host`, or a RAM or other flash controller. 512-byte blocks by LBA. Tied off at the default `BLKDEV = 0` |
 | `text_valid`, `text_data[7:0]`, `text_ready` | IS-Viewer's text, a byte per handshake; a board puts a UART here |
 | `vid_valid`, `vid_r`, `vid_g`, `vid_b` | **the picture**: one `clk`-cycle strobe with eight bits a channel for each active pixel of the console's own raster |

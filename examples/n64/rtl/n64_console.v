@@ -86,6 +86,8 @@ module n64_console #(
     // SDRAM_END, SD_RUN and SD_PREFETCH nothing but at 2.
     parameter ROM_SOURCE       = 0,
     parameter [31:0] SD_ROM_BYTES = 32'h0200_0000,
+    // Also bound reads by the file's block count supplied at reset.
+    parameter SD_LIMIT_BLOCKS  = 0,
     parameter SD_CACHE_BITS    = 4,
     parameter SD_CNT_W         = 24,
     parameter SD_CLK_HZ        = 62500000,
@@ -206,11 +208,14 @@ module n64_console #(
     // without it.
     input  wire        reset_btn,
 
-    // The SD card, when ROM_SOURCE = 1 (passed straight to `n64_core`);
+    // The SD card, when ROM_SOURCE = 1 or 2 (passed straight to `n64_core`);
     // tied off otherwise. `rom_base_lba` is the ROM file's first block on
     // the card, driven by the board. A board wraps `sd_cmd_o`/`sd_cmd_oe`
     // into the CMD pad and `sd_dat_i` from the DAT pads; DAT3 pulled up.
     input  wire [31:0] rom_base_lba,
+    // SD_LIMIT_BLOCKS only: number of 512-byte blocks, rounded up.
+    // Set alongside rom_base_lba while held and keep stable until reset.
+    input  wire [19:0] rom_blocks,
     output wire        sd_clk,
     output wire        sd_cmd_o,
     output wire        sd_cmd_oe,
@@ -274,6 +279,7 @@ module n64_console #(
         .PAD2(PAD2), .EEPROM(EEPROM), .RTC(RTC), .CPAK(CPAK),
         .SI_RESET(SI_RESET), .SI_WATCHDOG(SI_WATCHDOG), .WD_CYCLES(WD_CYCLES),
         .ROM_SOURCE(ROM_SOURCE), .SD_ROM_BYTES(SD_ROM_BYTES),
+        .SD_LIMIT_BLOCKS(SD_LIMIT_BLOCKS),
         .SD_CACHE_BITS(SD_CACHE_BITS), .SD_CNT_W(SD_CNT_W),
         .SD_CLK_HZ(SD_CLK_HZ), .SD_HIGH_SPEED(SD_HIGH_SPEED),
         .SDRAM_END(SDRAM_END), .SD_RUN(SD_RUN), .SD_PREFETCH(SD_PREFETCH),
@@ -281,7 +287,7 @@ module n64_console #(
         .SAVE_KIB(SAVE_KIB), .FLASH_KIB(FLASH_KIB)
     ) core (
         .clk(clk), .rst_n(rst_n), .hold(hold), .pause(pause),
-        .rom_base_lba(rom_base_lba),
+        .rom_base_lba(rom_base_lba), .rom_blocks(rom_blocks),
         .sd_clk(sd_clk), .sd_cmd_o(sd_cmd_o), .sd_cmd_oe(sd_cmd_oe),
         .sd_cmd_i(sd_cmd_i), .sd_dat_i(sd_dat_i),
         .blk_req(blk_req), .blk_lba(blk_lba), .blk_count(blk_count),

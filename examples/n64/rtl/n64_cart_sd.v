@@ -79,7 +79,10 @@ module n64_cart_sd #(
     parameter [23:0] SDRAM_BASE     = 24'h600000,
     parameter [23:0] SDRAM_WORDS    = 24'h9FFE00,
     parameter        SDRAM_RUN      = 8,
-    parameter        SDRAM_PREFETCH = 1
+    parameter        SDRAM_PREFETCH = 1,
+    // With LIMIT_BLOCKS, rom_blocks can shorten the extent at run time.
+    // Otherwise ROM_BYTES alone determines where the open bus begins.
+    parameter        LIMIT_BLOCKS = 0
 ) (
     input  wire        clk,
     // The console's reset. With SDRAM_CACHE it is also read as a level,
@@ -92,6 +95,9 @@ module n64_cart_sd #(
     // The ROM file's first block on the card, driven by the caller at run
     // time (see the header). Held while a read is in progress.
     input  wire [31:0] rom_base_lba,
+    // Number of 512-byte blocks, set under reset and held until reset.
+    // Zero means an empty extent when LIMIT_BLOCKS is enabled.
+    input  wire [19:0] rom_blocks,
 
     input  wire        cart_req,
     input  wire        cart_we,
@@ -162,7 +168,11 @@ module n64_cart_sd #(
     wire        in_isv  = (cart_addr[31:16] == 16'h13FF);
     // The byte offset into the ROM file, and whether it is inside the ROM.
     wire [31:0] rom_addr = {4'd0, cart_addr[27:1], 1'b0};
-    wire        rom_ok   = in_rom && !in_isv && (rom_addr < ROM_BYTES);
+    localparam [19:0] MAX_BLOCKS = (ROM_BYTES + 511) / 512;
+    wire [19:0] blocks = (LIMIT_BLOCKS != 0 && rom_blocks < MAX_BLOCKS)
+                       ? rom_blocks : MAX_BLOCKS;
+    wire        rom_ok = in_rom && !in_isv && (rom_addr < ROM_BYTES)
+                       && ({1'b0, rom_addr[27:9]} < blocks);
     // IS-Viewer: the length is byte 0x14, word 0x0B; the buffer starts at
     // byte 0x20, word 0x10.
     wire [14:0] isv_off = cart_addr[15:1];
@@ -213,7 +223,7 @@ module n64_cart_sd #(
             .CNT_W(CNT_W), .RUN(SDRAM_RUN), .PREFETCH(SDRAM_PREFETCH)
         ) cache (
             .clk(clk), .rst_n(s_rst_n), .clr(!rst_n),
-            .rom_base_lba(rom_base_lba),
+            .rom_base_lba(rom_base_lba), .blocks(blocks),
             .rd_req(state == S_CACHE), .rd_addr(cart_addr[27:1]),
             .rd_done(c_done), .rd_err(c_err), .rd_data(c_data),
             .h_cmd_valid(h_cmd_valid), .h_cmd_ready(h_cmd_ready),

@@ -91,13 +91,10 @@
 //
 // What it does not do
 //   Write the card. Hold a block across a reset. Cut a run short for a
-//   read that is waiting. Know how long the file is: ROM_BYTES is where
-//   the cartridge stops answering, and the background read-ahead reads
-//   up to there, past the end of a shorter file, into slots nothing
-//   would otherwise use.
+//   read that is waiting.
 module n64_sd_cache #(
-    // Where the cartridge stops answering, a byte offset: the file's
-    // length as far as this knows it.
+    // Maximum extent size for sizing the tags. The cartridge supplies
+    // the actual number of blocks and filters out-of-range requests.
     parameter [31:0] ROM_BYTES = 32'h0200_0000,
     // The SDRAM area, in sixteen-bit words: BASE a multiple of 256, so
     // that a slot is half of one of the part's 512-word rows.
@@ -122,6 +119,7 @@ module n64_sd_cache #(
     input  wire             clr,
 
     input  wire [31:0]      rom_base_lba,
+    input  wire [19:0]      blocks,       // stable from release of clr until reset
 
     input  wire             rd_req,
     input  wire [27:1]      rd_addr,
@@ -358,9 +356,9 @@ module n64_sd_cache #(
     wire [SW:0]   e_next   = e_slot + 1'b1;
     wire [NW-1:0] n_next   = n + 1'b1;
     wire          e_wraps  = (e_next == SLOTS);
-    wire          p_last   = ({1'b0, p_blk} == BLOCKS - 1);
+    wire          p_last   = ({1'b0, p_blk} == blocks - 20'd1);
     wire          p_wraps  = (p_slot == SLOTS - 1);
-    wire [19:0]   pf_all   = (PREFETCH != 0) ? BLOCKS : 20'd0;
+    wire [19:0]   pf_all   = (PREFETCH != 0) ? blocks : 20'd0;
     wire          short    = (bcnt != {n, 9'd0});
 
     always @(posedge clk or negedge rst_n) begin
@@ -513,7 +511,7 @@ module n64_sd_cache #(
                     h_cmd_lba   <= lba_q + {13'd0, r_blk};
                     h_cmd_count <= n_next;
                     if (single || n_next == RUN || e_wraps ||
-                        e_blk == BLOCKS - 1)
+                        e_blk == blocks - 20'd1)
                         state <= S_CMD;
                     else
                         state <= S_ETAG;
@@ -571,7 +569,7 @@ module n64_sd_cache #(
                         single <= 1'b0;
                         // Read-ahead goes on from the block after the
                         // run.
-                        if (e_blk == BLOCKS) begin
+                        if (e_blk == blocks) begin
                             p_blk  <= 19'd0;
                             p_slot <= {SW{1'b0}};
                             p_tag  <= {TW{1'b0}};
