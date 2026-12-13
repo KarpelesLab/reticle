@@ -21,13 +21,11 @@ It is behind the `program` Cargo feature, which is **off by default**:
 cargo build --features cli,program
 ```
 
-That is the only feature with a dependency. `rawusb` is Karpeles Lab's
-own dependency-free USB crate (MIT, edition 2024, MSRV 1.89), and
-keeping it optional is what lets `cargo add reticle` still resolve to
-zero dependencies for everyone who compiles a design and never touches a
-cable. `cli` deliberately does not imply `program`, so the stock binary
-is dependency-free too; it still recognises the `program` command and
-says what to rebuild.
+The `program` feature enables `rawusb`, Karpeles Lab's dependency-free
+USB crate (MIT, edition 2024, MSRV 1.89). The default CLI recognises the
+`program` command and explains how to rebuild with USB support. The
+optional `apicula` and `icestorm` features use a separate dependency,
+`compcol`, to decompress device databases.
 
 ## What it does, and what it will not do
 

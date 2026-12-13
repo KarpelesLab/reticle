@@ -414,11 +414,9 @@ FPGA:
       configuration sequence are pure, I/O-free library code in
       `src/program`, tested against a model TAP with no hardware, and
       only the transport touches a device. It is behind the `program`
-      feature, off by default because it is the one feature with a
-      dependency (`rawusb`), and `cli` does not imply it. SRAM only:
-      there is no flash programming in the crate and a power cycle
-      undoes every attempt. **This is the one part of Reticle that has
-      run on silicon**: a Digilent Basys 3 loaded with Project X-Ray's
+      feature, which enables `rawusb` and is independent of `cli`.
+      The programmer writes volatile configuration memory only. A power
+      cycle undoes the change. A Digilent Basys 3 loaded with Project X-Ray's
       own Vivado-built harness bitstream reads back the right IDCODE and
       asserts DONE, and the same file with bits flipped reports
       CRC_ERROR instead. `docs/programming.md` says what that does and

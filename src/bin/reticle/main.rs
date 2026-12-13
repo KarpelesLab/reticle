@@ -857,7 +857,7 @@ fn main() -> ExitCode {
 fn program_cmd(_args: &Args) -> Result<Outcome, ArgError> {
     eprintln!(
         "error: this build cannot talk to a board: the `program` feature is off.\n\
-         It is off by default because it is the only feature with a dependency.\n\
+         This optional feature enables USB access through `rawusb`.\n\
          Rebuild with `cargo build --features cli,program`."
     );
     Ok(Outcome::Failed)

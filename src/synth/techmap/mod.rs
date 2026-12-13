@@ -1426,9 +1426,9 @@ pub fn map_module(module: &mut Module, options: &MapOptions<'_>) -> MapStats {
 ///
 /// The check is [`verify::check_lut_mapping`] or
 /// [`verify::check_gate_mapping`] on the network against the AIG it was
-/// mapped from, which is the one boundary `reticle synth --verify` does not
-/// cover — see [`verify`] for why that mattered. `None` skips it and returns
-/// `None`.
+/// mapped from. The CLI requests this additional check for
+/// `reticle synth --verify` with `--lut` or `--gates`. Passing `None` skips
+/// the check and returns `None`.
 pub fn map_module_checked(
     module: &mut Module,
     options: &MapOptions<'_>,

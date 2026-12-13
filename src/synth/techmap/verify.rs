@@ -4,8 +4,9 @@
 //!
 //! `reticle synth --verify` ([`crate::synth::verify`]) proves the optimised,
 //! cellified netlist equivalent to a minimal lowering of the same source.
-//! Technology mapping runs **after** that — `map_module` is a separate step
-//! in every flow — so nothing in this compiler used to compare a mapped
+//! Technology mapping runs **after** that. With `--lut` or `--gates`, the
+//! CLI requests this second check through [`super::map_module_checked`].
+//! Before that check was added, nothing in this compiler compared a mapped
 //! netlist with what it was mapped from. A mapper that covered one cone
 //! wrongly emitted wrong logic, every test still passed, and the first thing
 //! to notice was a USB host refusing a device over one descriptor byte. That
