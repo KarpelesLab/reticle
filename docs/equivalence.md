@@ -167,6 +167,47 @@ succeed, for example when checking cover properties alone. In CI, use
 for an exact count. A mismatch exits with status 1. Counts exclude
 assumptions and covers. A count cannot detect one property replacing another.
 
+### Immediate assertions
+
+Use `synth --lower-assertions` to turn a simple immediate assertion into
+a property at the point where it appears. For example, save this as
+`invert.sv`.
+
+```systemverilog
+module invert(input a, output reg y);
+  always_comb begin
+    y = ~a;
+    assert (y != a);
+  end
+endmodule
+```
+
+```sh
+reticle synth --lower-assertions --output invert.rtl invert.sv
+reticle verify --expect-asserts 1 invert.rtl
+```
+
+Each property observes the values of preceding blocking assignments in
+that formal frame. This checks a combinational relation. Simulator event
+ordering and transient glitches are outside its scope.
+
+Use an unconditional, one-bit, error-severity assertion in a straight-line
+`always_comb` or `always @*` block. Assign whole nets with undelayed
+blocking assignments before reading them. Use bit-vector expressions
+without calls, memory reads or literal X or Z bits. Clocked processes,
+explicit sensitivity lists, control flow and other unsupported IR forms
+produce `S0055`. The SystemVerilog frontend rejects deferred assertions
+and explicit pass or fail actions in this mode.
+
+For library callers, enable both `verilog::ElabOptions::lower_assertions`
+and `synth::SynthOptions::lower_assertions`. The first checks source forms
+before elaboration can discard timing or actions. The second converts
+supported IR statements. The CLI and cache reject VHDL source in this
+mode because an error-severity `report` can elaborate to the same IR as
+a constant-false assertion. When reading existing `.rtl`, only the IR
+checks are available. Enable this option only for IR whose assertion
+statements are intended to be checked as properties.
+
 ## Across the technology-mapping boundary
 
 `reticle synth --verify` compares the optimised netlist with a minimal

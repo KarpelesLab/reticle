@@ -128,6 +128,8 @@ Options:
   --param <N=V>   Override a top-level parameter or generic; repeatable
   --output <f>    Write the resulting design here as .rtl
   --synth         Also synthesise, caching the netlists separately
+  --lower-assertions
+                  With --synth, retain simple combinational assertions
   --only-top      Build just the top module, not every module
   --max-size <n>  Evict least-recently-used entries past n bytes
   --stats         Print what hit and what missed, module by module
@@ -554,6 +556,8 @@ Options:
   --max-iterations <n>  Optimisation-loop cap (default 8)
   --lut <k>           Also map the logic onto k-input lookup tables (2..8)
   --gates             Also map the logic onto the generic gate library
+  --lower-assertions  Turn simple immediate assertions in straight-line
+                      combinational processes into formal_assert nets
   --verify            Compare optimised and minimally lowered netlists.
                       With --lut or --gates, also check the mapping (slow).
   --report            Print the pass log and cell counts to stderr
@@ -953,7 +957,14 @@ fn spec_for(usage: &str) -> Spec {
         Spec {
             options: &["dir", "top", "output", "max-size"],
             flags: &[
-                "synth", "only-top", "stats", "verify", "list", "clear", "quiet",
+                "synth",
+                "lower-assertions",
+                "only-top",
+                "stats",
+                "verify",
+                "list",
+                "clear",
+                "quiet",
             ],
             repeated: &["param"],
         }
@@ -972,7 +983,14 @@ fn spec_for(usage: &str) -> Spec {
     } else if std::ptr::eq(usage, SYNTH_USAGE) {
         Spec {
             options: &["output", "top", "fsm", "max-iterations", "lut"],
-            flags: &["sv", "report", "quiet", "gates", "verify"],
+            flags: &[
+                "sv",
+                "report",
+                "quiet",
+                "gates",
+                "verify",
+                "lower-assertions",
+            ],
             repeated: &["param", "define", "include-dir"],
         }
     } else if std::ptr::eq(usage, FPGA_USAGE) {
@@ -1510,6 +1528,11 @@ fn load_design_with(
     }
 
     if kinds[0] == Input::Vhdl {
+        if args.flag("lower-assertions") {
+            return Ok(Err(Outcome::Usage(
+                "`--lower-assertions` cannot distinguish VHDL reports from assertions".into(),
+            )));
+        }
         // VHDL analyses against the bundled std and ieee libraries, then
         // elaborates the analysed tree.
         use reticle::vhdl::sema::Design as VhdlDesign;
@@ -1576,6 +1599,7 @@ fn load_design_with(
     let mut options = reticle::verilog::ElabOptions::new(dialect);
     options.top = args.option("top").map(str::to_string);
     options.params = param_overrides(args)?;
+    options.lower_assertions = args.flag("lower-assertions");
     let refs: Vec<&reticle::verilog::ast::SourceFile> = files.iter().collect();
     let mut diags = Diagnostics::new();
     let mut design = reticle::verilog::elaborate(&refs, &options, &mut diags);
@@ -1655,6 +1679,12 @@ fn load_design_with(
 fn cache_cmd(args: &Args) -> Result<Outcome, ArgError> {
     use reticle::cache::{BuildOptions, Cache, Language, SourceUnit, build};
 
+    if args.flag("lower-assertions") && !args.flag("synth") {
+        return Ok(Outcome::Usage(
+            "`--lower-assertions` requires `--synth`".into(),
+        ));
+    }
+
     let dir = args.option("dir").unwrap_or(".reticle-cache");
     let mut storage = cache_store::FileStorage::new(dir);
 
@@ -1733,7 +1763,10 @@ fn cache_cmd(args: &Args) -> Result<Outcome, ArgError> {
         // cache records every file synthesis reads with a digest of its
         // contents and re-checks them on each hit, so editing only a
         // `.hex` file still rebuilds the netlist.
-        options.synth = Some(synth_options(paths));
+        options.synth = Some(reticle::synth::SynthOptions {
+            lower_assertions: args.flag("lower-assertions"),
+            ..synth_options(paths)
+        });
     }
 
     let mut diags = Diagnostics::new();
@@ -2544,6 +2577,7 @@ fn synth(args: &Args) -> Result<Outcome, ArgError> {
     };
 
     let mut options = SynthOptions {
+        lower_assertions: args.flag("lower-assertions"),
         ..synth_options(args.positionals())
     };
     if let Some(name) = args.option("fsm") {
@@ -7759,7 +7793,11 @@ fn verify(args: &Args) -> Result<Outcome, ArgError> {
             );
         }
     }
-    print!("{}", report_.render());
+    // Do not announce a proof for an incomplete set. Preserve failures
+    // and their counter-examples even if the count is also wrong.
+    if !report_.diags.has_errors() || !report_.passed() {
+        print!("{}", report_.render());
+    }
     let failed = report(&mut report_.diags, &map);
 
     if let (Some(path), Some(trace)) = (args.option("trace"), report_.trace.as_ref()) {

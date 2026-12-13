@@ -1609,6 +1609,58 @@ fn timing_survives_a_combinational_loop() {
 }
 
 #[test]
+fn assertion_lowering_rejects_ambiguous_vhdl_reports() {
+    let dir = scratch("verify_report");
+    let source = dir.join("report.vhd");
+    std::fs::write(
+        &source,
+        "entity e is end; architecture rtl of e is begin end;",
+    )
+    .unwrap();
+    let file = source.to_str().unwrap();
+    let (code, _, stderr) = run(&["synth", "--lower-assertions", file]);
+    assert_eq!(code, 2, "{stderr}");
+    assert!(stderr.contains("VHDL reports"), "{stderr}");
+    let (code, _, stderr) = run(&[
+        "cache",
+        "--dir",
+        dir.to_str().unwrap(),
+        "--synth",
+        "--lower-assertions",
+        file,
+    ]);
+    assert_eq!(code, 1, "{stderr}");
+    assert!(stderr.contains("VHDL reports"), "{stderr}");
+}
+
+#[test]
+fn verify_checks_an_immediate_assertion_after_opt_in_synthesis() {
+    let dir = scratch("verify_immediate");
+    let source = dir.join("imm.sv");
+    let rtl = dir.join("imm.rtl");
+    std::fs::write(
+        &source,
+        "module imm(input a); always_comb assert (a); endmodule\n",
+    )
+    .unwrap();
+    let rtl = rtl.to_str().unwrap();
+    let (code, _, stderr) = run(&[
+        "synth",
+        "--lower-assertions",
+        "--output",
+        rtl,
+        source.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "{stderr}");
+    let (code, stdout, stderr) = run(&["verify", "--expect-asserts", "1", rtl]);
+    assert_eq!(code, 1, "{stdout}{stderr}");
+    assert!(
+        stdout.contains("FAIL") && stdout.contains("assert$1"),
+        "{stdout}{stderr}"
+    );
+}
+
+#[test]
 fn verify_can_require_assertions_or_an_exact_count() {
     let dir = scratch("verify_count");
     let file = dir.join("plain.v");
@@ -1641,8 +1693,9 @@ fn verify_can_require_assertions_or_an_exact_count() {
     // A passing property can mask a missing one. The cover is a
     // separate check and must not make up the missing assertion.
     let design = "testdata/formal/cover3.rtl";
-    let (code, _, stderr) = run(&["verify", "--expect-asserts", "2", design]);
+    let (code, stdout, stderr) = run(&["verify", "--expect-asserts", "2", design]);
     assert_eq!(code, 1, "{stderr}");
+    assert!(!stdout.contains("PROVED"), "{stdout}");
     assert!(stderr.contains("found 1"), "{stderr}");
     assert_eq!(run(&["verify", "--expect-asserts", "1", design]).0, 0);
     assert_eq!(run(&["verify", "--require-asserts", design]).0, 0);

@@ -262,6 +262,58 @@ mod cli {
     }
 
     #[test]
+    fn lowering_assertions_cannot_reuse_a_plain_elaboration_or_netlist() {
+        let dir = fixture("cache-assertions");
+        let source = |assertion: &str| {
+            fs::write(
+                dir.join("imm.sv"),
+                format!("module imm(input a); always_comb {assertion} endmodule\n"),
+            )
+            .unwrap();
+        };
+        let plain = || reticle(&dir, &["cache", "--synth", "imm.sv"]);
+        let lower = || {
+            reticle(
+                &dir,
+                &[
+                    "cache",
+                    "--synth",
+                    "--lower-assertions",
+                    "--stats",
+                    "--output",
+                    "imm.rtl",
+                    "imm.sv",
+                ],
+            )
+        };
+        source("assert (a);");
+        assert_eq!(
+            reticle(&dir, &["cache", "--lower-assertions", "imm.sv"]).0,
+            2
+        );
+        assert_eq!(plain().0, 0);
+        let (code, _, stderr) = lower();
+        assert_eq!(code, 0, "{stderr}");
+        assert!(
+            fs::read_to_string(dir.join("imm.rtl"))
+                .unwrap()
+                .contains("formal_assert")
+        );
+        let (code, stdout, stderr) = lower();
+        assert_eq!(code, 0, "{stderr}");
+        assert!(stdout.contains("misses: 0"), "{stdout}");
+
+        // The frontend alone knows about the action. A cached ordinary
+        // elaboration would bypass its diagnostic.
+        source("assert (a) else $error(\"bad\");");
+        assert_eq!(plain().0, 0);
+        let (code, _, stderr) = lower();
+        assert_eq!(code, 1, "{stderr}");
+        assert!(stderr.contains("V0013"), "{stderr}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn cache_applies_top_parameters_and_rejects_malformed_overrides() {
         let dir = fixture("cache-params");
         fs::write(

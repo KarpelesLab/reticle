@@ -8,13 +8,16 @@
 //!
 //! # The dependency direction
 //!
-//! A module's key folds in the keys of the modules it instantiates. So:
+//! A module's key folds in the keys of the modules it instantiates. For
+//! files that contain no global declarations, the following rules apply.
 //!
 //! - Editing a **leaf** changes the leaf's key, which changes the key of
 //!   everything that reaches it, so the leaf and all its dependents miss.
 //! - Editing a **top-level** file changes only that module's key; its
 //!   dependencies still hit.
 //! - Editing an **unrelated** module changes nothing else.
+//! - A file containing a package or other global declaration contributes
+//!   to every key, including when it also defines a module.
 //!
 //! That relationship is what makes a cache either useful or wrong, so
 //! `tests/cache_build.rs` asserts each of the three directly.
@@ -49,7 +52,7 @@
 //! |---------|----------------------------------------------------------------|
 //! | `C0501` | No top module could be selected                                |
 //! | `C0502` | The module named as the top is not defined                     |
-//! | `C0503` | A source's language is not compiled into this build            |
+//! | `C0503` | A source's language is unsupported in this build or mode       |
 //! | `C0504` | The hierarchy is recursive, so keys fall back to whole-build    |
 //!
 //! A cache hit reports nothing, so the warnings a frontend emitted when a
@@ -73,7 +76,7 @@ use super::store::{Cache, Entry, Storage};
 pub const NO_TOP: &str = "C0501";
 /// Diagnostic code for a `top` that names no module of the build.
 pub const NO_SUCH_TOP: &str = "C0502";
-/// Diagnostic code for a source whose frontend is not compiled in.
+/// Diagnostic code for a source language unsupported in this build or mode.
 pub const UNSUPPORTED_LANGUAGE: &str = "C0503";
 /// Diagnostic code for a recursive hierarchy.
 pub const RECURSIVE: &str = "C0504";
@@ -442,6 +445,19 @@ impl<'a> Builder<'a> {
     }
 
     fn run(&mut self, cache: &mut Cache<'_>, diags: &mut Diagnostics) {
+        #[cfg(feature = "synth")]
+        if self.lower_assertions()
+            && let Some(unit) = self.units.iter().find(|u| u.language == Language::Vhdl)
+        {
+            diags.push(
+                Diagnostic::error(
+                    "assertion lowering cannot distinguish VHDL reports from assertions",
+                )
+                .with_code(UNSUPPORTED_LANGUAGE)
+                .with_span(crate::source::Span::new(unit.id, 0, 0)),
+            );
+            return;
+        }
         self.scan_all(cache, diags);
         if self.scans.iter().any(|s| s.outcome == Outcome::Failed) {
             // A recovering parser can return a partial hierarchy. Neither
@@ -590,6 +606,16 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// Assertion lowering enables stricter checks in Verilog elaboration,
+    /// so the cache must distinguish it before either stage can hit.
+    #[cfg(feature = "synth")]
+    fn lower_assertions(&self) -> bool {
+        self.options
+            .synth
+            .as_ref()
+            .is_some_and(|s| s.lower_assertions)
+    }
+
     /// The key of one module; see [`super::key`] for the full list of
     /// inputs.
     fn elaboration_key(&self, module: &str, is_top: bool) -> CacheKey {
@@ -605,6 +631,10 @@ impl<'a> Builder<'a> {
             .option("library", self.options.library_name())
             .flag("is-top", is_top);
         builder.params(if is_top { &self.options.params } else { &[] });
+        #[cfg(feature = "synth")]
+        if self.lower_assertions() {
+            builder.flag("lower-assertions", true);
+        }
 
         if self.cyclic.contains(&module.to_owned()) {
             // A recursive hierarchy has no well-founded key, so fall back
@@ -990,6 +1020,10 @@ impl<'a> Builder<'a> {
 
         let mut options = ElabOptions::new(dialect);
         options.top = Some(display.to_owned());
+        #[cfg(feature = "synth")]
+        if self.lower_assertions() {
+            options.lower_assertions = true;
+        }
         if is_top {
             options.params = self.options.params.clone();
         }

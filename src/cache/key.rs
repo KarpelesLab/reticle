@@ -33,7 +33,8 @@
 //!
 //! 5. The language and dialect (or VHDL standard) of the build.
 //! 6. The elaboration options that reach the frontend: the working library
-//!    name for VHDL, and whether this module is the build's designated top.
+//!    name for VHDL, whether this module is the build's designated top
+//!    and whether strict checks for immediate assertion lowering apply.
 //! 7. The parameter set — the `(name, value)` overrides, in the order
 //!    given, and only for the designated top, because that is the only
 //!    module the frontends apply them to.
