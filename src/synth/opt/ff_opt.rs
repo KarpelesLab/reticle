@@ -612,13 +612,6 @@ fn const_bit(m: &Module, id: ExprId) -> Option<bool> {
     (c.width() == 1).then(|| c.bit(0).to_bool()).flatten()
 }
 
-fn init_of(m: &Module, q: NetId) -> Option<Const> {
-    match m.nets[q].attrs.get("init")? {
-        AttrValue::Const(c) => Some(c.clone()),
-        _ => None,
-    }
-}
-
 fn set_input(m: &mut Module, id: CellId, port: &str, value: Option<ExprId>) {
     let cell = &mut m.cells[id];
     cell.inputs.retain(|(n, _)| n.as_str() != port);
@@ -650,7 +643,7 @@ fn step(m: &mut Module, id: CellId, stats: &mut PassStats) -> Step {
     };
     let span = cell.span;
     let width = m.nets[q].ty.width().unwrap_or(0);
-    let init = init_of(m, q);
+    let init = m.nets[q].init_value();
 
     // Constant enable.
     if has_enable && let Some(en) = cell.input("en") {
@@ -1087,7 +1080,7 @@ fn rebuild(
     };
     let span = cell.span;
     let whole = pieces.len() == 1;
-    let init = init_of(m, q);
+    let init = m.nets[q].init_value();
     let qname = m.nets[q].name.as_str().to_owned();
     let mut outs: Vec<ExprId> = Vec::with_capacity(pieces.len());
     let mut again = Vec::with_capacity(pieces.len());
@@ -2021,7 +2014,7 @@ fn merge_duplicates(m: &mut Module) -> u64 {
             crate::synth::opt::merge::cell_kind_key(&cell.kind),
             cell.inputs.clone(),
             attrs,
-            init_of(m, q),
+            m.nets[q].init_value(),
         );
         match table.get(&key) {
             Some(rep) => {

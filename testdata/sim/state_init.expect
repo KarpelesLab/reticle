@@ -1,0 +1,21 @@
+set top.clk = 1'd0
+set top.en = 1'd0
+run 1
+expect top.q = 4'd3
+expect top.data = 4'd5
+expect top.held = 4'b1x00
+expect top.unknown = 4'bxxxx
+expect top.floating = 4'bzzzz
+set top.clk = 1'd1
+run 1
+expect top.q = 4'd3
+expect top.data = 4'd5
+expect top.unknown = 4'd10
+set top.clk = 1'd0
+set top.en = 1'd1
+run 1
+expect top.held = 4'd6
+set top.clk = 1'd1
+run 1
+expect top.q = 4'd7
+expect top.data = 4'd9

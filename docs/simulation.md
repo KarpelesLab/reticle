@@ -1,9 +1,9 @@
 # Simulation
 
 `reticle::sim` is an event-driven, 4-state simulator over the IR's process
-form. It flattens a hierarchical `Design` into an instance tree and runs it
-under one scheduler that implements both the Verilog stratified event queue
-and the VHDL delta cycle. It is sans-I/O: `$display` text, VCD data and
+and cell forms. It flattens a hierarchical `Design` into an instance tree
+and runs it under one scheduler that implements both the Verilog stratified
+event queue and the VHDL delta cycle. It is sans-I/O: `$display` text, VCD data and
 coverage come back as values, `$readmemh` / `$readmemb` read through a
 caller-supplied `FileProvider` (the one synthesis reads through too), and
 what `$writememh` / `$writememb` save comes back from
@@ -23,6 +23,19 @@ exactly one VHDL delta cycle, so both languages share one loop; the only
 per-language choice is whether the front end lowered an assignment as
 blocking or non-blocking. Processes are run by an interpreter with an
 explicit frame stack, so a `wait` saves a continuation without OS threads.
+
+## Initial state in a netlist
+
+Before evaluating any drivers or processes, the simulator reads the
+`init` attribute on the output net of each flip-flop, latch and clocked
+memory read port. This also sets the value visible through a directly
+connected parent port. For example, a counter initialised to 3 reads 3
+at startup and 4 after its first increment. A clocked memory read port
+holds its own initial value until an enabled read loads a memory word.
+
+Four-state storage without an initial value starts at `x`. An undriven
+wire starts at `z`. Bits declared as two-state convert `x` and `z` to
+zero. See `testdata/sim/state_init.rtl` for a worked example.
 
 ## What `x` costs
 

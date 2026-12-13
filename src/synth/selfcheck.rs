@@ -66,9 +66,9 @@ impl<'a> Sim<'a> {
         let nets = m
             .nets
             .values()
-            .map(|n| match n.attrs.get("init") {
-                Some(crate::ir::AttrValue::Const(c)) => c.clone(),
-                _ => Const::x(n.ty.width().unwrap_or(0)),
+            .map(|n| {
+                n.init_value()
+                    .unwrap_or_else(|| Const::x(n.ty.width().unwrap_or(0)))
             })
             .collect();
         let mems = m

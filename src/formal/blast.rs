@@ -120,8 +120,8 @@ use crate::formal::sat::Lit;
 use crate::ir::arena::Id;
 use crate::ir::validate::validate_module;
 use crate::ir::{
-    AttrValue, BinaryOp, CellId, CellKind, ExprId, ExprKind, Lvalue, MemoryId, Module, ModuleRef,
-    NetId, PortDir, Type, UnaryOp,
+    BinaryOp, CellId, CellKind, ExprId, ExprKind, Lvalue, MemoryId, Module, ModuleRef, NetId,
+    PortDir, Type, UnaryOp,
 };
 use crate::logic::{Bit, Logic};
 use crate::source::Span;
@@ -622,7 +622,7 @@ impl<'a> Blaster<'a> {
                     let init = reset
                         .as_ref()
                         .map(|r| r.value.clone())
-                        .or_else(|| init_attr(&net.attrs, width_of(&net.ty)));
+                        .or_else(|| net.init_value());
                     self.push_state(
                         StateSlot {
                             name: net.name.to_string(),
@@ -675,7 +675,7 @@ impl<'a> Blaster<'a> {
                             clocks.push(m.expr(e).as_net());
                         }
                         let net = &m.nets[data];
-                        let init = init_attr(&net.attrs, width_of(&net.ty));
+                        let init = net.init_value();
                         self.push_state(
                             StateSlot {
                                 name: net.name.to_string(),
@@ -1207,15 +1207,6 @@ fn to_usize(w: u32) -> usize {
 
 fn word_index(i: usize) -> u64 {
     u64::try_from(i).expect("usize fits in u64")
-}
-
-/// The `init` attribute of a net as a value of `width` bits, if present.
-fn init_attr(attrs: &crate::ir::Attrs, width: u32) -> Option<Logic> {
-    match attrs.get("init")? {
-        AttrValue::Const(c) => Some(c.resize(width)),
-        AttrValue::Int(v) => Some(Logic::from_i64(*v, width).as_unsigned()),
-        AttrValue::String(_) => None,
-    }
 }
 
 /// The nets written by an lvalue; `mem_write` is set for a memory element.

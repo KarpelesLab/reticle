@@ -48,6 +48,10 @@ testdata/sim/memory.rtl
 testdata/sim/nba_swap.rtl
   swap: refused - process swap.p0: timing control (a wait or a delay) has no cycle-based meaning
 
+testdata/sim/state_init.rtl
+  child: eligible (0 comb ops, 2 edge ops, 1 registers, 4 bits)
+  top: refused - cell top.lat: level-sensitive storage: the value is kept when no branch assigns it
+
 testdata/sim/vcd.rtl
   wave: refused - process wave.clkgen: a free-running process controls its own timing, which a cycle-based run has none of
       also process wave.p2: timing control (a wait or a delay) has no cycle-based meaning

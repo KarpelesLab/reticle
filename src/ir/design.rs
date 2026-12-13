@@ -136,6 +136,19 @@ pub struct Net {
     pub span: Span,
 }
 
+#[cfg(any(feature = "formal", feature = "synth", feature = "sim"))]
+impl Net {
+    /// The initial state of this net, sized to its declared width.
+    pub(crate) fn init_value(&self) -> Option<Const> {
+        let width = self.ty.width()?;
+        match self.attrs.get("init")? {
+            AttrValue::Const(c) => Some(c.resize(width)),
+            AttrValue::Int(v) => Some(Const::from_i64(*v, width).as_unsigned()),
+            AttrValue::String(_) => None,
+        }
+    }
+}
+
 /// An array with ports: a RAM or ROM candidate.
 ///
 /// Memories are separate from array-typed nets so inference and simulation

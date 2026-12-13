@@ -1229,6 +1229,29 @@ impl<'d> Simulator<'d> {
                 sig.value = Logic::x(w).with_signed(sig.value.is_signed());
             }
         }
+        // Process lowering turns state outputs into wires and puts their
+        // initial value on the net. Seed the actual signal (possibly an
+        // aliased parent port) before any driver or process can read it.
+        // A state cell without an initializer starts unknown, like a reg.
+        for i in 0..self.cells.len() {
+            let cell = self.cells[i].cell;
+            let output = match cell.kind {
+                CellKind::Dff { .. } | CellKind::Dlatch => cell.output("q"),
+                CellKind::MemRdPort { clocked: true, .. } => cell.output("data"),
+                _ => continue,
+            };
+            if let Some(net) = output {
+                let inst = self.cells[i].inst;
+                let n = &self.instances[inst.idx()].m.nets[net];
+                let initial = n
+                    .init_value()
+                    .unwrap_or_else(|| Logic::x(flat_width(&n.ty)));
+                let target = self.target_from_lvalue(inst, &Lvalue::Net(net));
+                let stores = self.resolve_target(inst, &target);
+                self.store_silently(&stores, &initial);
+                self.recycle_stores(stores);
+            }
+        }
         for d in 0..self.drivers.len() {
             self.drivers[d].scheduled = true;
             self.active.push_back(Event::Driver(DriverId::at(d)));

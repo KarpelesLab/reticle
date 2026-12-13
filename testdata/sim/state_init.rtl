@@ -1,0 +1,35 @@
+// Initial state belongs to a cell's output, even when that output
+// aliases a wire in the parent. A closed latch must hold its value.
+top top
+
+module child
+  net %clk u1 wire
+  net %en u1 wire
+  attr init = 3
+  net %q u4 wire
+  port clk in %clk
+  port en in %en
+  port q out %q
+  cell ff dff pos en (clk=%clk, d=4'd7, en=%en) -> (q=%q)
+end
+
+module top
+  net %clk u1 wire
+  net %en u1 wire
+  net %q u4 wire
+  attr init = 4'd5
+  net %data u4 wire
+  attr init = 4'b1xxx
+  attr two_state = 4'b0011
+  net %held u4 wire
+  net %unknown u4 wire
+  net %floating u4 wire
+  port clk in %clk
+  port en in %en
+  memory @ram 2 x u4
+    init 4'd9 4'd12
+  instance u of child (clk=%clk, en=%en, q=%q)
+  cell rd memrd @ram clocked (addr=1'd0, clk=%clk, en=%en) -> (data=%data)
+  cell lat dlatch (en=%en, d=4'd6) -> (q=%held)
+  cell ff dff pos (clk=%clk, d=4'd10) -> (q=%unknown)
+end
