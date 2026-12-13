@@ -36,8 +36,8 @@
 //!   its initial value, its reset value when both agree, or `x`
 //!   (don't-care) when it has neither.
 //! - A register whose `d` is a constant `K` is replaced by `K` when its
-//!   reset value (if any) and initial value (if any) are `K` too, or
-//!   absent: before the first clock it holds `x` or `K` either way.
+//!   reset value (if any) is `K` and every known initial bit agrees with
+//!   `K`. Unknown initial bits are don't-cares before the first clock.
 //! - A register whose `q` nothing reads is removed.
 //! - Two registers with the same kind, inputs, attributes and initial
 //!   value are merged; the second's `q` becomes an alias assign.
@@ -811,7 +811,9 @@ fn step(m: &mut Module, id: CellId, stats: &mut PassStats) -> Step {
     // Constant data.
     if let Some(k) = const_of(m, d).cloned() {
         let reset_ok = reset.as_ref().is_none_or(|r| r.value == k);
-        let init_ok = init.as_ref().is_none_or(|i| *i == k || !i.is_fully_known());
+        let init_ok = init
+            .as_ref()
+            .is_none_or(|i| i.width() == k.width() && k.wildcard_eq(i).bit(0) == Bit::One);
         if reset_ok && init_ok {
             return Step::Constant(k);
         }
@@ -2150,6 +2152,27 @@ mod tests {
         assert!(t.contains("assign %q3 = 4'd9"), "{t}");
         assert!(t.contains("assign %q4 = 4'd3"), "{t}");
         assert!(m.cells.is_empty());
+    }
+
+    #[test]
+    fn constant_data_must_preserve_each_known_initial_bit() {
+        for (data, folds) in [
+            ("2'b00", false),
+            ("2'bxx", false),
+            ("2'b10", true),
+            ("2'b11", true),
+        ] {
+            let mut b = ModuleBuilder::new("m", span());
+            let clk = b.input("clk", Type::bit());
+            let q = b.output("q", Type::bits(2));
+            b.net_attr(q, "init", Const::parse_verilog("2'b1x").unwrap());
+            let clk = b.net(clk);
+            let d = b.constant(Const::parse_verilog(data).unwrap());
+            dff(&mut b, "ff", clk, d, q, None, None);
+            let mut m = b.finish();
+            run(&FfOpt, &mut m);
+            assert_eq!(m.cells.is_empty(), folds, "d = {data}\n{}", m.to_text());
+        }
     }
 
     #[test]
