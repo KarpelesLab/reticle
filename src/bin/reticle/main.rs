@@ -3521,9 +3521,11 @@ fn write_gowin_bitstream(
         fabric.check_idcode(idcode).map_err(|e| e.to_string())?;
     }
 
+    let mut laps = Laps::new(args.flag("timing"));
     let graph = fabric.arch.build_graph();
     let netlist = Netlist::build(design, top, device, &graph).map_err(|e| e.to_string())?;
-    let (placement, _) = place(
+    laps.lap("build the graph and the netlist");
+    let (placement, place_report) = place(
         &netlist,
         &fabric.arch,
         &graph,
@@ -3531,12 +3533,22 @@ fn write_gowin_bitstream(
         &place_options(args)?,
     )
     .map_err(|e| e.to_string())?;
+    laps.lap("place");
+    if args.flag("report") {
+        eprint!("{}", place_report.to_text());
+    }
     // A route that fails stops here: unlike the 7-series writer, which
     // writes a partial file to look at, a Gowin `.fs` is meant to be
     // loaded, and a half-routed one should not exist to be loaded.
     let (routing, routed): (Routing, usize) =
         match route(&netlist, &graph, &placement, &RouteOptions::default()) {
-            Ok((routing, report)) => (routing, report.signals),
+            Ok((routing, report)) => {
+                laps.lap("route");
+                if args.flag("report") {
+                    eprint!("{}", report.to_text());
+                }
+                (routing, report.signals)
+            }
             Err(e) => return Err(format!("the design does not route: {e}")),
         };
 
@@ -3982,6 +3994,9 @@ fn write_ice40_bitstream(
         &place_options,
     )?;
     laps.lap("pack, place, route and check");
+    if args.flag("report") {
+        eprint!("{}", built.placement.to_text());
+    }
     let image = &built.image;
     let report = &built.pack;
     let decoded = &built.decoded;

@@ -2003,6 +2003,9 @@ pub struct Implemented {
     pub timing: Option<timing::TimingReport>,
     /// Sites used per kind, as the placer reports them.
     pub usage: Vec<(String, usize, usize)>,
+    /// The placer's whole report: its wirelengths, its schedule and its
+    /// work, which `reticle fpga --report` prints.
+    pub placement: super::place::PlacementReport,
     /// Signals routed, signals in all, pips and wires used.
     pub routed: (usize, usize, usize, usize),
     /// What decoding the image back read.
@@ -2466,7 +2469,8 @@ pub fn implement(
         dsps: configured.dsps.len(),
         plls: configured.plls.clone(),
         timing,
-        usage: place_report.usage,
+        usage: place_report.usage.clone(),
+        placement: place_report,
         routed: (
             route_report.signals,
             netlist.signals.len(),
