@@ -25,6 +25,9 @@
 //   work, and `keep` is the promise (src/synth/keep.rs): a kept net
 //   keeps its own driver, so each stage is its own lookup table. README.md,
 //   "Through the flow", has what `reticle fpga` made of it.
+//   The rings are meant: `ALLOW_COMBINATORIAL_LOOPS` on `s` (Vivado's
+//   attribute) tells synthesis's loop check (S0047, src/synth/loops.rs)
+//   not to warn about them.
 //
 // The sampling
 //   Each ring output goes through two flip-flops in `clk` (the first may
@@ -146,7 +149,7 @@ module trng_ring #(
     input  wire en,
     output wire out
 );
-    (* keep *) wire [STAGES-1:0] s;
+    (* keep, ALLOW_COMBINATORIAL_LOOPS = "TRUE" *) wire [STAGES-1:0] s;
 
     assign s[0] = ~(s[STAGES-1] & en);
     genvar k;
