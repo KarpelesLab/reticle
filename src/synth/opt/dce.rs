@@ -2,8 +2,8 @@
 //!
 //! [`Dce`] keeps what an observer can see and drops the rest. Observable
 //! are output and inout ports, instance connections, whatever remaining
-//! processes read or write, black-box cells, and anything carrying a
-//! `keep` attribute. From those roots, liveness flows backwards: a live
+//! processes read or write, black-box cells, formal properties and objects
+//! carrying a `keep` attribute. From those roots, liveness flows backwards: a live
 //! net makes its drivers (assigns, cell outputs) live, a live cell or
 //! assign makes the nets its inputs read live, a live memory read port or
 //! `MemRead` makes the memory and all its write ports live.

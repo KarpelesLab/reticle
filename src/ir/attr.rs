@@ -330,6 +330,17 @@ impl Attrs {
         self.keep_attr().is_some_and(|(_, on)| on)
     }
 
+    /// True when this net declares a property that a formal check observes.
+    /// These flags retain their meaning even in builds without the checker.
+    pub(crate) fn has_formal_property(&self) -> bool {
+        self.items.iter().any(|(name, value)| {
+            matches!(
+                name.as_str(),
+                "formal_assert" | "formal_assume" | "formal_cover"
+            ) && value.is_truthy()
+        })
+    }
+
     /// Appends every attribute of `other`, overriding duplicates.
     pub fn extend_from(&mut self, other: &Attrs) {
         for (k, v) in other.iter() {

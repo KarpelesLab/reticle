@@ -442,7 +442,7 @@ impl<'m> Blaster<'m> {
             all(&mut needed, port.net);
         }
         for (id, net) in m.nets.iter() {
-            if net.attrs.is_kept() {
+            if crate::synth::keep::is_kept(&net.attrs) {
                 all(&mut needed, id);
             }
         }

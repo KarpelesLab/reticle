@@ -11,6 +11,10 @@
 //! `mark_debug`, `preserve`, `noprune` and the `syn_` forms — compared
 //! without case or separators, with a textual `"false"` read as off.
 //!
+//! Formal checks also observe nets carrying an enabled `formal_assert`,
+//! `formal_assume` or `formal_cover`. Synthesis preserves these nets and
+//! their drivers without requiring a separate `keep`.
+//!
 //! # Where the attribute lands
 //!
 //! Neither front end invents a place to put an attribute: it goes on the
@@ -111,7 +115,7 @@ const KEEP_NOT_HONOURED: &str = "S0034";
 
 /// True when the object must survive optimisation.
 pub(crate) fn is_kept(attrs: &Attrs) -> bool {
-    attrs.is_kept()
+    attrs.is_kept() || attrs.has_formal_property()
 }
 
 /// True when the cell must survive optimisation: it is annotated itself,

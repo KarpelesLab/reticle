@@ -436,12 +436,15 @@ impl Module {
         used
     }
 
-    /// Removes every net that no port exposes and nothing references, then
-    /// renumbers the rest. Returns the number of nets removed.
+    /// Removes unreferenced internal nets, then renumbers the rest.
+    /// Kept nets and formal properties remain observable even without
+    /// a driver. Returns the number of nets removed.
     pub fn remove_unused_nets(&mut self) -> usize {
         let used = self.used_nets();
         let before = self.nets.len();
-        let remap = self.nets.retain(|id, _| used[id.index()]);
+        let remap = self.nets.retain(|id, net| {
+            used[id.index()] || net.attrs.is_kept() || net.attrs.has_formal_property()
+        });
         // Only unreferenced nets were removed, so every remaining slot maps
         // to a kept net; unreachable expression nodes may still name a
         // removed net, and those are rewritten to the first net (they are

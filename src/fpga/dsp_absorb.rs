@@ -146,7 +146,7 @@ pub(super) fn control_of(module: &Module, id: CellId) -> Option<Control> {
     };
     let q = cell.output("q")?;
     let attrs = &module.nets.get(q)?.attrs;
-    if attrs.is_kept() {
+    if crate::synth::keep::is_kept(attrs) {
         return None;
     }
     if let Some(init) = attrs.get("init") {
