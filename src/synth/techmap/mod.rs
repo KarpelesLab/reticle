@@ -1683,8 +1683,20 @@ mod wide_tests {
     /// over anything but `MUXF7`s, or a polarity read wrong on the way into one;
     /// would not catch which pin of a slice any of it reaches, which is
     /// `tests/fpga_xray_muxf.rs`'s.
+    ///
+    /// The proof is only a proof with a SAT solver. Without the `formal`
+    /// feature [`fraig`] decides a pair of cones only by exhausting their
+    /// inputs, up to [`FraigOptions::max_exhaustive`] of them, and the root
+    /// of a 4-level tree reads 20; so there the miter stays unreduced and
+    /// the check is rightly inconclusive, not wrong. What the cheaper build
+    /// still asserts is that the simulation tier finds no difference, and
+    /// that the 3-level tree, whose 11 inputs are within reach, is proved.
+    ///
+    /// [`fraig`]: crate::synth::aig::fraig::fraig
+    /// [`FraigOptions::max_exhaustive`]: crate::synth::aig::fraig::FraigOptions::max_exhaustive
     #[test]
     fn a_tree_is_covered_as_vivado_covers_it() {
+        let exhaustive = crate::synth::aig::fraig::FraigOptions::default().max_exhaustive;
         for (levels, tables, f7, f8) in [(3, 2, 1, 0), (4, 4, 2, 1), (6, 17, 8, 4)] {
             let aig = tree(levels);
             let net = lut_map_wide(&aig, 6, &CutOptions::default(), 2);
@@ -1697,11 +1709,19 @@ mod wide_tests {
                 let net = lut_map_wide(&aig, k, &CutOptions::default(), 2);
                 assert!(net.wide(WideMux::F7) > 0, "{levels} levels at LUT{k}");
                 let verdict = check_lut_mapping(&aig, &net, &MapVerifyOptions::default());
-                assert!(
-                    verdict.proved(),
-                    "{levels} levels at LUT{k}: {}",
-                    verdict.render()
-                );
+                if cfg!(feature = "formal") || levels + (1 << levels) <= exhaustive {
+                    assert!(
+                        verdict.proved(),
+                        "{levels} levels at LUT{k}: {}",
+                        verdict.render()
+                    );
+                } else {
+                    assert!(
+                        !verdict.wrong(),
+                        "{levels} levels at LUT{k}: {}",
+                        verdict.render()
+                    );
+                }
             }
         }
     }
