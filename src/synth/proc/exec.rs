@@ -164,6 +164,8 @@ pub(super) struct Exec<'a> {
     pub rd_ports: BTreeMap<NetId, CellId>,
     /// Cells created while executing (for rollback on failure).
     pub created_cells: Vec<CellId>,
+    /// Formal properties reached so far, when lowering is enabled.
+    pub assertions: Option<&'a mut Vec<(ExprId, Span)>>,
     /// Simulation-only statements dropped, as `(span, what)`.
     pub dropped: Vec<(Span, &'static str)>,
     /// Counters.
@@ -240,6 +242,7 @@ impl<'a> Exec<'a> {
             mem_nba: Vec::new(),
             rd_ports: BTreeMap::new(),
             created_cells: Vec::new(),
+            assertions: None,
             dropped: Vec::new(),
             stats: PassStats::default(),
             path: Vec::new(),
@@ -1337,8 +1340,21 @@ impl<'a> Exec<'a> {
                 }
                 Ok(Flow::Next)
             }
-            StmtKind::Assert { .. } => {
-                self.dropped.push((span, "assertion"));
+            StmtKind::Assert { cond, .. } => {
+                if self.assertions.is_none() {
+                    self.dropped.push((span, "assertion"));
+                    return Ok(Flow::Next);
+                }
+                // Only the active path has to satisfy this assertion.
+                // Substitute now, while the current blocking values and
+                // the path that led to this statement are still in scope.
+                let value = self.subst(*cond);
+                let active = self.path_cond();
+                let inactive = mk_not(self.m, active, span);
+                let property = mk_or(self.m, inactive, value, span);
+                if let Some(assertions) = &mut self.assertions {
+                    assertions.push((property, span));
+                }
                 Ok(Flow::Next)
             }
             StmtKind::Finish => {
@@ -1509,6 +1525,9 @@ impl<'a> Exec<'a> {
         let then_blocking = std::mem::replace(&mut self.blocking, pre_blocking);
         let then_nba = std::mem::replace(&mut self.nba, pre_nba);
 
+        // A shared expression in the other arm must see its own
+        // blocking values, even if the first arm just asserted on it.
+        self.subst_memo.clear();
         let nc = mk_not(self.m, c, span);
         self.path.push(nc);
         let flow_e = self.exec_block(else_)?;
@@ -1663,6 +1682,7 @@ impl<'a> Exec<'a> {
             });
             self.blocking = pre_blocking.clone();
             self.nba = pre_nba.clone();
+            self.subst_memo.clear();
             self.path.push(cond);
             flows.push(self.exec_block(&arm.body)?);
             self.path.pop();
@@ -1671,6 +1691,7 @@ impl<'a> Exec<'a> {
         }
         self.blocking = pre_blocking;
         self.nba = pre_nba;
+        self.subst_memo.clear();
         let (default_blocking, default_nba) = match default {
             Some(d) if !full => {
                 let cond = match prior {

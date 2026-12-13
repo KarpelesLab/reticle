@@ -48,15 +48,18 @@
 //! dropped with note `S0014`, and so is a memory file task anywhere else
 //! (`$writememh`, or `$readmemh` outside an `initial` block).
 //!
-//! With [`SynthOptions::lower_assertions`], an unconditional `assert error`
-//! in a combinational process becomes a one-bit `formal_assert` net.
-//! The process can also contain plain blocks and undelayed blocking
-//! assignments to whole nets. Expressions must use bit vectors without
-//! calls, memory reads or `x`/`z` literals. Each local must be assigned
-//! before it is read. The property checks the value at its statement in
-//! each formal frame without modelling simulator events. Unsupported
-//! assertions are errors (`S0055`), including those under control flow or
-//! in clocked processes.
+//! With [`SynthOptions::lower_assertions`], each executed `assert error`
+//! becomes a one-bit `formal_assert` net. The value is true on paths that
+//! skip the statement. On the active path it is the condition at that
+//! statement, including the blocking assignments that precede it. Each
+//! unrolled iteration gets its own property. A statically skipped branch
+//! produces none.
+//!
+//! Combinational processes can use `if`, ordinary `case`, statically
+//! bounded loops and undelayed blocking assignments to whole nets.
+//! Expressions must use bit vectors without calls, memory reads or
+//! `x`/`z` literals. Each local must be assigned before it is read.
+//! Unsupported forms are errors (`S0055`), including clocked assertions.
 
 mod assertions;
 mod exec;
@@ -113,7 +116,7 @@ impl Pass for ProcLower {
     fn run(&self, m: &mut Module, diags: &mut Diagnostics) -> PassStats {
         let mut stats = PassStats::default();
         let mut processes = std::mem::take(&mut m.processes);
-        if self.lower_assertions && !assertions::lower(m, &mut processes, &mut stats, diags) {
+        if self.lower_assertions && !assertions::validate(m, &processes, diags) {
             m.processes = processes;
             return stats;
         }
@@ -132,6 +135,7 @@ impl Pass for ProcLower {
         let reads: Vec<BTreeSet<NetId>> = processes.values().map(|p| process_reads(m, p)).collect();
         let base_external = external_reads(m);
         let mut kept = Vec::new();
+        let mut properties = Vec::new();
         let mut inverted_clocks = BTreeMap::new();
         for (i, process) in processes.values().enumerate() {
             if let ProcessKind::Sensitive(nets) = &process.kind {
@@ -158,7 +162,9 @@ impl Pass for ProcLower {
                         .enumerate()
                         .any(|(j, r)| j != i && r.contains(&net))
             };
+            let mut captured = Vec::new();
             let mut ctx = Ctx {
+                assertions: self.lower_assertions.then_some(&mut captured),
                 m,
                 diags,
                 stats: &mut stats,
@@ -187,10 +193,14 @@ impl Pass for ProcLower {
                 }
             };
             match ok {
-                Ok(()) => stats.bump("processes lowered", 1),
+                Ok(()) => {
+                    stats.bump("processes lowered", 1);
+                    properties.append(&mut captured);
+                }
                 Err(Failed) => kept.push(process.clone()),
             }
         }
+        assertions::emit(m, properties, &mut stats);
         for p in kept {
             m.processes.push(p);
         }
@@ -225,6 +235,8 @@ impl Pass for ProcLower {
 
 /// Per-process lowering context.
 struct Ctx<'a> {
+    /// Properties collected by this process, committed only on success.
+    assertions: Option<&'a mut Vec<(ExprId, Span)>>,
     m: &'a mut Module,
     diags: &'a mut Diagnostics,
     stats: &'a mut PassStats,
@@ -265,6 +277,7 @@ impl Ctx<'_> {
             self.max_unroll,
             self.files,
         );
+        exec.assertions = self.assertions.as_deref_mut();
         match exec.exec_block(&process.body) {
             Ok(Flow::Next) => {}
             Ok(Flow::Break | Flow::Continue) => {
@@ -280,6 +293,23 @@ impl Ctx<'_> {
                 exec.rollback();
                 return Err(Failed);
             }
+        }
+        // An unassigned local in a combinational process refers to the
+        // previous activation in simulation, but to the final driven value
+        // in a combinational netlist. Do not turn that into a proof.
+        if mode == Mode::Comb
+            && let Some(&(_, at)) = exec.assertions.as_deref().and_then(|a| a.first())
+            && let Some(net) = exec
+                .blocking
+                .keys()
+                .find(|n| exec.read_unassigned.contains(n))
+        {
+            let name = exec.m.nets[*net].name.clone();
+            exec.rollback();
+            exec.diags.push(Diagnostic::error(format!(
+                "cannot lower immediate assertion: `{name}` can be read before its first assignment"
+            )).with_code("S0055").with_span(at));
+            return Err(Failed);
         }
         if !exec.dropped.is_empty() {
             let what: BTreeSet<&str> = exec.dropped.iter().map(|(_, w)| *w).collect();

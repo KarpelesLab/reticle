@@ -1,29 +1,28 @@
-//! Convert simple immediate assertions before symbolic execution. A
-//! blocking assignment at the assertion site sees precisely the values
-//! visible there, including temporaries overwritten later in the block.
+//! Check the event and statement forms before symbolic execution. The
+//! executor captures the path and the condition together at each assertion,
+//! before a branch merges or a loop updates its induction variable.
 
 use std::collections::BTreeSet;
 
 use crate::diag::{Diagnostic, Diagnostics};
 use crate::ir::expr::operands;
-use crate::ir::walk::{walk_block, walk_block_mut};
+use crate::ir::walk::{stmt_exprs, walk_block};
 use crate::ir::{
-    Arena, AssignKind, ExprKind, Lvalue, Module, Process, ProcessId, ProcessKind, ReportSeverity,
-    Stmt, StmtKind,
+    Arena, Assign, AssignKind, Attrs, CaseQualifier, ExprId, ExprKind, Lvalue, Module, Process,
+    ProcessId, ProcessKind, ReportSeverity, Stmt, StmtKind,
 };
+use crate::source::Span;
 use crate::synth::PassStats;
 use crate::synth::util::{FreshNames, add_wire_in};
 
-/// Check every assertion before rewriting any of them. A rejected module
-/// retains its processes so a later check cannot mistake it for a proof.
-pub(super) fn lower(
-    m: &mut Module,
-    processes: &mut Arena<ProcessId, Process>,
-    stats: &mut PassStats,
+/// On rejection retain the processes so a later formal check cannot
+/// mistake a module missing its assertions for a successful proof.
+pub(super) fn validate(
+    m: &Module,
+    processes: &Arena<ProcessId, Process>,
     diags: &mut Diagnostics,
 ) -> bool {
     let mut valid = true;
-    let mut found = false;
     for process in processes.values() {
         let mut statements = Vec::new();
         walk_block(&process.body, &mut |s| statements.push(s));
@@ -33,15 +32,11 @@ pub(super) fn lower(
         let Some(first) = assertions.next() else {
             continue;
         };
-        found = true;
         if let Err(reason) = check(m, &process.kind, &statements) {
             let mut diagnostic =
                 Diagnostic::error(format!("cannot lower immediate assertion: {reason}"))
                     .with_code("S0055")
-                    .with_span(first.span)
-                    .with_note(
-                        "use an unconditional assertion in a straight-line combinational process",
-                    );
+                    .with_span(first.span);
             for other in assertions {
                 diagnostic = diagnostic.with_secondary(other.span, "also in this process");
             }
@@ -49,64 +44,18 @@ pub(super) fn lower(
             valid = false;
         }
     }
-    if !valid || !found {
-        return valid;
-    }
-    let mut names = FreshNames::nets(m);
-    let mut index = 0usize;
-    for (_, process) in processes.iter_mut() {
-        walk_block_mut(&mut process.body, &mut |stmt| {
-            let StmtKind::Assert { cond, .. } = stmt.kind else {
-                return;
-            };
-            index += 1;
-            let ty = m.expr(cond).ty.clone();
-            let net = add_wire_in(m, &mut names, &format!("assert${index}"), ty, stmt.span);
-            m.nets[net].attrs.set("formal_assert", 1);
-            stmt.kind = StmtKind::Assign {
-                target: Lvalue::Net(net),
-                value: cond,
-                kind: AssignKind::Blocking,
-                delay: None,
-            };
-            stats.bump("assertions lowered", 1);
-        });
-    }
-    true
+    valid
 }
 
-/// A read before the first write would refer to the previous activation
-/// in simulation and the final driven value in a combinational netlist.
+/// Reject unsupported statements even inside a dead branch. The executor
+/// checks loop bounds, flow control and reads of unwritten locals.
 fn check(m: &Module, kind: &ProcessKind, statements: &[&Stmt]) -> Result<(), &'static str> {
     if !matches!(kind, ProcessKind::Comb) {
         return Err("the process is not combinational with implicit sensitivity");
     }
-    let mut unwritten = BTreeSet::new();
+    let mut stack = Vec::new();
     for stmt in statements {
         match stmt.kind {
-            StmtKind::Assign {
-                target: Lvalue::Net(net),
-                kind: AssignKind::Blocking,
-                delay: None,
-                ..
-            } => {
-                unwritten.insert(net);
-            }
-            StmtKind::Assign { .. } => {
-                return Err("only undelayed blocking assignments to whole nets are supported");
-            }
-            StmtKind::Assert { .. } | StmtKind::Block { .. } => {}
-            _ => return Err("the process contains control flow or other unsupported statements"),
-        }
-    }
-    let mut seen = BTreeSet::new();
-    for stmt in statements {
-        let (root, written) = match stmt.kind {
-            StmtKind::Assign {
-                target: Lvalue::Net(net),
-                value,
-                ..
-            } => (value, Some(net)),
             StmtKind::Assert { cond, severity, .. } => {
                 // Simulation helpers for recursion bounds and dynamic arrays
                 // also use Assert, with failure severity.
@@ -116,36 +65,87 @@ fn check(m: &Module, kind: &ProcessKind, statements: &[&Stmt]) -> Result<(), &'s
                 if !m.expr(cond).ty.is_bit() {
                     return Err("the assertion condition must be one bit");
                 }
-                (cond, None)
-            }
-            _ => continue,
-        };
-        let mut stack = vec![root];
-        while let Some(id) = stack.pop() {
-            if !seen.insert(id) {
+                stack.push(cond);
                 continue;
             }
-            if !m.expr(id).ty.is_bits() {
-                return Err("only bit-vector expressions are supported");
+            StmtKind::Assign {
+                target: Lvalue::Net(_),
+                kind: AssignKind::Blocking,
+                delay: None,
+                ..
+            } => {}
+            StmtKind::Assign { .. } => {
+                return Err("only undelayed blocking assignments to whole nets are supported");
             }
-            match &m.expr(id).kind {
-                ExprKind::Net(net) if unwritten.contains(net) => {
-                    return Err(
-                        "a net assigned in the process is read before its first assignment",
-                    );
-                }
-                ExprKind::Const(c) if !c.is_fully_known() => {
-                    return Err("the process contains an x or z literal");
-                }
-                ExprKind::Call { .. } | ExprKind::MemRead { .. } => {
-                    return Err("calls and memory reads are unsupported");
-                }
-                kind => stack.extend(operands(kind)),
+            StmtKind::Case {
+                qualifier: CaseQualifier::Unique,
+                ..
+            } => {
+                return Err("a unique case can select several arms in parallel");
             }
+            StmtKind::For {
+                ref init, ref step, ..
+            } => {
+                if init
+                    .iter()
+                    .chain(step)
+                    .any(|(lv, _)| !matches!(lv, Lvalue::Net(_)))
+                {
+                    return Err("loop assignments must write whole nets");
+                }
+            }
+            StmtKind::Block { .. }
+            | StmtKind::If { .. }
+            | StmtKind::Case { .. }
+            | StmtKind::While { .. }
+            | StmtKind::Repeat { .. }
+            | StmtKind::Break
+            | StmtKind::Continue => {}
+            _ => return Err("the process contains timing controls or unsupported statements"),
         }
-        if let Some(net) = written {
-            unwritten.remove(&net);
+        stmt_exprs(stmt, &mut |e| stack.push(e));
+    }
+    let mut seen = BTreeSet::new();
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        if !m.expr(id).ty.is_bits() {
+            return Err("only bit-vector expressions are supported");
+        }
+        match &m.expr(id).kind {
+            ExprKind::Const(c) if !c.is_fully_known() => {
+                return Err("the process contains an x or z literal");
+            }
+            ExprKind::Call { .. } | ExprKind::MemRead { .. } => {
+                return Err("calls and memory reads are unsupported");
+            }
+            kind => stack.extend(operands(kind)),
         }
     }
     Ok(())
+}
+
+/// One property per executed assertion, including each unrolled iteration.
+/// Allocate names together after lowering so they cannot clash with any
+/// process's generated wires.
+pub(super) fn emit(m: &mut Module, properties: Vec<(ExprId, Span)>, stats: &mut PassStats) {
+    if properties.is_empty() {
+        return;
+    }
+    let mut names = FreshNames::nets(m);
+    for (index, (value, span)) in properties.into_iter().enumerate() {
+        let ty = m.expr(value).ty.clone();
+        let net = add_wire_in(m, &mut names, &format!("assert${}", index + 1), ty, span);
+        m.nets[net].attrs.set("formal_assert", 1);
+        m.assigns.push(Assign {
+            target: Lvalue::Net(net),
+            value,
+            delay: None,
+            attrs: Attrs::new(),
+            span,
+        });
+        stats.bump("assertions lowered", 1);
+        stats.bump("assigns", 1);
+    }
 }

@@ -95,8 +95,7 @@ fn unsupported_processes_diagnose_the_assertion_instead_of_dropping_it() {
         "initial assert (a);",
         "always @(posedge a) assert (a);",
         "always @(a) assert (a);",
-        "always @* if (a) assert (a);",
-        "always @* repeat (2) assert (a);",
+        "always @* begin if (a) y = a; assert (y); end",
         "always @* begin y <= a; assert (a); end",
         "always @* begin assert (y); y = a; end",
         "always @* assert (1'bx);",
@@ -164,6 +163,94 @@ fn simulation_failure_guards_are_not_formal_properties() {
     assert!(
         !design
             .module(top)
+            .nets
+            .values()
+            .any(|n| n.attrs.is_set("formal_assert"))
+    );
+}
+
+fn checked(text: &str, expected: usize) -> BmcOutcome {
+    let (design, diags) = synthesise(text, true);
+    assert!(!diags.has_errors(), "{text}: {diags:?}");
+    let report = check(&design);
+    assert_eq!(report.assert_count, expected, "{text}");
+    report.outcome
+}
+
+#[test]
+fn nested_branches_guard_assertions_and_capture_local_values() {
+    let source = "module m(input a, b, output reg y);
+        always_comb begin
+            y = a;
+            if (a) begin
+                y = b;
+                if (b) assert (a && y);
+                else assert (a && !y);
+            end else assert (!y);
+            assert (y == (a && b));
+        end
+    endmodule";
+    assert!(matches!(checked(source, 4), BmcOutcome::Safe { .. }));
+    let bad = source.replace("a && !y", "a && y");
+    assert!(
+        matches!(checked(&bad, 4), BmcOutcome::Failed { frame: 0, properties, .. }
+        if properties == ["assert$2"])
+    );
+}
+
+#[test]
+fn case_uses_the_first_match_and_guards_the_default() {
+    let source = "module m(input [1:0] s);
+        always_comb case (s)
+            2'd0, 2'd1: assert (!s[1]);
+            2'd1: assert (1'b0);
+            default: assert (s[1]);
+        endcase
+    endmodule";
+    assert!(matches!(checked(source, 3), BmcOutcome::Safe { .. }));
+    let bad = source.replace("assert (s[1])", "assert (!s[1])");
+    assert!(
+        matches!(checked(&bad, 3), BmcOutcome::Failed { properties, .. }
+        if properties == ["assert$3"])
+    );
+}
+
+#[test]
+fn unrolling_keeps_an_early_failure_and_all_later_assertions() {
+    let source = "module m(input [2:0] a);
+        integer i;
+        always_comb begin
+            for (i = 0; i < 3; i = i + 1) begin
+                assert (i != 1);
+                if (a[i]) assert (a[i]);
+            end
+            repeat (2) assert (i == 3);
+        end
+    endmodule";
+    assert!(
+        matches!(checked(source, 8), BmcOutcome::Failed { properties, .. }
+        if properties == ["assert$3"])
+    );
+}
+
+#[test]
+fn an_unbounded_loop_cannot_leave_a_partial_set_of_properties() {
+    let text = "module m(input a);
+        always_comb begin
+            assert (a);
+            while (a) assert (!a);
+        end
+    endmodule";
+    let (design, diags) = synthesise(text, true);
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.is_error() && d.code == Some("S0010"))
+    );
+    let module = design.module(design.top.unwrap());
+    assert!(!module.processes.is_empty());
+    assert!(
+        !module
             .nets
             .values()
             .any(|n| n.attrs.is_set("formal_assert"))
