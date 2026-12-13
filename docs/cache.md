@@ -48,10 +48,11 @@ An **elaborated module** key adds:
 
 5. the language, the Verilog dialect or VHDL standard, and the working
    library name;
-6. whether this module is the build's designated top;
+6. whether this module is the build's top, selected by `--top` or inferred
+   as the only root of the hierarchy;
 7. the parameter or generic overrides, in the order given — and only for
-   the designated top, because that is the only module the frontends apply
-   them to;
+   the top. For example, `reticle cache --param W=16 p.v` and the same
+   command with `--top p` share an entry when `p` is the only root;
 8. the module's own name;
 9. the name and full text of every source file that defines part of it;
 10. the name and full text of every *global* source file — one that defines

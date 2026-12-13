@@ -457,10 +457,10 @@ impl<'a> Builder<'a> {
                 ),
             );
         }
-        self.compute_keys();
         let Some(top) = self.select_top(diags) else {
             return;
         };
+        self.compute_keys(&top);
         self.top = self.graph.display_name(&top).map(str::to_owned);
 
         let wanted: Vec<String> = if self.options.only_top {
@@ -545,9 +545,9 @@ impl<'a> Builder<'a> {
     }
 
     /// Gives every module a key, dependencies first.
-    fn compute_keys(&mut self) {
+    fn compute_keys(&mut self, top: &str) {
         for name in self.graph.topological() {
-            let key = self.elaboration_key(&name);
+            let key = self.elaboration_key(&name, name == top);
             self.keys.insert(name, key);
         }
     }
@@ -582,9 +582,8 @@ impl<'a> Builder<'a> {
 
     /// The key of one module; see [`super::key`] for the full list of
     /// inputs.
-    fn elaboration_key(&self, module: &str) -> CacheKey {
+    fn elaboration_key(&self, module: &str, is_top: bool) -> CacheKey {
         let display = self.graph.display_name(module).unwrap_or(module);
-        let is_top = self.is_designated_top(module);
         let language = self.language_of(module);
 
         let mut builder = KeyBuilder::new(KIND_ELAB);
@@ -624,14 +623,6 @@ impl<'a> Builder<'a> {
             builder.dependency(dep, key);
         }
         builder.finish()
-    }
-
-    /// True when `module` is the module the build's options name as top.
-    fn is_designated_top(&self, module: &str) -> bool {
-        match &self.options.top {
-            Some(top) => normalise(top, self.language_of(module)) == module,
-            None => false,
-        }
     }
 
     /// The files that have to be handed to the frontend to elaborate

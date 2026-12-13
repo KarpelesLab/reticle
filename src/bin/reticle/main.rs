@@ -1719,6 +1719,7 @@ fn cache_cmd(args: &Args) -> Result<Outcome, ArgError> {
 
     let mut options = BuildOptions::new(Language::Verilog);
     options.top = args.option("top").map(str::to_string);
+    options.params = param_overrides(args)?;
     options.only_top = args.flag("only-top");
     options.capacity = args.u64_option("max-size")?;
     // The library has no clock; the CLI does, so entries get a timestamp.

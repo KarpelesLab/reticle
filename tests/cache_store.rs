@@ -243,6 +243,32 @@ mod cli {
     }
 
     #[test]
+    fn cache_applies_top_parameters_and_rejects_malformed_overrides() {
+        let dir = fixture("cache-params");
+        fs::write(
+            dir.join("p.v"),
+            "module p #(parameter W=8) (output wire [W-1:0] y); assign y = {W{1'b1}}; endmodule\n",
+        )
+        .unwrap();
+        let run = |param| {
+            reticle(
+                &dir,
+                &[
+                    "cache", "--top", "p", "--param", param, "--output", "p.rtl", "p.v",
+                ],
+            )
+        };
+        let (code, _, stderr) = run("W=16");
+        assert_eq!(code, 0, "{stderr}");
+        let rtl = fs::read_to_string(dir.join("p.rtl")).unwrap();
+        assert!(rtl.contains("%y u16"), "{rtl}");
+        let (code, _, stderr) = run("W");
+        assert_eq!(code, 2, "{stderr}");
+        assert!(stderr.contains("NAME=VALUE"), "{stderr}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_second_run_hits_and_writes_the_same_design() {
         let dir = fixture("cache-cli");
 

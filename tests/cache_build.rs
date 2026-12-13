@@ -349,9 +349,17 @@ mod verilog {
             second.design.expect("a design").to_text()
         );
 
-        // And the same override hits.
-        let third = build(&sources, &wider, &mut storage, &mut diags);
+        // Inferring the same root must give the same key. Changing the
+        // override on an inferred root must still change its width.
+        let inferred = BuildOptions::new(Language::Verilog).with_param("W", "16");
+        let third = build(&sources, &inferred, &mut storage, &mut diags);
         assert_eq!(third.modules[0].outcome, Outcome::Hit);
+        assert!(third.design.unwrap().to_text().contains("%y u16"));
+        let narrow = BuildOptions::new(Language::Verilog).with_param("W", "4");
+        let fourth = build(&sources, &narrow, &mut storage, &mut diags);
+        assert_eq!(fourth.modules[0].outcome, Outcome::Miss);
+        assert!(fourth.design.unwrap().to_text().contains("%y u4"));
+        assert!(!diags.has_errors(), "{}", diags.render(&fourth.sources));
     }
 
     #[test]
