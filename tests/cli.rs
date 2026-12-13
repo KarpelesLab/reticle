@@ -1609,6 +1609,46 @@ fn timing_survives_a_combinational_loop() {
 }
 
 #[test]
+fn verify_can_require_assertions_or_an_exact_count() {
+    let dir = scratch("verify_count");
+    let file = dir.join("plain.v");
+    std::fs::write(
+        &file,
+        "module plain(input a, output y); assign y=a; endmodule\n",
+    )
+    .unwrap();
+    let plain = file.to_str().unwrap();
+    let (code, stdout, stderr) = run(&["verify", plain]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("NO ASSERTS"), "{stdout}");
+    let (code, _, stderr) = run(&["verify", "--require-asserts", plain]);
+    assert_eq!(code, 1, "{stderr}");
+    assert!(stderr.contains("found 0"), "{stderr}");
+    assert_eq!(run(&["verify", "--expect-asserts", "0", plain]).0, 0);
+    assert_eq!(run(&["verify", "--expect-asserts", "bad", plain]).0, 2);
+    assert_eq!(
+        run(&[
+            "verify",
+            "--expect-asserts",
+            "0",
+            "--require-asserts",
+            plain
+        ])
+        .0,
+        2
+    );
+
+    // A passing property can mask a missing one. The cover is a
+    // separate check and must not make up the missing assertion.
+    let design = "testdata/formal/cover3.rtl";
+    let (code, _, stderr) = run(&["verify", "--expect-asserts", "2", design]);
+    assert_eq!(code, 1, "{stderr}");
+    assert!(stderr.contains("found 1"), "{stderr}");
+    assert_eq!(run(&["verify", "--expect-asserts", "1", design]).0, 0);
+    assert_eq!(run(&["verify", "--require-asserts", design]).0, 0);
+}
+
+#[test]
 fn verify_proves_a_good_design() {
     let (code, stdout, stderr) = run(&["verify", "--depth", "12", "testdata/formal/fifo_good.rtl"]);
     assert_eq!(code, 0, "{stderr}");

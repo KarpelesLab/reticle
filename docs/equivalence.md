@@ -135,13 +135,52 @@ which Reticle does not have. Below about 26 inputs exhaustive simulation
 settles them; see `docs/arithmetic.md` for how the multiplier proofs
 are arranged.
 
+## Checking design assertions
+
+`reticle verify` checks one-bit nets marked with `formal_assert` in the
+flattened top. Use `formal_assume` to constrain traces and `formal_cover`
+to ask for a witness. For example, save this as `mutex.v`.
+
+```verilog
+module mutex(input a, input b, output grant_a, output grant_b);
+  assign grant_a = a;
+  assign grant_b = b & ~a;
+  (* formal_assert = 1 *) wire exclusive;
+  assign exclusive = ~(grant_a & grant_b);
+endmodule
+```
+
+```sh
+reticle verify --expect-asserts 1 mutex.v
+reticle synth --output mutex.rtl mutex.v
+reticle verify --expect-asserts 1 mutex.rtl
+```
+
+Synthesis retains the marked nets and their drivers. Each instance of a
+child property counts separately, even when two instances share an input.
+Ordinary synthesis drops procedural assertions as simulation statements
+with note `S0014`. For designs with processes, synthesise before checking.
+
+By default a design with no assertions reports `NO ASSERTS` and can still
+succeed, for example when checking cover properties alone. In CI, use
+`--require-asserts` to require at least one assertion or `--expect-asserts N`
+for an exact count. A mismatch exits with status 1. Counts exclude
+assumptions and covers. A count cannot detect one property replacing another.
+
 ## Across the technology-mapping boundary
 
-`reticle synth --verify` proves the optimised netlist against a minimal
-lowering of the same source. It does **not** cover technology mapping, and
-that is not an oversight of the option so much as of the pipeline:
-`map_module` is a separate step after generic synthesis in every flow, so
-nothing used to compare a mapped netlist with what it was mapped from.
+`reticle synth --verify` compares the optimised netlist with a minimal
+lowering of the same source. Both paths use the same process lowering and
+the same snapshot of memory files. A proof therefore cannot detect a bug
+shared by those paths. Compare source and netlist simulations to check
+clock edges, memory ordering and startup behaviour.
+
+With `--lut` or `--gates`, the same flag also checks the mapped logic
+against the AIG it came from. `reticle fpga --verify` requests the LUT
+mapping check in the device flow. This check covers the combinational
+mapping step only. Primitive inference, placement, routing and the final
+bitstream remain outside its scope. A mapping mismatch fails synthesis.
+An inconclusive mapping check produces a warning.
 
 A mapper that covered one cone wrongly therefore emitted wrong logic and
 every test still passed. That happened: `ip/usb/usb_cdc_acm`'s CDC descriptor
@@ -180,7 +219,7 @@ Where to ask for it:
 
 | Caller | How |
 |---|---|
-| `reticle synth --lut 4 --verify` | on by the same flag, after mapping |
+| `reticle synth --lut 4 --verify` or `reticle synth --gates --verify` | on by the same flag, after mapping |
 | `reticle fpga --verify` | `FpgaOptions::verify_mapping`, reported in `FlowReport::mapping` |
 | a library | `techmap::map_module_checked`, or `check_lut_mapping` / `check_gate_mapping` on a network directly |
 

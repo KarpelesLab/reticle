@@ -89,9 +89,9 @@
 //! 1. Nets carrying the attributes `formal_assert` (must be 1 in every
 //!    reachable state), `formal_assume` (constrains the inputs: only traces
 //!    where it is 1 in every frame are considered) or `formal_cover` (the
-//!    engine looks for a trace where it becomes 1). Synthesis lowers
-//!    `assert` statements to such nets; hand-written `.rtl` sets the
-//!    attribute directly:
+//!    engine looks for a trace where it becomes 1). Ordinary synthesis
+//!    treats procedural assertions as simulation statements. Mark the
+//!    property net explicitly in HDL or in hand-written `.rtl`:
 //!
 //!    ```text
 //!    attr formal_assert = 1

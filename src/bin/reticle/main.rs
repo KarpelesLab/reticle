@@ -221,10 +221,9 @@ Options:
                      on the 7 series, <top>.v, .xdc and .tcl. A run refuses
                      to write over any file it read, a source <top>.v included
   --netlist <file>   Also write the mapped design in the .rtl text format
-  --verify           Prove the LUT mapping equivalent to the logic it was
-                     mapped from (slow). This is the step `synth --verify`
-                     does not reach: primitive inference and LUT covering
-                     both happen after generic synthesis is over.
+  --verify           Check LUT mapping against its input logic (slow).
+                     Primitive inference and physical implementation are
+                     outside this check.
   --report           Print the mapping report to stderr
   --place-seed <n>   The seed of the anneal's random choices
                      (`--place-refine anneal` or `both`, and the default but
@@ -555,8 +554,8 @@ Options:
   --max-iterations <n>  Optimisation-loop cap (default 8)
   --lut <k>           Also map the logic onto k-input lookup tables (2..8)
   --gates             Also map the logic onto the generic gate library
-  --verify            Prove the optimised netlist equivalent to the
-                      unoptimised lowering (slow)
+  --verify            Compare optimised and minimally lowered netlists.
+                      With --lut or --gates, also check the mapping (slow).
   --report            Print the pass log and cell counts to stderr
   --quiet             Suppress the summary line
 ";
@@ -667,7 +666,7 @@ meant to be typed at. It takes no options.
 ";
 
 const VERIFY_USAGE: &str = "\
-Usage: reticle verify [options] <design.rtl>
+Usage: reticle verify [options] <files...>
 
 Bounded model checking followed by k-induction over the nets marked with
 the `formal_assert`, `formal_assume` and `formal_cover` attributes. A
@@ -684,6 +683,10 @@ Options:
   --depth <n>      Bounded-check depth (default 20)
   --max-k <n>      Largest induction depth to try (default 10)
   --init <mode>    reset, zero or free (default reset)
+  --require-asserts
+                   Fail if there are no assertions after inlining
+  --expect-asserts <n>
+                   Fail unless exactly n assertions are checked
   --trace <file>   Write the counter-example as VCD here
 ";
 
@@ -1111,8 +1114,8 @@ fn spec_for(usage: &str) -> Spec {
         }
     } else {
         Spec {
-            options: &["top", "depth", "max-k", "init", "trace"],
-            flags: &["sv"],
+            options: &["top", "depth", "max-k", "init", "trace", "expect-asserts"],
+            flags: &["sv", "require-asserts"],
             repeated: &["param", "define", "include-dir"],
         }
     }
@@ -7674,6 +7677,13 @@ fn verify(args: &Args) -> Result<Outcome, ArgError> {
 
     let depth = args.u32_option("depth")?;
     let max_k = args.u32_option("max-k")?;
+    let expected = args.u64_option("expect-asserts")?;
+    let required = args.flag("require-asserts");
+    if required && expected == Some(0) {
+        return Ok(Outcome::Usage(
+            "`--require-asserts` conflicts with `--expect-asserts 0`".into(),
+        ));
+    }
     let init = match args.option("init") {
         None => InitMode::Reset,
         Some("reset") => InitMode::Reset,
@@ -7729,6 +7739,26 @@ fn verify(args: &Args) -> Result<Outcome, ArgError> {
     }
 
     let mut report_ = reticle::formal::verify(&design, module, &options);
+    // Count properties that actually reached the checker, including
+    // separate instances. Covers and assumptions do not count.
+    if !report_.diags.has_errors() {
+        let count = report_.assert_count;
+        let missing = match expected {
+            Some(n) if n != count as u64 => Some(format!("exactly {n} assertions")),
+            None if required && count == 0 => Some("at least one assertion".to_owned()),
+            _ => None,
+        };
+        if let Some(wanted) = missing {
+            report_.diags.push(
+                Diagnostic::error(format!(
+                    "expected {wanted} in `{}`, found {count}",
+                    report_.module
+                ))
+                .with_label(design.modules[module].span, "checked module")
+                .with_note("mark each one-bit property net with `formal_assert`".to_owned()),
+            );
+        }
+    }
     print!("{}", report_.render());
     let failed = report(&mut report_.diags, &map);
 
