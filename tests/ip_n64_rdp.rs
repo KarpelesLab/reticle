@@ -19,7 +19,10 @@
 //! | `the_rdp_runs_lists_the_executor_generates_now` | more cases from another seed |
 //! | `a_broken_rdp_does_not_pass` | deliberate faults in the RTL are each caught by the committed corpus |
 //! | `the_flag_is_cleared_by_mi_and_the_rsp_reaches_the_registers` | `dp_clear` lowers the interrupt; both register ports asking at once are both answered |
-//! | `the_mapped_netlist_runs_the_corpus` | the corpus on the netlist the flow maps the RTL to, when `RETICLE_RDP_NETLIST` names one; skipped, and says so, otherwise |
+//! | `xbus_lists_run_from_dmem_and_wrap` | stalled DMEM fetches, unwrapped CURRENT, the executor's framebuffer, SYNC_FULL and status 0x81 |
+//! | `xbus_can_be_cleared_between_lists` | a two-clock DMEM read, then a return to RDRAM at the next END |
+//! | `xbus_stalled_fetch_survives_restore_and_list_replacement` | a pending read is held until answered, even if its result must be discarded |
+//! | `the_mapped_netlist_runs_the_corpus` | with the `fpga` feature, the corpus on the netlist the flow maps the RTL to, when `RETICLE_RDP_NETLIST` names one; skipped, and says so, otherwise |
 //! | `clocks_a_pixel` (ignored) | nothing: it prints what a pixel costs in clocks |
 //!
 //! What none of this catches: anything the executor has wrong — of
@@ -28,10 +31,9 @@
 //! alike, and of TMEM, the loads, copy mode, a texture and the blender
 //! nearly nothing is a console's; anything outside what is built, which
 //! the corpus does not contain — level of detail, TEX1 on a line's last
-//! pixel, copy mode to an 8-bit image, noise, alpha dither, XBUS,
-//! SHADE on a primitive that carries none; and the real
-//! `n64_rdram`, whose port is modelled here from its description. Nothing
-//! has run on a part.
+//! pixel, copy mode to an 8-bit image, noise, alpha dither,
+//! SHADE on a primitive that carries none; and the real `n64_rdram` and
+//! `n64_rsp`, whose ports are modelled here.
 
 #![cfg(all(feature = "verilog", feature = "sim"))]
 #![allow(
@@ -288,6 +290,8 @@ impl<'d> Rdp<'d> {
             ("dp_we", 1),
             ("dp_addr", 3),
             ("dp_wdata", 32),
+            ("xbus_ready", 1),
+            ("xbus_data", 64),
             ("cmd_ready", 1),
             ("wr_ready", 1),
             ("rd_valid", 1),
@@ -2149,6 +2153,7 @@ fn a_broken_rdp_does_not_pass() {
 
 /// The RDP's ports again, round the netlist the flow maps it to: the
 /// mapped top's own nets carry the names of its pads.
+#[cfg(feature = "fpga")]
 const MAPPED_WRAPPER: &str = "
 module n64_rdp_mapped (
     input  wire        clk, rst_n, reg_req, reg_we,
@@ -2162,6 +2167,10 @@ module n64_rdp_mapped (
     input  wire [31:0] dp_wdata,
     output wire        dp_ready,
     output wire [31:0] dp_rdata,
+    output wire        xbus_req,
+    output wire [11:3] xbus_addr,
+    input  wire        xbus_ready,
+    input  wire [63:0] xbus_data,
     output wire        cmd_valid,
     input  wire        cmd_ready,
     output wire        cmd_we,
@@ -2181,6 +2190,7 @@ module n64_rdp_mapped (
         .reg_wdata(reg_wdata), .reg_ready(reg_ready), .reg_rdata(reg_rdata), .irq(irq),
         .dp_clear(dp_clear), .dp_req(dp_req), .dp_we(dp_we), .dp_addr(dp_addr),
         .dp_wdata(dp_wdata), .dp_ready(dp_ready), .dp_rdata(dp_rdata),
+        .xbus_req(xbus_req), .xbus_addr(xbus_addr), .xbus_ready(xbus_ready), .xbus_data(xbus_data),
         .cmd_valid(cmd_valid), .cmd_ready(cmd_ready), .cmd_we(cmd_we), .cmd_addr(cmd_addr),
         .cmd_len(cmd_len), .wr_valid(wr_valid), .wr_ready(wr_ready), .wr_data(wr_data),
         .wr_be(wr_be), .rd_valid(rd_valid), .rd_data(rd_data), .rd_last(rd_last), .busy(busy)
@@ -2204,6 +2214,7 @@ endmodule
 /// What it does not catch: a primitive whose model here is wrong in the
 /// same way as its use, and anything placement, routing or the bitstream
 /// do afterwards.
+#[cfg(feature = "fpga")]
 #[test]
 fn the_mapped_netlist_runs_the_corpus() {
     let Some(path) = std::env::var_os("RETICLE_RDP_NETLIST") else {
@@ -2489,6 +2500,162 @@ fn the_flag_is_cleared_by_mi_and_the_rsp_reaches_the_registers() {
         r.clock();
     }
     assert_eq!(seen, [("processor", 0x2008), ("rsp", 0x2000)]);
+}
+
+// The RSP answers two clocks after it gets a turn at DMEM. Make it wait
+// for that turn too, with a different delay on successive addresses.
+fn xbus_request(r: &mut Rdp, current: u32) -> u32 {
+    let addr = (current & 0xfff) >> 3;
+    let limit = r.clocks + 1000;
+    while r.get("xbus_req") == 0 {
+        assert!(r.clocks < limit, "no XBUS request for {current:#x}");
+        // A fill can write the framebuffer while the list runs. It has
+        // no cause to read RDRAM, even at a wrap or between requests.
+        assert!(r.get("cmd_valid") == 0 || r.get("cmd_we") == 1);
+        r.clock();
+    }
+    for _ in 0..2 + addr % 7 {
+        assert_eq!(r.get("busy"), 1);
+        assert_eq!(r.get("xbus_req"), 1, "request withdrawn before ready");
+        assert_eq!(r.get("xbus_addr"), u64::from(addr));
+        assert_eq!(r.get("cmd_valid"), 0);
+        r.clock();
+    }
+    assert_eq!(r.port(false, 2, None), current, "CURRENT before ready");
+    assert_eq!(r.port(true, 3, None), 0xa9, "STATUS before SYNC_FULL");
+    assert_eq!(r.get("irq"), 0);
+    assert_eq!(r.get("xbus_req"), 1);
+    assert_eq!(r.get("xbus_addr"), u64::from(addr));
+    r.get("xbus_addr") as u32 * 8
+}
+
+fn xbus_answer(r: &mut Rdp, word: u64) {
+    r.set("xbus_data", word, 64);
+    r.set("xbus_ready", 1, 1);
+    assert_eq!(r.get("xbus_req"), 1, "request held through ready");
+    r.clock();
+    r.set("xbus_ready", 0, 1);
+    r.set("xbus_data", 0, 64);
+    assert_eq!(r.get("xbus_req"), 0);
+}
+
+/// The three list placements in the executor's
+/// `a_list_runs_from_dmem_and_off_its_end`. On the board all three
+/// timed out at 0xa9 because the RDP fetched from RDRAM instead.
+#[test]
+fn xbus_lists_run_from_dmem_and_wrap() {
+    use n64::machine::Machine;
+    use n64::rsp::Host;
+
+    const FB: u32 = 0x1000;
+    let list: [u64; 7] = [
+        0x3f10_0007_0000_0000 | u64::from(FB), // 8 pixels wide, RGBA16
+        0x2d00_0000_0001_c01c,                 // scissor to (7,7)
+        0x2f30_0000_0000_0000,                 // fill mode
+        0x3700_0000_07c1_07c1,                 // fill colour
+        0x3601_c01c_0000_0000,                 // fill rectangle to (7,7)
+        0x2700_0000_0000_0000,                 // SYNC_PIPE
+        0x2900_0000_0000_0000,                 // SYNC_FULL
+    ];
+    let len = 8 * list.len() as u32;
+    for start in [0, 0x1000 - len, 0xff0] {
+        let mut r = Rdp::new(rdp_design());
+        let mut bus = Machine::with_rdram(&[], 0x2000).bus;
+        for (i, byte) in list.iter().flat_map(|w| w.to_be_bytes()).enumerate() {
+            bus.set_dmem(start + i as u32, byte);
+        }
+        for (reg, value) in [(3, 2), (0, start), (1, start + len)] {
+            bus.set_cop0(8 + reg, value);
+            r.port(true, reg, Some(value));
+        }
+        for current in (start..start + len).step_by(8) {
+            let at = xbus_request(&mut r, current);
+            let word = u64::from(bus.spmem_word(at)) << 32 | u64::from(bus.spmem_word(at + 4));
+            xbus_answer(&mut r, word);
+        }
+        assert!(r.settle(100), "from {start:#x}: list did not finish");
+        assert_eq!(r.get("irq"), 1, "SYNC_FULL from {start:#x}");
+        assert_eq!(r.port(false, 3, None), 0x81, "STATUS from {start:#x}");
+        assert_eq!(r.port(false, 2, None), start + len, "unwrapped CURRENT");
+        for reg in 0..4 {
+            assert_eq!(r.port(true, reg, None), bus.rdp.read(reg), "register {reg}");
+        }
+        // Exactly seven rows survive the scissor. The framebuffer still
+        // goes to RDRAM, including both ninth bits of each word.
+        assert_eq!(r.mem.len(), 56);
+        for addr in (FB..FB + 112).step_by(2) {
+            let word = u32::from(bus.rdram_byte(addr)) << 8 | u32::from(bus.rdram_byte(addr + 1));
+            let ninth = u32::from(bus.rdp.ninth(addr)) << 1 | u32::from(bus.rdp.ninth(addr + 1));
+            assert_eq!(r.mem[&(addr / 2)], ninth << 16 | word, "at {addr:#x}");
+        }
+    }
+}
+
+#[test]
+fn xbus_can_be_cleared_between_lists() {
+    let mut r = Rdp::new(rdp_design());
+    r.port(false, 3, Some(2));
+    r.port(false, 0, Some(0xff8));
+    r.port(false, 1, Some(0x1000));
+    // An uncontended RSP read answers two cycles after the grant.
+    for _ in 0..2 {
+        assert_eq!(r.get("xbus_req"), 1);
+        assert_eq!(r.get("xbus_addr"), 0x1ff);
+        r.clock();
+    }
+    xbus_answer(&mut r, 0x2900_0000_0000_0000);
+    assert!(r.settle(100));
+    assert_eq!(r.get("irq"), 1);
+    r.set("dp_clear", 1, 1);
+    r.clock();
+    r.set("dp_clear", 0, 1);
+    assert_eq!(r.get("irq"), 0);
+
+    // A second SYNC_FULL at CURRENT in RDRAM. Stop answering XBUS.
+    r.mem.insert(0x1000 / 2, 0x2900);
+    r.port(false, 3, Some(1));
+    r.port(false, 1, Some(0x1008));
+    assert!(r.settle(100));
+    assert_eq!(r.get("irq"), 1);
+    assert_eq!(r.port(false, 2, None), 0x1008);
+    assert_eq!(r.port(false, 3, None), 0x80);
+}
+
+#[test]
+fn xbus_stalled_fetch_survives_restore_and_list_replacement() {
+    const SYNC_FULL: u64 = 0x2900_0000_0000_0000;
+    let mut r = Rdp::new(rdp_design());
+    let ss = SaveState::of(&r);
+    r.port(false, 3, Some(2));
+    r.port(false, 0, Some(0xff8));
+    r.port(false, 1, Some(0x1000));
+    xbus_request(&mut r, 0xff8);
+    let pending = ss.save(&mut r);
+    xbus_answer(&mut r, SYNC_FULL);
+    assert!(r.settle(100));
+    assert_eq!(r.get("irq"), 1);
+
+    ss.restore(&mut r, &pending);
+    assert_eq!(r.get("xbus_req"), 1);
+    xbus_request(&mut r, 0xff8);
+    // The replacement has a different address and must ignore the old
+    // SYNC_FULL. CURRENT already belongs to the new list.
+    r.port(true, 0, Some(0x123450));
+    r.port(true, 1, Some(0x123460));
+    assert_eq!(r.port(false, 2, None), 0x123450);
+    assert_eq!(r.get("xbus_addr"), 0x1ff);
+    xbus_answer(&mut r, SYNC_FULL);
+    xbus_request(&mut r, 0x123450);
+    r.port(false, 3, Some(8)); // freeze after this word
+    xbus_answer(&mut r, 0);
+    assert!(r.settle(100));
+    assert_eq!(r.port(false, 2, None), 0x123458);
+    assert_eq!(r.get("xbus_req"), 0);
+    r.port(false, 3, Some(4 | 32)); // thaw and flush the remaining word
+    assert!(r.settle(100));
+    assert_eq!(r.port(false, 2, None), 0x123460);
+    assert_eq!(r.get("xbus_req"), 0);
+    assert_eq!(r.get("irq"), 0);
 }
 
 // ---------------------------------------------------------------------------
