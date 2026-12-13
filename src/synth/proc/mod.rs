@@ -64,8 +64,10 @@
 //! The formal engine samples one active edge per frame, before the
 //! non-blocking updates of that edge. Both rising and falling edges work
 //! provided the entire flattened module uses the same edge of the same
-//! input clock. The clock cannot double as data. Asynchronous resets,
-//! explicit sensitivity lists and unsupported timing are errors (`S0055`).
+//! input clock. The clock cannot double as data. Clocked blocking writes
+//! must stay local to their process because a read elsewhere can race a
+//! write at the same edge. Asynchronous resets, explicit sensitivity lists
+//! and unsupported timing are errors (`S0055`).
 
 mod assertions;
 mod exec;

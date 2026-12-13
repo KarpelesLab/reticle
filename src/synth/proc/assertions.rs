@@ -107,12 +107,13 @@ fn check_clocks(m: &Module) -> Result<(), &'static str> {
         if reads.contains(&edge.net) {
             return Err("the clock cannot also be read as data");
         }
-        if matches!(process.kind, ProcessKind::Sequential { .. })
-            && reads
-                .iter()
-                .any(|n| blocking.get(n).is_some_and(|writer| *writer != id))
+        // Even a combinational process can forward a blocking write
+        // to a second clocked process in the same simulation time slot.
+        if reads
+            .iter()
+            .any(|n| blocking.get(n).is_some_and(|writer| *writer != id))
         {
-            return Err("a blocking write races a read in another clocked process");
+            return Err("a clocked blocking write is read by another process");
         }
     }
     for assign in &m.assigns {
@@ -146,8 +147,15 @@ fn check_clocks(m: &Module) -> Result<(), &'static str> {
     let mut seen = BTreeSet::new();
     while let Some(id) = roots.pop() {
         if seen.insert(id) {
-            if m.expr(id).as_net() == Some(edge.net) {
-                return Err("the clock cannot also be read as data");
+            if let Some(net) = m.expr(id).as_net() {
+                if net == edge.net {
+                    return Err("the clock cannot also be read as data");
+                }
+                if blocking.contains_key(&net) {
+                    return Err(
+                        "a clocked blocking write is read by a continuous assignment or cell",
+                    );
+                }
             }
             roots.extend(operands(&m.expr(id).kind));
         }

@@ -324,6 +324,8 @@ fn reject_clocks_and_races_that_the_single_frame_model_cannot_represent() {
         "wire gated = clk & d; always @(posedge gated) assert (d);",
         "wire alias_clk = clk; always @(posedge clk) assert (alias_clk);",
         "always @(posedge clk) q = d; always @(posedge clk) assert (q == d);",
+        "wire x = q; always @(posedge clk) q = d; always @(posedge clk) assert (x == d);",
+        "reg x; always @* x = q; always @(posedge clk) q = d; always @(posedge clk) assert (x == d);",
     ] {
         let text = format!("module m(input clk, d, other, output reg q); {body} endmodule");
         let (design, diags) = synthesise(&text, true);
