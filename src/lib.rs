@@ -109,10 +109,8 @@ pub mod cache;
 #[cfg(feature = "viewer")]
 pub mod viewer;
 
-// Programming a board over USB. This is the one module with a
-// dependency (`rawusb`, optional, see `Cargo.toml`) and the one that
-// reaches outside the process at all; all but its `usb` submodule is
-// pure byte-shuffling, in the same sans-I/O shape as everything else.
+// Programming a board over USB. Only the `usb` submodule accesses a
+// device, via the optional `rawusb` dependency. The protocols are sans-I/O.
 #[cfg(feature = "program")]
 pub mod program;
 

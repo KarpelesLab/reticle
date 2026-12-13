@@ -2,11 +2,13 @@
 
 Rules that every change must follow. CI enforces most of them.
 
-- **No third-party crates.** Everything is written in-house. If you think
-  you need a dependency, you don't; write the piece you need.
-- **Sans-I/O library.** Nothing under `src/` except `src/bin/` touches the
-  filesystem, environment or network. Sources come in through
-  `source::SourceMap`; results are returned as values.
+- **Keep the default build dependency-free.** Implement new functionality
+  in-house. Optional dependencies must be sibling Karpeles Lab crates
+  justified in `Cargo.toml`. The existing exceptions are `rawusb` for
+  `program` and `compcol` for `apicula` and `icestorm`.
+- **Sans-I/O core.** Keep filesystem, environment and network access in
+  `src/bin/`. Sources come in through `source::SourceMap` and results are
+  returned as values. Only `src/program/usb.rs` talks to USB devices.
 - **Diagnostics, not panics.** User-facing problems go through
   `diag::Diagnostics` with a span. Panics are for internal invariants only.
 - **Every object has a span.** AST nodes and IR objects carry a
@@ -14,10 +16,11 @@ Rules that every change must follow. CI enforces most of them.
 - **Docs on everything public.** `missing_docs` is on. Module docs explain
   the design, not just the API.
 - **Lints are clean.** Run `tools/check.sh` (or `tools/check.sh quick` to
-  skip packaging and the MSRV check); it runs exactly what CI runs.
-  `unsafe_code` is forbidden. Building only with `--all-features` is not
-  enough: every stage must also compile on its own, which is what the
-  feature loop in that script checks.
+  skip packaging and the MSRV check). The local script and CI both run
+  `tools/check-features.sh` to check each stage on its own.
+- **Unsafe code is denied crate-wide.** Only `src/ffi` and `src/wasm`
+  opt back in for raw pointers at their ABI boundaries. Document the
+  safety invariant of every unsafe block there. See `src/lib.rs`.
 - **Tests with every feature.** Unit tests next to the code, golden-file
   tests under `testdata/` driven by `tests/`. A parser change comes with
   corpus additions.

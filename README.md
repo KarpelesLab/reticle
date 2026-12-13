@@ -5,8 +5,9 @@
 [![docs.rs](https://img.shields.io/docsrs/reticle)](https://docs.rs/reticle)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-A VHDL / Verilog compiler written **from scratch in Rust**, with no foreign
-code and no third-party crates.
+A VHDL / Verilog compiler written **from scratch in Rust**. The default
+build has no crate dependencies. Optional device support uses two sibling
+Karpeles Lab crates, `rawusb` and `compcol`.
 
 Reticle is intended to grow into one self-contained hardware toolchain:
 
@@ -98,11 +99,10 @@ reticle fpga --device xc7a35t-cpg236 \
     --bitstream sw_led.bit examples/basys3/sw_led.v
 ```
 
-Two designs built that way have reached a real Basys 3: `sw_led`, which a
-person watched follow two switches, and `blink.v`, a 100 MHz pad clock
-through a global buffer into twenty-six flip-flops, which a person
-watched blink at the rate it was written for. A carry chain still does
-not route.
+On a Basys 3, `sw_led` followed two switches and `blink.v` blinked at
+the expected rate using a 100 MHz pad clock, a global buffer and
+twenty-six flip-flops. A separate test, `carry_where.v`, checked all
+26 bits of a routed `CARRY4` chain against a control.
 [`docs/fpga-xray.md`](docs/fpga-xray.md) sets out exactly what is and is
 not established, and `docs/fpga.md` says the same for the rest of the
 7-series support.
@@ -160,10 +160,8 @@ undoes it, and there is no flash programming in the crate at all. The
 FTDI MPSSE encoding, the IEEE 1149.1 TAP state machine and the UG470
 configuration sequence are pure library code in `src/program` with no
 I/O and no `unsafe`, tested against a model TAP rather than against a
-board; only the transport touches a device. It is behind the `program`
-feature, off by default, because it is the one feature with a dependency
-(`rawusb`, a sibling Karpeles Lab crate with none of its own), so
-`cargo add reticle` still resolves to nothing.
+board. Only the USB transport touches a device. The optional `program`
+feature enables it through `rawusb`.
 
 It was proved first on a Basys 3, loaded with Project X-Ray's own
 Vivado-built harness bitstream, which asserts `DONE`.
@@ -268,10 +266,11 @@ typed at:
   [`ip/bus/n64_si`](ip/bus/n64_si). It boots a cartridge image through a
   boot stub written for the example, prints what the program writes to
   its debug port, scans out a framebuffer the program draws, plays its
-  samples and reads it a controller; **there is no RSP and no RDP yet,
-  and the picture is unfiltered**, and there is no game, boot ROM or
-  cartridge boot code of anybody else's. [`docs/n64.md`](docs/n64.md) is
-  the plan it is steps 3 to 5 of.
+  samples and reads a controller. The RSP and the first stage of the RDP
+  support display lists that fill rectangles and flat triangles. The
+  picture is unfiltered. Textures, shading, blending and depth remain
+  open. No game, third-party boot ROM or cartridge boot code is included.
+  See [`docs/n64.md`](docs/n64.md) for the plan through step 7.
 
 ### Somebody else's VHDL
 
@@ -312,11 +311,12 @@ cargo test
 ./target/release/reticle --help
 ```
 
-Every stage is a Cargo feature (`verilog`, `vhdl`, `sim`, `synth`, `fpga`,
-`asic`, `formal`, `lsp`, `cache`, `cli`); the default set is the frontends,
-simulator, synthesis and the CLI. See `Cargo.toml`.
-`asic`, `formal`, `lsp`, `viewer`, `cli`); the default set is the
-frontends, simulator, synthesis and the CLI. See `Cargo.toml`.
+The default features are `verilog`, `vhdl`, `sim`, `synth` and `cli`. The CLI
+also enables `formal`, `fpga`, `asic`, `timing`, `ip`, `lsp`, `cache` and
+`viewer`. Use `--no-default-features --features verilog` for a library
+with just the Verilog frontend. The `ffi` and `wasm` interfaces are optional,
+as are `program` for USB and `apicula` and `icestorm` for compressed device
+databases. See [`Cargo.toml`](Cargo.toml) for the feature definitions.
 
 ## Design principles
 
