@@ -45,10 +45,10 @@
 //! Initial `x` bits normally get independent values, including on matched
 //! registers. For two versions of one design, [`EquivOptions::couple_initial_x`]
 //! checks them from the same unknown starting bits on corresponding
-//! flip-flops. Each bit can still start at either value. The relation
-//! applies only to the initial state of a reset-based check. The induction
-//! step starts with free state, and every subsequent state comparison
-//! remains a property to prove.
+//! flip-flops and memory words. Each bit can still start at either value.
+//! This relation applies only at the start of a reset-based check. The
+//! induction step starts with free state, and every subsequent state
+//! comparison remains a property to prove.
 //!
 //! The sequential case does not sweep yet: its bounded search and
 //! induction solve the unrolled miter directly.
@@ -89,11 +89,13 @@ pub struct EquivOptions {
     /// Also require same-named state elements to stay equal.
     pub match_state_by_name: bool,
     /// Share a free initial bit when both sides explicitly initialise it
-    /// to `x` in same-named, same-width flip-flops. Use this only when
-    /// those names identify the same storage in two versions of a design.
-    /// Requires [`Self::match_state_by_name`] and [`InitMode::Reset`].
-    /// Inferred splits, memory state, `z` bits, and values loaded on a
-    /// later reset or clock edge remain independent. Defaults to false.
+    /// to `x` in same-named, same-width flip-flops or the same word of
+    /// same-named memories with identical dimensions and element types.
+    /// Use this only when those names identify the same storage in two
+    /// versions of a design. Requires [`Self::match_state_by_name`] and
+    /// [`InitMode::Reset`]. Inferred splits, clocked read ports, `z` bits,
+    /// and values loaded on a later reset or clock edge remain independent.
+    /// Defaults to false.
     pub couple_initial_x: bool,
     /// Conflicts allowed per SAT call before giving up.
     pub conflict_limit: Option<u64>,
@@ -245,7 +247,7 @@ pub struct Miter<'a> {
     /// Matched state slots, or parts of them: the name, the index in `a`
     /// and in `b`, and the bits of each compared (`lo` and how many).
     states: Vec<StatePair>,
-    /// Whether corresponding flip-flops share explicit initial X bits.
+    /// Whether corresponding state elements share explicit initial X bits.
     couple_initial_x: bool,
 }
 
@@ -450,6 +452,21 @@ impl<'a> Miter<'a> {
         out
     }
 
+    /// Matching trace labels alone cannot identify memory storage. A
+    /// register could also be named `mem[0]`, and two memories could
+    /// share a prefix of word names despite differing depths.
+    fn corresponding_state(&self, x: &StateSlot, y: &StateSlot) -> bool {
+        match (&x.kind, &y.kind) {
+            (StateKind::Dff(_), StateKind::Dff(_)) => x.name == y.name && x.width == y.width,
+            (StateKind::MemWord(ma, i), StateKind::MemWord(mb, j)) => {
+                let a = &self.a.module().memories[*ma];
+                let b = &self.b.module().memories[*mb];
+                i == j && a.name == b.name && a.size == b.size && a.elem == b.elem
+            }
+            _ => false,
+        }
+    }
+
     fn prefixed(prefix: &str, mut s: Signal) -> Signal {
         s.name = format!("{prefix}.{}", s.name);
         s
@@ -486,14 +503,7 @@ impl Transition for Miter<'_> {
             for pair in &self.states {
                 let x = &self.a.state_slots()[pair.a];
                 let y = &self.b.state_slots()[pair.b];
-                // Validation makes each DFF output name unique. A name
-                // resembling a split register is enough to try proving
-                // equality, but cannot establish shared initial state.
-                if x.name != y.name
-                    || x.width != y.width
-                    || !matches!(x.kind, StateKind::Dff(_))
-                    || !matches!(y.kind, StateKind::Dff(_))
-                {
+                if !self.corresponding_state(x, y) {
                     continue;
                 }
                 let (Some(left), Some(right)) = (&x.init, &y.init) else {
