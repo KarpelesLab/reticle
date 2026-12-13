@@ -42,6 +42,14 @@
 //! whether the outputs would have diverged later; the failing property's
 //! name says which register.
 //!
+//! Initial `x` bits normally get independent values, including on matched
+//! registers. For two versions of one design, [`EquivOptions::couple_initial_x`]
+//! checks them from the same unknown starting bits on corresponding
+//! flip-flops. Each bit can still start at either value. The relation
+//! applies only to the initial state of a reset-based check. The induction
+//! step starts with free state, and every subsequent state comparison
+//! remains a property to prove.
+//!
 //! The sequential case does not sweep yet: its bounded search and
 //! induction solve the unrolled miter directly.
 //!
@@ -66,6 +74,7 @@ use super::trace::Trace;
 use super::unroll::{InitMode, Transition};
 use crate::diag::{Diagnostic, Diagnostics};
 use crate::ir::{Design, ModuleId, PortDir};
+use crate::logic::Bit;
 
 /// Options of [`check_equivalent`].
 #[derive(Clone, Debug)]
@@ -79,6 +88,13 @@ pub struct EquivOptions {
     pub init: InitMode,
     /// Also require same-named state elements to stay equal.
     pub match_state_by_name: bool,
+    /// Share a free initial bit when both sides explicitly initialise it
+    /// to `x` in same-named, same-width flip-flops. Use this only when
+    /// those names identify the same storage in two versions of a design.
+    /// Requires [`Self::match_state_by_name`] and [`InitMode::Reset`].
+    /// Inferred splits, memory state, `z` bits, and values loaded on a
+    /// later reset or clock edge remain independent. Defaults to false.
+    pub couple_initial_x: bool,
     /// Conflicts allowed per SAT call before giving up.
     pub conflict_limit: Option<u64>,
     /// Options of the bit-blaster.
@@ -94,6 +110,7 @@ impl Default for EquivOptions {
             max_k: 10,
             init: InitMode::Reset,
             match_state_by_name: true,
+            couple_initial_x: false,
             conflict_limit: None,
             blast: BlastOptions::default(),
             engine: EquivEngine::default(),
@@ -228,6 +245,8 @@ pub struct Miter<'a> {
     /// Matched state slots, or parts of them: the name, the index in `a`
     /// and in `b`, and the bits of each compared (`lo` and how many).
     states: Vec<StatePair>,
+    /// Whether corresponding flip-flops share explicit initial X bits.
+    couple_initial_x: bool,
 }
 
 /// A state element of one side matched with one of the other, or with
@@ -408,6 +427,7 @@ impl<'a> Miter<'a> {
             shared,
             outputs,
             states,
+            couple_initial_x: false,
         })
     }
 
@@ -457,6 +477,37 @@ impl Transition for Miter<'_> {
             s
         }));
         slots
+    }
+
+    fn initial_state(&self, cnf: &mut CnfBuilder, mode: InitMode) -> Vec<Vec<Lit>> {
+        let mut a = self.a.initial_state(cnf, mode);
+        let mut b = self.b.initial_state(cnf, mode);
+        if self.couple_initial_x && mode == InitMode::Reset {
+            for pair in &self.states {
+                let x = &self.a.state_slots()[pair.a];
+                let y = &self.b.state_slots()[pair.b];
+                // Validation makes each DFF output name unique. A name
+                // resembling a split register is enough to try proving
+                // equality, but cannot establish shared initial state.
+                if x.name != y.name
+                    || x.width != y.width
+                    || !matches!(x.kind, StateKind::Dff(_))
+                    || !matches!(y.kind, StateKind::Dff(_))
+                {
+                    continue;
+                }
+                let (Some(left), Some(right)) = (&x.init, &y.init) else {
+                    continue;
+                };
+                for bit in 0..x.width {
+                    if left.bit(bit) == Bit::X && right.bit(bit) == Bit::X {
+                        b[pair.b][bit as usize] = a[pair.a][bit as usize];
+                    }
+                }
+            }
+        }
+        a.extend(b);
+        a
     }
 
     fn blast_frame(&self, cnf: &mut CnfBuilder, state: Option<&[Vec<Lit>]>) -> BlastedFrame {
@@ -572,13 +623,14 @@ pub fn check_equivalent(
     };
     diags.append(&mut ba.diagnostics().clone());
     diags.append(&mut bb.diagnostics().clone());
-    let miter = match Miter::new(&ba, &bb, options.match_state_by_name) {
+    let mut miter = match Miter::new(&ba, &bb, options.match_state_by_name) {
         Ok(m) => m,
         Err(mut d) => {
             diags.append(&mut d);
             return unknown(diags);
         }
     };
+    miter.couple_initial_x = options.couple_initial_x;
     let (ma, mb) = (design.module(a), design.module(b));
 
     if !miter.is_sequential() {
@@ -982,6 +1034,141 @@ mod tests {
         assert_eq!(trace.len(), 10);
         assert_eq!(trace.frames[9].outputs[0].1.to_u64(), Some(9));
         assert_eq!(trace.frames[9].outputs[1].1.to_u64(), Some(10));
+    }
+
+    /// One selected bit of a register with constant next state.
+    fn partial(name: &str, net: &str, init: &str, data: &str, bit: u32) -> Module {
+        let mut b = ModuleBuilder::new(name, span());
+        let init = Logic::parse_verilog(init).unwrap();
+        let clk = b.input("clk", Type::bit());
+        let q = b.add_net(net, Type::bits(init.width()));
+        b.net_attr(q, "init", init);
+        let y = b.output("y", Type::bit());
+        let qv = b.net(q);
+        let out = b.slice(qv, bit, bit);
+        b.assign(y, out);
+        let clk = b.net(clk);
+        let data = b.constant(Logic::parse_verilog(data).unwrap());
+        b.cell(
+            "ff",
+            CellKind::Dff {
+                clk_pos: true,
+                has_enable: false,
+                reset: None,
+            },
+            vec![("clk".into(), clk), ("d".into(), data)],
+            vec![("q".into(), q)],
+        );
+        b.finish()
+    }
+
+    fn compare(a: Module, b: Module, opts: &EquivOptions) -> EquivOutcome {
+        let (design, ids) = design(vec![a, b]);
+        let report = check_equivalent(&design, ids[0], ids[1], opts);
+        assert!(!report.diags.has_errors(), "{:?}", report.diags);
+        report.outcome
+    }
+
+    #[test]
+    fn a_shared_initial_x_is_optional_and_only_applies_at_reset() {
+        // Both outputs expose the known high bit. The independent low
+        // bits can still violate the extra state equality at frame 0.
+        let check = |options: &EquivOptions| {
+            compare(
+                partial("a", "q", "2'b1x", "2'b00", 1),
+                partial("b", "q", "2'b1x", "2'b00", 1),
+                options,
+            )
+        };
+        let mut opts = EquivOptions::default();
+        assert!(
+            matches!(check(&opts), EquivOutcome::Different { frame: 0, properties, .. } if properties == ["state q"])
+        );
+        opts.couple_initial_x = true;
+        assert_eq!(
+            check(&opts),
+            EquivOutcome::Equivalent(EquivProof::Induction { k: 1 })
+        );
+        for init in [InitMode::Zero, InitMode::Free] {
+            opts.init = init;
+            assert!(matches!(
+                check(&opts),
+                EquivOutcome::Different { frame: 0, .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn sharing_does_not_hide_different_initial_bits_or_outputs() {
+        let opts = EquivOptions {
+            couple_initial_x: true,
+            ..EquivOptions::default()
+        };
+        for (left, right, bit_a, bit_b) in [
+            ("2'b1x", "2'b0x", 1, 1), // known mismatch
+            ("2'b1x", "2'b11", 0, 0), // only one side is X
+            ("2'b10", "2'b1x", 0, 0),
+            ("2'b1z", "2'b1z", 0, 0), // high impedance
+            ("2'bxx", "2'bxx", 0, 1), // different output wiring
+        ] {
+            let result = compare(
+                partial("a", "q", left, "2'b00", bit_a),
+                partial("b", "q", right, "2'b00", bit_b),
+                &opts,
+            );
+            assert!(
+                matches!(&result, EquivOutcome::Different { frame: 0, properties, .. } if properties.iter().any(|p| p == "y")),
+                "{left}, {right}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn coupling_requires_exact_matched_registers() {
+        let mut opts = EquivOptions {
+            couple_initial_x: true,
+            ..EquivOptions::default()
+        };
+        let check = |rhs: Module, opts: &EquivOptions| {
+            compare(partial("a", "q", "2'b1x", "2'b00", 0), rhs, opts)
+        };
+        for rhs in [
+            partial("b", "r", "2'b1x", "2'b00", 0),
+            partial("b", "q", "1'bx", "1'b0", 0),
+            partial("b", "q$0", "1'bx", "1'b0", 0),
+        ] {
+            assert!(matches!(
+                check(rhs, &opts),
+                EquivOutcome::Different { frame: 0, .. }
+            ));
+        }
+        opts.match_state_by_name = false;
+        assert!(matches!(
+            check(partial("b", "q", "2'b1x", "2'b00", 0), &opts),
+            EquivOutcome::Different { frame: 0, .. }
+        ));
+    }
+
+    #[test]
+    fn the_inductive_step_and_later_x_values_stay_free() {
+        // With a depth-zero bounded check only induction can see the
+        // first step. Sharing free state there could yield a k=0 proof.
+        let opts = EquivOptions {
+            couple_initial_x: true,
+            depth: 0,
+            ..EquivOptions::default()
+        };
+        for (left, right) in [("1'b0", "1'b1"), ("1'bx", "1'bx")] {
+            let result = compare(
+                partial("a", "q", "1'bx", left, 0),
+                partial("b", "q", "1'bx", right, 0),
+                &opts,
+            );
+            assert!(
+                matches!(&result, EquivOutcome::Different { frame: 1, .. }),
+                "{result:?}"
+            );
+        }
     }
 
     #[test]

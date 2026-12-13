@@ -55,6 +55,14 @@ pub trait Transition {
     /// The state elements, in the order [`BlastedFrame::state`] uses.
     fn state_slots(&self) -> Vec<StateSlot>;
 
+    /// Builds frame zero's state in slot order. The default gives every
+    /// free bit its own literal. A miter can share selected initial bits
+    /// between designs. [`InitMode::Free`] must leave all bits independent
+    /// because the induction step starts from arbitrary state.
+    fn initial_state(&self, cnf: &mut CnfBuilder, mode: InitMode) -> Vec<Vec<Lit>> {
+        initial_state(cnf, &self.state_slots(), mode)
+    }
+
     /// Encodes one frame; `state` supplies the current-state literals
     /// (one vector per slot) or, when `None`, leaves them free.
     fn blast_frame(&self, cnf: &mut CnfBuilder, state: Option<&[Vec<Lit>]>) -> BlastedFrame;
@@ -106,8 +114,7 @@ impl<'t> Unrolling<'t> {
     /// Encodes frame 0 of `system` with its initial state per `mode`.
     pub fn new(system: &'t dyn Transition, mode: InitMode) -> Unrolling<'t> {
         let mut cnf = CnfBuilder::new();
-        let slots = system.state_slots();
-        let init = initial_state(&mut cnf, &slots, mode);
+        let init = system.initial_state(&mut cnf, mode);
         let frame = system.blast_frame(&mut cnf, Some(&init));
         let mut u = Unrolling {
             system,
