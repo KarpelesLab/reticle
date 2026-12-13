@@ -19,7 +19,7 @@ use crate::synth::util::{FreshNames, add_wire_in};
 /// mistake a module missing its assertions for a successful proof.
 /// Returns whether a dependency check is needed after process lowering.
 pub(super) fn validate(m: &Module, diags: &mut Diagnostics) -> Result<bool, super::Failed> {
-    let clocks = if super::has_clocked_assertions(m) {
+    let clocks = if super::AssertionScope::of(m).needs_check() {
         check_clocks(m, diags)
     } else {
         Ok(false)
@@ -34,13 +34,13 @@ pub(super) fn validate(m: &Module, diags: &mut Diagnostics) -> Result<bool, supe
         let Some(first) = assertions.next() else {
             continue;
         };
-        let result = match process.kind {
-            ProcessKind::Sequential { .. } => clocks.and_then(|_| check(m, true, &statements)),
+        let result = clocks.and_then(|_| match process.kind {
+            ProcessKind::Sequential { .. } => check(m, true, &statements),
             // The executor checks explicit sensitivity against the
             // actual reads after substituting blocking temporaries.
             ProcessKind::Comb | ProcessKind::Sensitive(_) => check(m, false, &statements),
             _ => Err("expected a combinational process or a single clock edge"),
-        };
+        });
         if let Err(reason) = result {
             let mut diagnostic =
                 Diagnostic::error(format!("cannot lower immediate assertion: {reason}"))
@@ -53,11 +53,10 @@ pub(super) fn validate(m: &Module, diags: &mut Diagnostics) -> Result<bool, supe
             valid = false;
         }
     }
-    if valid {
-        Ok(clocks.unwrap_or(false))
-    } else {
-        Err(super::Failed)
+    if !valid {
+        return Err(super::Failed);
     }
+    clocks.map_err(|_| super::Failed)
 }
 
 /// One frame has one simultaneous state update. Clock polarity and clock

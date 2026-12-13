@@ -104,14 +104,55 @@ use crate::synth::{Pass, PassStats, SynthOptions};
 
 use exec::{En, Exec, Failed, Flow, HOLD, MemWrite, Mode, SId};
 
-/// Whether lowering this module needs to inspect clock dependencies across its hierarchy.
-pub(crate) fn has_clocked_assertions(m: &Module) -> bool {
-    m.processes
-        .values()
-        .any(|p| matches!(p.kind, ProcessKind::Sequential { .. }) && has_assertions(p))
+/// A combinational assertion can still compare state on opposite edges.
+/// Count clocked sites up to two while walking the hierarchy. Only after
+/// inlining can we tell which input clock each instance actually uses.
+#[derive(Clone, Copy, Default)]
+pub(super) struct AssertionScope {
+    assertions: bool,
+    clocked: bool,
+    sites: usize,
 }
 
-fn has_assertions(process: &Process) -> bool {
+impl AssertionScope {
+    pub(super) fn of(m: &Module) -> Self {
+        let mut scope = Self::default();
+        for p in m.processes.values() {
+            let clocked = matches!(p.kind, ProcessKind::Sequential { .. });
+            if has_assertions(p) {
+                scope.assertions = true;
+                scope.clocked |= clocked;
+            }
+            scope.sites += usize::from(clocked);
+        }
+        scope.sites += m
+            .cells
+            .values()
+            .filter(|cell| {
+                matches!(
+                    cell.kind,
+                    CellKind::Dff { .. }
+                        | CellKind::MemRdPort { clocked: true, .. }
+                        | CellKind::MemWrPort { clocked: true, .. }
+                )
+            })
+            .take(2)
+            .count();
+        scope
+    }
+
+    pub(super) fn include(&mut self, child: Self) {
+        self.assertions |= child.assertions;
+        self.clocked |= child.clocked;
+        self.sites = (self.sites + child.sites).min(2);
+    }
+
+    pub(super) fn needs_check(self) -> bool {
+        self.clocked || (self.assertions && self.sites > 1)
+    }
+}
+
+pub(super) fn has_assertions(process: &Process) -> bool {
     let mut found = false;
     walk_block(&process.body, &mut |s| {
         found |= matches!(s.kind, crate::ir::StmtKind::Assert { .. })

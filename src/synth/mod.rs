@@ -166,8 +166,9 @@ pub struct SynthOptions {
     /// How state registers are re-encoded.
     pub fsm_encoding: FsmEncoding,
     /// Reserved for general flattening. Ordinary synthesis preserves
-    /// boundaries. Clocked assertion checks require inlining regardless
-    /// of this flag and reject explicit `keep_hierarchy` boundaries.
+    /// boundaries. Checking clocked assertions or possible multi-clock
+    /// dependencies requires inlining regardless of this flag and rejects
+    /// explicit `keep_hierarchy` boundaries.
     pub keep_hierarchy: bool,
     /// Upper bound on optimisation-loop iterations.
     pub max_iterations: u32,
@@ -370,7 +371,11 @@ fn run_pass(
 /// are still visible. Parent connections can make a monitor read a
 /// different domain even if its own module only names one clock.
 fn inline_clocked_assertions(design: &mut Design, diags: &mut Diagnostics) -> bool {
-    if !design.modules.values().any(proc::has_clocked_assertions) {
+    if !design
+        .modules
+        .values()
+        .any(|m| m.processes.values().any(proc::has_assertions))
+    {
         return true;
     }
     let order = match design.topological_order() {
@@ -384,17 +389,19 @@ fn inline_clocked_assertions(design: &mut Design, diags: &mut Diagnostics) -> bo
             return false;
         }
     };
-    // Children come first, so an inlined descendant's checks are
-    // already visible in its parent. Leave unrelated subtrees alone.
+    // Count instances, not unique child modules. Two instances of one
+    // register module can use entirely different parent clocks.
+    let mut scopes = vec![proc::AssertionScope::default(); design.modules.len()];
     for id in order {
         let module = &design.modules[id];
-        if module.instances.is_empty()
-            || !(proc::has_clocked_assertions(module)
-                || design
-                    .children(id)
-                    .iter()
-                    .any(|child| proc::has_clocked_assertions(&design.modules[*child])))
-        {
+        let mut scope = proc::AssertionScope::of(module);
+        for inst in module.instances.values() {
+            if let Some(child) = inst.module.id() {
+                scope.include(scopes[child.index()]);
+            }
+        }
+        scopes[id.index()] = scope;
+        if module.instances.is_empty() || !scope.needs_check() {
             continue;
         }
         if let Err(mut errors) = design.flatten(id, &crate::ir::FlattenOptions::default()) {

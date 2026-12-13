@@ -477,3 +477,62 @@ fn reject_dependencies_across_domains_before_optimisation() {
         assert!(!design.module(design.top.unwrap()).processes.is_empty());
     }
 }
+
+#[test]
+fn a_memory_read_inherits_the_write_clock_including_its_edge() {
+    let source = "module m(input clk, other, a);
+        reg words [0:1];
+        initial begin words[0] = 0; words[1] = 0; end
+        always @(negedge other) words[a] <= 1;
+        wire q = words[a];
+        always @(posedge clk) assert (a == a);
+        always @(negedge other) assert (!q);
+    endmodule";
+    let (design, diags) = synthesise(source, true);
+    assert!(!diags.has_errors(), "{diags:?}");
+    let report = bmc(&design, design.top.unwrap(), &BmcOptions::default());
+    assert_eq!(report.assert_count, 2);
+    assert!(
+        matches!(report.outcome, BmcOutcome::Failed { frame: 1, .. }),
+        "{report:?}"
+    );
+
+    for edge in ["posedge clk", "posedge other"] {
+        let source = source.replace("negedge other) assert", &format!("{edge}) assert"));
+        let (_, diags) = synthesise(&source, true);
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.is_error() && d.code == Some("S0055")),
+            "{edge}: {diags:?}"
+        );
+    }
+}
+
+#[test]
+fn combinational_assertions_cannot_compare_independent_clock_samples() {
+    for source in [
+        "module m(input clk, d, output reg p, q);
+            always @(posedge clk) p <= d;
+            always @(negedge clk) q <= d;
+            always_comb assert (p == q);
+        endmodule",
+        "module ff(input clk, d, output reg q);
+            always @(posedge clk) q <= d;
+         endmodule
+         module m(input a, b, d);
+            wire p, q;
+            ff u(a, d, p);
+            ff v(b, d, q);
+            always_comb assert (p == q);
+         endmodule",
+    ] {
+        let (_, diags) = synthesise(source, true);
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.is_error() && d.code == Some("S0055")),
+            "{source}: {diags:?}"
+        );
+    }
+}
