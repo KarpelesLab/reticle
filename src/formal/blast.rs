@@ -619,10 +619,12 @@ impl<'a> Blaster<'a> {
                         );
                     }
                     let net = &m.nets[q];
-                    let init = reset
-                        .as_ref()
-                        .map(|r| r.value.clone())
-                        .or_else(|| net.init_value());
+                    // A constant update under a guard can become a
+                    // synchronous reset. Its value describes the next
+                    // edge, never a replacement for an explicit start.
+                    let init = net
+                        .init_value()
+                        .or_else(|| reset.as_ref().map(|r| r.value.clone()));
                     self.push_state(
                         StateSlot {
                             name: net.name.to_string(),

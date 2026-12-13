@@ -1177,8 +1177,10 @@ fn synth_key(elaboration: CacheKey, options: &crate::synth::SynthOptions) -> Cac
         .flag("files", options.files.is_some());
     // A proof from matching starting values cannot satisfy a request
     // for a proof from independently chosen initial X bits.
-    if options.verify_equivalence && options.couple_initial_x {
-        builder.flag("couple-initial-x", true);
+    if options.verify_equivalence {
+        // Retire proofs that used reset values ahead of explicit init.
+        builder.flag("explicit-init-first", true);
+        builder.flag("couple-initial-x", options.couple_initial_x);
     }
     // Folded in only when on, so that every key made before it existed is
     // the key it was.

@@ -215,6 +215,12 @@ Running `reticle verify --lower-assertions --expect-asserts 1 sampled.sv`
 finds a failure at frame 1. With `en` high on two successive edges, the
 first assertion sees zero and the second sees one. Each frame represents
 one active edge. The value of the clock input in the trace is immaterial.
+
+In the default `--init reset` mode and in `--init zero`, a flip-flop starts
+at its explicit initial value when present. Otherwise its reset value
+supplies the starting state if available. A reset asserted at an edge
+affects the next frame. Use `--init free` to leave all starting bits free.
+
 All clocked logic must use the same edge of one input clock. Both rising
 and falling edges work. Asynchronous resets, generated clocks, reading
 the clock as data and sharing a clocked blocking write with another

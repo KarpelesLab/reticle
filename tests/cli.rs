@@ -1609,6 +1609,50 @@ fn timing_survives_a_combinational_loop() {
 }
 
 #[test]
+fn verify_samples_explicit_init_before_a_guarded_constant_update() {
+    let dir = scratch("verify_first_sample");
+    let source = dir.join("sampled.sv");
+    std::fs::write(
+        &source,
+        "module sampled(input clk, input en, output reg q);
+           initial q = 1'b0;
+           always @(posedge clk) begin
+             if (en) begin
+               q <= 1'b1;
+               assert (!q) else $error(\"expected zero\");
+             end
+           end
+         endmodule",
+    )
+    .unwrap();
+    let file = source.to_str().unwrap();
+    let netlist = dir.join("sampled.rtl");
+    let saved = netlist.to_str().unwrap();
+    let (code, _, stderr) = run(&[
+        "synth",
+        "--lower-assertions",
+        "--verify",
+        "--output",
+        saved,
+        file,
+    ]);
+    assert_eq!(code, 0, "{stderr}");
+    for (init, frame) in [("reset", 1), ("zero", 1), ("free", 0)] {
+        for command in [
+            vec!["verify", "--init", init, "--lower-assertions", file],
+            vec!["verify", "--init", init, saved],
+        ] {
+            let (code, stdout, stderr) = run(&command);
+            assert_eq!(code, 1, "{command:?}: {stdout}{stderr}");
+            assert!(
+                stdout.contains(&format!("violated at frame {frame}")),
+                "{command:?}: {stdout}{stderr}"
+            );
+        }
+    }
+}
+
+#[test]
 fn vhdl_reports_do_not_turn_into_false_assertions_in_the_cli_or_cache() {
     let dir = scratch("verify_report");
     let source = dir.join("status.vhd");

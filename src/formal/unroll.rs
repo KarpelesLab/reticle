@@ -32,7 +32,9 @@ use super::sat::{Lit, SolveResult, Solver, Stats};
 use super::trace::Trace;
 use crate::logic::Logic;
 
-/// How the state at frame 0 is constrained.
+/// How the state at frame 0 is constrained. In both reset and zero
+/// modes an explicit `init` takes precedence over a flip-flop's reset
+/// value. Reset inputs still affect the next state at every edge.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum InitMode {
     /// Reset values and `init` attributes where the design has them; the
