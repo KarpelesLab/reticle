@@ -247,6 +247,19 @@ impl<'a> Lowerer<'a, '_> {
             },
             Some(ast::Sensitivity::Names(names)) => {
                 if let Some(shape) = self.clocked_shape(&p.statements) {
+                    // Normalisation erases the sensitivity list. A clock
+                    // absent from it cannot trigger the sampled process.
+                    if self.cx.opts.lower_assertions
+                        && let ProcessKind::Sequential { clocks, .. } = &shape.kind
+                        && clocks
+                            .iter()
+                            .any(|edge| !names.iter().any(|n| self.signal_net(n) == Some(edge.net)))
+                    {
+                        self.unsupported(
+                            p.span,
+                            "a clock missing from the process sensitivity list",
+                        );
+                    }
                     return shape;
                 }
                 let nets: Vec<NetId> = names.iter().filter_map(|n| self.signal_net(n)).collect();

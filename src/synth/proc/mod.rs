@@ -66,8 +66,9 @@
 //! provided the entire flattened module uses the same edge of the same
 //! input clock. The clock cannot double as data. Clocked blocking writes
 //! must stay local to their process because a read elsewhere can race a
-//! write at the same edge. Asynchronous resets, explicit sensitivity lists
-//! and unsupported timing are errors (`S0055`).
+//! write at the same edge. Explicit combinational sensitivity lists must
+//! cover the inputs read on every path. Incomplete lists, asynchronous
+//! resets and unsupported timing are errors (`S0055`).
 
 mod assertions;
 mod exec;
@@ -94,16 +95,17 @@ use exec::{En, Exec, Failed, Flow, HOLD, MemWrite, Mode, SId};
 
 /// Whether lowering this module needs a single clock across its hierarchy.
 pub(crate) fn has_clocked_assertions(m: &Module) -> bool {
-    m.processes.values().any(|p| {
-        if !matches!(p.kind, ProcessKind::Sequential { .. }) {
-            return false;
-        }
-        let mut found = false;
-        walk_block(&p.body, &mut |s| {
-            found |= matches!(s.kind, crate::ir::StmtKind::Assert { .. })
-        });
-        found
-    })
+    m.processes
+        .values()
+        .any(|p| matches!(p.kind, ProcessKind::Sequential { .. }) && has_assertions(p))
+}
+
+fn has_assertions(process: &Process) -> bool {
+    let mut found = false;
+    walk_block(&process.body, &mut |s| {
+        found |= matches!(s.kind, crate::ir::StmtKind::Assert { .. })
+    });
+    found
 }
 
 /// The process-lowering pass; see the module docs.
@@ -159,7 +161,11 @@ impl Pass for ProcLower {
         let mut properties = Vec::new();
         let mut inverted_clocks = BTreeMap::new();
         for (i, process) in processes.values().enumerate() {
-            if let ProcessKind::Sensitive(nets) = &process.kind {
+            // Assertion processes get a stricter check during execution,
+            // where blocking temporaries are distinguishable from inputs.
+            if let ProcessKind::Sensitive(nets) = &process.kind
+                && !(self.lower_assertions && has_assertions(process))
+            {
                 let missing: Vec<String> = reads[i]
                     .iter()
                     .filter(|n| !nets.contains(n))
@@ -320,17 +326,35 @@ impl Ctx<'_> {
         // in a combinational netlist. Do not turn that into a proof.
         if mode == Mode::Comb
             && let Some(&(_, at)) = exec.assertions.as_deref().and_then(|a| a.first())
-            && let Some(net) = exec
+        {
+            let reason = if let Some(net) = exec
                 .blocking
                 .keys()
                 .find(|n| exec.read_unassigned.contains(n))
-        {
-            let name = exec.m.nets[*net].name.clone();
-            exec.rollback();
-            exec.diags.push(Diagnostic::error(format!(
-                "cannot lower immediate assertion: `{name}` can be read before its first assignment"
-            )).with_code("S0055").with_span(at));
-            return Err(Failed);
+            {
+                Some(format!(
+                    "`{}` can be read before its first assignment",
+                    exec.m.nets[*net].name
+                ))
+            } else if let ProcessKind::Sensitive(nets) = &process.kind
+                && let Some(net) = exec.read_unassigned.iter().find(|n| !nets.contains(n))
+            {
+                Some(format!(
+                    "`{}` is missing from the sensitivity list",
+                    exec.m.nets[*net].name
+                ))
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                exec.rollback();
+                exec.diags.push(
+                    Diagnostic::error(format!("cannot lower immediate assertion: {reason}"))
+                        .with_code("S0055")
+                        .with_span(at),
+                );
+                return Err(Failed);
+            }
         }
         if !exec.dropped.is_empty() {
             let what: BTreeSet<&str> = exec.dropped.iter().map(|(_, w)| *w).collect();

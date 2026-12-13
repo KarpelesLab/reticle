@@ -35,10 +35,10 @@ pub(super) fn validate(m: &Module, diags: &mut Diagnostics) -> bool {
         };
         let result = match process.kind {
             ProcessKind::Sequential { .. } => clocks.and_then(|()| check(m, true, &statements)),
-            ProcessKind::Comb => check(m, false, &statements),
-            _ => Err(
-                "expected a combinational process with implicit sensitivity or a single clock edge",
-            ),
+            // The executor checks explicit sensitivity against the
+            // actual reads after substituting blocking temporaries.
+            ProcessKind::Comb | ProcessKind::Sensitive(_) => check(m, false, &statements),
+            _ => Err("expected a combinational process or a single clock edge"),
         };
         if let Err(reason) = result {
             let mut diagnostic =

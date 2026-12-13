@@ -53,6 +53,8 @@ fn concurrent_guarded_and_clocked_assertions_become_properties() {
             true,
         ),
         ("process(all) begin assert a = '0'; end process;", true),
+        ("process(a) begin assert a = '0'; end process;", true),
+        ("process(a) begin assert a = a; end process;", false),
         (
             "process(all) begin if a = '1' then assert a = '1'; end if; end process;",
             false,
@@ -128,6 +130,10 @@ fn unsupported_severities_and_simulation_timing_are_diagnosed() {
             "postponed",
         ),
         ("assert a'event;", "timing"),
+        (
+            "process(sev) begin if a'event and a = '1' then assert false; end if; end process;",
+            "sensitivity list",
+        ),
         (
             "process(all) begin if a'event then assert true; end if; end process;",
             "timing",

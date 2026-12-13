@@ -90,11 +90,40 @@ fn each_assertion_observes_the_blocking_value_at_its_statement() {
 }
 
 #[test]
+fn explicit_sensitivity_covers_guards_and_inputs_but_need_not_list_temporaries() {
+    let source = "module m(input a, en, output reg y);
+        always @(a or en) begin
+            y = ~a;
+            if (en) assert (y != a);
+        end
+    endmodule";
+    let (design, diags) = synthesise(source, true);
+    assert!(diags.is_empty(), "{diags:?}");
+    assert_eq!(check(&design).assert_count, 1);
+    assert!(matches!(check(&design).outcome, BmcOutcome::Safe { .. }));
+    for sensitivity in ["a", "en"] {
+        let (design, diags) = synthesise(&source.replace("a or en", sensitivity), true);
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.code == Some("S0055") && d.message.contains("sensitivity list")),
+            "{diags:?}"
+        );
+        assert!(!design.top_module().unwrap().processes.is_empty());
+    }
+    let fails = "module m(input a); always @(a) assert (a); endmodule";
+    assert!(matches!(
+        checked(fails, 1),
+        BmcOutcome::Failed { frame: 0, .. }
+    ));
+}
+
+#[test]
 fn unsupported_processes_diagnose_the_assertion_instead_of_dropping_it() {
     for body in [
         "initial assert (a);",
         "always @(posedge a) assert (a);",
-        "always @(a) assert (a);",
+        "always @(a) assert (y);",
         "always @* begin if (a) y = a; assert (y); end",
         "always @* begin y <= a; assert (a); end",
         "always @* begin assert (y); y = a; end",
