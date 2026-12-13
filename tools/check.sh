@@ -40,14 +40,7 @@ cargo test --all-features
 # `cli` alone is what catches the binary using a module its feature does not
 # enable.
 step "Each feature alone"
-for f in "" verilog vhdl sim synth formal fpga asic timing ip lsp cache viewer ffi wasm cli program apicula icestorm; do
-    printf '  features=%s\n' "${f:-none}"
-    if [ -z "$f" ]; then
-        cargo clippy --no-default-features --all-targets -- -D warnings
-    else
-        cargo clippy --no-default-features --features "$f" --all-targets -- -D warnings
-    fi
-done
+bash tools/check-features.sh
 
 step "Tests (no default features)"
 cargo test --no-default-features

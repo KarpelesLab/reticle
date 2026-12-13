@@ -81,17 +81,7 @@ jobs:
       # `--all-targets` matters here, since an unguarded integration test is
       # the usual way this regresses.
       - name: Each feature alone
-        run: |
-          set -e
-          for f in "" verilog vhdl sim synth formal fpga asic timing ip lsp cache viewer ffi wasm cli; do
-            echo "::group::features=${f:-none}"
-            if [ -z "$f" ]; then
-              cargo clippy --no-default-features --all-targets -- -D warnings
-            else
-              cargo clippy --no-default-features --features "$f" --all-targets -- -D warnings
-            fi
-            echo "::endgroup::"
-          done
+        run: bash tools/check-features.sh
 
       - name: Tests without default features
         run: cargo test --no-default-features
