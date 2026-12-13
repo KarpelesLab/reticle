@@ -309,13 +309,19 @@ impl Attrs {
     /// The keep attribute this object carries, as the name that was
     /// written and whether it is on; `None` when it carries none.
     ///
-    /// The written name is returned rather than a canonical one so a
-    /// diagnostic can quote what the source said.
+    /// Return the first enabled spelling for diagnostics. If every spelling
+    /// is disabled, return the first one written.
     pub fn keep_attr(&self) -> Option<(&Name, bool)> {
-        self.items
-            .iter()
-            .find(|(k, _)| is_keep_attr(k.as_str()))
-            .map(|(k, v)| (k, v.is_truthy()))
+        let mut disabled = None;
+        for (name, value) in &self.items {
+            if is_keep_attr(name.as_str()) {
+                if value.is_truthy() {
+                    return Some((name, true));
+                }
+                disabled.get_or_insert((name, false));
+            }
+        }
+        disabled
     }
 
     /// True when any spelling in [`KEEP_ATTRS`] is present and on: the
@@ -396,6 +402,27 @@ mod tests {
         // A non-boolean flag still counts as set from its text.
         attrs.set("ram_style", "block");
         assert!(attrs.is_set("ram_style"));
+    }
+
+    #[test]
+    fn an_enabled_keep_wins_over_a_disabled_alias_in_either_order() {
+        for pair in [
+            [("keep", "off"), ("DONT_TOUCH", "true")],
+            [("DONT_TOUCH", "true"), ("keep", "off")],
+        ] {
+            let mut attrs: Attrs = pair.into_iter().collect();
+            assert!(attrs.is_kept());
+            assert_eq!(
+                attrs.keep_attr().map(|(k, on)| (k.as_str(), on)),
+                Some(("DONT_TOUCH", true))
+            );
+            attrs.set("DONT_TOUCH", "false");
+            assert!(!attrs.is_kept());
+            assert_eq!(
+                attrs.keep_attr().map(|(k, on)| (k.as_str(), on)),
+                Some((pair[0].0, false))
+            );
+        }
     }
 
     #[test]

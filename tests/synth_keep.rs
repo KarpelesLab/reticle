@@ -140,6 +140,8 @@ fn every_spelling_keeps_a_register_nothing_reads() {
         "noprune",
         "syn_keep",
         "syn_preserve",
+        r#"keep = "false", dont_touch = "true""#,
+        r#"dont_touch = "true", keep = "false""#,
     ] {
         let (design, _, _) = build(&format!(
             "module m(input clk, input d);
