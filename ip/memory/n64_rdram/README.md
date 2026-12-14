@@ -92,13 +92,21 @@ each. The arbiter grants the lowest-numbered port that is asking. In
 the console that gives VI first choice, followed by AI, RDP, RSP, PI,
 SI and the processor. Commands already accepted keep their place.
 
-While an ordinary read returns, the arbiter can grant the next client
-and send its first command. It keeps the previous reader's port number
-in the beat counter until the last beat, then uses the new command's
-length. Neither write data nor a response from absent memory passes the
-earlier read. A read with ninth bits uses both outstanding slots for
-its own bursts. In `the_lowest_numbered_port_is_served_first` a processor
-word now waits 55 clocks behind three eight-word reads, down from 91.
+The arbiter can queue three SDRAM reads. A tag for each records
+the receiving port, whether this burst carries coverage or data,
+whether data needs coverage and which byte supplies the first pair
+of bits. A coverage read and its data take two slots. Once all three
+are occupied, the next read waits for a slot. Write data can flow
+while reads return. A separate buffer collects outgoing ninth bits
+so writes leave the incoming coverage intact. A zero response for
+absent memory waits for all earlier replies.
+
+In `the_lowest_numbered_port_is_served_first` a processor word waited
+91 clocks behind three eight-word reads with serial transfers and 55
+when only plain reads could overlap. The same wait is now 45 clocks.
+`a_full_read_queue_limits_commands_and_routes_back_to_back_results`
+checks that a fourth command waits and that replies go to the right
+ports when there is no gap between bursts.
 
 ## What is not there
 
@@ -222,11 +230,10 @@ has to be read before it is written.
   write is ignored.
 
 A transaction that needs these bits costs a second SDRAM command.
-For reads, the controller offers the ordinary data command as soon as
-the same SDRAM port has accepted the ninth-bit command. The responses
+For reads, the controller offers the ordinary data command once the
+same SDRAM port has accepted the ninth-bit command and a slot is free. The responses
 are ordered. The second command can be accepted before, on or after
-the last beat of the first response. The next client still waits for
-both. `ninth_bits_and_data_can_be_queued_together` checks all three cases.
+the last beat of the first response. `ninth_bits_and_data_can_be_queued_together` checks all three cases.
 
 **The per-command `cmd_nine` input** lets a port skip the additional
 burst. A write with this input low leaves the ninth bits untouched.

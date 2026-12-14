@@ -1726,7 +1726,7 @@ fn a_plain_read_can_return_while_the_next_command_is_issued() {
                         }
                     );
                     assert_eq!(r.u(r.nets.m_cmd_len), u64::from(!with_nine));
-                } else if hidden {
+                } else if with_nine && t == accept + 1 {
                     assert_eq!(r.u(r.nets.m_cmd_valid), 1);
                     assert_eq!(r.u(addr), 0x100);
                 } else {
@@ -1735,6 +1735,69 @@ fn a_plain_read_can_return_while_the_next_command_is_issued() {
                 r.sim.step();
             }
         }
+    }
+}
+
+/// Keep all three read slots busy until a stalled fourth request can
+/// start. The third reply is for another port.
+/// The fourth arrives immediately after the third.
+#[test]
+fn a_full_read_queue_limits_commands_and_routes_back_to_back_results() {
+    let mut r = Rd::new(ss_design());
+    let net = |name: &str| r.sim.net(&format!("{}.{name}", r.sim.top_name())).unwrap();
+    let addr = net("m_cmd_addr");
+    let valid = net("rd_valid");
+    let grant = net("cmd_ready");
+    let data = net("rd_data");
+    r.set("m_cmd_ready", 1, 1);
+    r.set("cmd_addr", 44, (0x410 << 22) | 0x100);
+    r.set("cmd_len", 8, 1);
+    r.set("cmd_valid", 2, 1);
+    for (port, expected) in [(1, 0x100), (2, 0x410), (1, 0x110)] {
+        r.set("cmd_valid", 2, port);
+        r.sim.step();
+        assert_eq!(r.u(grant), port);
+        r.sim.step();
+        r.set("cmd_valid", 2, 0);
+        if expected == 0x100 {
+            assert_eq!(r.u(addr), u64::from(NINTH_BASE) + 0x80);
+            r.sim.step();
+        }
+        assert_eq!(r.u(addr), expected);
+        assert_eq!(r.u(r.nets.m_cmd_valid), u64::from(expected != 0x110));
+        if expected != 0x110 {
+            r.sim.step();
+        }
+        r.set("cmd_addr", 44, (0x410 << 22) | 0x110);
+        r.set("cmd_nine", 2, 0);
+        r.set("cmd_len", 8, 0);
+    }
+    for _ in 0..4 {
+        assert_eq!(r.u(r.nets.m_cmd_valid), 0);
+        r.sim.step();
+    }
+    for (i, (word, port, last, expected)) in [
+        (0x0102, 0, 1, 0),
+        (0x2001, 1, 0, 0x1_2001),
+        (0x2002, 1, 1, 0x2_2002),
+        (0x2003, 2, 1, 0x2003),
+        (0x2004, 1, 1, 0x2004),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        r.set("m_rd_valid", 1, 1);
+        r.set("m_rd_data", 16, word);
+        r.set("m_rd_last", 1, last);
+        r.sim.settle();
+        assert_eq!(r.u(r.nets.m_cmd_valid), u64::from(i == 1));
+        assert_eq!(r.u(valid), port);
+        if port == 1 {
+            assert_eq!(r.u(data) & 0x3ffff, expected);
+        } else if port == 2 {
+            assert_eq!(r.u(data) >> 18, expected);
+        }
+        r.sim.step();
     }
 }
 
@@ -1762,7 +1825,7 @@ fn a_plain_read_can_return_while_the_next_command_is_issued() {
 /// at the save point so the restore is at least checked for correctness.
 #[test]
 fn a_saved_state_restores_and_the_block_retraces_itself() {
-    const SS_W: u32 = 2 + 186;
+    const SS_W: u32 = 2 + 247;
     const TRACE: usize = 48;
 
     let mut rd = Rd::new(ss_design());

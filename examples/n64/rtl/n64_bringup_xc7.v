@@ -90,7 +90,7 @@ module n64_bringup_xc7 (
         .sd_cmd_i(1'b1), .sd_dat_i(4'hF),
         .blk_ack(1'b0), .blk_wready(1'b0), .blk_rdata(8'd0), .blk_rvalid(1'b0),
         .blk_done(1'b0), .blk_err(1'b0),
-        .ss_we(1'b0), .ss_i(10861'd0), .ss_mem_sel(4'd0),
+        .ss_we(1'b0), .ss_i(10922'd0), .ss_mem_sel(4'd0),
         .ss_mem_addr(11'd0), .ss_mem_we(1'b0), .ss_mem_wd(128'd0)
     );
 endmodule
