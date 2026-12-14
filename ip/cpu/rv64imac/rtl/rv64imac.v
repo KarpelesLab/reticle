@@ -2792,7 +2792,13 @@ module rv64imac #(
     // X's operand choices for the next clock (at `x_z1_r`, above).
     wire [4:0] x_rs1_n = d_go ? d_rs1 : x_rs1;
     wire [4:0] x_rs2_n = d_go ? d_rs2 : x_rs2;
-    wire       x_rd_ok = ~x_exc & (x_rd != 5'd0);
+    // Not gated by `x_exc`, though M takes rd 0 for an exception: what
+    // `x_fm` then forwards is read only while M holds that instruction
+    // (`m_valid` at use), and it traps in its first clock there
+    // (`m_xbad`), flushing X in the same clock, so no operand taken from
+    // it is used. Gated, the misaligned-address check (out of X's adder)
+    // stood in front of the register: the PMP build's latest path.
+    wire       x_rd_ok = x_rd != 5'd0;
     wire       m_rd_ok = m_rd != 5'd0;
     wire       w_ld    = m_done & ~dbg_defer & m_rd_ok;
     always @(posedge clk or negedge rst_n) begin
