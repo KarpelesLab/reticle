@@ -661,10 +661,10 @@ module n64_rdp #(
     // constants, and a consumer that leaves these ports unconnected pays
     // nothing — every array keeps its original ports and still infers as
     // block RAM.
-    // Width is `SS_W` (5141); the ANSI header cannot see a body localparam,
+    // Width is `SS_W` (5163); the ANSI header cannot see a body localparam,
     // so the literal is written here and checked against `SS_W` below.
-    output wire [5140:0]   ss_o,
-    input  wire [5140:0]   ss_i,
+    output wire [5162:0]   ss_o,
+    input  wire [5162:0]   ss_i,
     input  wire            ss_we,
 
     // TMEM and the palette copy, six byte banks on one 1024-word address:
@@ -707,8 +707,8 @@ module n64_rdp #(
     localparam SS_PIX  = SS_TEX  + 659;        // 610      the pixel pipeline
     localparam SS_AC   = SS_PIX  + 610;        // 1        a1_prev
     localparam SS_TQ   = SS_AC   + 1;          // 48       the TMEM read latches
-    localparam SS_MAIN = SS_TQ   + 48;         // 2025     the main block
-    localparam SS_W    = SS_MAIN + 2025;
+    localparam SS_MAIN = SS_TQ   + 48;         // 2047     the main block
+    localparam SS_W    = SS_MAIN + 2047;
 
     // `ss_load` gates every scalar restore and freezes the stage: nonzero
     // `SS_ENABLE` and `ss_we` high. A memory save write is gated by that
@@ -750,7 +750,8 @@ module n64_rdp #(
     reg [4:0] state;
 
     // ---- the DP registers ----------------------------------------------------
-    reg [23:3] r_start, r_end, r_cur;
+    reg [23:3] r_start, r_end, r_cur, next_end;
+    reg        end_pend;
     reg        xbus, freeze, flush, pipe_busy, start_pend;
 
     wire        cpu_act = reg_req & ~reg_ready;
@@ -759,16 +760,23 @@ module n64_rdp #(
     wire        a_we    = cpu_act ? reg_we : dp_we;
     wire [2:0]  a_addr  = cpu_act ? reg_addr[4:2] : dp_addr;
     wire [31:0] a_wd    = cpu_act ? reg_wdata : dp_wdata;
-    wire        restart = act && a_we && a_addr == 3'd1 && start_pend;
+    // An END following a new START may arrive while the previous list
+    // is still being read. Keep its bound until its last command has
+    // run. Further END writes extend the queued list. A frozen list
+    // or one being flushed can still be replaced immediately.
+    wire        transfer = !xbus && !freeze && !flush && r_cur < r_end;
+    wire        advance = end_pend && state == S_IDLE && !freeze && (flush || r_cur >= r_end);
+    wire        enqueue = transfer || (end_pend && !advance);
+    wire        restart = act && a_we && a_addr == 3'd1 && start_pend && !enqueue;
 
     // CBUF_READY always; GCLK is PIPE_BUSY here, nothing stalls it.
-    wire [31:0] status = {21'd0, start_pend, 2'b00, 1'b1, 1'b0, pipe_busy,
+    wire [31:0] status = {21'd0, start_pend, end_pend, 1'b0, 1'b1, 1'b0, pipe_busy,
                           1'b0, pipe_busy, flush, freeze, xbus};
     reg  [31:0] rd_mux;
     always @(*) begin
         case (a_addr)
             3'd0:    rd_mux = {8'd0, r_start, 3'd0};
-            3'd1:    rd_mux = {8'd0, r_end, 3'd0};
+            3'd1:    rd_mux = {8'd0, end_pend ? next_end : r_end, 3'd0};
             3'd2:    rd_mux = {8'd0, r_cur, 3'd0};
             3'd3:    rd_mux = status;
             default: rd_mux = 32'd0;
@@ -2648,12 +2656,12 @@ module n64_rdp #(
     assign xbus_addr = word[11:3];
 
     wire want = !freeze && (flush ? (r_cur != r_end || have != 5'd0) : r_cur < r_end);
-    assign busy = state != S_IDLE || want;
+    assign busy = state != S_IDLE || want || advance;
 
     // The main block's flip-flops, one identical list for the save
     // concatenation and the restore load below.
-    assign ss_o[SS_MAIN +: 2025] = (SS_ENABLE == 0) ? 2025'd0 :
-        {state, r_start, r_end, r_cur, xbus, freeze, flush, pipe_busy, start_pend,
+    assign ss_o[SS_MAIN +: 2047] = (SS_ENABLE == 0) ? 2047'd0 :
+        {next_end, end_pend, state, r_start, r_end, r_cur, xbus, freeze, flush, pipe_busy, start_pend,
          irq, reg_ready, dp_ready, have, rcnt, zph, xq, gk, gi, xt, slot,
          word, w0, r_st, e_xl, e_dxl, e_xh, e_dxh, e_xm, e_dxm,
          ta, tb, p_tile, e_lm, e_yl, e_ym, e_yh, p_shade, p_tex, p_z, p_rect,
@@ -2681,6 +2689,8 @@ module n64_rdp #(
             state      <= S_IDLE;
             r_start    <= 21'd0;
             r_end      <= 21'd0;
+            next_end   <= 21'd0;
+            end_pend   <= 1'b0;
             r_cur      <= 21'd0;
             xbus       <= 1'b0;
             freeze     <= 1'b0;
@@ -2699,7 +2709,7 @@ module n64_rdp #(
             // while `ss_we` is high, so the block stands frozen at `ss_i`
             // and its memory writes stay off while the addressed ports are
             // streamed back under it.
-            {state, r_start, r_end, r_cur, xbus, freeze, flush, pipe_busy, start_pend,
+            {next_end, end_pend, state, r_start, r_end, r_cur, xbus, freeze, flush, pipe_busy, start_pend,
              irq, reg_ready, dp_ready, have, rcnt, zph, xq, gk, gi, xt, slot,
              word, w0, r_st, e_xl, e_dxl, e_xh, e_dxh, e_xm, e_dxm,
              ta, tb, p_tile, e_lm, e_yl, e_ym, e_yh, p_shade, p_tex, p_z, p_rect,
@@ -2720,7 +2730,7 @@ module n64_rdp #(
              zw, an, gcnt, bg_p, fg_p, fs, hold, grp, pro, line0,
              wsave, zs, pn, bcnt, pwords, rwords, reg_rdata, dp_rdata,
              ld_pix, ld_w, ld_cnt, sw, skip, bleft, swords, bi, wto, wodd,
-             lbn, fcnt, fidx, e0, e1, tc, fph} <= ss_i[SS_MAIN +: 2025];
+             lbn, fcnt, fidx, e0, e1, tc, fph} <= ss_i[SS_MAIN +: 2047];
         end else begin
             if (dp_clear)
                 irq <= 1'b0;
@@ -2738,7 +2748,14 @@ module n64_rdp #(
 
             case (state)
                 S_IDLE: begin
-                    if (!freeze && flush) begin
+                    if (advance) begin
+                        r_cur      <= r_start;
+                        r_end      <= next_end;
+                        have       <= 5'd0;
+                        start_pend <= 1'b0;
+                        end_pend   <= 1'b0;
+                        pipe_busy  <= !freeze && !flush;
+                    end else if (!freeze && flush) begin
                         r_cur <= r_end;
                         have  <= 5'd0;
                     end else if (want && !restart) begin
@@ -3291,11 +3308,16 @@ module n64_rdp #(
                         end
                     end
                     3'd1: begin
-                        r_end <= a_wd[23:3];
-                        if (start_pend) begin
-                            r_cur      <= r_start;
-                            start_pend <= 1'b0;
-                            have       <= 5'd0;
+                        if (start_pend && enqueue) begin
+                            next_end <= a_wd[23:3];
+                            end_pend <= 1'b1;
+                        end else begin
+                            r_end <= a_wd[23:3];
+                            if (start_pend) begin
+                                r_cur      <= r_start;
+                                start_pend <= 1'b0;
+                                have       <= 5'd0;
+                            end
                         end
                         if (!freeze && !flush)
                             pipe_busy <= 1'b1;

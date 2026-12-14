@@ -125,7 +125,7 @@ fn design_ss() -> Design {
 }
 
 /// The width of `n64_core`'s save vector (`SS_W`).
-const SS_W: u32 = 9770;
+const SS_W: u32 = 9792;
 
 /// The twelve on-chip memories behind the addressed stream, as
 /// `(ss_mem_sel, depth)`. The order and depths are `n64_core`'s header.

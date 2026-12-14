@@ -74,10 +74,20 @@ the remaining words stops at the earliest of the end of that command,
 END and the next 32-byte boundary. Decoding one word can overlap the
 first beat of the next. XBUS still fetches one word per request.
 
+A producer wrapping its RDRAM command buffer can write a new START and
+END before CURRENT reaches the old END. The RDP used to drop the unread
+tail of the old list, including whole triangles. It now keeps fetching
+through the old END. CURRENT tracks that fetch, the END register reads
+back the new bound, and STATUS bits 10 and 9 hold START and END pending.
+Another END extends the queued list. Its START takes effect between
+commands after the old transfer, clearing both flags. A pause preserves
+the queue. The test `an_rdram_list_can_queue_behind_an_unfinished_transfer`
+checks both register ports and an interrupt in the old tail.
+
 The RDP checks XBUS, FREEZE and FLUSH between requests. Once offered,
-a request stays on its original port until acknowledged. If a new START
-and END replace the list during this wait or during the read, the RDP
-drains and discards the old reply. An END write alone extends the list. A command split across two writes
+a request stays on its original port until acknowledged. An explicit
+replacement under FREEZE, FLUSH or XBUS can still discard a list. The
+RDP drains the old reply in that case. A command split across two writes
 of END runs when it is whole — 4, 6, 12, 14, 20 or 22 words for a
 triangle, 2 for a texture rectangle and 1 for everything else.
 

@@ -243,7 +243,7 @@ module n64_console #(
     // Whole-console save-state, built only when SS_ENABLE = 1. These are
     // `n64_core`'s own save ports passed straight through; its header
     // documents the vector layout and the addressed memory stream. Width
-    // is `n64_core`'s `SS_W` — 9770 without the caches, 10839 with them (the
+    // is `n64_core`'s `SS_W` — 9792 without the caches, 10861 with them (the
     // processor's pipelined front end adds 1069 to its region) — plus, as
     // `n64_core`'s port does, the SI's optional joybus devices: one bit for a
     // block device (EEPROM or RTC), three for a Controller Pak, and none for
@@ -251,9 +251,9 @@ module n64_console #(
     // is the one it always was. This is the same expression `n64_core`'s port
     // uses, over the same parameters.
     input  wire          ss_we,
-    input  wire [9769 + ((CACHE != 0) ? 1069 : 0)
+    input  wire [9791 + ((CACHE != 0) ? 1069 : 0)
                       + ((CPAK != 0) ? 3 : ((EEPROM != 0) || (RTC != 0)) ? 1 : 0):0] ss_i,
-    output wire [9769 + ((CACHE != 0) ? 1069 : 0)
+    output wire [9791 + ((CACHE != 0) ? 1069 : 0)
                       + ((CPAK != 0) ? 3 : ((EEPROM != 0) || (RTC != 0)) ? 1 : 0):0] ss_o,
     input  wire [3:0]    ss_mem_sel,
     input  wire [10:0]   ss_mem_addr,

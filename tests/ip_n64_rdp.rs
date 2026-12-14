@@ -2540,6 +2540,43 @@ fn triangle_reads_stop_at_end_and_before_the_next_command() {
     );
 }
 
+/// The producer can wrap its command buffer while the previous tail is
+/// unread. The interrupt is in that tail. Only the second list writes
+/// fill colour, and the second END extends it while still queued.
+#[test]
+fn an_rdram_list_can_queue_behind_an_unfinished_transfer() {
+    for rsp in [false, true] {
+        let mut r = Rdp::new(rdp_design());
+        r.mem.insert(0x2a8 / 2, 0x2900);
+        r.mem.insert(0x108 / 2, 0x3700);
+        r.mem.insert(0x10c / 2, 0x1234);
+        r.mem.insert(0x10e / 2, 0x5678);
+        r.port(rsp, 0, Some(0x200));
+        r.port(rsp, 1, Some(0x2b0));
+        r.port(rsp, 0, Some(0x100));
+        r.port(rsp, 1, Some(0x108));
+        r.port(rsp, 0, Some(0x800));
+        r.port(rsp, 1, Some(0x110));
+        assert_eq!(r.port(rsp, 0, None), 0x100);
+        assert_eq!(r.port(rsp, 1, None), 0x110);
+        assert_eq!(r.port(rsp, 3, None) & 0x600, 0x600);
+        if rsp {
+            // A pause after both writes must preserve both transfers.
+            r.port(false, 3, Some(8));
+            assert!(r.settle(100));
+            assert_eq!(r.port(false, 3, None) & 0x602, 0x602);
+            let here = r.port(false, 2, None);
+            assert!((0x200..0x2b0).contains(&here));
+            r.port(false, 3, Some(4));
+        }
+        assert!(r.settle(500));
+        assert_eq!(r.port(rsp, 2, None), 0x110);
+        assert_eq!(r.port(rsp, 3, None) & 0x600, 0);
+        assert_eq!(r.get("irq"), 1);
+        assert_eq!(r.get("fill"), 0x1234_5678);
+    }
+}
+
 /// Replacing a partially read instruction must drain the original
 /// response, even if START/END land during its request or decode.
 #[test]
@@ -2562,7 +2599,9 @@ fn replacing_a_list_during_a_triangle_fetch_discards_old_beats() {
         for _ in 0..delay {
             r.clock();
         }
+        r.port(false, 3, Some(8)); // FREEZE permits explicit replacement.
         r.port(false, 1, Some(0x1808));
+        r.port(false, 3, Some(4));
         assert!(r.settle(100));
         assert_eq!(r.port(false, 2, None), 0x1808, "delay {delay}");
         assert_eq!(r.get("irq"), 1, "delay {delay}");
