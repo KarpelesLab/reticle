@@ -106,31 +106,13 @@ pub(super) fn refine(
     let Some(paths) = cx.timing.paths.as_ref() else {
         return out;
     };
-    // Each class's nodes, for the pins a table may take.
-    let mut class_nodes: FastMap<u32, Vec<NodeId>> = FastMap::default();
-    for (node, class) in cx.equivalent.iter().enumerate() {
-        if *class != u32::MAX {
-            class_nodes
-                .entry(*class)
-                .or_default()
-                .push(NodeId::try_from(node).unwrap_or(NodeId::MAX));
-        }
-    }
     for _ in 0..cx.timing.refine_rounds {
         let (wire, critical, slack, before) = analysis(cx, routing, paths);
         let groups = groups(cx, routing, &wire, &critical, &slack);
         let mut saved: BTreeMap<usize, Option<Route>> = BTreeMap::new();
         let mut kept = 0;
         for group in groups {
-            if try_group(
-                cx,
-                state,
-                scratch,
-                routing,
-                &class_nodes,
-                &group,
-                &mut saved,
-            ) {
+            if try_group(cx, state, scratch, routing, &group, &mut saved) {
                 kept += 1;
             }
         }
@@ -576,7 +558,6 @@ fn try_group(
     state: &mut State,
     scratch: &mut Scratch,
     routing: &mut Routing,
-    class_nodes: &FastMap<u32, Vec<NodeId>>,
     group: &[Member],
     saved: &mut BTreeMap<usize, Option<Route>>,
 ) -> bool {
@@ -624,7 +605,7 @@ fn try_group(
     let targets: Vec<NodeId> = if class == u32::MAX {
         vec![first_end]
     } else {
-        class_nodes.get(&class).cloned().unwrap_or_default()
+        state.class_nodes.get(&class).cloned().unwrap_or_default()
     }
     .into_iter()
     .filter(|n| state.usage[state.group[*n as usize] as usize].occupancy == 0)

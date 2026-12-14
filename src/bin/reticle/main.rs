@@ -5848,6 +5848,9 @@ fn write_xc7_bitstream(
                         && (pin.role == "i" || pin.role == "i1")
                 })
                 .collect(),
+            // Try the pins first only once a forward search has grown
+            // large. Short local connections keep their usual paths.
+            reverse_after: 32_768,
             on_iteration: laps.on.then_some(print_iteration as fn(&_)),
             // See `xray::ASTAR_WEIGHT`. After the first pass only the signals
             // that share a node are rerouted, as the UltraScale+ flow does: a
