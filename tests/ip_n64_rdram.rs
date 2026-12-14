@@ -1645,6 +1645,99 @@ fn ninth_bits_and_data_can_be_queued_together() {
     }
 }
 
+/// Start a plain read on port 1. Port 0 must be able to put a command
+/// on the SDRAM bus before port 1 gets its last word. Cover the grant,
+/// offer and acceptance boundaries with no gap between the responses.
+#[test]
+fn a_plain_read_can_return_while_the_next_command_is_issued() {
+    for with_nine in [false, true] {
+        for (length, accept) in [(1, 2), (2, 2), (3, 2), (6, 2), (6, 5), (6, 8)] {
+            let mut r = Rd::new(ss_design());
+            let net = |name: &str| r.sim.net(&format!("{}.{name}", r.sim.top_name())).unwrap();
+            let grant = net("cmd_ready");
+            let addr = net("m_cmd_addr");
+            let valid = net("rd_valid");
+            let last = net("rd_last");
+            let data = net("rd_data");
+            r.set("cmd_valid", 2, 2);
+            r.set("cmd_addr", 44, (0x400 << 22) | 0x100);
+            r.set("cmd_len", 8, ((length - 1) << 4) | 1);
+            r.set("cmd_nine", 2, u64::from(with_nine));
+            r.set("m_cmd_ready", 1, 1);
+            r.sim.step();
+            assert_eq!(r.u(grant), 2);
+            r.sim.step();
+            assert_eq!(r.u(r.nets.m_cmd_valid), 1);
+            assert_eq!(r.u(addr), 0x400);
+            r.set("cmd_valid", 2, 1);
+            r.sim.step();
+            let second = length.max(accept + 1);
+            let payload = second + u64::from(with_nine);
+            for t in 0..payload + 2 {
+                let initial = t < length;
+                let hidden = with_nine && t == second;
+                let word = if initial {
+                    0x2100 + t
+                } else if hidden {
+                    0x0102
+                } else {
+                    0x3100 + t
+                };
+                r.set("m_rd_data", 16, word);
+                r.set("m_rd_valid", 1, u64::from(initial || t >= second));
+                r.set(
+                    "m_rd_last",
+                    1,
+                    u64::from(t == length - 1 || hidden || t == payload + 1),
+                );
+                r.set("m_cmd_ready", 1, u64::from(t >= accept));
+                if t == 2 {
+                    r.set("cmd_valid", 2, 0);
+                }
+                r.sim.settle();
+                assert_eq!(r.u(grant), u64::from(t == 1));
+                assert_eq!(
+                    r.u(valid),
+                    if initial { 2 } else { u64::from(t >= payload) }
+                );
+                assert_eq!(
+                    r.u(last),
+                    if t == length - 1 {
+                        2
+                    } else {
+                        u64::from(t == payload + 1)
+                    }
+                );
+                if initial {
+                    assert_eq!(r.u(data) >> 18, word);
+                }
+                if t >= payload {
+                    let pair = if with_nine { t - payload + 1 } else { 0 };
+                    assert_eq!(r.u(data) & 0x3ffff, (pair << 16) | word);
+                }
+                if (2..=accept).contains(&t) {
+                    assert_eq!(r.u(r.nets.m_cmd_valid), 1);
+                    assert_eq!(
+                        r.u(addr),
+                        if with_nine {
+                            u64::from(NINTH_BASE) + 0x80
+                        } else {
+                            0x100
+                        }
+                    );
+                    assert_eq!(r.u(r.nets.m_cmd_len), u64::from(!with_nine));
+                } else if hidden {
+                    assert_eq!(r.u(r.nets.m_cmd_valid), 1);
+                    assert_eq!(r.u(addr), 0x100);
+                } else {
+                    assert_eq!(r.u(r.nets.m_cmd_valid), 0);
+                }
+                r.sim.step();
+            }
+        }
+    }
+}
+
 /// A read in flight — its ninth-bit buffer filled, the data words coming
 /// up — is saved off `ss_o`, the block free-run with the model answering
 /// for a run of clocks and its `ss_o` traced, then that state restored and

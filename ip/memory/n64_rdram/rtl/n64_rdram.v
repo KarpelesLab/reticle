@@ -13,10 +13,10 @@
 //   The clients are arbitrated onto ONE client port of `sdram_burst`
 //   (the `m_*` side), by fixed priority: port 0 first. The console
 //   gives port 0 to the VI, which has a deadline, and the last port to
-//   the processor, which is the one client that can simply wait. One
-//   client transaction is in flight at a time. Its ninth bits and
-//   ordinary data may be two outstanding reads on that same SDRAM
-//   port. The next client waits for both. This keeps the clients' accesses
+//   the processor, which is the one client that can simply wait.
+//   During a read of ordinary data alone, the next client may get a
+//   grant and send its first command. A read with ninth bits uses both
+//   outstanding slots itself. This keeps the clients' accesses
 //   in one order, which `sdram_burst` promises within a port and not
 //   between ports.
 //
@@ -215,7 +215,11 @@ module n64_rdram #(
                      S_NCMD  = 4'd7,   // the ninth region's command
                      S_NWR   = 4'd8,   // the ninth bits, written
                      S_NRD   = 4'd9,   // reading ninth bits, offering data read
-                     S_NWAIT = 4'd10;  // data read accepted, finish ninth bits
+                     S_NWAIT = 4'd10,  // data read accepted, finish ninth bits
+                     S_NEXT  = 4'd11,  // grant behind an ordinary read
+                     S_OFFER = 4'd12,  // offer next command behind the read
+                     S_WAIT  = 4'd13,  // accepted, finish the read
+                     S_ABS   = 4'd14;  // absent, finish the read
 
     reg  [3:0]        state;
     reg  [PW-1:0]     who;        // the granted port
@@ -277,8 +281,15 @@ module n64_rdram #(
 
     assign cmd_ready   = grant;
 
-    wire        ninth      = (state == S_NCMD) || (state == S_NWR);
-    assign m_cmd_valid = (state == S_CMD) || (state == S_NCMD) || (state == S_NRD);
+    // While a plain read returns, the next client can get a grant
+    // and issue its first command. Responses stay in order on this
+    // port. The old client needs only its number, kept in the beat
+    // counter until its last beat (the next count is still in c_len).
+    wire        prior = state == S_NEXT || state == S_OFFER || state == S_WAIT || state == S_ABS;
+    wire [PW-1:0] prior_who = left;
+    wire        finish = m_rd_valid && m_rd_last;
+    wire        ninth = state == S_NCMD || state == S_NWR || (state == S_OFFER && c_nr);
+    assign m_cmd_valid = state == S_CMD || state == S_NCMD || state == S_NRD || state == S_OFFER;
     assign m_cmd_we    = c_we;
     assign m_cmd_addr  = ninth ? NINTH_BASE + {3'b000, c_addr[21:1]}
                                : SDRAM_BASE + {2'b00, c_addr};
@@ -290,20 +301,21 @@ module n64_rdram #(
                                : g_wr_be;
 
     wire wr_take = (state == S_WR) ? m_wr_ready : (state == S_SINK);
-    wire rd_give = (state == S_RD) ? m_rd_valid : (state == S_ZERO);
-    wire rd_end  = (state == S_RD) ? m_rd_last  : (left == 4'd0);
+    wire rd_give = (state == S_RD || prior) ? m_rd_valid : (state == S_ZERO);
+    wire rd_end  = (state == S_RD || prior) ? m_rd_last  : (left == 4'd0);
+    wire [PW-1:0] reader = prior ? prior_who : who;
 
     genvar p;
     generate
         for (p = 0; p < NPORTS; p = p + 1) begin : port
             wire mine = (who == p);
             assign wr_ready[p] = mine && wr_take;
-            assign rd_valid[p] = mine && rd_give;
-            assign rd_last[p]  = mine && rd_give && rd_end;
+            assign rd_valid[p] = (reader == p) && rd_give;
+            assign rd_last[p]  = (reader == p) && rd_give && rd_end;
             // The ninth bits go up with the word to a port that reads
             // them, and are zero to every other.
             assign rd_data[p * 18 +: 18] =
-                (state == S_RD) ? {c_nr ? {u_hi[0], u_lo[0]} : 2'b00, m_rd_data} : 18'd0;
+                (state == S_RD || prior) ? {(state == S_RD && c_nr) ? {u_hi[0], u_lo[0]} : 2'b00, m_rd_data} : 18'd0;
         end
     endgenerate
 
@@ -384,13 +396,13 @@ module n64_rdram #(
                         state <= S_GRANT;
                     end
                 end
-                S_GRANT: begin
+                S_GRANT, S_NEXT: begin
                     grant <= {NPORTS{1'b0}};
                     if (g_valid) begin
                         c_we   <= g_we;
                         c_addr <= g_addr;
                         c_len  <= g_len;
-                        left   <= g_len;
+                        if (state == S_GRANT || finish) left <= g_len;
                         // A write fills an entry a beat from where its
                         // first word is and the ninth region's write
                         // uses two a beat from the start; a read is the
@@ -402,16 +414,33 @@ module n64_rdram #(
                         n_rp   <= g_we ? 5'd0 : {4'd0, g_addr[0]};
                         if (absent) begin
                             set_ack <= 1'b1;
-                            state   <= g_we ? S_SINK : S_ZERO;
+                            state   <= state == S_NEXT && !finish ? S_ABS : g_we ? S_SINK : S_ZERO;
                         end else begin
                             c_nw    <= g_we && ninth_wr[who] && cmd_nine[who];
                             c_nr    <= !g_we && ninth_rd[who] && cmd_nine[who];
-                            state   <= (!g_we && ninth_rd[who] && cmd_nine[who])
-                                       ? S_NCMD : S_CMD;
+                            state   <= state == S_NEXT && !finish ? S_OFFER
+                                     : (!g_we && ninth_rd[who] && cmd_nine[who]) ? S_NCMD : S_CMD;
                         end
+                    end else if (state == S_NEXT && !finish) begin
+                        who <= prior_who;
+                        state <= S_RD;
                     end else begin
                         state <= S_IDLE;
                     end
+                end
+                S_OFFER, S_WAIT: begin
+                    if (finish) begin
+                        left <= c_len;
+                        if (state == S_WAIT || m_cmd_ready)
+                            state <= c_we ? S_WR : c_nr ? S_NRD : S_RD;
+                        else
+                            state <= c_nr ? S_NCMD : S_CMD;
+                    end else if (m_cmd_ready)
+                        state <= S_WAIT;
+                end
+                S_ABS: if (finish) begin
+                    left <= c_len;
+                    state <= c_we ? S_SINK : S_ZERO;
                 end
                 S_CMD: begin
                     if (m_cmd_ready)
@@ -474,7 +503,14 @@ module n64_rdram #(
                 S_RD: begin
                     if (m_rd_valid)
                         n_rp <= n_rp + 5'd1;
-                    if (m_rd_valid && m_rd_last)
+                    // A read with ninth bits still needs the buffer
+                    // and its pointer. Leave those reads serialized.
+                    if (!c_nr && PW <= 4 && any) begin
+                        who   <= pick;
+                        left  <= who;
+                        grant <= {{(NPORTS-1){1'b0}}, 1'b1} << pick;
+                        state <= finish ? S_GRANT : S_NEXT;
+                    end else if (finish)
                         state <= S_IDLE;
                 end
                 S_ZERO: begin

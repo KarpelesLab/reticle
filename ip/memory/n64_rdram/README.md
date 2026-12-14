@@ -84,28 +84,21 @@ And two things are the console's and not the SDRAM's:
 | `NINTH_RD` | 0 | the ports that read them |
 | `NINTH_BASE` | `40_0000` | where the ninth bits' region begins in the SDRAM: a multiple of 512, half of RDRAM's size long |
 
-## One transaction at a time
+## Ordered commands
 
-The arbiter grants the lowest-numbered port that is asking, passes its
-command to the controller, passes its write beats down or its read words
-up, and only then looks again. `docs/n64.md` gives the order the console
-uses — VI, AI, RDP, RSP, PI, SI, the processor — and why: the VI has a
-deadline, and the processor is the one client that can simply wait.
+All clients share one SDRAM port. Its controller executes commands in
+order, so a read granted after a write sees the write, whoever made
+each. The arbiter grants the lowest-numbered port that is asking. In
+the console that gives VI first choice, followed by AI, RDP, RSP, PI,
+SI and the processor. Commands already accepted keep their place.
 
-Serving one at a time is what gives the clients **one order**. The
-controller promises that a port's own commands happen in the order it
-gave them and nothing about two ports; here everything is one port, so a
-read that is granted after a write sees the write, whoever made each.
-
-It is also slow, and plainly so: every transaction pays the arbiter's
-two cycles and the controller's own three-step arbiter and CAS latency
-before the next may start. In `the_lowest_numbered_port_is_served_first`
-a word of the processor's waits 91 clocks behind three eight-word reads.
-A console that needs more will let commands overlap; this one was
-written to be checked first.
-
-**Priority is not preemption.** A VI command arriving in the middle of
-somebody's sixteen-word burst waits for the end of it.
+While an ordinary read returns, the arbiter can grant the next client
+and send its first command. It keeps the previous reader's port number
+in the beat counter until the last beat, then uses the new command's
+length. Neither write data nor a response from absent memory passes the
+earlier read. A read with ninth bits uses both outstanding slots for
+its own bursts. In `the_lowest_numbered_port_is_served_first` a processor
+word now waits 55 clocks behind three eight-word reads, down from 91.
 
 ## What is not there
 

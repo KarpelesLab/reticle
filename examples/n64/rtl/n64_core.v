@@ -1453,13 +1453,13 @@ module n64_core #(
     assign l_cmd_ready = s_cmd_ready[2];
     assign l_wr_ready  = s_wr_ready[2];
 
-    // RDRAM can have one command outstanding on port 0. The plain
+    // RDRAM can have two commands outstanding on port 0. The plain
     // SDRAM cartridge can have one read on port 1. The SD cache already
     // drains its own transfers across hold, and the loader never stops.
     // Track obligations to the controller across a core reset. The
     // controller itself resets on rst_n and then owes no responses.
     reg [4:0] write_left;
-    // A read with hidden bits can have two SDRAM responses in flight.
+    // Two clients or a hidden-bit read can have two responses in flight.
     // Both must drain before the next boot can consume a word.
     reg [1:0] reads_pending;
     reg       rom_pending;
