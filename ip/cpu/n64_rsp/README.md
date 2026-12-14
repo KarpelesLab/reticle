@@ -71,22 +71,17 @@ ends. Every start from idle costs one clock more. Counted by
 |---|---|
 | scalar arithmetic, branches, the moves, BREAK, COP0 to the SP's registers | 1 |
 | a store, scalar or vector, of any kind | 2 |
-| a load, scalar or vector, of any kind | 3 |
+| a load answered by the aligned line read in EXEC | 2 |
+| a load that needs a window across two lines | 3 |
 | a vector computation or select | 2 |
 | VRCP, VRCPL, VRSQ, VRSQL | 4 |
 
-**Over the corpus's cases without DMA that is 1.79 clocks an
-instruction**, counting every clock the core is not halted. (This page
-said 1.93: that was before the instruction was put in a register, which
-cost 0.04, and by a count that left a clock of each start out; [the
-last section](#the-consoles-clock-again) says what was and was not
-measured of the difference.) It was 6.4 when every memory access went a byte at a time
-and nothing was fetched ahead (a 16-byte LQV took 35 clocks; it takes 3).
-The part runs one a cycle, so at the same clock this is about half an
-RSP on that mix — which is heavy with vector work, much of it sweeps
-of every load, store and function.
+**The 9,448 instructions in the corpus cases without DMA average
+1.64 clocks each**, counting every clock the core is running. Before
+reading DMEM in EXEC the same mix took 1.79 clocks per instruction.
+The mix includes sweeps of the vector loads, stores and functions.
 
-**How a load or store became one access.** DMEM is sixteen memories of
+**The memory window.** DMEM is sixteen memories of
 bytes, one for each address modulo sixteen, each with its own address,
 so any sixteen bytes are read or written together wherever they begin.
 Every kind — the plain ones, the packed, the fourth and the transposed —
@@ -94,6 +89,14 @@ is then that window, one turn of a single sixteen-byte rotator shared by
 both directions, and a pattern of which bytes count; LTV and STV, which
 move a lane of each of eight registers, address the eight lane memories
 of the vector registers separately. It costs sixteen small block RAMs.
+
+EXEC reads the 16-byte line containing the effective address. Scalar
+loads and short vector loads can use that line if the transfer fits.
+LQV stops at the boundary and LRV takes bytes from the beginning of
+the line. Packed and transposed loads use a window aligned to eight
+bytes. If the window crosses a line, MEM reads it with a separate
+address for each byte. In either case MEMW consumes the latched bytes
+while the RDP can use the address port for an XBUS read.
 
 **Vector throughput.** The previous implementation shared four lanes
 between the two halves of a vector. It took 2.02 clocks per instruction

@@ -1087,15 +1087,26 @@ fn a_broken_rsp_does_not_pass() {
 /// header and the README.
 #[test]
 fn instructions_take_the_clocks_the_header_says() {
-    let program: [(u32, u64, &str); 10] = [
+    let program: [(u32, u64, &str); 21] = [
         // The first is only there to be counted from.
         (0x0000_0000, 0, "NOP"),
         (0x2401_0001, 1, "ADDIU"),
         (0x4A02_08D0, 2, "VADD"),
         (0x4A01_00F0, 4, "VRCP"),
-        (0xC801_2000, 3, "LQV of sixteen bytes"),
+        (0xC801_2000, 2, "LQV of sixteen bytes"),
+        (0xC821_2000, 2, "LQV from byte one"),
+        (0xC821_2800, 2, "LRV at byte one"),
+        (0xC801_1801, 2, "LDV ending at byte fifteen"),
+        (0xC821_1801, 3, "LDV across two lines"),
+        (0xC801_3000, 2, "LPV in the first half"),
+        (0xC801_3001, 3, "LPV in the second half"),
         (0xE803_2002, 2, "SQV of sixteen bytes"),
-        (0x8C02_0000, 3, "LW"),
+        (0x8C02_0000, 2, "LW"),
+        (0x8C02_000C, 2, "LW ending at byte fifteen"),
+        (0x8C02_000D, 3, "LW across two lines"),
+        (0x9402_000E, 2, "LHU ending at byte fifteen"),
+        (0x9402_0FFF, 3, "LHU wrapping through byte zero"),
+        (0x8002_000F, 2, "LB at byte fifteen"),
         (0xAC02_0040, 2, "SW"),
         (0x4803_0800, 1, "MFC2"),
         (0x0000_000D, 1, "BREAK"),

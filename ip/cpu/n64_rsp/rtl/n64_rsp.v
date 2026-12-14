@@ -32,11 +32,9 @@
 //     EXEC    decode. Everything scalar that is not a load or store ends
 //             here, and so do the moves, BREAK and the COP0 moves to and
 //             from the SP's registers.
-//     MEM     a load or store. DMEM is sixteen memories of bytes, one for
-//     MEMW    each address modulo sixteen, so any sixteen bytes are one
-//             access wherever they begin: a store is written in MEM, and
-//             a load's bytes arrive in MEMW. Every kind of vector load
-//             and store is that one access and one turn of a sixteen-byte
+//     MEM     a store, or a second read when a load needs a window
+//             across two lines. EXEC already read one aligned line.
+//     MEMW    the load's bytes arrive and pass through a sixteen-byte
 //             rotator, with a pattern of which bytes count.
 //     VEC     the eight lanes together, from the operands and products
 //             registered in EXEC.
@@ -44,9 +42,9 @@
 //             the normalising shift and the table, the result.
 //     DP      waiting for the RDP's register port.
 //
-//   So an instruction takes 1 clock; a store 2; a load 3; a vector
+//   So an instruction takes 1 clock; a store 2; a load 2 or 3; a vector
 //   computation 2; a reciprocal 4. tests/ip_n64_rsp.rs counts them, and
-//   over its corpus's cases without DMA they average 1.79, starts and
+//   over its corpus's cases without DMA they average 1.64, starts and
 //   all. The part does each in one.
 //
 //   The register port is the console's (docs/n64.md 3.2), for the whole
@@ -648,7 +646,7 @@ module n64_rsp #(
     end
 
     // -----------------------------------------------------------------
-    // Loads and stores, each in one access of DMEM.
+    // Loads and stores.
     //
     // Every kind is sixteen bytes of memory, a window, against sixteen
     // bytes of register, turned against each other by some number of
@@ -664,6 +662,21 @@ module n64_rsp #(
     wire [11:0] ae      = m_a - {8'd0, me};     // the address less the element
     wire        in_mem  = (state == S_MEM);
     wire        in_memw = (state == S_MEMW);
+
+    // Read one aligned line during EXEC. The rotator will only use
+    // bytes enabled by the load. LQV stops at the next boundary and
+    // LRV takes the prefix of this line. Packed and transposed loads
+    // can use the whole window starting on an eight-byte boundary.
+    // If that window or a scalar/short vector crosses the line, read
+    // again in MEM with the two addresses selected per byte below.
+    wire        look = in_exec && x_mem && !m_store;
+    wire [3:0]  offset = m_a_n[3:0];
+    wire        fits = m_vec ? (!offset[3] || mk == 5'd4 || mk == 5'd5
+                              || mk == 5'd0 || (mk == 5'd1 && offset != 4'd15)
+                              || (mk == 5'd2 && offset <= 4'd12)
+                              || (mk == 5'd3 && offset == 4'd8))
+                             : (op[1:0] == 2'd0 || offset <= 4'd12
+                              || (op[1:0] == 2'd1 && offset != 4'd15));
 
     reg  [7:0]  w_l;
     reg  [3:0]  w_s;
@@ -758,10 +771,9 @@ module n64_rsp #(
     // instruction sends that word to a vector register: `vw_data` takes
     // `ld_merge` only in `in_memw`, where the rotator's input is `dl_q`,
     // not the processor's word. The word is kept off the rotator's vector
-    // side now and selected straight into `dl_wd` below; `rot_out` is
-    // unused when `~dm_rsp`, so its input there does not matter.
+    // side now and selected straight into `dl_wd` below.
     wire [127:0] wd_wide;
-    wire         dm_rsp  = in_mem | in_memw;
+    wire         dm_rsp  = in_mem | look;
     wire [127:0] rot_in  = in_memw ? dl_q : st_in;
     wire [3:0]   rot_n   = in_memw ? w_r  : (4'd0 - w_r);
     wire [127:0] rot_out = rot16(rot_in, rot_n);
@@ -1261,7 +1273,7 @@ module n64_rsp #(
     assign im_wd   = dma_put ? dma_pd : rq_wdata;
 
     // The RDP's reads of DMEM. The memory's address is the RDP's in every
-    // cycle in which nobody else wants it — the core in MEM and MEMW, a
+    // cycle in which nobody else wants it — the core in EXEC and MEM, a
     // DMA, the processor — and such a cycle with `xbus_req` up is the
     // read; the eight bytes are registered a cycle later and offered the
     // cycle after that. The core is not stopped for it and does not see
@@ -1286,7 +1298,8 @@ module n64_rsp #(
         for (g = 0; g < 16; g = g + 1) begin : g_da
             wire [3:0] k = g;
             assign dl_addr[127 - 8 * g -: 8] =
-                dm_rsp  ? ((k < w_s) ? w_l1 : w_l)
+                look    ? m_a_n[11:4]
+              : in_mem  ? ((k < w_s) ? w_l1 : w_l)
               : xb_free ? xbus_addr[11:4] : wd_addr[9:2];
             assign dl_we[g] = dm_rsp ? (m_wr & st_en[g])
                                      : (wd_we & (wd_addr[1:0] == k[3:2]));
@@ -1513,7 +1526,7 @@ module n64_rsp #(
                     vs_r <= qa;
                     vt_r <= bc_vt;
                     rc_lane <= rc_pick;
-                    if (x_mem)      state <= S_MEM;
+                    if (x_mem)      state <= (!m_store && fits) ? S_MEMW : S_MEM;
                     else if (x_rcp) state <= S_RCP0;
                     else if (x_vec) state <= S_VEC;
                     else if (x_dp)  state <= S_DP;
