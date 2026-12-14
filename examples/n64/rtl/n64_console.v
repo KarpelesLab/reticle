@@ -123,7 +123,8 @@ module n64_console #(
     // Use clocked snapshot reads for the large on-chip RAMs.
     parameter SS_SYNC = 0,
     // Permit a registered pause one clock after the idle sample.
-    parameter SS_PREPARE = 0
+    parameter SS_PREPARE = 0,
+    parameter PARALLEL_TAPS = 0
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -308,6 +309,7 @@ module n64_console #(
         .COUNT_NUM(COUNT_NUM), .COUNT_DEN(COUNT_DEN),
         .VCLK_NUM(VCLK_NUM), .VCLK_DEN(VCLK_DEN), .RSP_STUB(RSP_STUB),
         .FPU(FPU), .RSP(RSP), .CACHE(CACHE), .RDP(RDP), .SS_ENABLE(SS_ENABLE),
+        .PARALLEL_TAPS(PARALLEL_TAPS),
         .VI_FILTER(VI_FILTER),
         .PAD2(PAD2), .EEPROM(EEPROM), .RTC(RTC), .CPAK(CPAK),
         .SI_RESET(SI_RESET), .SI_WATCHDOG(SI_WATCHDOG), .WD_CYCLES(WD_CYCLES),

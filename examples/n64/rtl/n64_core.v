@@ -242,7 +242,9 @@ module n64_core #(
     // Permit a registered pause one clock after the idle sample.
     parameter SS_PREPARE = 0,
     // With caches and no snapshots, use the faster processor clock.
-    parameter CPU_ASYNC = 0
+    parameter CPU_ASYNC = 0,
+    // Replicate TMEM to sample a filtered texture every cycle.
+    parameter PARALLEL_TAPS = 0
 ) (
     input  wire        clk,
     input  wire        cpu_clk,
@@ -1195,7 +1197,7 @@ module n64_core #(
         end
 
         if (RDP != 0) begin : g_rdp
-            n64_rdp #(.SS_SYNC(SS_SYNC), .SS_ENABLE(SS_ENABLE)) rdp (
+            n64_rdp #(.SS_SYNC(SS_SYNC), .SS_ENABLE(SS_ENABLE), .PARALLEL_TAPS(PARALLEL_TAPS)) rdp (
                 .clk(clk), .rst_n(core_rst_n),
                 .ss_o(rdp_ss_o), .ss_i(rdp_ss_i), .ss_we(core_we),
                 .ss_tmem_addr(ss_mem_addr[9:0]), .ss_tmem_we(ss_we_tmem),

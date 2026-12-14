@@ -100,6 +100,38 @@ completed results, including masked pixels. The write port waits for
 the result at its cursor and uses it for both halves of a 32-bit
 colour. The depth burst still follows the last colour beat.
 
+### Parallel texture sampling
+
+Set `PARALLEL_TAPS=1` on the RDP, `n64_core` or `n64_console` to issue
+one complete texture sample per clock. Each of four ports has a copy
+of TMEM and its palette. Loads update all four together. The additional
+three ports cost 18 RAMB18 blocks on a 7-series FPGA. Each independently
+wraps and mirrors its corner, computes the odd-row address and looks up
+the palette entry. The default uses one port. Enabling snapshots also
+selects the single port to keep the saved pipeline layout unchanged.
+
+The parallel filter multiplies the base and its two neighbours by
+weights summing to 32. It adds 16 before shifting the sum right five
+bits. At the exact centre with mid-texel averaging enabled it adds
+all four values and rounds the average instead. The result and texture
+tag travel together through the two extra filter stages.
+
+`parallel_taps_draw_the_same_images` checks the drawing corpus against
+the executor and checks that exchanging the two neighbour weights
+breaks it. The ignored tests `clocks_a_pixel` and
+`clocks_a_pixel_parallel` draw the same 38,320-pixel triangle with a
+one-clock memory grant and a word transferred per clock.
+
+| Triangle | Single port, clocks per pixel | Four ports, clocks per pixel |
+| --- | ---: | ---: |
+| Filtered perspective | 4.40 | 2.72 |
+| Filtered perspective with blending and depth | 5.54 | 5.03 |
+| Two filtered textures, perspective, shade and blend | 7.64 | 4.69 |
+| Same with depth | 8.79 | 6.52 |
+
+These figures measure the rasteriser alone. Depth and colour transfers
+still share one memory port.
+
 Copy, fill, ghost pixels for alpha compare and the streaming rectangle
 path keep their own schedules. The test
 `colour_writes_follow_the_blender_without_overtaking_it` saves the

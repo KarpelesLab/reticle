@@ -599,10 +599,283 @@ module n64_rdp_filt #(
     endgenerate
 endmodule
 
+// One texture read port. All copies receive the same loads. Each
+// corner wraps, mirrors, addresses TMEM and selects its own palette
+// entry, including on a seam or across odd and even rows.
+module n64_rdp_tap #(
+    parameter SS_ENABLE = 0,
+    parameter SS_SYNC = 0
+) (
+    input wire clk, ss_load, ss_tmem_wr,
+    input wire [9:0] ss_tmem_addr,
+    input wire [47:0] ss_tmem_wd, tq_i,
+    output wire [47:0] ss_tmem_rd, tq_o,
+    input wire [162:0] ss_i,
+    output wire [162:0] ss_o,
+    input wire loading, tw_even, tw_odd, tw_half,
+    input wire [9:0] tw_word,
+    input wire [7:0] tw_de, tw_do,
+    input wire [1:0] slot, tg_b, tg_c, tg_d, tg_e, tg_f,
+    input wire filt, om_filt, om_ac, om_ia, om_tlut, om_mid, copy_mode, vb,
+    input wire [15:0] si_b, ti_b,
+    input wire [4:0] sf_b, tf_b,
+    input wire [46:0] ta, ta2,
+    output wire [15:0] copy_colour,
+    output wire copy_put,
+    output wire [31:0] colour,
+    output wire [5:0] weight,
+    output wire [1:0] index,
+    output wire middle,
+    output wire [4:0] valid
+);
+    wire [9:0]  tr_word;
+    wire [7:0]  pal_ix;
+    reg  [7:0]  tm_le [0:1023];
+    reg  [7:0]  tm_lo [0:1023];
+    reg  [7:0]  tm_he [0:1023];
+    reg  [7:0]  tm_ho [0:1023];
+    // The upper half again, as the palette: an entry's four copies, the
+    // filter's four taps reading one each.
+    reg  [7:0]  pl_e [0:1023];
+    reg  [7:0]  pl_o [0:1023];
+    reg  [1:0]  cor_c, cor_d, cor_e;
+    wire [7:0]  q_le, q_lo, q_he, q_ho, q_pe, q_po;
+    reg  [7:0]  r_le, r_lo, r_he, r_ho, r_pe, r_po;
+    wire [47:0] raw_tq = {r_le, r_lo, r_he, r_ho, r_pe, r_po};
+    reg         load_q;
+    reg  [47:0] saved_tq;
+    always @(posedge clk) begin
+        load_q <= ss_load;
+        if (ss_load) saved_tq <= tq_i;
+    end
+    assign {q_le, q_lo, q_he, q_ho, q_pe, q_po} =
+        (SS_ENABLE != 0 && load_q) ? saved_tq : raw_tq;
+    wire scan_tmem = (SS_SYNC != 0) && ss_load;
+    wire [9:0]  tm_ad = loading ? tw_word : tr_word;
+    wire [9:0]  pl_ad = loading ? tw_word : {pal_ix, cor_e};
+    wire        pl_we = tw_half;
+    // While paused, use the same registered outputs for streaming.
+    // Keep their pre-pause values separately for the first running edge.
+    assign ss_tmem_rd = (SS_ENABLE == 0) ? 48'd0 : (SS_SYNC != 0) ? raw_tq :
+        {tm_le[ss_tmem_addr], tm_lo[ss_tmem_addr], tm_he[ss_tmem_addr],
+         tm_ho[ss_tmem_addr], pl_e[ss_tmem_addr], pl_o[ss_tmem_addr]};
+    wire        le_we = ss_tmem_wr | ((tw_even && !tw_half) & ~ss_load);
+    wire [9:0]  le_aw = ss_tmem_wr ? ss_tmem_addr : tm_ad;
+    wire [7:0]  le_wd = ss_tmem_wr ? ss_tmem_wd[47:40] : tw_de;
+    always @(posedge clk) begin
+        if (le_we)
+            tm_le[le_aw] <= le_wd;
+        r_le <= tm_le[scan_tmem ? ss_tmem_addr : tm_ad];
+    end
+    wire        lo_we = ss_tmem_wr | ((tw_odd && !tw_half) & ~ss_load);
+    wire [9:0]  lo_aw = ss_tmem_wr ? ss_tmem_addr : tm_ad;
+    wire [7:0]  lo_wd = ss_tmem_wr ? ss_tmem_wd[39:32] : tw_do;
+    always @(posedge clk) begin
+        if (lo_we)
+            tm_lo[lo_aw] <= lo_wd;
+        r_lo <= tm_lo[scan_tmem ? ss_tmem_addr : tm_ad];
+    end
+    wire        he_we = ss_tmem_wr | ((tw_even && tw_half) & ~ss_load);
+    wire [9:0]  he_aw = ss_tmem_wr ? ss_tmem_addr : tm_ad;
+    wire [7:0]  he_wd = ss_tmem_wr ? ss_tmem_wd[31:24] : tw_de;
+    always @(posedge clk) begin
+        if (he_we)
+            tm_he[he_aw] <= he_wd;
+        r_he <= tm_he[scan_tmem ? ss_tmem_addr : tm_ad];
+    end
+    wire        ho_we = ss_tmem_wr | ((tw_odd && tw_half) & ~ss_load);
+    wire [9:0]  ho_aw = ss_tmem_wr ? ss_tmem_addr : tm_ad;
+    wire [7:0]  ho_wd = ss_tmem_wr ? ss_tmem_wd[23:16] : tw_do;
+    always @(posedge clk) begin
+        if (ho_we)
+            tm_ho[ho_aw] <= ho_wd;
+        r_ho <= tm_ho[scan_tmem ? ss_tmem_addr : tm_ad];
+    end
+    wire        pe_we = ss_tmem_wr | ((tw_even && pl_we) & ~ss_load);
+    wire [9:0]  pe_aw = ss_tmem_wr ? ss_tmem_addr : pl_ad;
+    wire [7:0]  pe_wd = ss_tmem_wr ? ss_tmem_wd[15:8] : tw_de;
+    always @(posedge clk) begin
+        if (pe_we)
+            pl_e[pe_aw] <= pe_wd;
+        r_pe <= pl_e[scan_tmem ? ss_tmem_addr : pl_ad];
+    end
+    wire        po_we = ss_tmem_wr | ((tw_odd && pl_we) & ~ss_load);
+    wire [9:0]  po_aw = ss_tmem_wr ? ss_tmem_addr : pl_ad;
+    wire [7:0]  po_wd = ss_tmem_wr ? ss_tmem_wd[7:0] : tw_do;
+    always @(posedge clk) begin
+        if (po_we)
+            pl_o[po_aw] <= po_wd;
+        r_po <= pl_o[scan_tmem ? ss_tmem_addr : pl_ad];
+    end
+    assign tq_o = (SS_ENABLE != 0) ? {q_le, q_lo, q_he, q_ho, q_pe, q_po} : 48'd0;
+    wire [5:0]  f_sum  = {1'b0, sf_b} + {1'b0, tf_b};
+    wire        f_near = !f_sum[5];
+    wire [1:0]  corner = !filt ? 2'd0 : f_near ? slot : ~slot;
+    wire [5:0]  wt_s   = f_near ? {1'b0, sf_b} : 6'd32 - {1'b0, sf_b};
+    wire [5:0]  wt_t   = f_near ? {1'b0, tf_b} : 6'd32 - {1'b0, tf_b};
+    wire [46:0] w_ta = tg_b[1] ? ta2 : ta;
+    wire        t_mir_t   = w_ta[18];
+    wire [3:0]  t_mask_t  = w_ta[17:14];
+    wire        t_mir_s   = w_ta[8];
+    wire [3:0]  t_mask_s  = w_ta[7:4];
+    wire [9:0]  ss_w, ts_w;
+    n64_rdp_wrap u_wrap_s (
+        .whole  (si_b + {15'd0, corner[0] && om_filt}),
+        .mirror (t_mir_s),
+        .mask   (t_mask_s),
+        .texel  (ss_w)
+    );
+    n64_rdp_wrap u_wrap_t (
+        .whole  (ti_b + {15'd0, corner[1] && om_filt}),
+        .mirror (t_mir_t),
+        .mask   (t_mask_t),
+        .texel  (ts_w)
+    );
+    reg  [9:0]  ss_c, ts_c, ss_d;
+    reg  [1:0]  slot_c, slot_d, slot_e, slot_f, slot_g;
+    reg  [5:0]  wt_c, wt_d, wt_e, wt_f, wt_g;
+    reg         mid_c, mid_d, mid_e, mid_f, mid_g;
+    reg         vc, vd, ve, vf, vg;
+    wire [8:0]  c_line = tg_c[1] ? ta2[41:33] : ta[41:33];
+    wire [18:0] pr_row = c_line * ts_c;
+    reg  [8:0]  row_d;
+    reg         todd_d;
+    // A texel's byte address: the row's, plus S in the tile's size, with
+    // bit 2 turned on an odd row. A 32-bit texel is two bytes of each
+    // half at the address a 16-bit one has (this said half the row's
+    // address, which nothing held; docs/n64.md section 10).
+    wire [8:0]  d_tmem = tg_d[1] ? ta2[32:24] : ta[32:24];
+    wire [1:0]  d_size = tg_d[1] ? ta2[43:42] : ta[43:42];
+    wire [1:0]  e_size = tg_e[1] ? ta2[43:42] : ta[43:42];
+    wire [3:0]  t_pal  = tg_e[1] ? ta2[23:20] : ta[23:20];
+    wire [1:0]  f_size = tg_f[1] ? ta2[43:42] : ta[43:42];
+    wire [2:0]  t_fmt  = tg_f[1] ? ta2[46:44] : ta[46:44];
+    wire [8:0]  tx_row = d_tmem + row_d;
+    wire [11:0] tx_off = d_size == 2'd0 ? {3'd0, ss_d[9:1]} : d_size == 2'd1 ? {2'd0, ss_d}
+                                                            : {1'b0, ss_d, 1'b0};
+    wire [11:0] tx_a   = ({tx_row, 3'd0} + tx_off) ^ {9'd0, todd_d, 2'b00};
+    assign tr_word = tx_a[10:1];
+    reg         half_e, odd_e, nib_e;
+    wire [7:0]  tx_even = half_e ? q_he : q_le;
+    wire [7:0]  tx_odd  = half_e ? q_ho : q_lo;
+    wire [7:0]  tx_byte = odd_e ? tx_odd : tx_even;
+    wire [3:0]  tx_nib  = nib_e ? tx_byte[3:0] : tx_byte[7:4];
+    wire [31:0] raw_w   = e_size == 2'd3 ? {q_le, q_lo, q_he, q_ho}
+                        : e_size == 2'd2 ? {16'd0, tx_even, tx_odd}
+                        : e_size == 2'd1 ? {24'd0, tx_byte} : {28'd0, tx_nib};
+    // A CI4's index has the tile's palette above it; a CI8's is its
+    // byte, and a 16- or 32-bit texel's its top byte (this said the low
+    // byte, which nothing held; docs/n64.md section 10).
+    assign pal_ix = e_size == 2'd0 ? {t_pal, tx_nib} : e_size == 2'd1 ? raw_w[7:0]
+                  : e_size == 2'd2 ? raw_w[15:8] : raw_w[31:24];
+    reg  [31:0] raw_f;
+    wire [15:0] pal_w   = {q_pe, q_po};
+    wire [15:0] c_value = om_tlut ? pal_w : raw_f[15:0];
+    // On a 16-bit image alpha compare passes a texel whose lowest bit is
+    // set.
+    wire        c_put   = !(om_ac && !c_value[0]);
+
+    // A texel as four channels. Five bits widen by their top three; an
+    // RGBA16's alpha is its lowest bit; IA is intensity and alpha; I is
+    // the same in all four.
+    function [31:0] sixteen;
+        input [15:0] w;
+        input        ia;
+        begin
+            sixteen = ia ? {w[15:8], w[15:8], w[15:8], w[7:0]}
+                         : {w[15:11], w[15:13], w[10:6], w[10:8], w[5:1], w[5:3], {8{w[0]}}};
+        end
+    endfunction
+    wire [31:0] tex_pal  = sixteen(pal_w, om_ia);
+    wire [31:0] tex_rgba = sixteen(raw_f[15:0], 1'b0);
+    wire [31:0] tex_ia   = sixteen(raw_f[15:0], 1'b1);
+    reg  [31:0] tex_w;
+    always @(*) begin
+        if (om_tlut)
+            tex_w = tex_pal;
+        else begin
+            case ({t_fmt, f_size})
+                5'b000_10: tex_w = tex_rgba;
+                5'b000_11: tex_w = raw_f;
+                5'b011_10: tex_w = tex_ia;
+                5'b011_01: tex_w = {{6{raw_f[7:4]}}, {2{raw_f[3:0]}}};
+                5'b011_00: tex_w = {{3{raw_f[3:1], raw_f[3:1], raw_f[3:2]}}, {8{raw_f[0]}}};
+                default: begin
+                    if (f_size == 2'd1 && t_fmt != 3'd1)
+                        tex_w = {4{raw_f[7:0]}};
+                    else if (f_size == 2'd0)
+                        tex_w = {8{raw_f[3:0]}};
+                    else
+                        tex_w = 32'd0;
+                end
+            endcase
+        end
+    end
+    reg  [31:0] tx_g;
+
+    assign copy_colour = c_value;
+    assign copy_put = c_put;
+    assign colour = tx_g;
+    assign weight = wt_g;
+    assign index = slot_g;
+    assign middle = mid_g;
+    assign valid = {vc,vd,ve,vf,vg};
+
+    assign ss_o = {ss_c, ts_c, slot_c, cor_c, cor_d, cor_e, wt_c, mid_c, vc,
+         row_d, ss_d, todd_d, slot_d, wt_d, mid_d, vd,
+         half_e, odd_e, nib_e, slot_e, wt_e, mid_e, ve,
+         raw_f, slot_f, wt_f, mid_f, vf,
+         tx_g, slot_g, wt_g, mid_g, vg};
+    always @(posedge clk) begin
+      if (ss_load) begin
+        {ss_c, ts_c, slot_c, cor_c, cor_d, cor_e, wt_c, mid_c, vc,
+         row_d, ss_d, todd_d, slot_d, wt_d, mid_d, vd,
+         half_e, odd_e, nib_e, slot_e, wt_e, mid_e, ve,
+         raw_f, slot_f, wt_f, mid_f, vf,
+         tx_g, slot_g, wt_g, mid_g, vg} <= ss_i;
+      end else begin
+        ss_c   <= ss_w;
+        ts_c   <= ts_w;
+        slot_c <= slot;
+        cor_c  <= corner;
+        cor_d  <= cor_c;
+        cor_e  <= cor_d;
+        wt_c   <= slot[0] ? wt_s : wt_t;
+        mid_c  <= om_mid && sf_b == 5'd16 && tf_b == 5'd16;
+        vc     <= vb;
+        row_d  <= pr_row[8:0];
+        ss_d   <= ss_c;
+        todd_d <= ts_c[0];
+        slot_d <= slot_c;
+        wt_d   <= wt_c;
+        mid_d  <= mid_c;
+        vd     <= vc;
+        half_e <= tx_a[11];
+        odd_e  <= tx_a[0];
+        nib_e  <= ss_d[0];
+        slot_e <= slot_d;
+        wt_e   <= wt_d;
+        mid_e  <= mid_d;
+        ve     <= vd;
+        raw_f  <= raw_w;
+        slot_f <= slot_e;
+        wt_f   <= wt_e;
+        mid_f  <= mid_e;
+        vf     <= ve;
+        tx_g   <= tex_w;
+        slot_g <= slot_f;
+        wt_g   <= wt_f;
+        mid_g  <= mid_f;
+        vg     <= vf && !copy_mode;
+      end
+    end
+endmodule
+
 module n64_rdp #(
     parameter SS_ENABLE = 0,
     // Use clocked snapshot reads for the large on-chip RAMs.
-    parameter SS_SYNC = 0
+    parameter SS_SYNC = 0,
+    parameter PARALLEL_TAPS = 0
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -1215,86 +1488,6 @@ module n64_rdp #(
     wire [7:0]  tw_do   = pair_in ? lfifo_wd[7:0] : w_four ? e1 : f_byte;
     wire        loading = state == S_LWR || state == S_LTL || state == S_LRD;
 
-    wire [9:0]  tr_word;
-    wire [7:0]  pal_ix;
-    reg  [7:0]  tm_le [0:1023];
-    reg  [7:0]  tm_lo [0:1023];
-    reg  [7:0]  tm_he [0:1023];
-    reg  [7:0]  tm_ho [0:1023];
-    // The upper half again, as the palette: an entry's four copies, the
-    // filter's four taps reading one each.
-    reg  [7:0]  pl_e [0:1023];
-    reg  [7:0]  pl_o [0:1023];
-    reg  [1:0]  cor_c, cor_d, cor_e;
-    wire [7:0]  q_le, q_lo, q_he, q_ho, q_pe, q_po;
-    reg  [7:0]  r_le, r_lo, r_he, r_ho, r_pe, r_po;
-    wire [47:0] raw_tq = {r_le, r_lo, r_he, r_ho, r_pe, r_po};
-    reg         load_q;
-    reg  [47:0] saved_tq;
-    always @(posedge clk) begin
-        load_q <= ss_load;
-        if (ss_load) saved_tq <= ss_i[SS_TQ +: 48];
-    end
-    assign {q_le, q_lo, q_he, q_ho, q_pe, q_po} =
-        (SS_ENABLE != 0 && load_q) ? saved_tq : raw_tq;
-    wire scan_tmem = (SS_SYNC != 0) && ss_load;
-    wire [9:0]  tm_ad = loading ? tw_word : tr_word;
-    wire [9:0]  pl_ad = loading ? tw_word : {pal_ix, cor_e};
-    wire        pl_we = tw_half;
-    // While paused, use the same registered outputs for streaming.
-    // Keep their pre-pause values separately for the first running edge.
-    assign ss_tmem_rd = (SS_ENABLE == 0) ? 48'd0 : (SS_SYNC != 0) ? raw_tq :
-        {tm_le[ss_tmem_addr], tm_lo[ss_tmem_addr], tm_he[ss_tmem_addr],
-         tm_ho[ss_tmem_addr], pl_e[ss_tmem_addr], pl_o[ss_tmem_addr]};
-    wire        le_we = ss_tmem_wr | ((tw_even && !tw_half) & ~ss_load);
-    wire [9:0]  le_aw = ss_tmem_wr ? ss_tmem_addr : tm_ad;
-    wire [7:0]  le_wd = ss_tmem_wr ? ss_tmem_wd[47:40] : tw_de;
-    always @(posedge clk) begin
-        if (le_we)
-            tm_le[le_aw] <= le_wd;
-        r_le <= tm_le[scan_tmem ? ss_tmem_addr : tm_ad];
-    end
-    wire        lo_we = ss_tmem_wr | ((tw_odd && !tw_half) & ~ss_load);
-    wire [9:0]  lo_aw = ss_tmem_wr ? ss_tmem_addr : tm_ad;
-    wire [7:0]  lo_wd = ss_tmem_wr ? ss_tmem_wd[39:32] : tw_do;
-    always @(posedge clk) begin
-        if (lo_we)
-            tm_lo[lo_aw] <= lo_wd;
-        r_lo <= tm_lo[scan_tmem ? ss_tmem_addr : tm_ad];
-    end
-    wire        he_we = ss_tmem_wr | ((tw_even && tw_half) & ~ss_load);
-    wire [9:0]  he_aw = ss_tmem_wr ? ss_tmem_addr : tm_ad;
-    wire [7:0]  he_wd = ss_tmem_wr ? ss_tmem_wd[31:24] : tw_de;
-    always @(posedge clk) begin
-        if (he_we)
-            tm_he[he_aw] <= he_wd;
-        r_he <= tm_he[scan_tmem ? ss_tmem_addr : tm_ad];
-    end
-    wire        ho_we = ss_tmem_wr | ((tw_odd && tw_half) & ~ss_load);
-    wire [9:0]  ho_aw = ss_tmem_wr ? ss_tmem_addr : tm_ad;
-    wire [7:0]  ho_wd = ss_tmem_wr ? ss_tmem_wd[23:16] : tw_do;
-    always @(posedge clk) begin
-        if (ho_we)
-            tm_ho[ho_aw] <= ho_wd;
-        r_ho <= tm_ho[scan_tmem ? ss_tmem_addr : tm_ad];
-    end
-    wire        pe_we = ss_tmem_wr | ((tw_even && pl_we) & ~ss_load);
-    wire [9:0]  pe_aw = ss_tmem_wr ? ss_tmem_addr : pl_ad;
-    wire [7:0]  pe_wd = ss_tmem_wr ? ss_tmem_wd[15:8] : tw_de;
-    always @(posedge clk) begin
-        if (pe_we)
-            pl_e[pe_aw] <= pe_wd;
-        r_pe <= pl_e[scan_tmem ? ss_tmem_addr : pl_ad];
-    end
-    wire        po_we = ss_tmem_wr | ((tw_odd && pl_we) & ~ss_load);
-    wire [9:0]  po_aw = ss_tmem_wr ? ss_tmem_addr : pl_ad;
-    wire [7:0]  po_wd = ss_tmem_wr ? ss_tmem_wd[7:0] : tw_do;
-    always @(posedge clk) begin
-        if (po_we)
-            pl_o[po_aw] <= po_wd;
-        r_po <= pl_o[scan_tmem ? ss_tmem_addr : pl_ad];
-    end
-    assign ss_o[SS_TQ +: 48] = (SS_ENABLE != 0) ? {q_le, q_lo, q_he, q_ho, q_pe, q_po} : 48'd0;
 
     // The pixel offered to the pipeline, and its eight samples on the
     // chequerboard against the line's four sublines.
@@ -1591,7 +1784,8 @@ module n64_rdp #(
     // Without mid-texel averaging the opposite corner has zero
     // weight. Issue just the base and the two adjacent taps.
     wire [1:0]  last_tap = om_mid ? 2'd3 : 2'd2;
-    wire        fs_last  = !filt || fs == last_tap;
+    localparam WIDE = PARALLEL_TAPS != 0 && SS_ENABLE == 0;
+    wire        fs_last  = WIDE || !filt || fs == last_tap;
     // A flat one-cycle rectangle can launch each pixel as its colour
     // arrives. The blender reads that entry several clocks later. No
     // texture taps, ghost pixels or second passes can slow the launch.
@@ -2257,115 +2451,106 @@ module n64_rdp #(
     // the one down and the one across. Each neighbour has its fraction
     // of thirty-two, counted from the first.
     reg  [1:0]  slot;
-    wire [5:0]  f_sum  = {1'b0, sf_b} + {1'b0, tf_b};
-    wire        f_near = !f_sum[5];
-    wire [1:0]  corner = !filt ? 2'd0 : f_near ? slot : ~slot;
-    wire [5:0]  wt_s   = f_near ? {1'b0, sf_b} : 6'd32 - {1'b0, sf_b};
-    wire [5:0]  wt_t   = f_near ? {1'b0, tf_b} : 6'd32 - {1'b0, tf_b};
-    wire [46:0] w_ta = tg_b[1] ? ta2 : ta;
-    wire        t_mir_t   = w_ta[18];
-    wire [3:0]  t_mask_t  = w_ta[17:14];
-    wire        t_mir_s   = w_ta[8];
-    wire [3:0]  t_mask_s  = w_ta[7:4];
-    wire [9:0]  ss_w, ts_w;
-    n64_rdp_wrap u_wrap_s (
-        .whole  (si_b + {15'd0, corner[0] && om_filt}),
-        .mirror (t_mir_s),
-        .mask   (t_mask_s),
-        .texel  (ss_w)
+    wire [162:0] tap_state;
+    wire [15:0] c_value;
+    wire c_put, vc, vd, ve, vf, vg;
+    wire [4:0] valid_g;
+    assign {vc, vd, ve, vf, vg} = valid_g;
+    wire [31:0] tx_g;
+    wire [5:0] wt_g;
+    wire [1:0] slot_g;
+    wire mid_g;
+    n64_rdp_tap #(.SS_ENABLE(SS_ENABLE), .SS_SYNC(SS_SYNC)) u_tap0 (
+        .clk(clk), .loading(loading), .tw_even(tw_even), .tw_odd(tw_odd), .tw_half(tw_half),
+        .tw_word(tw_word), .tw_de(tw_de), .tw_do(tw_do),
+        .slot(WIDE ? 2'd0 : slot), .tg_b(tg_b), .tg_c(tg_c), .tg_d(tg_d), .tg_e(tg_e), .tg_f(tg_f),
+        .filt(filt), .om_filt(om_filt), .om_ac(om_ac), .om_ia(om_ia),
+        .om_tlut(om_tlut), .om_mid(om_mid), .copy_mode(copy_mode), .vb(vb),
+        .si_b(si_b), .ti_b(ti_b), .sf_b(sf_b), .tf_b(tf_b), .ta(ta), .ta2(ta2),
+        .ss_load(ss_load), .ss_tmem_wr(ss_tmem_wr), .ss_tmem_addr(ss_tmem_addr),
+        .ss_tmem_wd(ss_tmem_wd), .ss_tmem_rd(ss_tmem_rd),
+        .tq_i(ss_i[SS_TQ +: 48]), .tq_o(ss_o[SS_TQ +: 48]),
+        .ss_i(ss_i[SS_TEX + 96 +: 163]), .ss_o(tap_state),
+        .copy_colour(c_value), .copy_put(c_put), .valid(valid_g),
+        .index(slot_g), .middle(mid_g),
+        .colour(tx_g), .weight(wt_g)
     );
-    n64_rdp_wrap u_wrap_t (
-        .whole  (ti_b + {15'd0, corner[1] && om_filt}),
-        .mirror (t_mir_t),
-        .mask   (t_mask_t),
-        .texel  (ts_w)
-    );
-    reg  [9:0]  ss_c, ts_c, ss_d;
-    reg  [1:0]  slot_c, slot_d, slot_e, slot_f, slot_g;
-    reg  [5:0]  wt_c, wt_d, wt_e, wt_f, wt_g;
-    reg         mid_c, mid_d, mid_e, mid_f, mid_g;
-    reg         vc, vd, ve, vf, vg;
-    wire [8:0]  c_line = tg_c[1] ? ta2[41:33] : ta[41:33];
-    wire [18:0] pr_row = c_line * ts_c;
-    reg  [8:0]  row_d;
-    reg         todd_d;
-    // A texel's byte address: the row's, plus S in the tile's size, with
-    // bit 2 turned on an odd row. A 32-bit texel is two bytes of each
-    // half at the address a 16-bit one has (this said half the row's
-    // address, which nothing held; docs/n64.md section 10).
-    wire [8:0]  d_tmem = tg_d[1] ? ta2[32:24] : ta[32:24];
-    wire [1:0]  d_size = tg_d[1] ? ta2[43:42] : ta[43:42];
-    wire [1:0]  e_size = tg_e[1] ? ta2[43:42] : ta[43:42];
-    wire [3:0]  t_pal  = tg_e[1] ? ta2[23:20] : ta[23:20];
-    wire [1:0]  f_size = tg_f[1] ? ta2[43:42] : ta[43:42];
-    wire [2:0]  t_fmt  = tg_f[1] ? ta2[46:44] : ta[46:44];
-    wire [8:0]  tx_row = d_tmem + row_d;
-    wire [11:0] tx_off = d_size == 2'd0 ? {3'd0, ss_d[9:1]} : d_size == 2'd1 ? {2'd0, ss_d}
-                                                            : {1'b0, ss_d, 1'b0};
-    wire [11:0] tx_a   = ({tx_row, 3'd0} + tx_off) ^ {9'd0, todd_d, 2'b00};
-    assign tr_word = tx_a[10:1];
-    reg         half_e, odd_e, nib_e;
-    wire [7:0]  tx_even = half_e ? q_he : q_le;
-    wire [7:0]  tx_odd  = half_e ? q_ho : q_lo;
-    wire [7:0]  tx_byte = odd_e ? tx_odd : tx_even;
-    wire [3:0]  tx_nib  = nib_e ? tx_byte[3:0] : tx_byte[7:4];
-    wire [31:0] raw_w   = e_size == 2'd3 ? {q_le, q_lo, q_he, q_ho}
-                        : e_size == 2'd2 ? {16'd0, tx_even, tx_odd}
-                        : e_size == 2'd1 ? {24'd0, tx_byte} : {28'd0, tx_nib};
-    // A CI4's index has the tile's palette above it; a CI8's is its
-    // byte, and a 16- or 32-bit texel's its top byte (this said the low
-    // byte, which nothing held; docs/n64.md section 10).
-    assign pal_ix = e_size == 2'd0 ? {t_pal, tx_nib} : e_size == 2'd1 ? raw_w[7:0]
-                  : e_size == 2'd2 ? raw_w[15:8] : raw_w[31:24];
-    reg  [31:0] raw_f;
-    wire [15:0] pal_w   = {q_pe, q_po};
-    wire [15:0] c_value = om_tlut ? pal_w : raw_f[15:0];
-    // On a 16-bit image alpha compare passes a texel whose lowest bit is
-    // set.
-    wire        c_put   = !(om_ac && !c_value[0]);
 
-    // A texel as four channels. Five bits widen by their top three; an
-    // RGBA16's alpha is its lowest bit; IA is intensity and alpha; I is
-    // the same in all four.
-    function [31:0] sixteen;
-        input [15:0] w;
-        input        ia;
-        begin
-            sixteen = ia ? {w[15:8], w[15:8], w[15:8], w[7:0]}
-                         : {w[15:11], w[15:13], w[10:6], w[10:8], w[5:1], w[5:3], {8{w[0]}}};
+    wire [31:0] wide_colour;
+    wire [1:0] wide_tag;
+    wire pending_taps, wide_valid;
+    generate if (WIDE) begin : g_wide
+        wire [31:0] tap1, tap2, tap3;
+        wire [5:0] wt_s;
+        wire [95:0] adjacent;
+        wire [17:0] weights;
+        genvar tap;
+        for (tap = 0; tap < 3; tap = tap + 1) begin : g_corner
+            localparam [1:0] CORNER = tap + 1;
+            n64_rdp_tap other (
+                .clk(clk), .loading(loading), .tw_even(tw_even), .tw_odd(tw_odd), .tw_half(tw_half),
+                .tw_word(tw_word), .tw_de(tw_de), .tw_do(tw_do),
+                .slot(CORNER), .tg_b(tg_b), .tg_c(tg_c), .tg_d(tg_d), .tg_e(tg_e), .tg_f(tg_f),
+                .filt(filt), .om_filt(om_filt), .om_ac(om_ac), .om_ia(om_ia),
+                .om_tlut(om_tlut), .om_mid(om_mid), .copy_mode(copy_mode), .vb(vb),
+                .si_b(si_b), .ti_b(ti_b), .sf_b(sf_b), .tf_b(tf_b), .ta(ta), .ta2(ta2),
+                .ss_load(1'b0), .ss_tmem_wr(1'b0), .ss_tmem_addr(10'd0),
+                .ss_tmem_wd(48'd0), .ss_tmem_rd(), .tq_i(48'd0), .tq_o(),
+                .ss_i(163'd0), .ss_o(), .copy_colour(), .copy_put(),
+                .valid(), .index(), .middle(),
+                .colour(adjacent[tap * 32 +: 32]), .weight(weights[tap * 6 +: 6])
+            );
         end
-    endfunction
-    wire [31:0] tex_pal  = sixteen(pal_w, om_ia);
-    wire [31:0] tex_rgba = sixteen(raw_f[15:0], 1'b0);
-    wire [31:0] tex_ia   = sixteen(raw_f[15:0], 1'b1);
-    reg  [31:0] tex_w;
-    always @(*) begin
-        if (om_tlut)
-            tex_w = tex_pal;
-        else begin
-            case ({t_fmt, f_size})
-                5'b000_10: tex_w = tex_rgba;
-                5'b000_11: tex_w = raw_f;
-                5'b011_10: tex_w = tex_ia;
-                5'b011_01: tex_w = {{6{raw_f[7:4]}}, {2{raw_f[3:0]}}};
-                5'b011_00: tex_w = {{3{raw_f[3:1], raw_f[3:1], raw_f[3:2]}}, {8{raw_f[0]}}};
-                default: begin
-                    if (f_size == 2'd1 && t_fmt != 3'd1)
-                        tex_w = {4{raw_f[7:0]}};
-                    else if (f_size == 2'd0)
-                        tex_w = {8{raw_f[3:0]}};
-                    else
-                        tex_w = 32'd0;
-                end
-            endcase
+        assign {tap3, tap2, tap1} = adjacent;
+        assign wt_s = weights[5:0];
+
+        // A triangle's weights sum to 32. In parallel, accumulate
+        // nonnegative contributions and round once, as in the folded
+        // filter. The opposite corner only enters the middle average.
+        reg v_h, v_i, mid_h;
+        reg [1:0] tag_h, tag_i;
+        always @(posedge clk) begin
+            v_h <= vg;
+            v_i <= v_h;
+            tag_h <= tg_g;
+            tag_i <= tag_h;
+            mid_h <= mid_g;
         end
-    end
-    reg  [31:0] tx_g;
+        assign wide_tag = tag_i;
+        assign pending_taps = v_h || v_i;
+        assign wide_valid = v_i;
+        wire [5:0] wt_base = 6'd32 - wt_s - wt_g;
+        genvar ch;
+        for (ch = 0; ch < 4; ch = ch + 1) begin : g_channel
+            wire [7:0] b = tx_g[8*ch +: 8];
+            wire [7:0] x = tap1[8*ch +: 8];
+            wire [7:0] y = tap2[8*ch +: 8];
+            wire [7:0] d = tap3[8*ch +: 8];
+            reg [13:0] pb, px, py;
+            reg [9:0] mean;
+            reg [7:0] value;
+            wire [13:0] sum = pb + px + py + 14'd16;
+            always @(posedge clk) begin
+                pb <= b * wt_base;
+                px <= x * wt_s;
+                py <= y * wt_g;
+                mean <= {2'd0,b} + {2'd0,x} + {2'd0,y} + {2'd0,d} + 10'd2;
+                value <= mid_h ? mean[9:2] : sum[12:5];
+            end
+            assign wide_colour[8*ch +: 8] = value;
+        end
+    end else begin : g_narrow
+        assign wide_tag = 2'd0;
+        assign pending_taps = 1'b0;
+        assign wide_valid = 1'b0;
+        assign wide_colour = 32'd0;
+    end endgenerate
+
     wire [31:0] tex_res;
-    wire res_v = vg && (!filt || slot_g == last_tap);
+    wire res_v = WIDE ? wide_valid : vg && (!filt || slot_g == last_tap);
     wire ss_tex_wr = (SS_ENABLE != 0) && ss_tex_we;
     wire [5:0] tex_aw = ss_tex_wr ? ss_tex_addr : tex_in;
-    wire [33:0] tex_wd = ss_tex_wr ? ss_tex_wd : {tg_g, tex_res};
+    wire [33:0] tex_wd = ss_tex_wr ? ss_tex_wd : WIDE ? {wide_tag, wide_colour} : {tg_g, tex_res};
     assign ss_tex_rd = (SS_ENABLE != 0) ? results[ss_tex_addr] : 34'd0;
     assign ss_o[SS_FIFO +: 12] = {tex_in, tex_out};
     always @(posedge clk) begin
@@ -2409,11 +2594,7 @@ module n64_rdp #(
          q3_ps, q3_pt, q3_sat, q3_sh, q3_sn, q3_tn, vq3,
          q4_s, q4_t, vq4,
          si_b, ti_b, sf_b, tf_b, vb,
-         ss_c, ts_c, slot_c, cor_c, cor_d, cor_e, wt_c, mid_c, vc,
-         row_d, ss_d, todd_d, slot_d, wt_d, mid_d, vd,
-         half_e, odd_e, nib_e, slot_e, wt_e, mid_e, ve,
-         raw_f, slot_f, wt_f, mid_f, vf,
-         tx_g, slot_g, wt_g, mid_g, vg,
+         tap_state,
          t1_cur, t0_prev, t0_cur};
     always @(posedge clk) begin
       if (ss_load) begin
@@ -2424,12 +2605,7 @@ module n64_rdp #(
          q3_ps, q3_pt, q3_sat, q3_sh, q3_sn, q3_tn, vq3,
          q4_s, q4_t, vq4,
          si_b, ti_b, sf_b, tf_b, vb,
-         ss_c, ts_c, slot_c, cor_c, cor_d, cor_e, wt_c, mid_c, vc,
-         row_d, ss_d, todd_d, slot_d, wt_d, mid_d, vd,
-         half_e, odd_e, nib_e, slot_e, wt_e, mid_e, ve,
-         raw_f, slot_f, wt_f, mid_f, vf,
-         tx_g, slot_g, wt_g, mid_g, vg,
-         t1_cur, t0_prev, t0_cur} <= ss_i[SS_TEX +: 659];
+         t1_cur, t0_prev, t0_cur} <= {ss_i[SS_TEX + 259 +: 400], ss_i[SS_TEX +: 96]};
       end else begin
         ps1    <= pr_s;
         pt1    <= pr_t;
@@ -2477,39 +2653,6 @@ module n64_rdp #(
         sf_b   <= sf_w;
         tf_b   <= tf_w;
         vb     <= ax_v;
-        ss_c   <= ss_w;
-        ts_c   <= ts_w;
-        slot_c <= slot;
-        cor_c  <= corner;
-        cor_d  <= cor_c;
-        cor_e  <= cor_d;
-        wt_c   <= slot[0] ? wt_s : wt_t;
-        mid_c  <= om_mid && sf_b == 5'd16 && tf_b == 5'd16;
-        vc     <= vb;
-        row_d  <= pr_row[8:0];
-        ss_d   <= ss_c;
-        todd_d <= ts_c[0];
-        slot_d <= slot_c;
-        wt_d   <= wt_c;
-        mid_d  <= mid_c;
-        vd     <= vc;
-        half_e <= tx_a[11];
-        odd_e  <= tx_a[0];
-        nib_e  <= ss_d[0];
-        slot_e <= slot_d;
-        wt_e   <= wt_d;
-        mid_e  <= mid_d;
-        ve     <= vd;
-        raw_f  <= raw_w;
-        slot_f <= slot_e;
-        wt_f   <= wt_e;
-        mid_f  <= mid_e;
-        vf     <= ve;
-        tx_g   <= tex_w;
-        slot_g <= slot_f;
-        wt_g   <= wt_f;
-        mid_g  <= mid_f;
-        vg     <= vf && !copy_mode;
         // Retain the preceding texel in consumer order, even if TMEM
         // has already supplied the entire piece.
         if (consume) begin
@@ -2680,7 +2823,7 @@ module n64_rdp #(
         : 117'd0;
     wire        idle_pipe = !(v1 || v2 || v3 || v2b || v3b || v4 || vb0 || vb1 || vn
                               || va || vq1 || vq2 || vq3 || vq4
-                              || vb || vc || vd || ve || vf || vg || queued);
+                              || vb || vc || vd || ve || vf || vg || pending_taps || queued);
     // A pixel's place in the piece as its words go out: a word a pixel
     // for depth, and two for a 32-bit colour.
     wire [3:0]  b_i   = (img_size == 2'd3 && !zph) ? {1'b0, j[3:1]} : j[3:0];

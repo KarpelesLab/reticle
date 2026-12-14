@@ -582,6 +582,35 @@ fn run_all(design: &Design, cases: &[Case]) -> [u32; 17] {
     bursts
 }
 
+fn parallel_rdp() -> &'static Design {
+    static DESIGN: OnceLock<Design> = OnceLock::new();
+    DESIGN.get_or_init(|| design_with_top(&sources(), "n64_rdp", &[("PARALLEL_TAPS", "1")]))
+}
+
+/// The four read ports use the same images, including paletted,
+/// mirrored and two-cycle cases. Swapping the fractions must be visible.
+#[test]
+fn parallel_taps_draw_the_same_images() {
+    run_all(parallel_rdp(), committed_cases());
+    let mut broken = sources();
+    let mut changed = false;
+    for (_, rtl) in &mut broken {
+        if rtl.contains("px <= x * wt_s;") {
+            *rtl = rtl
+                .replace("px <= x * wt_s;", "px <= x * wt_g;")
+                .replace("py <= y * wt_g;", "py <= y * wt_s;");
+            changed = true;
+        }
+    }
+    assert!(changed);
+    let bad = design_with_top(&broken, "n64_rdp", &[("PARALLEL_TAPS", "1")]);
+    assert!(
+        committed_cases()
+            .iter()
+            .any(|case| !differences(&bad, case).0.is_empty())
+    );
+}
+
 #[test]
 fn the_rdp_runs_the_corpus_as_the_executor_does() {
     let cases = committed_cases();
@@ -2344,6 +2373,16 @@ fn the_mapped_netlist_runs_the_corpus() {
 #[test]
 #[ignore = "prints a figure; run with --ignored --nocapture"]
 fn clocks_a_pixel() {
+    measure_pixel_cost(rdp_design());
+}
+
+#[test]
+#[ignore = "prints the same cases with parallel texture reads"]
+fn clocks_a_pixel_parallel() {
+    measure_pixel_cost(parallel_rdp());
+}
+
+fn measure_pixel_cost(design: &Design) {
     let op = |n: u64| n << 56;
     // (what, the triangle's attribute bits, mode bits, what the combiner's D is)
     for (what, attrs, modes, d) in [
@@ -2476,7 +2515,7 @@ fn clocks_a_pixel() {
             list.extend([0x2000_0000_0000_2000, 0x0000_2000_0000_0000]);
         }
         list.push(op(0x29));
-        let mut r = Rdp::new(rdp_design());
+        let mut r = Rdp::new(design);
         for w in 0..320 * 240 {
             r.mem.insert(0x4_0000 + w, 0xFFFC);
         }
