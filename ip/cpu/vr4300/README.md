@@ -546,11 +546,22 @@ build.)
 10 000.** It is under the guess because it is slow, not because it is
 clever: one shifter serves alignment and the conversions, the divider
 and the square root make a bit a cycle on one subtractor each, and the
-multiplier takes eight bits of the 53 a cycle, which is why it needs two
-DSP blocks and not the nine a 53 x 53 product would. The first version
+multiplier processed eight bits per clock in this measurement, using
+two DSP blocks. The first version
 of it measured 8 250: the 32 registers had two write ports and became
 2 048 flip-flops behind multiplexers, which one write port cured, and
 the product was written at its full width.
+
+The FPU now spends seven clocks on the product in both configurations.
+With `SS_ENABLE = 0`, it multiplies the 53-bit significand by six
+nine-bit digits. Each digit's three partial products enter registers
+before the accumulator adds them. This separates the DSP delay from
+the carry chain. The first clock fills the registers, the next five
+each accumulate and shift by nine, and the seventh adds the last digit.
+The resulting sum starts at product bit 45. Its bottom three bits
+contribute to sticky along with the 45 already shifted out. Bits
+105 through 48 go to normalisation as before. With save states enabled,
+seven eight-bit steps preserve the meaning of every in-flight snapshot.
 
 Half the flip-flops are the TLB's match fields — 32 entries of 44 bits,
 all compared at once — and the three DSP blocks are the multiplier's

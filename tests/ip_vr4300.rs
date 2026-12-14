@@ -1617,6 +1617,10 @@ fn the_fpu_runs_the_cp1_corpus_as_the_model_does() {
     let cases = cp1_corpus();
     assert!(cases.len() >= 14, "only {} cases", cases.len());
     let (steps, clocks) = run_all_on(fpu_design(), cases, Bus::Prompt);
+    // The pipelined product and the restorable eight-bit steps must
+    // agree with the model and finish in the same number of clocks.
+    let staged = design_mode(&sources(), true, true, false, "1", "0");
+    assert_eq!(run_all_on(&staged, cases, Bus::Prompt), (steps, clocks));
     println!(
         "{} CP1 cases, {steps} steps, {clocks} clocks: the core and the model agree on \
          every one",

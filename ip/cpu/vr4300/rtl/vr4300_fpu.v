@@ -28,8 +28,8 @@
 //   each operation leaves a 64-bit magnitude with an exponent and a
 //   sticky bit, and one path normalises, rounds in the mode FCSR selects
 //   and packs. A cycle each for: unpacking and classifying; aligning and
-//   adding (two); normalising; rounding; writing. Multiply takes the
-//   multiplier eight bits a cycle, divide and square root produce a bit
+//   adding (two); normalising; rounding; writing. Multiply spends seven
+//   clocks producing the product. Divide and square root produce a bit
 //   a cycle. With the core's fetch and decode, against a memory that
 //   answers at once, an instruction takes
 //
@@ -204,8 +204,11 @@ module vr4300_fpu #(
     // Magnitudes as the bits are: which is larger, and whether equal.
     wire [62:0] a_mag = {a_e, a_f};
     wire [62:0] b_mag = {b_e, b_f};
-    wire        m_gt  = (a_mag > b_mag);
+    wire        m_lt  = (a_mag < b_mag);
     wire        m_eq  = (a_mag == b_mag);
+    // Only ADD and SUB exchange operands. The other operations
+    // take their significands straight from the register file.
+    wire        swap_xy = fn[5:1] == 5'd0 && m_lt;
     wire        m_z   = a_zero & b_zero;
 
     // The constants of a format, for a result of sign `s`.
@@ -301,21 +304,35 @@ module vr4300_fpu #(
     wire [63:0] add_res = (x_s == y_s) ? (add_big + mag)
                                        : (add_big - mag - {63'd0, sticky});
 
-    // A step of the multiply: eight bits of the multiplier.
-    // The 53 by 8 product in three pieces a DSP block holds.
-    wire [7:0]  mul_b   = sh[7:0];
-    wire [31:0] mul_p0  = x_m[23:0]  * mul_b;
-    wire [31:0] mul_p1  = x_m[47:24] * mul_b;
-    wire [12:0] mul_p2  = x_m[52:48] * mul_b;
-    // `mul_p0` (bits 0..31) and `mul_p2` shifted to 48 (bits 48..60) never
-    // share a bit, so summing them is only laying them side by side — one
-    // operand, no carry between. Folding them into `mul_p02` leaves a
-    // three-operand add, one carry chain, where four operands became two
-    // chains in series: that second chain was the late part of the path
-    // into the magnitude register. The sum is bit for bit the same.
-    wire [60:0] mul_p02 = {mul_p2, 16'd0, mul_p0};
-    wire [61:0] mul_sum = {8'd0, mag[53:0]} + {6'd0, mul_p1, 24'd0}
-                        + {1'b0, mul_p02};
+    // Seven clocks. In a scan build keep the eight-bit recurrence
+    // so existing snapshots can resume between any two digits. In
+    // the fast build use six nine-bit digits, with the products a
+    // clock ahead of the accumulation. The first clock fills the
+    // product registers. No register-to-register path then crosses
+    // both a DSP multiplier and the accumulator carry chain.
+    localparam STAGE_MUL = SS_ENABLE == 0;
+    localparam DIGIT = STAGE_MUL ? 9 : 8;
+    wire [DIGIT-1:0] mul_b = sh[DIGIT-1:0];
+    wire [23+DIGIT:0] mul_p0 = x_m[23:0] * mul_b;
+    wire [23+DIGIT:0] mul_p1 = x_m[47:24] * mul_b;
+    wire [4+DIGIT:0] mul_p2 = x_m[52:48] * mul_b;
+    // The outer products are disjoint. The upper starts at bit 48.
+    wire [52+DIGIT:0] mul_p02 = {mul_p2, {(24-DIGIT){1'b0}}, mul_p0};
+    reg [52+DIGIT:0] p02_q;
+    reg [23+DIGIT:0] p1_q;
+    always @(posedge clk) begin
+        if (STAGE_MUL && ce && state == F_MUL) begin
+            p02_q <= mul_p02;
+            p1_q <= mul_p1;
+        end
+    end
+    wire [52+DIGIT:0] outer_p = STAGE_MUL ? p02_q : mul_p02;
+    wire [23+DIGIT:0] inner_p = STAGE_MUL ? p1_q : mul_p1;
+    wire [53+DIGIT:0] mul_sum = {{DIGIT{1'b0}}, mag[53:0]} + {6'd0, inner_p, 24'd0}
+                              + {1'b0, outer_p};
+    // Before the last addition the accumulator has shifted right
+    // 45 or 48 bits. Retain bits 105:48 in both cases.
+    localparam EXTRA = STAGE_MUL ? 3 : 0;
 
     // A step of the divide.
     wire        div_ge  = (rem[53:0] >= {1'b0, y_m});
@@ -388,7 +405,7 @@ module vr4300_fpu #(
     wire cmp_un = a_nan | b_nan;
     wire cmp_eq = ~cmp_un & m_eq & ((a_s == b_s) | m_z);
     wire cmp_lt = ~cmp_un & ~m_z
-                & ((a_s & ~b_s) | (~a_s & ~b_s & ~m_gt & ~m_eq) | (a_s & b_s & m_gt));
+                & ((a_s & ~b_s) | (~a_s & ~b_s & m_lt) | (a_s & b_s & ~m_lt & ~m_eq));
 
     // What a move or a load writes: a word goes into the half that
     // Status.FR picks, and the other half stays. A load has mem_op
@@ -493,6 +510,13 @@ module vr4300_fpu #(
                 F_IDLE: if (start) begin
                     // Start the scratch registers in parallel with the
                     // operand classification. Exceptional paths skip them.
+                    x_m <= swap_xy ? b_m : a_m;
+                    x_x <= swap_xy ? b_x : a_x;
+                    y_m <= swap_xy ? a_m : b_m;
+                    // Multiply consumes b. Square root wants the
+                    // radicand in [1, 4) with an even exponent.
+                    sh <= fn[1] ? {3'd0, b_m}
+                        : a_x[0] ? {2'd0, a_m, 1'b0} : {3'd0, a_m};
                     mag <= rs[2] ? in_abs : fn[5] ? {a_m,11'd0} : 64'd0;
                     rem <= fn == 6'd3 ? {5'd0, a_m} : 58'd0;
                     k_flags <= X_NONE;
@@ -558,14 +582,9 @@ module vr4300_fpu #(
                                     end else if (b_zero) begin
                                         finish(X_NONE, is_s ? {32'd0, ra[31:0]} : ra);
                                     end else begin
-                                        // The larger magnitude first.
-                                        if (m_gt | m_eq) begin
-                                            x_s <= a_s;     x_x <= a_x; x_m <= a_m;
-                                            y_s <= sub_b_s; y_x <= b_x; y_m <= b_m;
-                                        end else begin
-                                            x_s <= sub_b_s; x_x <= b_x; x_m <= b_m;
-                                            y_s <= a_s;     y_x <= a_x; y_m <= a_m;
-                                        end
+                                        x_s <= m_lt ? sub_b_s : a_s;
+                                        y_s <= m_lt ? a_s : sub_b_s;
+                                        y_x <= m_lt ? a_x : b_x;
                                         state <= F_ALIGN;
                                     end
                                 end else if (~fn[0]) begin  // MUL
@@ -576,8 +595,6 @@ module vr4300_fpu #(
                                     end else if (a_zero | b_zero) begin
                                         finish(X_NONE, k_zero(is_s, a_s ^ b_s));
                                     end else begin
-                                        x_m   <= a_m;
-                                        sh    <= {3'd0, b_m};
                                         low8  <= 8'd0;
                                         r_s   <= a_s ^ b_s;
                                         r_x   <= a_x + b_x + 13'd1;
@@ -594,7 +611,6 @@ module vr4300_fpu #(
                                     end else if (b_zero) begin
                                         finish(X_Z, k_inf(is_s, a_s ^ b_s));
                                     end else begin
-                                        y_m   <= b_m;
                                         r_s   <= a_s ^ b_s;
                                         r_x   <= a_x - b_x;
                                         cnt   <= 6'd0;
@@ -619,8 +635,6 @@ module vr4300_fpu #(
                                 end else if (a_inf) begin
                                     finish(X_NONE, k_inf(is_s, 1'b0));
                                 end else begin
-                                    // An even exponent, the radicand in [1, 4).
-                                    sh    <= a_x[0] ? {2'd0, a_m, 1'b0} : {3'd0, a_m};
                                     r_x   <= {a_x[12], a_x[12:1]};
                                     r_s   <= 1'b0;
                                     cnt   <= 6'd0;
@@ -630,8 +644,6 @@ module vr4300_fpu #(
                                 // To a word or a long.
                                 i_word <= fn[5] ? ~fn[0] : fn[2];
                                 i_rm   <= fn[5] ? c_rm : fn[1:0];
-                                x_m    <= a_m;
-                                x_x    <= a_x;
                                 r_s    <= a_s;
                                 if (a_ref | a_nan | a_inf) begin
                                     k_flags <= X_E;
@@ -686,15 +698,20 @@ module vr4300_fpu #(
                 end
 
                 F_MUL: begin
-                    sticky <= sticky | (low8 != 8'd0);
-                    low8   <= mul_sum[7:0];
-                    sh     <= {8'd0, sh[55:8]};
-                    cnt    <= cnt + 6'd1;
-                    if (cnt == 6'd6) begin
-                        mag   <= {mul_sum[57:0], 6'd0};
-                        state <= F_NORM;
-                    end else begin
-                        mag <= {10'd0, mul_sum[61:8]};
+                    sh <= sh >> DIGIT;
+                    cnt <= cnt + 6'd1;
+                    if (!STAGE_MUL || cnt != 0) begin
+                        // Fold the ninth dropped bit into the eighth.
+                        // Only the zero test matters in the staged unit.
+                        low8 <= {mul_sum[DIGIT-1:DIGIT-7], |mul_sum[DIGIT-8:0]};
+                        if (cnt == 6'd6) begin
+                            sticky <= sticky | (low8 != 8'd0) | (STAGE_MUL && |mul_sum[2:0]);
+                            mag <= {mul_sum[57+EXTRA:EXTRA], 6'd0};
+                            state <= F_NORM;
+                        end else begin
+                            sticky <= sticky | (low8 != 8'd0);
+                            mag <= {10'd0, mul_sum[53+DIGIT:DIGIT]};
+                        end
                     end
                 end
 
