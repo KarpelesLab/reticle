@@ -18,6 +18,9 @@ module n64_l2 #(
     input  wire [3:0]  cmd_len,
     output wire        rd_valid,
     output wire [17:0] rd_data,
+    // Hits return a full processor word {rd_data[15:0], rd_lo}.
+    output wire        rd_pair,
+    output wire [15:0] rd_lo,
     output wire        rd_last,
 
     output wire        m_cmd_valid,
@@ -50,7 +53,8 @@ module n64_l2 #(
     reg [21:0] line;
     reg        is_i;
     reg        way;
-    reg [3:0]  beat;
+    reg [2:0]  word;
+    reg        second;
     reg        poisoned;
 
     wire [9:0] i_set = line[13:4];
@@ -181,34 +185,41 @@ module n64_l2 #(
         d_old <= d_lru[cmd_addr[12:3]];
     end
 
-    // Fetch beat zero in parallel with the comparison, then one beat
-    // ahead. A miss forwards the original response including any gaps.
-    reg [17:0] i_data0 [0:16383];
-    reg [17:0] i_data1 [0:16383];
-    reg [17:0] d_data0 [0:8191];
-    reg [17:0] d_data1 [0:8191];
-    reg [17:0] i0, i1, d0, d1;
-    wire [3:0] next_beat = (state == S_HIT) ? beat + 4'd1 : 4'd0;
-    wire store = (state == S_FILL) && m_rd_valid;
+    // The CPU reads 16 data bits per RDRAM beat. Pair them as they
+    // arrive, keeping the earlier half through any gaps. Read the first
+    // 32-bit word during the comparison, then one word ahead on hits.
+    reg [15:0] upper;
+    reg [31:0] i_data0 [0:8191];
+    reg [31:0] i_data1 [0:8191];
+    reg [31:0] d_data0 [0:4095];
+    reg [31:0] d_data1 [0:4095];
+    reg [31:0] i0, i1, d0, d1;
+    wire [2:0] next_word = (state == S_HIT) ? word + 3'd1 : 3'd0;
+    wire [31:0] pair = {upper, m_rd_data[15:0]};
+    wire store = (state == S_FILL) && m_rd_valid && second;
     always @(posedge clk) begin
+        if ((state == S_FILL) && m_rd_valid && !second)
+            upper <= m_rd_data[15:0];
         if (store && is_i && !way)
-            i_data0[{i_set, beat}] <= m_rd_data;
+            i_data0[{i_set, word}] <= pair;
         if (store && is_i && way)
-            i_data1[{i_set, beat}] <= m_rd_data;
+            i_data1[{i_set, word}] <= pair;
         if (store && !is_i && !way)
-            d_data0[{d_set, beat[2:0]}] <= m_rd_data;
+            d_data0[{d_set, word[1:0]}] <= pair;
         if (store && !is_i && way)
-            d_data1[{d_set, beat[2:0]}] <= m_rd_data;
-        i0 <= i_data0[{i_set, next_beat}];
-        i1 <= i_data1[{i_set, next_beat}];
-        d0 <= d_data0[{d_set, next_beat[2:0]}];
-        d1 <= d_data1[{d_set, next_beat[2:0]}];
+            d_data1[{d_set, word[1:0]}] <= pair;
+        i0 <= i_data0[{i_set, next_word}];
+        i1 <= i_data1[{i_set, next_word}];
+        d0 <= d_data0[{d_set, next_word[1:0]}];
+        d1 <= d_data1[{d_set, next_word[1:0]}];
     end
-    wire [17:0] local_data = is_i ? (way ? i1 : i0) : (way ? d1 : d0);
+    wire [31:0] local_data = is_i ? (way ? i1 : i0) : (way ? d1 : d0);
     wire remote = (state == S_FILL) || (state == S_PASS);
-    assign rd_valid = (state == S_HIT) || (remote && m_rd_valid);
-    assign rd_last  = (state == S_HIT) ? (beat == length) : (remote && m_rd_last);
-    assign rd_data  = (state == S_HIT) ? local_data : m_rd_data;
+    assign rd_pair  = (state == S_HIT);
+    assign rd_valid = rd_pair || (remote && m_rd_valid);
+    assign rd_last  = rd_pair ? (word == length[3:1]) : (remote && m_rd_last);
+    assign rd_data  = rd_pair ? {2'b00, local_data[31:16]} : m_rd_data;
+    assign rd_lo    = local_data[15:0];
 
     wire overlap = inv_busy && (is_i ? (inv_line[18:1] == line[21:4])
                                       : (inv_line == line[21:3]));
@@ -219,7 +230,8 @@ module n64_l2 #(
             line      <= 22'd0;
             is_i      <= 1'b0;
             way       <= 1'b0;
-            beat      <= 4'd0;
+            word      <= 3'd0;
+            second    <= 1'b0;
             poisoned  <= 1'b0;
         end else begin
             case (state)
@@ -232,7 +244,8 @@ module n64_l2 #(
                     if (take) begin
                         line <= cmd_addr;
                         is_i <= i_read;
-                        beat <= 4'd0;
+                        word <= 3'd0;
+                        second <= 1'b0;
                         state <= S_LOOK;
                     end else if (bypass && m_cmd_ready && !cmd_we)
                         state <= S_PASS;
@@ -242,8 +255,8 @@ module n64_l2 #(
                     state <= hit ? S_HIT : S_REQ;
                 end
                 S_HIT: begin
-                    beat <= beat + 4'd1;
-                    if (beat == length)
+                    word <= word + 3'd1;
+                    if (word == length[3:1])
                         state <= S_IDLE;
                 end
                 S_REQ: begin
@@ -257,7 +270,9 @@ module n64_l2 #(
                     if (overlap)
                         poisoned <= 1'b1;
                     if (m_rd_valid) begin
-                        beat <= beat + 4'd1;
+                        second <= !second;
+                        if (second)
+                            word <= word + 3'd1;
                         if (m_rd_last)
                             state <= S_INSTALL;
                     end

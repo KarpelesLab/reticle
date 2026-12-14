@@ -60,7 +60,8 @@
 //   It does not check that a run is what `len` promised: the addresses
 //   after the first are the processor's word for it.
 module n64_rdram_cpu #(
-    parameter BUFFER_LINES = 0
+    parameter BUFFER_LINES = 0,
+    parameter PAIR_READS   = 0
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -95,7 +96,13 @@ module n64_rdram_cpu #(
     output wire [1:0]  wr_be,
     input  wire        rd_valid,
     input  wire [17:0] rd_data,
-    input  wire        rd_last
+    input  wire        rd_last,
+
+    // A local cache can return both halves at once. On every beat
+    // of that response rd_data holds the high half and rd_lo the low
+    // half. Ordinary RDRAM ports leave PAIR_READS off.
+    input  wire        rd_pair,
+    input  wire [15:0] rd_lo
 );
     localparam [2:0] S_IDLE = 3'd0,   // waiting for a request
                      S_CMD  = 3'd1,   // the command is offered
@@ -268,6 +275,12 @@ module n64_rdram_cpu #(
                                 end
                             end
                         end
+                    end else if (PAIR_READS != 0 && rd_valid && rd_pair) begin
+                        word <= {rd_data[15:0], rd_lo};
+                        if (rd_last)
+                            state <= S_DONE;
+                        else
+                            mid <= 1'b1;
                     end else if (rd_valid) begin
                         word   <= {word[15:0], rd_data[15:0]};
                         second <= !second;

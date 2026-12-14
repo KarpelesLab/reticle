@@ -139,3 +139,54 @@ fn a_granted_writeback_accepts_a_word_per_clock_and_drains_in_order() {
     assert_eq!(b.get("ready"), 1);
     assert_eq!(b.get("wr_valid"), 0);
 }
+
+#[test]
+fn local_hits_return_a_whole_word_per_clock_between_ordinary_reads() {
+    let design = elaborate_top(
+        &[file("ip/memory/n64_rdram/rtl/n64_rdram_cpu.v")],
+        "n64_rdram_cpu",
+        &[("PAIR_READS", "1".to_owned())],
+    );
+    let mut b = Bridge(
+        CompiledSim::new(
+            &design,
+            CompileOptions {
+                zero_init: true,
+                ..CompileOptions::default()
+            },
+        )
+        .unwrap(),
+    );
+    b.set("rst_n", 0);
+    b.0.step();
+    b.set("rst_n", 1);
+    b.set("req", 1);
+    b.set("cmd_ready", 1);
+    for (words, paired) in [(1, false), (8, true), (4, false), (4, true), (1, false)] {
+        b.set("len", words - 1);
+        assert_eq!(b.get("ready"), 0);
+        b.0.step();
+        assert_eq!(b.get("cmd_valid"), 1);
+        assert_eq!(b.get("cmd_len"), 2 * words - 1);
+        b.0.step();
+        assert_eq!(b.get("ready"), 0);
+        b.set("rd_valid", 1);
+        b.set("rd_pair", u32::from(paired));
+        for i in 0..words {
+            b.set("rd_data", 0x7100 + i);
+            if !paired {
+                b.0.step();
+                assert_eq!(b.get("ready"), 0);
+                b.set("rd_data", 0x1800 + i);
+            }
+            b.set("rd_lo", 0x1800 + i);
+            b.set("rd_last", u32::from(i + 1 == words));
+            b.0.step();
+            assert_eq!(b.get("ready"), 1);
+            assert_eq!(b.get("rdata"), 0x7100_1800 + i * 0x1_0001);
+        }
+        b.set("rd_last", 0);
+        b.set("rd_valid", 0);
+        b.0.step();
+    }
+}

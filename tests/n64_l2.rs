@@ -146,7 +146,7 @@ impl Bench {
 
     fn idle(&mut self, clocks: u32) {
         for _ in 0..clocks {
-            for signal in ["rd_valid", "m_cmd_valid", "hit", "miss"] {
+            for signal in ["rd_valid", "rd_pair", "m_cmd_valid", "hit", "miss"] {
                 assert_eq!(self.get(signal), 0, "{signal} while idle");
             }
             self.clock();
@@ -217,7 +217,8 @@ impl Bench {
         let mut sent = 0;
         let mut got = 0;
         for cycle in 0..64 {
-            let valid = kind != Hit && sent < line.len() && cycle >= 3 && cycle % 5 != 2;
+            // Groups of three leave gaps both within and between pairs.
+            let valid = kind != Hit && sent < line.len() && cycle >= 3 && cycle % 4 != 2;
             if valid {
                 self.set("m_rd_valid", 1);
                 self.set("m_rd_data", line[sent]);
@@ -238,9 +239,11 @@ impl Bench {
                 }
             }
             assert_eq!(self.get("rd_valid") != 0, cpu);
-            if kind == Hit && (cycle >= 1 || got != 0) {
-                assert!(cpu, "local hit did not stream one beat per clock");
-            }
+            // Clock zero after acceptance is the tag comparison. A hit
+            // must then return one 32-bit word per clock. Memory reads
+            // retain the original 16-bit beat timing, including stalls.
+            assert_eq!(cpu, if kind == Hit { cycle > 0 } else { valid });
+            assert_eq!(self.get("rd_pair"), u32::from(cpu && kind == Hit));
             assert_eq!(self.get("m_cmd_valid"), 0, "extra downstream command");
             sent += usize::from(valid);
             if cpu {
@@ -251,6 +254,14 @@ impl Bench {
                     "{kind:?} at {addr:#x}/{n}, beat {got}"
                 );
                 got += 1;
+                if kind == Hit {
+                    assert_eq!(
+                        self.get("rd_lo"),
+                        line[got],
+                        "hit at {addr:#x}/{n}, beat {got}"
+                    );
+                    got += 1;
+                }
                 assert_eq!(self.get("rd_last"), u32::from(got == line.len()));
             }
             self.clock();
@@ -388,8 +399,11 @@ fn snoops_on_every_beat_retire_the_old_read_but_never_cache_stale_words() {
             let conflict = Conflict::Beat(cast(u64::from(beat)));
             b.transfer(a, n, Miss, conflict);
             b.access(a, n, Miss);
-            b.transfer(a, n, Hit, conflict);
-            b.access(a, n, Miss);
+            // A local beat now returns two adjacent halfwords together.
+            if beat % 2 == 0 {
+                b.transfer(a, n, Hit, conflict);
+                b.access(a, n, Miss);
+            }
             b.access(a, n, Hit);
         }
     }

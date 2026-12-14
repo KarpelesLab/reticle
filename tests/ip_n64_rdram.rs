@@ -178,6 +178,7 @@ module n64_rdram_tb #(
         .cmd_addr(c_cmd_addr), .cmd_len(c_cmd_len),
         .wr_valid(c_wr_valid), .wr_ready(a_wr_ready[3]),
         .wr_data(c_wr_data), .wr_be(c_wr_be),
+        .rd_pair(1'b0), .rd_lo(16'd0),
         .rd_valid(a_rd_valid[3]), .rd_data(a_rd_data[71:54]), .rd_last(a_rd_last[3])
     );
 

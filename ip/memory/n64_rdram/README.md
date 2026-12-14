@@ -152,6 +152,15 @@ non-zero words from unmapped memory, every 0x80 bytes in an 8 KiB window
 repeating every 512 KiB, and calls it probably an RI bug. Here unmapped
 memory reads zero everywhere.
 
+## Local cache reads
+
+With `PAIR_READS = 1`, a local cache can return one whole processor word
+per clock. Assert `rd_pair` with `rd_valid` throughout a hit and send the
+high half in `rd_data[15:0]` and low half in `rd_lo`. Assert `rd_last`
+on the final pair. Memory responses still use individual halfwords with
+`rd_pair` low. A direct connection to the arbiter uses the default
+`PAIR_READS = 0` and can tie both extra inputs to zero.
+
 ## Buffered line writes
 
 Set `BUFFER_LINES = 1` on `n64_rdram_cpu` to let the processor

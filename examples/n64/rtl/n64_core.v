@@ -917,10 +917,15 @@ module n64_core #(
     wire [3:0]  u_cmd_len;
     wire        u_rd_valid, u_rd_last;
     wire [17:0] u_rd_data;
+    wire        u_rd_pair;
+    wire [15:0] u_rd_lo;
     wire        l2_hit, l2_miss;
     localparam FAST_RAM = (CACHE != 0) && (SS_ENABLE == 0);
 
-    n64_rdram_cpu #(.BUFFER_LINES(FAST_RAM ? BUFFER_LINES : 0)) ram (
+    n64_rdram_cpu #(
+        .BUFFER_LINES(FAST_RAM ? BUFFER_LINES : 0),
+        .PAIR_READS(FAST_RAM && L2 != 0)
+    ) ram (
         .clk(clk), .rst_n(core_rst_n),
         .req(bus_req && sel_ram), .we(bus_we), .addr(bus_addr[25:2]),
         .len(bus_len),
@@ -934,7 +939,7 @@ module n64_core #(
         .wr_valid(c_wr_valid), .wr_ready(r_wr_ready[P_CPU]),
         .wr_data(c_wr_data), .wr_be(c_wr_be),
         .rd_valid(u_rd_valid), .rd_data(u_rd_data),
-        .rd_last(u_rd_last)
+        .rd_last(u_rd_last), .rd_pair(u_rd_pair), .rd_lo(u_rd_lo)
     );
 
     // The grant is one-hot. Invalidate at this ordering point, before
@@ -958,6 +963,7 @@ module n64_core #(
             .cmd_valid(u_cmd_valid), .cmd_ready(u_cmd_ready), .cmd_we(u_cmd_we),
             .cmd_addr(u_cmd_addr), .cmd_len(u_cmd_len),
             .rd_valid(u_rd_valid), .rd_data(u_rd_data), .rd_last(u_rd_last),
+            .rd_pair(u_rd_pair), .rd_lo(u_rd_lo),
             .m_cmd_valid(c_cmd_valid), .m_cmd_ready(r_cmd_ready[P_CPU]), .m_cmd_we(c_cmd_we),
             .m_cmd_addr(c_cmd_addr), .m_cmd_len(c_cmd_len),
             .m_rd_valid(r_rd_valid[P_CPU]), .m_rd_data(r_rd_data[P_CPU * 18 +: 18]),
@@ -974,6 +980,8 @@ module n64_core #(
         assign u_rd_valid  = r_rd_valid[P_CPU];
         assign u_rd_data   = r_rd_data[P_CPU * 18 +: 18];
         assign u_rd_last   = r_rd_last[P_CPU];
+        assign u_rd_pair   = 1'b0;
+        assign u_rd_lo     = 16'd0;
         assign l2_hit      = 1'b0;
         assign l2_miss     = 1'b0;
     end
