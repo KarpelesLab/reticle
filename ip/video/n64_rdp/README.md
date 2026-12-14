@@ -51,10 +51,26 @@ testdata/ip/n64_rdp_timing.v     the RDP behind four pins, to time it
 | `dp_clear` | a pulse that lowers it: `n64_mi`'s, for MI_MODE bit 11 |
 | `dp_req`, `dp_we`, `dp_addr[2:0]`, `dp_wdata`, `dp_ready`, `dp_rdata` | the same eight registers for the RSP, whose COP0 8 to 15 they are: `n64_rsp`'s `dp_*` port plugs in here. When both ports ask in one cycle the processor is answered first |
 | `xbus_req`, `xbus_addr[11:3]`, `xbus_ready`, `xbus_data[63:0]` | Connect to the matching `n64_rsp` ports. The RDP holds the request and address until the cycle with `xbus_ready` high, when the RSP supplies one command word with the lowest-addressed byte in bits 63:56. |
-| `cmd_*`, `wr_*`, `rd_*` | the console's RDRAM port (`docs/n64.md` 3.3) as `n64_rdram` builds it. The RDP requests ninth bits with `cmd_nine` on writes, depth reads and 16-bit image reads. Commands, texture loads and 32-bit image reads need only the ordinary data. The RDP holds `cmd_valid` until the one cycle of `cmd_ready`. A command read takes four to sixteen 16-bit words in groups of four. A write is a burst of one to sixteen words that does not cross a 512-word row. `wr_data[17]` is the ninth bit of the byte at the lower address and `[16]` the other's, each written with its byte's enable |
+| `cmd_*`, `wr_*`, `rd_*` | the console's RDRAM port (`docs/n64.md` 3.3) as `n64_rdram` builds it. The RDP requests ninth bits with `cmd_nine` on writes, depth reads and 16-bit image reads, with the coverage SAVE exceptions below. Commands, texture loads and 32-bit image reads need only the ordinary data. The RDP holds `cmd_valid` until the one cycle of `cmd_ready`. A command read takes four to sixteen 16-bit words in groups of four. A write is a burst of one to sixteen words that does not cross a 512-word row. `wr_data[17]` is the ninth bit of the byte at the lower address and `[16]` the other's, each written with its byte's enable |
 | `busy` | high while a list is being fetched or drawn, for a testbench |
 
 ## What is implemented
+
+**Blending a flat rectangle.** With a 16-bit image read in one-cycle
+mode and no texture, the RDP can launch a pixel on each returned word.
+The blender uses that entry several clocks later. A gap in the response
+leaves a gap in the pipeline. Previously the pipeline waited for the
+whole piece.
+
+**Coverage SAVE.** With image read enabled, a 16-bit colour write in
+one- or two-cycle mode leaves the two hidden bits in memory. The RDP
+is their only writer. It still copies the high coverage bit into bit
+zero of the colour. For a flat rectangle as above, each piece before
+the last can skip the hidden read as well when anti-aliasing,
+colour-on-coverage, depth compare and blending against memory coverage
+are all off. The last piece still supplies the carry to a later
+two-cycle primitive. `a_flat_blend_preserves_coverage_and_launches_on_colour_beats`
+checks a row split, a stall on each beat, and the uncovered last pixel.
 
 **The registers** `[W: Reality Display Processor/Interface]`: START, END,
 CURRENT and STATUS, as `docs/n64.md` 3.4 lists them — START taken once

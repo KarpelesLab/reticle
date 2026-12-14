@@ -167,6 +167,7 @@ enum RamState {
     Write {
         addr: u32,
         left: u32,
+        nine: bool,
     },
     Read {
         addr: u32,
@@ -356,9 +357,9 @@ impl<'d> Rdp<'d> {
                     "a burst from {addr:x} of {left} words crosses a row"
                 );
                 if self.get("cmd_we") == 1 {
-                    assert_eq!(self.get("cmd_nine"), 1, "a write must store the ninth bits");
+                    let nine = self.get("cmd_nine") != 0;
                     self.bursts[left as usize] += 1;
-                    RamState::Write { addr, left }
+                    RamState::Write { addr, left, nine }
                 } else {
                     RamState::Read {
                         addr,
@@ -368,18 +369,23 @@ impl<'d> Rdp<'d> {
                     }
                 }
             }
-            RamState::Write { addr, left } => {
+            RamState::Write { addr, left, nine } => {
                 drive.1 = true;
                 if self.get("wr_valid") == 1 {
                     let data = self.get("wr_data") as u32;
                     let be = self.get("wr_be");
                     let mut word = self.mem.get(&addr).copied().unwrap_or(0);
-                    // A byte and its ninth bit go together.
+                    let hidden = word & 0x3_0000;
+                    // A byte and its ninth bit go together unless the
+                    // command explicitly leaves the hidden bits alone.
                     if be & 2 != 0 {
                         word = (word & 0x1_00FF) | (data & 0x2_FF00);
                     }
                     if be & 1 != 0 {
                         word = (word & 0x2_FF00) | (data & 0x1_00FF);
+                    }
+                    if !nine {
+                        word = (word & 0xffff) | hidden;
                     }
                     if be != 0 {
                         self.mem.insert(addr, word);
@@ -390,10 +396,11 @@ impl<'d> Rdp<'d> {
                         RamState::Write {
                             addr: addr + 1,
                             left: left - 1,
+                            nine,
                         }
                     }
                 } else {
-                    RamState::Write { addr, left }
+                    RamState::Write { addr, left, nine }
                 }
             }
             RamState::Read {
@@ -2742,6 +2749,92 @@ fn rgba32_uses_the_full_tile_pitch_in_both_halves() {
                     assert_eq!(got & 0xffff, pixel & 0xffff, "palette copy");
                 }
             }
+        }
+    }
+}
+
+/// Blend half black over a row of distinct colours with coverage SAVE.
+/// The first piece crosses a memory row. Pause on each input beat to
+/// catch a pipeline that runs on through a gap. Only the final piece
+/// needs the hidden bits, for the carry into a later primitive.
+#[test]
+fn a_flat_blend_preserves_coverage_and_launches_on_colour_beats() {
+    for pause in 0..=41 {
+        let mut r = Rdp::new(rdp_design());
+        let op = |n: u64| n << 56;
+        let list = [
+            op(0x3f) | 2 << 51 | 39 << 32 | 0x63f0,
+            op(0x2d) | 160 << 12 | 4,
+            op(0x3c) | 15 << 37 | 31 << 32 | 15 << 24 | 7 << 21 | 7 << 18 | 3 << 6 | 3,
+            op(0x3a) | 0x80,
+            op(0x2f) | 3 << 38 | 1 << 22 | 1 << 14 | 3 << 8 | 1 << 6,
+            op(0x36) | 160 << 44 | 4 << 32,
+            op(0x29),
+        ];
+        for (i, word) in list.into_iter().enumerate() {
+            for k in 0..4 {
+                r.mem.insert(
+                    0x1000 + 4 * i as u32 + k,
+                    (word >> (48 - 16 * k)) as u32 & 0xffff,
+                );
+            }
+        }
+        let base = 0x31f8;
+        let pixel = |i: u32| ((i & 3) << 16) | ((i * 0x18d2) & 0xfffe) | ((i >> 2) & 1);
+        for i in 0..=40 {
+            r.mem.insert(base + i, pixel(i));
+        }
+        r.port(false, 0, Some(0x2000));
+        r.port(false, 1, Some(0x2000 + 8 * list.len() as u32));
+        let mut paused = false;
+        let mut reads = 0;
+        let mut writes = 0;
+        for _ in 0..500 {
+            if matches!(r.state, RamState::Granted) && r.get("cmd_addr") >= u64::from(base) {
+                let addr = r.get("cmd_addr") as u32;
+                if r.get("cmd_we") == 1 {
+                    assert_eq!(r.get("cmd_nine"), 0);
+                    writes += 1;
+                } else {
+                    assert_eq!(r.get("cmd_nine"), u64::from(addr >= base + 32));
+                    reads += 1;
+                }
+            }
+            if let RamState::Read {
+                addr,
+                left,
+                wait: 0,
+                nine,
+            } = r.state
+                && addr == base + pause
+                && !paused
+            {
+                r.state = RamState::Read {
+                    addr,
+                    left,
+                    wait: 6,
+                    nine,
+                };
+                paused = true;
+            }
+            r.clock();
+            if r.get("irq") != 0 {
+                break;
+            }
+        }
+        assert_eq!(r.get("irq"), 1);
+        assert_eq!((reads, writes), (4, 4));
+        // The last read is outside the covered span. Its write
+        // must stay masked off.
+        assert_eq!(paused, pause < 41);
+        assert_eq!(r.mem[&(base + 40)], pixel(40));
+        // At most 218 clocks plus one six-clock stall. Waiting
+        // for the whole piece before launch costs 41 more clocks.
+        assert!(r.clocks <= 224, "{} clocks", r.clocks);
+        for i in 0..40 {
+            let old = pixel(i);
+            let expected = (old & 0x3_0001) | ((old & 0xf7bc) >> 1);
+            assert_eq!(r.mem[&(base + i)], expected, "pixel {i} pause {pause}");
         }
     }
 }

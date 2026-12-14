@@ -1548,7 +1548,13 @@ module n64_rdp #(
     wire        z_wr     = om_zupd && !om_cyc[1];
     wire        z_attr   = p_z && (om_zcmp || om_zupd) && !om_zsrc;
     wire        fs_last  = !filt || fs == 2'd3;
-    wire        go       = state == S_PIX && gcnt != 5'd0 && hold == 2'd0;
+    // A flat one-cycle rectangle can launch each pixel as its colour
+    // arrives. The blender reads that entry several clocks later. No
+    // texture taps, ghost pixels or second passes can slow the launch.
+    wire        stream = p_rect && om_cyc == 2'd0 && img_size == 2'd2
+                       && !tex_path && !zph;
+    wire        go       = (state == S_PIX || (state == S_RDAT && rd_valid && stream))
+                         && gcnt != 5'd0 && hold == 2'd0;
     wire        offer    = go && !tex_path;
     wire        t_v      = go && tex_path;
     // The texture being fetched: the second, or the first; whether the
@@ -2640,10 +2646,17 @@ module n64_rdp #(
     assign wr_valid = state == S_BDAT;
     assign cmd_valid = state == S_FREQ || state == S_CANCEL || state == S_BREQ || state == S_LRQ || state == S_RREQ;
     assign cmd_we   = state == S_BREQ;
-    // Keep the hidden bits on every write. Only depth and 16-bit
-    // image reads consume them. Commands and TMEM loads use 16 data
-    // bits per word, and RGBA32 carries coverage in the pixel itself.
-    assign cmd_nine = state == S_BREQ || (state == S_RREQ && (zph || img_size != 2'd3));
+    // An image read with coverage destination SAVE preserves both
+    // hidden bits of each 16-bit colour. Only this port writes them.
+    // The top coverage bit stays in the ordinary colour word.
+    wire preserve = !zph && img_size == 2'd2 && !om_cyc[1] && om_imrd && om_cvg == 2'd3;
+    // In a flat rectangle that cannot use coverage to select a colour,
+    // decide depth or scale a blend, skip its hidden read too. Keep the
+    // last piece for the carry into a subsequent two-cycle primitive.
+    wire skip_read = stream && preserve && pleft != 11'd0 && !om_aa && !om_coc
+                     && !om_zcmp && om_bl[3:2] != 2'd1;
+    assign cmd_nine = (state == S_BREQ && !preserve)
+                   || (state == S_RREQ && (zph || img_size != 2'd3) && !skip_read);
     wire        img_rw   = state == S_BREQ || state == S_RREQ;
     assign cmd_addr = img_rw ? wa[21:0] : state == S_LRQ ? sw[21:0]
                     : state == S_CANCEL ? {word[22:3], 2'b00} : {r_cur[22:3], 2'b00};
@@ -3117,6 +3130,8 @@ module n64_rdp #(
                         state <= S_RDAT;
                 end
                 S_RDAT: begin
+                    if (offer)
+                        gcnt <= gcnt - 5'd1;
                     if (rd_valid) begin
                         wa    <= wa + 23'd1;
                         j     <= j + 12'd1;

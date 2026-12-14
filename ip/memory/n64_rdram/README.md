@@ -237,9 +237,10 @@ the last beat of the first response. `ninth_bits_and_data_can_be_queued_together
 
 **The per-command `cmd_nine` input** lets a port skip the additional
 burst. A write with this input low leaves the ninth bits untouched.
-The console requests these bits for all RDP writes, depth and 16-bit
-image reads, and filtered 16-bit VI reads. See the VI README for the
-row timings.
+The console requests these bits for RDP writes, depth and 16-bit
+image reads, and filtered 16-bit VI reads. Coverage SAVE can leave
+the hidden bits in place on a colour write and sometimes skip the
+corresponding read. The RDP README gives the conditions.
 
 **Three things were decided here, and they are choices, not readings:**
 
