@@ -80,6 +80,18 @@ The read and write positions reuse the saved word counters. The test
 `a_flat_blend_can_read_and_write_at_independent_rates` holds each
 stream back in turn and checks the output during stalls.
 
+When both depth and colour are needed, a colour burst that fits in
+one row can be queued while the last depth burst is returning. The
+port returns them in issue order. If the grant comes late, the same
+request stays on the bus across the end of the depth burst.
+`the_colour_read_can_follow_depth_without_a_gap` checks both cases.
+
+After the pixel pipeline drains, a piece with no possible writes
+advances without sending either the colour or depth write bursts.
+The decision is conservative since alpha lookahead can still mask
+more pixels at writeback. `an_occluded_piece_sends_no_write_commands`
+checks the command stream and the contents of both buffers.
+
 **The registers** `[W: Reality Display Processor/Interface]`: START, END,
 CURRENT and STATUS, as `docs/n64.md` 3.4 lists them — START taken once
 and held while pending, END starting a transfer or extending the last

@@ -662,10 +662,10 @@ module n64_rdp #(
     // constants, and a consumer that leaves these ports unconnected pays
     // nothing — every array keeps its original ports and still infers as
     // memory.
-    // Width is `SS_W` (5175); the ANSI header cannot see a body localparam,
+    // Width is `SS_W` (5177); the ANSI header cannot see a body localparam,
     // so the literal is written here and checked against `SS_W` below.
-    output wire [5174:0]   ss_o,
-    input  wire [5174:0]   ss_i,
+    output wire [5176:0]   ss_o,
+    input  wire [5176:0]   ss_i,
     input  wire            ss_we,
 
     // TMEM and the palette copy, six byte banks on one 1024-word address:
@@ -716,7 +716,8 @@ module n64_rdp #(
     localparam SS_TQ   = SS_AC   + 1;          // 48       the TMEM read latches
     localparam SS_MAIN = SS_TQ   + 48;         // 2047     the main block
     localparam SS_FIFO = SS_MAIN + 2047;        // 12       texture cursors
-    localparam SS_W    = SS_FIFO + 12;
+    localparam SS_PAIR = SS_FIFO + 12;          // 2        image read and output flags
+    localparam SS_W    = SS_PAIR + 2;
 
     // `ss_load` gates every scalar restore and freezes the stage: nonzero
     // `SS_ENABLE` and `ss_we` high. A memory save write is gated by that
@@ -2703,9 +2704,36 @@ module n64_rdp #(
     assign wr_data  = fill_mode ? {f_n1, f_lo[0], f_hi, f_lo} : one_data;
     // Nothing is written beyond the eight megabytes the port addresses.
     assign wr_be    = wa[22] ? 2'b00 : fill_mode ? f_be : {2{b_put}};
+    // This port receives reads in issue order. During the last depth
+    // burst offer the colour read as well if the entire piece fits
+    // in a single row. A delayed grant sees the same request in S_RREQ.
+    reg colour_sent, any_put;
+    wire read_ahead = state == S_RDAT && zph && om_imrd && !colour_sent
+                    && nleft == {7'd0, bcnt} && wsave[8:0] <= 9'd496;
+    wire take_colour = read_ahead && cmd_ready;
+    assign ss_o[SS_PAIR +: 2] = {colour_sent, any_put};
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            colour_sent <= 1'b0;
+            any_put     <= 1'b0;
+        end else if (ss_load) begin
+            {colour_sent, any_put} <= ss_i[SS_PAIR +: 2];
+        end else if (state == S_CHUNK) begin
+            colour_sent <= 1'b0;
+            any_put     <= 1'b0;
+        end else begin
+            if (take_colour)
+                colour_sent <= 1'b1;
+            // Alpha lookahead may mask more pixels at writeback.
+            // Only suppress the bursts when no pixel could be written.
+            if ((c_we && c_put) || (vn && !gh_f && put_f))
+                any_put <= 1'b1;
+        end
+    end
+
     assign wr_valid = state == S_BDAT || (state == S_PAIR && !j[4]);
     assign cmd_valid = state == S_FREQ || state == S_CANCEL || state == S_BREQ || state == S_LRQ
-                    || state == S_RREQ || state == S_AHEAD || state == S_SEND;
+                    || state == S_RREQ || state == S_AHEAD || state == S_SEND || read_ahead;
     assign cmd_we   = state == S_BREQ || state == S_SEND;
     // An image read with coverage destination SAVE preserves both
     // hidden bits of each 16-bit colour. Only this port writes them.
@@ -2717,15 +2745,18 @@ module n64_rdp #(
     wire skip_read = stream && preserve && pleft != 11'd0 && !om_aa && !om_coc
                      && !om_zcmp && om_bl[3:2] != 2'd1;
     assign cmd_nine = (state == S_BREQ && !preserve)
-                   || (state == S_RREQ && (zph || img_size != 2'd3) && !skip_read);
+                   || (state == S_RREQ && (zph || img_size != 2'd3) && !skip_read)
+                   || (read_ahead && img_size != 2'd3);
     // Only pair complete, disjoint pieces in one memory row. The
     // last piece still needs its coverage, and depth can alias colour.
     wire chain = skip_read && !z_wr && pleft > 11'd16 && !wa[22] && wa[8:0] <= 9'd480;
     wire        img_rw   = state == S_BREQ || state == S_RREQ || state == S_SEND;
-    assign cmd_addr = state == S_AHEAD ? wa[21:0] + 22'd16
+    assign cmd_addr = read_ahead ? wsave[21:0]
+                    : state == S_AHEAD ? wa[21:0] + 22'd16
                     : img_rw ? wa[21:0] : state == S_LRQ ? sw[21:0]
                     : state == S_CANCEL ? {word[22:3], 2'b00} : {r_cur[22:3], 2'b00};
-    assign cmd_len  = state == S_AHEAD ? 4'd15
+    assign cmd_len  = read_ahead ? rwords[3:0] - 4'd1
+                    : state == S_AHEAD ? 4'd15
                     : img_rw ? blen_m[3:0] : state == S_LRQ ? l_len_m[3:0] : {rcnt, 2'b11};
 
     // Only the DMEM address wraps at 4 KiB. Until the word arrives its
@@ -3229,7 +3260,14 @@ module n64_rdp #(
                                 j     <= 12'd0;
                                 nleft <= {6'd0, (zph && om_imrd) ? rwords : pwords};
                                 zph   <= 1'b0;
-                                state <= (zph && om_imrd) ? S_RREQ : S_PIX;
+                                // An accepted image read can follow Z
+                                // on the very next clock.
+                                if (zph && (colour_sent || take_colour)) begin
+                                    bcnt  <= rwords[4:0];
+                                    state <= S_RDAT;
+                                end else begin
+                                    state <= (zph && om_imrd) ? S_RREQ : S_PIX;
+                                end
                             end
                         end
                     end
@@ -3242,7 +3280,12 @@ module n64_rdp #(
                     if (gcnt == 5'd0 && chain) begin
                         state <= S_AHEAD;
                     end else if (gcnt == 5'd0 && idle_pipe) begin
-                        state <= S_BREQ;
+                        if (any_put) begin
+                            state <= S_BREQ;
+                        end else begin
+                            wa    <= wa + {17'd0, pwords};
+                            state <= pleft == 11'd0 ? S_WALK : S_CHUNK;
+                        end
                     end
                 end
                 S_AHEAD: begin

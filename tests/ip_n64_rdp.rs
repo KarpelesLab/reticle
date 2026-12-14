@@ -2957,6 +2957,7 @@ fn textured_piece(mid: bool) -> Rdp<'static> {
         op(0x33) | 7 << 24 | 31 << 12,
         op(0x35) | 2 << 51 | 4 << 41 | 4 << 4,
         op(0x35) | 2 << 51 | 4 << 41 | 4 << 32 | 1 << 24 | 4 << 4,
+        op(0x2e) | 0x1000 << 16 | 8,
         op(0x3a) | 0x1234_5660,
         op(0x3b) | 0x80c0_40ff,
         op(0x2f)
@@ -3027,6 +3028,74 @@ fn textures_run_a_piece_ahead_of_stalled_depth() {
         ss.restore(&mut r, &full);
         assert!(r.settle(500));
         assert_eq!(r.mem, expected);
+    }
+}
+
+/// Allow a colour grant during the depth return, on its last beat,
+/// or after it. The ordinary responder cannot grant until a read ends.
+/// Stop the colours at each word to exercise a partly drained queue.
+#[test]
+fn the_colour_read_can_follow_depth_without_a_gap() {
+    let mut serial = textured_piece(false);
+    assert!(serial.settle(500));
+    for grant in [1, 7, 15, 16, 22] {
+        let mut r = textured_piece(false);
+        r.clock();
+        r.clock();
+        assert!(matches!(r.state, RamState::Read { addr: 0x4000, .. }));
+        r.state = RamState::Idle;
+        for t in 0..=grant.max(15) {
+            assert_eq!(r.get("cmd_valid"), u64::from(t <= grant));
+            if t <= grant {
+                assert_eq!(r.get("cmd_we"), 0);
+                assert_eq!(r.get("cmd_addr"), 0x3000);
+                assert_eq!(r.get("cmd_len"), 15);
+                assert_eq!(r.get("cmd_nine"), 1);
+            }
+            let depth = (t < 16).then(|| (r.mem[&(0x4000 + t)], t == 15));
+            r.beats(t == grant, false, depth);
+        }
+        for i in 0..16 {
+            assert_eq!(r.get("cmd_valid"), 0);
+            r.beats(false, false, Some((r.mem[&(0x3000 + i)], i == 15)));
+            if grant == 7 && i < 15 {
+                for _ in 0..6 {
+                    r.beats(false, false, None);
+                }
+            }
+        }
+        assert!(r.settle(500));
+        assert_eq!(r.mem, serial.mem, "colour grant {grant}");
+        assert_eq!(r.bursts, serial.bursts);
+    }
+}
+
+/// A depth rejection masks both colour and depth. One visible pixel
+/// anywhere in the piece still requires both bursts.
+#[test]
+fn an_occluded_piece_sends_no_write_commands() {
+    for visible in 0..=16 {
+        let mut r = textured_piece(false);
+        for i in 0..32 {
+            if i != visible || visible == 16 {
+                r.mem.insert(0x4000 + i, 0);
+            }
+        }
+        let before = r.mem.clone();
+        assert!(r.settle(500));
+        if visible == 16 {
+            assert_eq!(r.bursts, [0; 17]);
+            assert_eq!(r.mem, before);
+        } else {
+            assert_eq!(r.bursts[16], 2, "pixel {visible}");
+            assert_ne!(r.mem[&(0x4000 + visible)], 0xfffc);
+            for i in 0..16 {
+                if i != visible {
+                    assert_eq!(r.mem[&(0x4000 + i)], 0);
+                    assert_eq!(r.mem[&(0x3000 + i)], before[&(0x3000 + i)]);
+                }
+            }
+        }
     }
 }
 
