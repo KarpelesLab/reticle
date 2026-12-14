@@ -1075,6 +1075,55 @@ fn probe(h: &Path, tile: u64, size: u64, s: i64, dsdx: i64) -> (Vec<i32>, Vec<i3
     (row(&m), row(&a))
 }
 
+/// Load RGBA32 through its own tile and read it back through another.
+/// Each source word occupies four bytes per half. The base and pitch
+/// are in eight-byte units per half. Cover both loads and both row parities.
+#[test]
+fn rgba32_loads_and_sampling_agree_on_the_base_and_pitch() {
+    let Some(h) = harness() else { return };
+    let texture: Vec<u8> = (0..32u8)
+        .flat_map(|n| [n * 7 + 8, 248 - n * 6, n * 3 + 9, 255])
+        .collect();
+    for block in [false, true] {
+        for base in [0u64, 1, 8] {
+            let mut list = preamble(3, None);
+            let tile = op(0x35) | 3 << 51 | base << 32;
+            list.extend([
+                op(0x3d) | 3 << 51 | 7 << 32 | u64::from(TEXTURE),
+                tile | if block { 0 } else { 2 << 41 } | 7 << 24,
+                op(0x26),
+                if block {
+                    op(0x33) | 7 << 24 | 31 << 12 | 512
+                } else {
+                    op(0x34) | 7 << 24 | 28 << 12 | 12
+                },
+                op(0x27),
+                op(0x2f) | 1 << 43 | 1 << 42 | 3 << 38 | 3 << 36,
+                COMBINE_TEX0,
+                op(0x28),
+                tile | 2 << 41,
+                op(0x32) | 28 << 12 | 12,
+                op(0x27),
+                op(0x24) | 32 << 44 | 16 << 32,
+                0x400 << 16 | 0x400,
+                op(0x29),
+            ]);
+            let m = on_model(&list, Some(&texture)).unwrap();
+            let a = on_witness(&h, &list, Some(&texture), "rgba32-load");
+            for y in 0..4 {
+                for x in 0..8 {
+                    let at = (IMAGE + 4 * (y * WIDTH + x)) as usize;
+                    assert_eq!(
+                        &m[at..at + 3],
+                        &a[at..at + 3],
+                        "block {block}, base {base}, x {x}, y {y}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn a_32_bit_tile_counts_its_line_in_each_half() {
     let Some(h) = harness() else { return };

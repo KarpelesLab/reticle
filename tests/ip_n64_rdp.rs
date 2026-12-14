@@ -2569,6 +2569,83 @@ fn replacing_a_list_during_a_triangle_fetch_discards_old_beats() {
     }
 }
 
+/// Four rows at a nonzero base. Eight 32-bit texels consume two
+/// 64-bit words in each half. The odd rows swap pairs of texels.
+/// Cross a memory row and pause the input in the middle of a word.
+#[test]
+fn rgba32_uses_the_full_tile_pitch_in_both_halves() {
+    for block in [false, true] {
+        for offset in [0, 1] {
+            let mut r = Rdp::new(rdp_design());
+            let op = |n: u64| n << 56;
+            let list = [
+                op(0x3d) | 3 << 51 | 7 << 32 | (0x43fc + offset),
+                op(0x35) | 3 << 51 | if block { 0 } else { 2 << 41 } | 5 << 32,
+                if block {
+                    op(0x33) | 31 << 12 | 512
+                } else {
+                    op(0x34) | 28 << 12 | 12
+                },
+                op(0x29),
+            ];
+            for (i, word) in list.into_iter().enumerate() {
+                for k in 0..4 {
+                    r.mem.insert(
+                        0x1000 + 4 * i as u32 + k,
+                        (word >> (48 - 16 * k)) as u32 & 0xffff,
+                    );
+                }
+            }
+            for i in 0..65u32 {
+                r.mem.insert(0x21fe + i, ((2 * i) << 8) | (2 * i + 1));
+            }
+            r.port(false, 0, Some(0x2000));
+            r.port(false, 1, Some(0x2020));
+            let mut paused = false;
+            for _ in 0..800 {
+                if let RamState::Read {
+                    addr: 0x2201,
+                    left,
+                    wait: 0,
+                    nine,
+                } = r.state
+                    && !paused
+                {
+                    r.state = RamState::Read {
+                        addr: 0x2201,
+                        left,
+                        wait: 4,
+                        nine,
+                    };
+                    paused = true;
+                }
+                r.clock();
+                if r.get("irq") != 0 {
+                    break;
+                }
+            }
+            assert_eq!(r.get("irq"), 1);
+            assert!(paused);
+            for y in 0..4 {
+                for x in 0..8 {
+                    let index = 5 * 4 + y * 8 + (x ^ ((y & 1) * 2));
+                    r.set("ss_tmem_addr", index, 10);
+                    r.clock();
+                    let b = (y * 8 + x) * 4 + offset;
+                    let pixel = b << 24 | (b + 1) << 16 | (b + 2) << 8 | (b + 3);
+                    let got = r.get("ss_tmem_rd");
+                    assert_eq!(
+                        got >> 16,
+                        pixel,
+                        "block {block}, offset {offset}, row {y} x {x}"
+                    );
+                    assert_eq!(got & 0xffff, pixel & 0xffff, "palette copy");
+                }
+            }
+        }
+    }
+}
+
 /// Run a texture load and an image-reading, depth-tested rectangle.
 /// Check each command on the port, including reads of zero-filled memory
 /// where an unnecessary second burst is invisible in the picture.

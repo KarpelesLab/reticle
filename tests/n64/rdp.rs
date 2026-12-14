@@ -1636,12 +1636,14 @@ impl Rdp {
 
     /// The same for 32-bit texels, which go in halves `[R]`: of each
     /// texel, red and green to the lower half of TMEM and blue and alpha
-    /// to the upper, a pair of texels to a 64-bit source word.
+    /// to the upper, a pair of texels to a 64-bit source word. The
+    /// destination is a byte address in each half. The tile base and
+    /// line count eight-byte words, as they do when sampling.
     fn load_words32(&mut self, host: &dyn Host, from: u32, to: u32, words: u32, odd: bool) {
         for i in 0..words * 2 {
             let src = from.wrapping_add(i * 4);
             let swap = if odd { 4 } else { 0 };
-            let a = ((to * 4 + i * 2) ^ swap) & 0x7FF;
+            let a = ((to + i * 2) ^ swap) & 0x7FF;
             for b in 0..2 {
                 self.tmem[(a + b) as usize] = host.rdram((src + b) & 0x00FF_FFFF);
                 self.tmem[((a + b) | 0x800) as usize] = host.rdram((src + 2 + b) & 0x00FF_FFFF);
@@ -1691,11 +1693,11 @@ impl Rdp {
         let mut counter = 0u32;
         for w in 0..words {
             let line = counter >> 11;
-            let to = u32::from(t.tmem) + w + u32::from(t.line) * line;
+            let base = u32::from(t.tmem) + u32::from(t.line) * line;
             if t.size == 3 {
-                self.load_words32(host, from + w * 8, to, 1, line & 1 != 0);
+                self.load_words32(host, from + w * 8, base * 8 + w * 4, 1, line & 1 != 0);
             } else {
-                self.load_words(host, from + w * 8, to, 1, line & 1 != 0);
+                self.load_words(host, from + w * 8, base + w, 1, line & 1 != 0);
             }
             counter += dxt;
         }
@@ -1720,7 +1722,7 @@ impl Rdp {
             let from = img.addr + ((((tl + row) * img.width + sl) * bits) >> 3);
             let to = u32::from(t.tmem) + u32::from(t.line) * row;
             if t.size == 3 {
-                self.load_words32(host, from, to, words, row & 1 != 0);
+                self.load_words32(host, from, to * 8, words, row & 1 != 0);
             } else {
                 self.load_words(host, from, to, words, row & 1 != 0);
             }

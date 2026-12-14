@@ -1124,7 +1124,12 @@ module n64_rdp #(
     // row. An odd line has its 32-bit halves exchanged.
     wire [8:0]  ld_line = ld_kind == L_BLOCK ? ld_cnt[19:11] : ld_kind == L_TILE ? ld_row[8:0] : 9'd0;
     wire [17:0] ld_lt   = t_line * ld_line;
-    wire [8:0]  wto_f   = t_tmem + ld_w[8:0] + ld_lt[8:0];
+    // A tile base and pitch count eight bytes in each half of TMEM.
+    // Each RGBA32 source word contributes only four bytes to each
+    // half. Convert the row address to those units before adding the
+    // source-word index. Sampling already uses the full row pitch.
+    wire [8:0]  ld_base = t_tmem + ld_lt[8:0];
+    wire [8:0]  wto_f   = (ld_32 ? {ld_base[7:0], 1'b0} : ld_base) + ld_w[8:0];
 
     wire [9:0]  l_row   = 10'd512 - {1'b0, sw[8:0]};
     wire [4:0]  l_most  = swords > 13'd16 ? 5'd16 : swords[4:0];

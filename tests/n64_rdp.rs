@@ -672,7 +672,7 @@ fn load_block_load_tile_and_load_tlut_fill_tmem() {
         ],
     );
     for texel in 0..4usize {
-        let lo = 8 * 4 + 2 * texel;
+        let lo = 8 * 8 + 2 * texel;
         let got = [
             rdp.tmem[lo],
             rdp.tmem[lo + 1],
