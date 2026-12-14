@@ -1797,6 +1797,11 @@ pub struct PlaceOptions {
     /// 11.24, and the whole H.264 decoder's from 24.44 to 25.27 with its
     /// wirelength up by three tenths (2026-12-02).
     pub best_round: bool,
+    /// Extra timing rounds that concentrate on the most critical
+    /// connections. Each retains half the previous round's extra pull.
+    /// Zero by default. Combine with [`PlaceOptions::best_round`] to
+    /// keep earlier placements eligible.
+    pub focus_rounds: u32,
     /// What [`refine_bels`], the pass after a route that gives the cells on
     /// late paths other bels of their tiles, times a connection inside a tile
     /// by; `None` for no such pass, and then [`place_keeping_rules`] keeps no
@@ -2036,6 +2041,7 @@ impl Default for PlaceOptions {
             route_throughs: RouteThroughs::default(),
             median_moves: false,
             best_round: false,
+            focus_rounds: 0,
             bel_delays: None,
             global_always: false,
             refine: Refine::Anneal,
@@ -4828,7 +4834,8 @@ fn refine_walk(
         // Only timing rounds are eligible. A good initial wirelength
         // placement must not hide an improvement over the last round.
         let mut best: Option<(Vec<u64>, usize, Placement)> = None;
-        for _ in 0..timing.rounds {
+        let mut extra = Vec::new();
+        for n in 0..timing.rounds.saturating_add(options.focus_rounds) {
             timing.skew_from(placement);
             timing.launch_from(netlist, placement);
             // The weights from the line, the estimate from the curve: see
@@ -4856,9 +4863,14 @@ fn refine_walk(
                 hpwl: hpwl(netlist, graph, placement),
                 ..round
             });
+            let mut pins = connection_weights(&critical.pins, timing);
+            if n >= timing.rounds {
+                extra.resize(pins.len(), 0);
+                focus_weights(&mut pins, &critical.pins, &mut extra);
+            }
             let weights = Weights {
                 nets: vec![16; netlist.signals.len()],
-                pins: connection_weights(&critical.pins, timing),
+                pins,
                 clock: clock_tiles.clone(),
                 launch: launch_tiles.clone(),
             };
@@ -4885,7 +4897,9 @@ fn refine_walk(
                 // that, a third of the placement's time apiece; on the
                 // ChipWhisperer-Husky Plus every round moves something,
                 // and all three run as before.
-                if *placement == before {
+                // A focus round can change the weights even if the
+                // previous round left every cell where it was.
+                if options.focus_rounds == 0 && *placement == before {
                     break;
                 }
             }
@@ -13377,6 +13391,24 @@ fn connection_weights(critical: &[f64], timing: &PlaceTiming) -> Vec<u32> {
         .collect()
 }
 
+/// Concentrate on the paths still near their group's delay limit.
+/// In sixteenths of a tile, add 48 tiles at criticality one, about
+/// 11 at 0.95 and less than a tenth at 0.8. Keep half the previous
+/// addition so that shortening a path does not immediately remove
+/// all the pressure that held it together.
+fn focus_weights(weights: &mut [u32], critical: &[f64], extra: &mut [u32]) {
+    for ((weight, old), c) in weights.iter_mut().zip(extra).zip(critical) {
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "criticality lies in 0..=1, the rounded weight in 0..=768"
+        )]
+        let pull = (768.0 * c.powi(28)).round() as u32;
+        *old = pull + *old / 2;
+        *weight += *old;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -14976,6 +15008,17 @@ mod tests {
     }
 
     #[test]
+    fn focused_connections_keep_half_the_previous_extra_weight() {
+        let mut extra = [0; 3];
+        let mut weights = [0, 16, 128];
+        focus_weights(&mut weights, &[0.0, 0.5, 1.0], &mut extra);
+        assert_eq!(weights, [0, 16, 896]);
+        weights = [128, 16, 0];
+        focus_weights(&mut weights, &[1.0, 0.5, 0.0], &mut extra);
+        assert_eq!(weights, [896, 16, 384]);
+    }
+
+    #[test]
     fn the_solver_finds_the_obvious_answer() {
         // Two nodes pulled to 0 and 10 with a spring between them settle
         // at the thirds.
@@ -15118,19 +15161,24 @@ mod tests {
         };
         let mut kept = 0;
         for seed in 1..=24 {
-            let placed = |best_round: bool| {
+            let placed = |best_round: bool, focus_rounds| {
                 let options = PlaceOptions {
                     seed,
                     moves_per_temperature: Some(60),
                     max_temperatures: 5,
                     timing: Some(timing.clone()),
                     best_round,
+                    focus_rounds,
                     ..PlaceOptions::default()
                 };
                 place(&netlist, &arch, &graph, &Constraints::default(), &options).expect("it fits")
             };
-            let (last, last_report) = placed(false);
-            let (best, report) = placed(true);
+            let (last, last_report) = placed(false, 0);
+            let (best, report) = placed(true, 0);
+            let (focused, longer) = placed(true, 3);
+            assert_eq!(longer.timing.len(), timing.rounds as usize + 4);
+            assert!(longer.timing.starts_with(&report.timing), "seed {seed}");
+            assert!(estimate(&focused, &longer) <= estimate(&best, &report));
             assert_eq!(last_report.kept_round, None);
             assert_eq!(report.timing, last_report.timing, "seed {seed}");
             let figures = &report.timing;

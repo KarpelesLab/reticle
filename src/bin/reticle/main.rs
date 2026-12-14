@@ -321,10 +321,12 @@ Options:
                      of a timed placement's time: on the 7 series, 1 places
                      about a third quicker and routes a little later (see
                      docs/fpga-placement.md, 'An estimate that bends').
-  --place-rounds <last|best>
+  --place-rounds <last|best|focus>
                      On a timing-driven build: which of the placement's timing
                      rounds it ends on, the last (the default) or the one
-                     whose estimate was the earliest.
+                     whose estimate was the earliest. With focus, run three
+                     extra rounds on the most critical connections and
+                     keep the best estimate across all timing rounds.
   --vivado-placement <f.tcl>
                      With --bitstream on the 7 series, write this implementation
                      for Vivado to load with no synthesis: <f>.tcl places and
@@ -5341,9 +5343,13 @@ fn write_xc7_bitstream(
     options.best_round = match args.option("place-rounds") {
         None | Some("last") => false,
         Some("best") => true,
+        Some("focus") => {
+            options.focus_rounds = 3;
+            true
+        }
         Some(other) => {
             return Err(format!(
-                "`--place-rounds` takes `last` or `best`, not `{other}`"
+                "unknown `--place-rounds` value `{other}`, expected `last`, `best` or `focus`"
             ));
         }
     };
@@ -5722,7 +5728,8 @@ fn write_xc7_bitstream(
             if let Some(round) = placement_report.kept_round {
                 eprintln!(
                     "note: the placement of round {round}'s estimate is kept, the last's being \
-                     later (`--place-rounds best`)"
+                     later (`--place-rounds {}`)",
+                    args.option("place-rounds").unwrap_or("best")
                 );
             }
             if let Some((most, over)) = placement_report.clock_regions {

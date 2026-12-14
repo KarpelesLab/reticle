@@ -856,6 +856,22 @@ have the same worst overrun, the smaller product of path delays on
 clocks timed in both wins. Only timing rounds can win `--place-rounds
 best`. The initial wirelength estimate is for comparison.
 
+`--place-rounds focus` runs three extra timing rounds and keeps the best
+estimate across all timing rounds. Each extra round adds a weight of
+`48 × criticality^28` per connection, plus half its previous extra weight.
+This concentrates the extra effort on the few paths still near their
+group's limit. At 95% criticality the addition is about 11 times the
+weight of a wirelength tile. At 80% it is less than a tenth. The
+retained weight keeps a path that just improved from immediately losing
+its pull. Use the final routed timing report to judge the result.
+
+On a two-clock N64 console build for the XC7A100T-2, seed 3, the
+three-round search kept round 1. The focused search kept round 5.
+With identical mapped netlists the first route, before BEL refinement,
+went from 12.80 to 11.86 ns on the CPU clock and from 16.19 to 14.99 ns
+on the console clock. The CPU's estimate at placement was 10.64 ns
+against a 10.67 ns period, so the first route still missed that period.
+
 ### What one walk is worth
 
 Ratios are the geometric mean over the sixteen designs of a build's routed
