@@ -6019,7 +6019,7 @@ fn write_xc7_bitstream(
             };
             let faster = longest.is_some_and(|longest| {
                 first.timing.as_ref().is_some_and(|timing| {
-                    reticle::fpga::route::prefer_route(&timing.periods, &longest, &first.longest)
+                    reticle::fpga::place::prefer_timing(&timing.periods, &longest, &first.longest)
                 })
             });
             if !faster {

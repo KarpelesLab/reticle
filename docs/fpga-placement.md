@@ -841,13 +841,20 @@ good as that default, on average and on the large designs.
   acceptance test is Metropolis's with its number for the `n`th move
   `frac(n·(√3 − 1))`. Integer arithmetic, no libm, no seed. Then the
   threshold passes and the descent, as `both` runs them after the anneal.
-- **`--place-walks <n>`** (`PlaceOptions::walks`): `n` refinements of the
-  same legalised placement, wirelength stage and timing rounds each, the
-  one whose last estimate is the earliest kept (the product over the
-  domains of one's longest path over the other's below one, which is
-  `--place-rounds best`'s test without its logarithm). A sweep's walk `k`
-  offsets its sequences by `k` times a constant; an anneal's takes seed
-  `seed + k`. Untimed, the least wirelength is kept.
+- **`--place-walks <n>`** (`PlaceOptions::walks`) runs `n` refinements
+  of the same legalised placement, each with a wirelength stage and
+  timing rounds. A sweep's walk `k` offsets its sequences by `k` times
+  a constant. An anneal takes seed `seed + k`. Untimed, the placement
+  with the least wirelength wins.
+
+Timed walks, `--place-rounds best` and the choice between complete routes
+use the same rule. Divide each clock's longest path by its period and
+keep the placement or route with the smallest worst overrun. A 4.1 ns
+path on a 4 ns clock misses by 2.5%, so it ranks behind a 16.2 ns path
+on a 16 ns clock that misses by 1.25%. When both meet all periods or
+have the same worst overrun, the smaller product of path delays on
+clocks timed in both wins. Only timing rounds can win `--place-rounds
+best`. The initial wirelength estimate is for comparison.
 
 ### What one walk is worth
 

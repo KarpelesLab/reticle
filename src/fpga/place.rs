@@ -1788,7 +1788,7 @@ pub struct PlaceOptions {
     /// legacy one.
     pub median_moves: bool,
     /// Whether a timing-driven placement ends on the round whose estimate
-    /// was the earliest rather than on the last ([`TimingRound`],
+    /// ranks first under [`prefer_timing`] ([`TimingRound`],
     /// [`PlacementReport::kept_round`]). Off by default.
     ///
     /// A round anneals from where the last left the cells, with weights
@@ -4589,6 +4589,10 @@ pub fn place_keeping_rules(
     // Each walk from the same legalised placement, and the one whose last
     // estimate is the earliest kept: see `PlaceOptions::walks`.
     let walks = options.walks.max(1);
+    let periods = options
+        .timing
+        .as_ref()
+        .map_or(&[][..], |t| t.periods.as_slice());
     let start = (walks > 1).then(|| (placement.clone(), report.clone()));
     let mut kept: Option<(Option<Vec<u64>>, u64, Placement, PlacementReport)> = None;
     for walk in 0..walks {
@@ -4615,7 +4619,7 @@ pub fn place_keeping_rules(
         let better = kept
             .as_ref()
             .is_none_or(|(least, shortest, _, _)| match (&estimate, least) {
-                (Some(now), Some(least)) => earlier_than(now, least),
+                (Some(now), Some(least)) => prefer_timing(periods, now, least),
                 _ => wirelength < *shortest,
             });
         if better {
@@ -4689,12 +4693,29 @@ pub fn place_keeping_rules(
     Ok((placement, report, rules))
 }
 
-/// Whether estimate `a` is earlier than `b`, each the longest path of every
-/// domain in picoseconds: whether the product over the domains both time of
-/// `a`'s path over `b`'s is below one, which is the sum of their logarithms
-/// below zero (`PlaceOptions::best_round`'s test) without a logarithm, whose
-/// last bit libm does not promise.
-fn earlier_than(a: &[u64], b: &[u64]) -> bool {
+/// The worst fraction of a clock period used by any late path. A domain
+/// that meets its period contributes one, as does an unconstrained design.
+pub(super) fn worst_period_ratio(periods_ns: &[f64], longest_ps: &[u64]) -> f64 {
+    periods_ns
+        .iter()
+        .zip(longest_ps)
+        .filter(|(period, _)| **period > 0.0)
+        .map(|(period, path)| *path as f64 / (period * 1000.0))
+        .fold(1.0, f64::max)
+}
+
+/// Compare two placement or routing estimates, each with one longest
+/// path in picoseconds per clock. Prefer the smaller worst fractional
+/// period violation. On a tie, compare the product of delay ratios
+/// across the domains timed in both estimates. This avoids depending
+/// on the last bit of a platform logarithm.
+#[must_use]
+pub fn prefer_timing(periods_ns: &[f64], a: &[u64], b: &[u64]) -> bool {
+    let left = worst_period_ratio(periods_ns, a);
+    let right = worst_period_ratio(periods_ns, b);
+    if left != right {
+        return left < right;
+    }
     a.iter()
         .zip(b)
         .filter(|(a, b)| **a > 0 && **b > 0)
@@ -4804,19 +4825,9 @@ fn refine_walk(
                 place.allowed = Some(vec![site]);
             }
         }
-        // The earliest estimate so far, its round and its placement: see
-        // `PlaceOptions::best_round`. One estimate is earlier than another
-        // by the sum of the logarithms of their domains' longest paths, as
-        // one route is than another.
+        // Only timing rounds are eligible. A good initial wirelength
+        // placement must not hide an improvement over the last round.
         let mut best: Option<(Vec<u64>, usize, Placement)> = None;
-        let earlier = |a: &[u64], b: &[u64]| {
-            a.iter()
-                .zip(b)
-                .filter(|(a, b)| **a > 0 && **b > 0)
-                .map(|(a, b)| (*a as f64 / *b as f64).ln())
-                .sum::<f64>()
-                < 0.0
-        };
         for _ in 0..timing.rounds {
             timing.skew_from(placement);
             timing.launch_from(netlist, placement);
@@ -4830,9 +4841,10 @@ fn refine_walk(
                 None => round,
             };
             if options.best_round
-                && best
-                    .as_ref()
-                    .is_none_or(|(least, _, _)| earlier(&round.longest_ps, least))
+                && !report.timing.is_empty()
+                && best.as_ref().is_none_or(|(least, _, _)| {
+                    prefer_timing(&timing.periods, &round.longest_ps, least)
+                })
             {
                 best = Some((
                     round.longest_ps.clone(),
@@ -4898,8 +4910,9 @@ fn refine_walk(
         // round touched is what `timing: None` asks for.
         estimate = Some(last);
         if let Some((least, at, kept)) = best
-            && at > 0
-            && estimate.as_ref().is_some_and(|last| earlier(&least, last))
+            && estimate
+                .as_ref()
+                .is_some_and(|last| prefer_timing(&timing.periods, &least, last))
         {
             *placement = kept;
             report.kept_round = Some(at);
@@ -15117,6 +15130,16 @@ mod tests {
             assert_eq!(last_report.kept_round, None);
             assert_eq!(report.timing, last_report.timing, "seed {seed}");
             let figures = &report.timing;
+            let chosen = report.kept_round.unwrap_or(figures.len() - 1);
+            assert_eq!(
+                figures[chosen].longest_ps[0],
+                figures[1..]
+                    .iter()
+                    .map(|round| round.longest_ps[0])
+                    .min()
+                    .unwrap(),
+                "seed {seed}"
+            );
             match report.kept_round {
                 None => {
                     assert_eq!(best, last, "seed {seed}");
@@ -16883,18 +16906,34 @@ mod tests {
         }
     }
 
+    #[test]
+    fn spare_time_on_one_clock_cannot_pay_for_another_clocks_miss() {
+        let periods = [4.0, 16.0, 0.0];
+        let closes = [3900, 15990, 9000];
+        let misses = [3100, 16020, 8000];
+        assert!(prefer_timing(&periods, &closes, &misses));
+        assert!(!prefer_timing(&periods, &misses, &closes));
+        // Both miss by 20 ps. The faster clock loses more of its period.
+        assert!(prefer_timing(&periods, &misses, &[4020, 12000, 5000]));
+        // When both close, or neither clock is constrained, use all
+        // their common paths. Never switch for an exact tie.
+        assert!(prefer_timing(&periods, &[3800, 16000, 0], &closes));
+        assert!(prefer_timing(&[], &misses, &closes));
+        assert!(!prefer_timing(&periods, &closes, &closes));
+    }
+
     /// One estimate is earlier than another as the product of the ratios of
     /// their domains' paths says, a domain one of them does not time left
     /// out.
     #[test]
     fn an_estimate_is_earlier_by_the_product_of_its_ratios() {
-        assert!(earlier_than(&[900], &[1000]));
-        assert!(!earlier_than(&[1000], &[1000]));
+        assert!(prefer_timing(&[], &[900], &[1000]));
+        assert!(!prefer_timing(&[], &[1000], &[1000]));
         // 0.8 times 1.2 is 0.96: earlier on the whole.
-        assert!(earlier_than(&[800, 1200], &[1000, 1000]));
-        assert!(!earlier_than(&[800, 1300], &[1000, 1000]));
+        assert!(prefer_timing(&[], &[800, 1200], &[1000, 1000]));
+        assert!(!prefer_timing(&[], &[800, 1300], &[1000, 1000]));
         // An untimed domain says nothing.
-        assert!(earlier_than(&[900, 0], &[1000, 5]));
+        assert!(prefer_timing(&[], &[900, 0], &[1000, 5]));
     }
 
     /// `near_the_solve` gives a sparse kind the box around its cells that

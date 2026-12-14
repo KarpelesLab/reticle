@@ -122,8 +122,8 @@ pub(super) fn refine(
         // Keep the old per-domain guard once all periods are met.
         let (_, _, _, after) = analysis(cx, routing, paths);
         if after.iter().zip(&before).any(|(a, b)| a > b)
-            && super::worst_period_ratio(&paths.periods, &after)
-                >= super::worst_period_ratio(&paths.periods, &before)
+            && crate::fpga::place::worst_period_ratio(&paths.periods, &after)
+                >= crate::fpga::place::worst_period_ratio(&paths.periods, &before)
         {
             for (signal, route) in saved {
                 replace(state, routing, signal, route);
