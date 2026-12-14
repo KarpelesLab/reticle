@@ -170,9 +170,10 @@ fn each_port_changes_only_on_its_receiving_clock() {
         assert_eq!(link.get("cpu_rdata"), old_data);
     }
     assert_eq!(reads, 1);
-    for _ in 0..10 {
+    for edge in 1..=10 {
         link.edge(true, false);
         if link.get("cpu_ready") != 0 {
+            assert_eq!(edge, 3, "two synchroniser clocks and one head register");
             assert_eq!(link.get("cpu_rdata"), 0x1234_5678);
             return;
         }

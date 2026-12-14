@@ -2136,10 +2136,24 @@ fn cdc_pulse_delivers_one_pulse_per_request() {
 
 #[test]
 fn fifo_async_carries_data_between_unrelated_clocks() {
+    for (write_half, read_half) in [(50, 71), (71, 50)] {
+        assert_eq!(
+            fifo_transfers("0", write_half, read_half),
+            fifo_transfers("1", write_half, read_half),
+            "registering the FIFO head changed when a word crossed"
+        );
+    }
+}
+
+fn fifo_transfers(registered: &str, write_half: u64, read_half: u64) -> Vec<(u64, bool)> {
     let design = design_of(
         "fifo_async",
         "fifo_async",
-        &[("WIDTH", "8"), ("DEPTH", "4")],
+        &[
+            ("WIDTH", "8"),
+            ("DEPTH", "4"),
+            ("REGISTER_READ", registered),
+        ],
     );
     let mut sim = simulate(&design, "fifo_async");
     let wr_clk = top_net(&sim, "wr_clk");
@@ -2159,9 +2173,9 @@ fn fifo_async_carries_data_between_unrelated_clocks() {
     let mut received: Vec<u64> = Vec::new();
     let mut next = 0usize;
 
-    // The reader is slower, and the two periods share no factor.
-    let mut wr = FreeClock::new(wr_clk, 50);
-    let mut rd = FreeClock::new(rd_clk, 71);
+    let mut transfers = Vec::new();
+    let mut wr = FreeClock::new(wr_clk, write_half);
+    let mut rd = FreeClock::new(rd_clk, read_half);
 
     sim.set(wr_rst_n, bit(false));
     sim.set(rd_rst_n, bit(false));
@@ -2191,6 +2205,7 @@ fn fifo_async_carries_data_between_unrelated_clocks() {
             sim.set(wr_en, bit(writing));
             if writing {
                 sim.set(wr_data, word(8, sent[next]));
+                transfers.push((t, true));
                 next += 1;
             }
         }
@@ -2200,6 +2215,7 @@ fn fifo_async_carries_data_between_unrelated_clocks() {
             let reading = !high(&sim, rd_empty);
             sim.set(rd_en, bit(reading));
             if reading {
+                transfers.push((t, false));
                 received.push(get_u64(&sim, rd_data));
             }
         }
@@ -2209,6 +2225,7 @@ fn fifo_async_carries_data_between_unrelated_clocks() {
     }
 
     assert_eq!(received, sent, "every word, in order, across two clocks");
+    transfers
 }
 
 #[test]

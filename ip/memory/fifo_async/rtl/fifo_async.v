@@ -29,10 +29,10 @@
 //     middle of a path — and so the enable that feeds the pointer
 //     increment does not depend combinationally on the pointer.
 //
-//   `rd_data` is combinational out of the memory: the oldest word is on
-//   it whenever `rd_empty` is low, and `rd_en` acknowledges it. That is
-//   first-word-fall-through, which is what makes `rd_empty` the inverse
-//   of a `valid`.
+//   The oldest word is on `rd_data` whenever `rd_empty` is low, and
+//   `rd_en` acknowledges it. By default this is a combinational memory
+//   read. REGISTER_READ captures the word in the reader's domain on
+//   the same edge as its valid flag, preserving first-word fall-through.
 //
 // What it does not do
 //   DEPTH must be a power of two, at least four: the pointers wrap by
@@ -61,7 +61,9 @@ module fifo_async #(
     // Words held. Must be a power of two, at least four.
     parameter DEPTH      = 16,
     // Derived from DEPTH; do not override.
-    parameter ADDR_WIDTH = $clog2(DEPTH)
+    parameter ADDR_WIDTH = $clog2(DEPTH),
+    // Capture the first word on the clock that clears empty.
+    parameter REGISTER_READ = 0
 ) (
     input  wire             wr_clk,
     input  wire             wr_rst_n,
@@ -123,7 +125,29 @@ module fifo_async #(
     wire rd_empty_next = (rd_gray_next == wr_gray_in_rd);
 
     assign rd_empty = rd_empty_q;
-    assign rd_data  = mem[rd_bin[AW-1:0]];
+    generate if (REGISTER_READ != 0) begin : g_registered
+        // The read address points to the first word not yet in the
+        // output register. It equals the read pointer when empty and
+        // is one ahead otherwise. Only an acknowledged word advances
+        // the pointer returned to the writer, so capacity is unchanged.
+        // Capture only words advertised by the synchronised pointer.
+        reg [AW-1:0] address;
+        reg [WIDTH-1:0] head;
+        wire load = (rd_empty_q || rd_en) && !rd_empty_next;
+        always @(posedge rd_clk or negedge rd_rst_n) begin
+            if (!rd_rst_n)
+                address <= {AW{1'b0}};
+            else if (load)
+                address <= address + 1'b1;
+        end
+        always @(posedge rd_clk) begin
+            if (load)
+                head <= mem[address];
+        end
+        assign rd_data = head;
+    end else begin : g_comb
+        assign rd_data = mem[rd_bin[AW-1:0]];
+    end endgenerate
 
     always @(posedge rd_clk or negedge rd_rst_n) begin
         if (!rd_rst_n) begin
