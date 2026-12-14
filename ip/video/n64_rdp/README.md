@@ -319,11 +319,13 @@ pixel.
   address in the four, and its palette entry one address in the two the
   clock after. Each has one address, a load's or a draw's: the two
   never happen at once.
-- **A load** is a run of bytes from RDRAM to 64-bit words of TMEM:
-  read in bursts into sixteen words, then written a byte a clock, a
-  clock more for each word of TMEM begun and four for a palette entry.
-  By count of its states that is some 7 000 clocks for all of TMEM;
-  nothing has measured it.
+- **Texture loads** write both bytes of an aligned RDRAM beat directly
+  to the even and odd banks. Odd source addresses and palette loads use
+  the sixteen-word buffer and the byte path. In the stalled 128-byte
+  RGBA32 test, with four commands and an SDRAM row boundary, an aligned
+  LOAD_TILE takes 148 clocks including setup and sync, down from 292.
+  LOAD_BLOCK takes 142, down from 286. The odd-address cases still take
+  319 and 289 clocks respectively.
 - **The texture has a pipeline of its own**, in front of the pixel's,
   eight stages and four more with perspective: DsDx and DtDy times the
   pixels along and lines down, in two DSP48E1s, or a triangle's S, T

@@ -2626,6 +2626,12 @@ fn rgba32_uses_the_full_tile_pitch_in_both_halves() {
             }
             assert_eq!(r.get("irq"), 1);
             assert!(paused);
+            // The four commands, row split and input pause fit in
+            // 148 clocks when aligned. Replaying all 128 bytes from
+            // the FIFO takes over 280 clocks.
+            if offset == 0 {
+                assert!(r.clocks < 180, "aligned load took {} clocks", r.clocks);
+            }
             for y in 0..4 {
                 for x in 0..8 {
                     let index = 5 * 4 + y * 8 + (x ^ ((y & 1) * 2));

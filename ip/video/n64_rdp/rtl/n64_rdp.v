@@ -1151,15 +1151,21 @@ module n64_rdp #(
     // halves: of each four bytes two below and two above.
     wire [11:0] w_dest  = ld_32 ? {bi[1], wto[8:1], wto[0] ^ wodd, bi[2], bi[0]}
                                 : {wto, bi[2] ^ wodd, bi[1:0]};
+    // An aligned texture beat supplies both bytes of one bank pair.
+    // Write it as it arrives. An odd start sets skip for its first
+    // burst and leaves an odd number of bytes for all later bursts.
+    // Keep the byte path for those loads and for palette replication.
+    wire        direct = !skip && !bleft[0] && ld_kind != L_TLUT;
+    wire        pair_in = state == S_LRD && rd_valid && direct;
     wire        w_plain = f_take && ld_kind != L_TLUT;
     wire        w_four  = state == S_LTL;
     wire        tw_half = w_four ? wto[8] : w_dest[11];
     wire [9:0]  tw_word = w_four ? {wto[7:0], tc} : w_dest[10:1];
-    wire        tw_even = w_four || (w_plain && !w_dest[0]);
-    wire        tw_odd  = w_four || (w_plain && w_dest[0]);
-    wire [7:0]  tw_de   = w_four ? e0 : f_byte;
-    wire [7:0]  tw_do   = w_four ? e1 : f_byte;
-    wire        loading = state == S_LWR || state == S_LTL;
+    wire        tw_even = pair_in || w_four || (w_plain && !w_dest[0]);
+    wire        tw_odd  = pair_in || w_four || (w_plain && w_dest[0]);
+    wire [7:0]  tw_de   = pair_in ? lfifo_wd[15:8] : w_four ? e0 : f_byte;
+    wire [7:0]  tw_do   = pair_in ? lfifo_wd[7:0] : w_four ? e1 : f_byte;
+    wire        loading = state == S_LWR || state == S_LTL || state == S_LRD;
 
     wire [9:0]  tr_word;
     wire [7:0]  pal_ix;
@@ -3191,8 +3197,22 @@ module n64_rdp #(
                         fcnt   <= fcnt + 5'd1;
                         sw     <= sw + 23'd1;
                         swords <= swords - 13'd1;
+                        if (direct) begin
+                            bleft <= bleft - 14'd2;
+                            bi    <= bi + 3'd2;
+                            // Advance the DXT accumulator a beat early
+                            // so the row address is ready on word wrap.
+                            if (bi == 3'd4) begin
+                                ld_w   <= ld_w + 11'd1;
+                                ld_cnt <= ld_cnt + {10'd0, ld_dxt};
+                            end
+                            if (bi == 3'd6) begin
+                                wto  <= wto_f;
+                                wodd <= ld_line[0];
+                            end
+                        end
                         if (fcnt + 5'd1 == lbn) begin
-                            fidx  <= 5'd0;
+                            fidx  <= direct ? lbn : 5'd0;
                             fph   <= 1'b0;
                             state <= S_LWR;
                         end
