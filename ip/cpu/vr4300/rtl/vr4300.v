@@ -1847,11 +1847,17 @@ module vr4300 #(
     // console's I/O) is never in the instruction cache, so overlapping it
     // would only speculate a certain miss and pay for the recovery. Those
     // take the ordinary FETCH onto the bus, as they did. Mode 2 enters the
-    // same `S_EXEC_FWD` as mode 1 and lets the guard sort the cycle out, so
-    // it shares this condition.
-    wire        cf_enter = (DO_CPF | DO_PIPE) & commit_exec & fs_direct_d
-                         & ~fs_bad_d & fs_c_d & (npc[1:0] == 2'b00)
-                         & ~fs_redirect;
+    // same S_EXEC_FWD as mode 1 and lets the guard sort the cycle out.
+    wire        cf_next = fs_direct_d & ~fs_bad_d & fs_c_d & (npc[1:0] == 2'b00);
+    // Hold the word after an ordinary data access, a multiply or divide,
+    // or a floating-point instruction. None can change an instruction
+    // cache line. CACHE must return through FETCH. An FP exception needs
+    // the real lookahead at npc for its peek.
+    // The stream's tag check assumes the kseg0 physical frame.
+    wire        pipe_hold = DO_PIPE && cf_next && fs_k_d && ((in_mem && !m_cop)
+                           || in_mem2 || state == S_MD || (in_fp && !fp_fault));
+    wire        cf_enter = ((DO_CPF | DO_PIPE) & commit_exec & cf_next & ~fs_redirect)
+                         | (pipe_hold & (commit_mem | commit_md | commit_fp));
 
     wire f_hit   = acc_hit & in_fetch & ic_ok & i_hit;
     wire f_cmiss = acc_hit & in_fetch & ic_ok & ~i_hit;
@@ -1940,11 +1946,12 @@ module vr4300 #(
     wire [2:0]  c_nx    = (c_wbw & bus_ready) ? c_cnt + 3'd1 : c_cnt;
     // Mode 2's fetch stream presents its two-ahead address `ff_pc` during
     // EXEC (where the cache read port is free), so the word is latched into
-    // `id_word` the cycle before EXEC reads it; everywhere else the address
-    // is as it was.
+    // `id_word` the cycle before EXEC reads it. Repeat the last address
+    // while holding the stream across a multi-cycle instruction.
     wire [11:0] ic_ra   = seq                 ? {c_idx, c_nx}
                         : (in_mem & m_cop)    ? {maddr[13:5], 3'd0}
                         : (DO_PIPE & in_exec) ? ff_pc[13:2]
+                        : pipe_hold           ? ff_pc_q[13:2]
                         : ahead               ? npc[13:2]
                         :                       {fpc[13:3], fpc[2] ^ m_re};
     wire [10:0] dc_ra   = seq     ? {c_idx, c_nx[1:0]}
@@ -2470,8 +2477,12 @@ module vr4300 #(
             // when the stream held the port last cycle (`str_q`) — so a
             // matching `id_pc` never carries a word from another address.
             if (DO_PIPE) begin
-                ff_pc_q <= ff_pc;
-                str_q   <= in_exec & c_idle & ~seq;
+                // Keep presenting the read behind id_word until EXEC
+                // accepts it. A data refill borrows the port, so mark
+                // its output invalid until the stream owns it again.
+                if (!pipe_hold)
+                    ff_pc_q <= ff_pc;
+                str_q   <= (in_exec || pipe_hold) && c_idle;
                 if (pipe_resync) begin
                     // A miss or misprediction: aim the stream at `pc`.
                     ff_pc       <= pc[31:2];
@@ -2495,8 +2506,8 @@ module vr4300 #(
                     id_ok   <= nid_ok;
                     id_v    <= str_q;
                     if (pipe_pc_ok) pipe_refill <= 1'b0;
-                end else begin
-                    id_v <= 1'b0;   // a gap (FETCH, a load): not trustworthy
+                end else if (!pipe_hold) begin
+                    id_v <= 1'b0;
                 end
                 // Learn a branch or jump: a taken one sets its target, a
                 // not-taken one clears the entry (so a stale target stops

@@ -1293,6 +1293,14 @@ fn the_caches_make_a_loop_faster() {
     ] {
         let (plain, plain_transfers) = measure(core_design(), bus);
         let (cached, cached_transfers) = measure(cache_design(), bus);
+        let (pipelined, pipe_transfers) = measure(cache_pipe_design(), bus);
+        // In mode 2, LW and SW cost two clocks each and their successors
+        // use the held instruction. Allow one initial predictor refill.
+        assert_eq!(pipe_transfers, 0);
+        assert!(
+            (ROUNDS * 8..=ROUNDS * 8 + 3).contains(&pipelined),
+            "the cached loop took {pipelined} clocks with the pipeline"
+        );
         // Without: a fetch an instruction, and the load and the store.
         assert_eq!(plain_transfers, ROUNDS * 8);
         // With: nothing, and so the same clocks on either memory.
@@ -1311,13 +1319,14 @@ fn the_caches_make_a_loop_faster() {
             ROUNDS * 10,
             "the cached overlap folds the simple fetches away"
         );
-        rows.push((name, plain, cached));
+        rows.push((name, plain, cached, pipelined));
     }
-    for (name, plain, cached) in rows {
+    for (name, plain, cached, pipelined) in rows {
         println!(
-            "a memory that {name}: {:.2} clocks an instruction without the caches, {:.2} with",
+            "memory that {name}, clocks per instruction without caches {:.2}, cached {:.2}, pipelined {:.2}",
             plain as f64 / steps as f64,
-            cached as f64 / steps as f64
+            cached as f64 / steps as f64,
+            pipelined as f64 / steps as f64
         );
     }
 }
@@ -1500,12 +1509,12 @@ fn a_poorly_predictable_branch_stays_correct_through_the_refill() {
         0x0100_0008, // JR   r8
         0x0000_0000, // NOP
     ];
-    // top: r9++ ; r16 = r9 & 1 ; BEQ r16,r0,+1 (skip the odd-only add when
+    // top: r9++ ; r16 = r9 & 1 ; BEQ r16,r0,+2 (skip the odd-only add when
     // even) ; NOP ; ADDIU r11,r11,1 (odd only) ; ADDIU r12,r12,1 ; BEQ loop.
     let body: [u32; 7] = [
         0x2529_0001, // ADDIU r9, r9, 1
         0x3130_0001, // ANDI  r16, r9, 1
-        0x1200_0001, // BEQ   r16, r0, +1   (alternates taken/not-taken)
+        0x1200_0002, // BEQ   r16, r0, +2   (alternates taken/not-taken)
         0x0000_0000, // NOP (delay slot)
         0x256B_0001, // ADDIU r11, r11, 1   (only when r9 is odd)
         0x258C_0001, // ADDIU r12, r12, 1
@@ -1522,8 +1531,10 @@ fn a_poorly_predictable_branch_stays_correct_through_the_refill() {
     }
     image.insert(0x1000 + 4 * 7, 0x0000_0000); // NOP, the back branch's slot
 
-    let run = |design: &Design, steps: usize| -> (Vec<Event>, u64) {
-        let mut core = Core::new(design, &image, Bus::Prompt);
+    let run = |design: &Design, steps: usize, slot: u32, bus: Bus| -> (Vec<Event>, u64) {
+        let mut program = image.clone();
+        program.insert(0x100c, slot);
+        let mut core = Core::new(design, &program, bus);
         let mut events = Vec::with_capacity(steps);
         let before = core.clocks;
         for _ in 0..steps {
@@ -1534,8 +1545,8 @@ fn a_poorly_predictable_branch_stays_correct_through_the_refill() {
         (events, core.clocks - before)
     };
     const STEPS: usize = 600;
-    let (ov_events, ov_clocks) = run(cache_design(), STEPS);
-    let (pf_events, pf_clocks) = run(cache_pipe_design(), STEPS);
+    let (ov_events, ov_clocks) = run(cache_design(), STEPS, 0, Bus::Prompt);
+    let (pf_events, pf_clocks) = run(cache_pipe_design(), STEPS, 0, Bus::Prompt);
     assert_eq!(
         pf_events, ov_events,
         "the pipelined core and the overlap diverge on a mispredicting branch"
@@ -1553,6 +1564,16 @@ fn a_poorly_predictable_branch_stays_correct_through_the_refill() {
         pf_clocks <= 2 * STEPS as u64,
         "the refill costs more than the multi-cycle machine: {pf_clocks} for {STEPS}"
     );
+
+    // Hold a predicted target across a data refill and then across
+    // cache hits. The delay slot always executes, even when the target
+    // in the held register is wrong.
+    for slot in [0x8d0d_2000, 0xdd0d_2000, 0xad0b_2000] {
+        // LW, LD into r13 and SW from r11, all at 0x2000(r8).
+        let expected = run(cache_design(), STEPS, slot, Bus::Slow(4)).0;
+        let actual = run(cache_pipe_design(), STEPS, slot, Bus::Slow(4)).0;
+        assert_eq!(actual, expected, "delay slot {slot:08x}");
+    }
 }
 
 // ---------------------------------------------------------------------------

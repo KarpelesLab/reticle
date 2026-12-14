@@ -719,18 +719,20 @@ more. A miss is the
 line's words on the bus, four or eight, and three clocks around them; a
 dirty line being replaced is four more words first.
 
-The loop of `the_caches_make_a_loop_faster` — a load, an add, a store, a
-count, a branch and its slot, in kseg0 — measured, in clocks an
-instruction:
+The loop of `the_caches_make_a_loop_faster` runs a load, an add, a
+store, a count, a branch and its slot in kseg0. The table gives clocks
+per instruction for 50 rounds after warming the caches, measured on
+2026-12-15.
 
-| The memory | without the caches | with them |
-|---|---|---|
-| answers at once | 2.33 | 2.33 |
-| takes eight more cycles a word | 13.00 | 2.33 |
+| Memory response | No caches | Cached, PREFETCH = 1 | Cached, PREFETCH = 2 |
+|---|---:|---:|---:|
+| Immediate | 1.67 | 1.67 | 1.34 |
+| Eight extra cycles per word | 12.33 | 1.67 | 1.34 |
 
-The second row is the shape of a console: without the caches every
-instruction waits for RDRAM. The first is why a test that only counted
-clocks against a prompt memory would see nothing.
+Both cached cores make zero bus transfers in the measured rounds.
+Keeping the fetch stream across the load and store cut the pipelined
+core's time from 803 to 403 clocks for 300 instructions. Each round
+takes eight clocks plus a single three-clock refill across all 50.
 
 **The bus, and what `n64_rdram_cpu` must follow.** Three outputs are
 new, and a client that connects none of them works as it did — the
@@ -939,6 +941,18 @@ NMI, ERET, nullified likely slot, Status/Config write, I-cache miss and TLB
 event redirects `pc`; the next instruction the stream holds then fails the
 guard and the stream refills from the new `pc`. Loads and stores never
 speculate — only the fetch does.
+
+**Holding a prediction across a multi-cycle instruction.** For a
+cached kseg0 successor, ordinary loads and stores, multiply and divide
+and successful CP1 operations keep the next decoded word in place.
+The instruction cache repeats the read behind it. A data refill can
+borrow that port, so `str_q` stays clear until the stream reads it
+again. Execution resumes through the same address and tag check.
+CACHE operations return through FETCH, and a floating-point exception
+keeps the lookup of `npc` needed to determine Cause.CE.
+`a_poorly_predictable_branch_stays_correct_through_the_refill` compares
+retired events against the one-ahead core with LW, LD and SW in an
+alternating branch's delay slot on a slow bus.
 
 For correctness the front-end state (the fetch pointer, `id_word`/`id_pc`,
 the refill/stream flags, the predictor) is a pure hint — the guard commits
