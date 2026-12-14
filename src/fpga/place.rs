@@ -1668,6 +1668,10 @@ pub struct PlaceOptions {
     /// sixteen tiles it reached 1,752,306, at forty-eight 1,639,339, and at
     /// the whole die 1,710,199. A design the solve placed well is legalised
     /// a tile or less away and starts where it always did.
+    ///
+    /// With [`PlaceOptions::block_window`], the wirelength stage's window
+    /// is also at least as wide as legalisation moved the block RAMs and
+    /// multipliers on average.
     pub start_window: Option<u32>,
     /// The acceptance rate the move window aims to hold, 0.44 by default.
     ///
@@ -1852,7 +1856,36 @@ pub struct PlaceOptions {
     /// seeded anneal's mean, and without them 4 % longer and 3 % shorter
     /// (placed locally, as the anneal was). See
     /// `docs/fpga-placement.md`, "The other fabrics".
+    ///
+    /// On the 7 series they end worse than they began too, on eleven of its
+    /// sixteen designs, but the descent after them ends 1.7 % shorter than
+    /// the descent without them, and the routes were 0.4 % earlier, one build
+    /// each; putting their start back when they end worse was later still.
+    /// So the 7 series keeps them. See `docs/fpga-placement.md`, "The
+    /// threshold passes on the 7 series".
     pub wander: bool,
+    /// Whether the wirelength stage's anneal starts with a move window at
+    /// least as wide as legalisation moved the block RAMs and multipliers on
+    /// average ([`PlacementReport::block_displacement`]), as well as all the
+    /// cells ([`PlaceOptions::start_window`]). Off by default; on under the
+    /// ECP5's placement (`trellis::place_options`).
+    ///
+    /// There are few of them and few sites for them, so a solve that put
+    /// them beside the pins they read is legalised tens of tiles from it,
+    /// and the average over every cell does not show it: on the ECP5's
+    /// `block_ram_18bit_pair` the two blocks moved about 25 tiles to the
+    /// die's two rows of block RAM, the average over all 75 cells was 1.1,
+    /// and an anneal started in a window of 2 stopped after six temperatures
+    /// at a wirelength of 1,251, where one started at 25 ran 111 and reached
+    /// 876. Over the seventeen ECP5 designs it changed only the four whose
+    /// block RAMs legalisation moved, none for the worse: 0.6 % fewer routed
+    /// wires and 2.2 % shorter on the geometric mean. On six 7-series
+    /// designs with block RAMs or multipliers it routed 0.9 % earlier, but
+    /// 7 % longer and with 2.7 % more wires, `rv32_mcu` 7 % later, in a fifth
+    /// more placement time: not a gain there by one build each, so the 7
+    /// series does not ask for it. See `docs/fpga-placement.md`, "A block
+    /// RAM's window".
+    pub block_window: bool,
     /// What the placement's estimate of each domain's longest path
     /// ([`TimingRound::longest_ps`]) takes a connection's delay to be, in
     /// place of [`PlaceTiming::wire`]'s line; `None` for that line. It is what
@@ -2010,6 +2043,7 @@ impl Default for PlaceOptions {
             walks: 1,
             displace: false,
             wander: true,
+            block_window: false,
             wire_curve: None,
             round_effort: None,
         }
@@ -2129,6 +2163,11 @@ pub struct PlacementReport {
     /// anneal starts with a move window at least as wide as the average;
     /// see [`PlaceOptions::start_window`].
     pub displacement: (u64, u64),
+    /// Of [`PlacementReport::displacement`], the block RAMs' and the
+    /// multipliers' alone. With [`PlaceOptions::block_window`] the
+    /// wirelength stage's anneal starts with a move window at least as wide
+    /// as their average too.
+    pub block_displacement: (u64, u64),
     /// Instances held at a package pin.
     pub fixed: usize,
     /// Instances confined to a region, including the ones
@@ -2217,6 +2256,17 @@ impl PlacementReport {
     /// [`PlacementReport::displacement`] as an average, in tiles.
     pub fn mean_displacement(&self) -> f64 {
         let (total, cells) = self.displacement;
+        if cells == 0 {
+            0.0
+        } else {
+            total as f64 / cells as f64
+        }
+    }
+
+    /// [`PlacementReport::block_displacement`] as an average, in tiles: 0
+    /// for a design with no block RAM or multiplier free to move.
+    pub fn mean_block_displacement(&self) -> f64 {
+        let (total, cells) = self.block_displacement;
         if cells == 0 {
             0.0
         } else {
@@ -4527,7 +4577,10 @@ pub fn place_keeping_rules(
         .iter()
         .map(|i| netlist.instances[*i].name.clone())
         .collect();
-    report.displacement = displacement(graph, &info, &positions, &placement);
+    report.displacement = displacement(graph, &info, &positions, &placement, |_| true);
+    report.block_displacement = displacement(graph, &info, &positions, &placement, |i| {
+        is_block(&netlist.instances[i].kind)
+    });
     confine_hierarchy(netlist, graph, constraints, &placement, &mut info);
     report.confined = info.iter().filter(|i| i.region.is_some()).count();
     report.hpwl_before = hpwl(netlist, graph, &placement);
@@ -8428,17 +8481,18 @@ fn bisect(cells: &mut [(usize, f64, f64)], sites: &mut [(u32, u32)], out: &mut [
 
 /// How far, in tiles in all and over how many instances, legalisation
 /// moved the instances that were free to move from where the analytic
-/// solve wanted them.
+/// solve wanted them, of those `counted` takes.
 fn displacement(
     graph: &RoutingGraph,
     info: &[Placeable],
     positions: &[(f64, f64)],
     placement: &Placement,
+    counted: impl Fn(usize) -> bool,
 ) -> (u64, u64) {
     let mut total = 0u64;
     let mut count = 0u64;
     for (index, place) in info.iter().enumerate() {
-        if place.fixed.is_some() {
+        if place.fixed.is_some() || !counted(index) {
             continue;
         }
         let Some(site) = placement.site_of(index) else {
@@ -8450,6 +8504,14 @@ fn displacement(
         count += 1;
     }
     (total, count)
+}
+
+/// Whether cells of `kind` are block RAMs or multipliers
+/// ([`PlacementReport::block_displacement`]): `bram` and `dsp`, and a
+/// family's other block RAM kinds, which are named from `bram` (the 7
+/// series' 36-kbit `bram36`).
+fn is_block(kind: &str) -> bool {
+    kind.starts_with(BelRole::Bram.keyword()) || kind == BelRole::Dsp.keyword()
 }
 
 /// Assigns every instance a site.
@@ -10119,9 +10181,18 @@ fn anneal(
         .moves_per_temperature
         .unwrap_or_else(|| moves_for(movable.len(), options.move_effort));
     let widest = f64::from(graph.width.max(graph.height).max(1));
+    // The wirelength stage's window as wide as the block RAMs and multipliers
+    // were moved, when asked: see `PlaceOptions::block_window`. A timing
+    // round's is its own.
+    let blocks = if options.block_window && weights.pins.is_empty() {
+        report.mean_block_displacement().ceil()
+    } else {
+        0.0
+    };
     let mut window = match options.start_window {
         Some(start) => f64::from(start)
             .max(report.mean_displacement().ceil())
+            .max(blocks)
             .clamp(1.0, widest),
         None => widest,
     };

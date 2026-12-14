@@ -381,7 +381,10 @@ Options:
                      is the whole die. The default is 1: the analytic
                      solve has already placed every cell roughly, and a
                      die-wide move undoes that. The limiter widens it
-                     again if the acceptance rate asks.
+                     again if the acceptance rate asks. It starts no
+                     narrower than legalisation moved a cell on average,
+                     and under the ECP5's default refinement no narrower
+                     than it moved the block RAMs and multipliers.
   --place-start-acceptance <r>
                      Start at the temperature that would accept this
                      fraction of sampled moves. The default is 0.44, the
@@ -3899,7 +3902,9 @@ fn place_options(args: &Args) -> Result<reticle::fpga::place::PlaceOptions, Stri
 
 /// A family's own way of placing, `family`, for what the command line does
 /// not name: every design placed globally or not (`--place-global`), and the
-/// refinement with or without the threshold passes (`--place-wander`).
+/// refinement with or without the threshold passes (`--place-wander`) and
+/// with or without the block RAMs' start window
+/// (`PlaceOptions::block_window`, which only the default refinement takes).
 ///
 /// A refinement asked for by name keeps the passes' default unless
 /// `--place-wander` says, so that `--place-global auto --place-refine anneal`
@@ -3915,6 +3920,7 @@ fn family_placement(
     }
     if args.option("place-refine").is_none() {
         options.refine = family.refine;
+        options.block_window = family.block_window;
         if args.option("place-wander").is_none() {
             options.wander = family.wander;
         }

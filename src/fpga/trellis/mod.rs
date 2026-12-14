@@ -2387,13 +2387,24 @@ pub const CLOCK_PREFERENCE: f32 = 0.05;
 /// route (`docs/fpga-placement.md`, "The other fabrics"), against that
 /// anneal's mean over seeds 1 to 5: 0.993 of its routed wires, 0.991 of its
 /// wirelength, 0.80 of its placement time, and the same bitstream at any
-/// seed. Two designs place worse: `block_ram_18bit_pair` (1251 against a
-/// mean of 859, 5 % more wires), whose two block RAMs the global placement
-/// leaves where a narrow window cannot move them far, and `usb_host_target`
-/// (12,853 against 11,830, though 0.4 % fewer wires).
+/// seed. Two designs placed worse: `block_ram_18bit_pair` (1251 against a
+/// mean of 859, 5 % more wires), whose two block RAMs legalisation moved
+/// about 25 tiles where the anneal's window started at 2, and
+/// `usb_host_target` (12,853 against 11,830, though 0.4 % fewer wires).
+///
+/// So the wirelength stage's window starts as wide as the block RAMs and
+/// multipliers were moved, as well ([`PlaceOptions::block_window`],
+/// 2026-12-14): `block_ram_18bit_pair` places at 876 and 1,069 wires, and
+/// over the seventeen 0.994 of the wires and 0.978 of the wirelength before
+/// it, no design worse.
+///
+/// [`PlaceOptions::block_window`]: super::place::PlaceOptions::block_window
 #[must_use]
 pub fn place_options() -> super::place::PlaceOptions {
-    super::place::PlaceOptions::seedless()
+    super::place::PlaceOptions {
+        block_window: true,
+        ..super::place::PlaceOptions::seedless()
+    }
 }
 
 /// The Lattice tile type that holds a position's logic.

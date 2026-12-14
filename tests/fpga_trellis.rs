@@ -5513,6 +5513,64 @@ fn the_flows_placement_is_one_placement_whatever_the_seed() {
     );
 }
 
+/// **The flow's anneal starts as wide as legalisation moved the block RAMs**
+/// (`PlaceOptions::block_window`). `block_ram_18bit_pair`'s two blocks are
+/// legalised about 25 tiles from where the solve put them, to the die's two
+/// rows of block RAM, while the mean over its 75 cells is 1.1: started at
+/// that, the anneal stopped after six temperatures at a wirelength of 1,251;
+/// started as wide as the blocks moved it reached 876 (`docs/fpga-placement.md`,
+/// "A block RAM's window"). This builds it both ways and asks that the first
+/// window is at least the blocks' mean and the placement shorter than
+/// without it, by a fifth.
+///
+/// Would catch the floor dropped, `block_window` not set by
+/// `trellis::place_options`, or the blocks not counted (a kind renamed).
+/// Would not catch a floor that costs a design without block RAMs, which it
+/// does not touch, nor a floor set wider than it needs to be.
+#[test]
+#[cfg(all(feature = "verilog", feature = "synth"))]
+fn the_anneal_starts_as_wide_as_the_block_rams_were_moved() {
+    use reticle::fpga::place::PlaceOptions;
+    let Some(fabric) = open() else { return };
+    let paths = ["testdata/fpga/ecp5/block_ram_18bit_pair.v"];
+    let rcf = "testdata/fpga/ecp5/block_ram_18bit_pair.rcf";
+    let report = |options: PlaceOptions| {
+        let (_, _, _, _, _, routed) = compile_placed(&fabric, &paths, rcf, &options);
+        routed.place_report
+    };
+    let wide = report(trellis::place_options());
+    let narrow = report(PlaceOptions {
+        block_window: false,
+        ..trellis::place_options()
+    });
+    let blocks = wide.mean_block_displacement();
+    assert_eq!(wide.block_displacement.1, 2, "two blocks: {wide:?}");
+    assert!(
+        blocks > 2.0 * wide.mean_displacement(),
+        "the blocks should be moved further than the cells are on average: {blocks} against {}",
+        wide.mean_displacement()
+    );
+    let first = |r: &reticle::fpga::place::PlacementReport| {
+        r.schedule.first().expect("an anneal ran").range_limit
+    };
+    assert!(
+        f64::from(first(&wide)) >= blocks.ceil(),
+        "first window {} for blocks moved {blocks} on average",
+        first(&wide)
+    );
+    assert!(
+        f64::from(first(&narrow)) < blocks,
+        "without the switch the window is the cells' ({}), so this test can fail",
+        first(&narrow)
+    );
+    assert!(
+        wide.hpwl_after * 5 < narrow.hpwl_after * 4,
+        "{} with the blocks' window against {} without",
+        wide.hpwl_after,
+        narrow.hpwl_after
+    );
+}
+
 /// The sources of the ULPI USB device, top level first, the way
 /// `reticle fpga` wants them: there is no search path.
 #[cfg(all(feature = "verilog", feature = "synth"))]
