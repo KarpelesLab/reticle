@@ -1457,7 +1457,9 @@ reverted the passes when they ended worse than they began: over four ECP5
 and ten iCE40 designs it reverted them **on every one**, and its placements
 were exactly those of no passes at all. So the passes were dropped here, not
 made conditional: `PlaceOptions::wander`, `--place-wander off`. On the 7
-series they stay; nothing here measured them there.
+series they stay; nothing here measured them there. (*Measured since*, "The
+threshold passes on the 7 series" below: they end worse there too, and the
+descent after them ends shorter than without them, so they stay.)
 
 ### What was built, and what each part was worth
 
@@ -1525,6 +1527,11 @@ against 12. It is not better everywhere:
   checked further. A start window read from the cells that moved most, or per
   kind, is the first thing to try; it was not, because the window is shared
   with the 7 series and changing it there needs that corpus measured again.
+  *Checked 2026-12-14, and the reading was wrong*: a window counted in the
+  blocks' own columns and rows let them move and changed nothing; it is the
+  logic between them and the pins that a two-tile window cannot carry
+  across. A start window as wide as the blocks were moved, on the ECP5
+  only, places it at 876: see "A block RAM's window" below.
 - **`usb_host_target`**: wirelength 12,853 against 11,835 (8.6 % longer),
   and 0.4 % *fewer* routed wires; and `lutram_reset_64` the other way, 23 %
   shorter. The wirelength the placer reports and the wires the router uses
@@ -1606,12 +1613,218 @@ on the iCE40 `--no-timing-driven`), which gave the pre-change bitstream
 
 ### What is left
 
-- **`block_ram_18bit_pair`'s start window**, above.
+- **`block_ram_18bit_pair`'s start window**, above. *Done 2026-12-14*: see
+  "A block RAM's window" below; the ECP5 places it at 876.
 - **The threshold passes on the 7 series.** They were measured there only
   as part of the whole sweep. Whether they end worse than they began there
   too was not looked at; if they do, `--place-wander off` is the experiment.
+  *Measured 2026-12-14*, below: on most designs they do end worse than they
+  began, and the 7 series keeps them anyway, because the descent after them
+  ends shorter and the routes earlier than without them.
 - **The Gowin flow's evidence**, once it routes something clocked.
 - **More than one walk** (`--place-walks`) on these fabrics was not measured.
+
+## The threshold passes on the 7 series, and a block RAM's window
+
+*Measured 2026-12-14 on the base `da3883af`, with `reticle fpga --timing
+--report --route-attempts 1 --bitstream`, the release build, two builds at a
+time on a machine shared with other work (load 20 to 50): the seconds are
+wall-clock and comparable only roughly; the nanoseconds, wirelengths and
+wire counts are the same on every run. The harness was a shell script, not
+committed; the variants that are not options were switches read from the
+environment in a build made for the experiment and removed after it. The 7
+series' corpus is the sixteen designs of the sections above: the 13 of
+`testdata/fpga/vivado/qor` at their `.rcf` periods on the `xc7a100t-ftg256`,
+`rv32_mcu` (`board/basys3.rcf` and the parameters its README gives), the
+Apple II and the NES for the Basys 3. The ECP5's is the seventeen of "The
+other fabrics". Every build routed every signal, and every bitstream's set
+bits decoded with 0 unexplained and its arcs exactly the router's (CHECKED,
+each build's own report).*
+
+The section above left two things: whether the threshold passes, which made
+the ECP5's and the iCE40's placements about 11 % longer, hurt the 7 series
+too, where they are part of the default; and `block_ram_18bit_pair`, whose
+wirelength under the ECP5's seedless default was 1,251 against a seeded
+anneal's mean of 859.
+
+### The passes on the 7 series: kept
+
+Three builds of each design, the 7-series default with everything else as
+it is:
+
+- **the default**, the sweep, the threshold passes, the descent;
+- **`--place-wander off`**, the sweep and the descent;
+- **the passes, keeping the better**: the placement the passes started from
+  was kept, and put back when they ended worse than it, before the descent
+  (a switch in the experiment's build, not an option).
+
+The routed critical path of the slowest domain in ns, the wirelength the
+wirelength stage ended at (the placement's own round-0 estimate line) and
+after the timing rounds, the routed wires (the kept route's pips), and the
+placement's seconds:
+
+| design | path: default, off | wirelength stage | after the rounds | wires | placement s | the passes ended |
+|---|---|---|---|---|---|---|
+| `adders` | 2.07, 2.10 | 1600, 1671 | 1478, 1694 | 9488, 10435 | 19.6, 19.9 | worse, 1737 → 1891 |
+| `barrel` | 2.31, 2.33 | 462, 426 | 492, 502 | 4297, 3958 | 1.9, 1.6 | worse, 427 → 500 |
+| `bram_fifo` | 4.16, 4.00 | 577, 601 | 536, 575 | 3481, 3588 | 3.6, 2.0 | better |
+| `counter64` | 3.33, 3.38 | 653, 638 | 644, 647 | 3453, 3510 | 5.6, 7.2 | worse, 649 → 729 |
+| `crc32` | 2.04, 2.00 | 1368, 1394 | 1058, 1029 | 8184, 8398 | 2.2, 2.1 | worse, 1400 → 1473 |
+| `fir8` | 9.17, 9.17 | 1363, 1418 | 1303, 1318 | 4009, 3997 | 1.3, 1.3 | better |
+| `fsm` | 2.03, 2.12 | 318, 293 | 260, 301 | 1788, 1822 | 1.3, 1.2 | worse, 296 → 356 |
+| `gray_cdc` | 1.45, 1.47 | 380, 372 | 378, 372 | 1048, 1064 | 1.7, 1.3 | worse, 372 → 381 |
+| the Apple II | 18.09, 18.05 | 21082, 22075 | 27385, 24139 | 111405, 107278 | 23.6, 25.1 | better |
+| the NES | 23.71, 23.26 | 35211, 39133 | 35927, 36949 | 194414, 193691 | 93.0, 91.2 | better |
+| `rv32_mcu` | 7.68, 7.92 | 4488, 4498 | 5120, 5747 | 28767, 29140 | 12.3, 13.5 | worse, 4577 → 4637 |
+| `lutram32` | 2.00, 2.03 | 300, 295 | 311, 295 | 2228, 2254 | 1.4, 1.4 | worse, 299 → 354 |
+| `mul18` | 2.07, 2.09 | 400, 449 | 393, 417 | 2037, 1970 | 1.3, 1.2 | better |
+| `regfile_alu` | 5.47, 5.60 | 3103, 2977 | 3664, 3404 | 20325, 20588 | 7.8, 8.3 | worse, 3037 → 3266 |
+| `srl_delay` | 1.66, 1.64 | 212, 234 | 214, 212 | 936, 911 | 1.3, 1.3 | worse, 238 → 245 |
+| `widemux` | 2.62, 2.58 | 4469, 4607 | 5170, 4863 | 32124, 32036 | 15.5, 14.3 | worse, 4830 → 4941 |
+
+The last column is the third build's: the cost (the wirelength stage's, in
+tiles) the passes started from and ended at, where they ended worse.
+
+Geometric means over the sixteen, against the default:
+
+| build | path | wirelength stage | after the rounds | wires | placement s, all 16 |
+|---|---|---|---|---|---|
+| the default | 1 | 1 | 1 | 1 | 193 |
+| `--place-wander off` | 1.0041 | 1.0174 | 1.0142 | 1.0031 | 193 |
+| the passes, keeping the better | 1.0073 | 0.9955 | 1.0115 | 1.0061 | 212 |
+
+What that says:
+
+- **The passes end worse than they began on eleven of the sixteen**, as on
+  the ECP5 and the iCE40: they take a cell's first move under the
+  threshold, uphill or not.
+- **But the descent after them ends shorter than the descent without them,
+  on average**: 1.7 % shorter at the end of the wirelength stage, ten
+  designs of sixteen. On `adders` the passes took the cost from 1,737 to
+  1,891 and the descent from there reached 1,600, where the descent from
+  1,737 reached 1,671. They work here as a kick before a local search, not
+  as an improvement by themselves, so judging them by where they end
+  is the wrong test, and keeping the better of their start and their end
+  throws away what the descent would have made of it: the third build is
+  the default on the five designs where the passes ended better and
+  `--place-wander off` on the other eleven, and it routed latest of the
+  three.
+- **The routed path follows the default by 0.4 %**, and the wires by
+  0.3 %. One build each, and the walks of one design have been seen to
+  differ by more ("A placement no seed chooses"), so this is not a
+  measured gain of the passes; it is no evidence for dropping them. The
+  NES routed 0.45 ns earlier without them and `rv32_mcu` 0.24 ns later.
+- **Why the 7 series and not the ECP5**: not checked. Two readings: the
+  7-series anneal stops when its best stops improving
+  (`xray::PLACE_FLAT_STEPS`), so it leaves more for the passes and the
+  descent to do, where the ECP5's runs until it is cold; and the 7 series'
+  timing rounds re-anneal what the wirelength stage hands them, so its
+  wirelength is not the end of the placement.
+
+**The 7-series default is unchanged**: the sweep with the passes
+(`xray::PLACE_REFINE`, `PlaceOptions::wander` on).
+
+### A block RAM's window
+
+`block_ram_18bit_pair` is two 1024-by-18 block RAMs and 36 lookup tables
+and flip-flops, its 21 pins on balls A2 to E7. Each build's
+report, and a build made to print the blocks' tiles (CHECKED):
+
+- The solve puts the two blocks beside the pins. Their sites are in two
+  rows only (`y` 25 and 37), so legalisation moves them
+  about 25 tiles each, to row 25. The mean over the 75 cells it moved is
+  1.1 tiles, so the anneal's window started at 2.
+- In that window the anneal stopped after six temperatures, its first at
+  30 % acceptance where the schedule solved for 44, at a wirelength of
+  1,251 (from 2,135).
+- **It is not the blocks that cannot move.** A window counted in the block
+  RAMs' own columns and rows, as VPR counts a sparse kind's (a reading of
+  VPR 8's compressed grids, not checked against its code), let them move
+  as many block columns and rows as the window had tiles, and changed nothing:
+  the same 3,988 moves accepted, the same 1,251. Moving one block toward
+  the pins costs what its logic is then from it. It is the logic between
+  the pins and the blocks, twenty tiles of it, that a two-tile window
+  cannot carry across.
+- **Nor is it the anneal stopping early.** Not letting it stop before 20,
+  40 or 80 temperatures reached 1,249 each time.
+- **Nor the global placement.** Spreading the blocks over their own sites
+  in each of its rounds, as a kind of 32 cells or more is spread, so that
+  the logic is solved around where the blocks will be, made it worse:
+  1,502.
+- **A wider start window is what fixes it**: `--place-start-window 4`
+  reached 860, 8 reached 834, 16 908, the whole die 836. The question is
+  what to size it from without widening it on the designs it does not
+  need.
+
+Over the seventeen ECP5 designs, each variant's start window, as a
+geometric mean against the default:
+
+| start window at least | wires | wirelength | changes |
+|---|---|---|---|
+| the root mean square of the cells' displacements | 1.0000 | 0.9963 | `block_ram_18bit_pair` 843, `usb_host_target` 12,318; `lutram_reset_64` 1,067 → 1,390, `fifo_sync_64` 501 → 540 |
+| their 90th percentile | 1.0022 | 1.0247 | `fifo_sync_64` 595, `lutram_reset_64` 1,390; `block_ram_18bit_pair` unchanged |
+| half the largest | 1.0012 | 1.0405 | nine designs longer |
+| the largest | 1.0021 | 1.0468 | eight designs longer |
+| **the block RAMs' and multipliers' mean** | **0.9940** | **0.9778** | four designs, none worse |
+| half of that | 0.9988 | 0.9731 | `block_ram_1bit` 299 wires against 282 |
+
+A window as wide as the farthest cells moved is wider than most designs
+want: the logic of `lutram_reset_64` and the FIFOs is legalised a tile or
+two away, and an anneal that starts wide for them ends longer. The block
+RAMs' own mean touches only the designs whose blocks legalisation moved far:
+
+| design | wires, before → now | wirelength | temperatures | first window | placement s |
+|---|---|---|---|---|---|
+| `block_ram_2048` | 687 → 664 | 1365 → 1360 | 2 → 82 | 6 → 26 | 0.49 → 0.44 |
+| `block_ram_never_written` | 453 → 449 | 953 → 953 | 3 → 75 | 7 → 25 | 0.48 → 0.43 |
+| `block_ram_1bit` | 282 → 282 | 576 → 576 | 83 → 107 | 7 → 25 | 0.47 → 0.44 |
+| `block_ram_18bit_pair` | 1128 → 1069 | **1251 → 876** | 6 → 111 | 2 → 25 | 0.52 → 0.64 |
+| the other thirteen | the same | the same | the same | the same | |
+
+**0.994 of the wires and 0.978 of the wirelength, no design worse.**
+`block_ram_18bit_pair` is at 876 against the seeded anneal's mean of 859
+(854 to 865), and 1,069 wires against its 1,076. Built again from the
+committed code, all seventeen gave the experiment's numbers exactly.
+
+**On the 7 series it is not a gain.** The six designs of the sixteen that
+have block RAMs or multipliers, with the default's passes:
+
+| design | path, ns | wirelength stage | after the rounds | wires | placement s |
+|---|---|---|---|---|---|
+| `bram_fifo` | 4.16 → 3.93 | 577 → 673 | 536 → 674 | 3481 → 3706 | 3.6 → 2.0 |
+| `fir8` | 9.17 → 9.17 | 1363 → 1303 | 1303 → 1303 | 4009 → 4063 | 1.3 → 1.3 |
+| the Apple II | 18.09 → 18.09 | the same | the same | the same | 23.6 → 25.3 |
+| the NES | 23.71 → 23.39 | 35211 → 30273 | 35927 → 36393 | 194414 → 196885 | 93.0 → 118.0 |
+| `rv32_mcu` | 7.68 → **8.20** | 4488 → 4587 | 5120 → 5629 | 28767 → 29517 | 12.3 → 12.6 |
+| `mul18` | 2.07 → 1.97 | 400 → 441 | 393 → 424 | 2037 → 2132 | 1.3 → 1.3 |
+
+0.991 of the path over the six, but 1.071 of the wirelength after the
+rounds and 1.027 of the wires, `rv32_mcu` 7 % later, and the NES's placement
+a quarter longer. One build each, and the path is the 7 series' judge, so
+this is a trade at best and not the clear gain the ECP5's is. So it is a
+switch, **`PlaceOptions::block_window`**, off by default and on in
+`trellis::place_options()`; the 7 series, the iCE40 and Gowin place as they
+did (the iCE40's and Gowin's were not measured). `reticle fpga` takes it
+from the family under its default refinement only, so `--place-refine
+anneal` (with `--place-global auto`) is still the ECP5's placement from
+before December, and `--place-refine sweep --place-wander off` gives the
+seedless default without the block RAMs' window. The window is the
+wirelength stage's alone; a timing round starts at its own.
+
+The test is `the_anneal_starts_as_wide_as_the_block_rams_were_moved` in
+`tests/fpga_trellis.rs`: `block_ram_18bit_pair` placed with and without the
+switch, the first window at least the blocks' mean with it and narrower
+without, and the wirelength a fifth shorter with it.
+
+### What is left
+
+- **Where the 7 series' block RAMs go.** On the NES the block RAMs' window
+  made the wirelength stage 14 % shorter and the timing rounds then undid
+  it; whether the rounds should be given the blocks' window too, or the
+  wirelength stage's gain is not one the route wants, was not looked at.
+- **The passes measured over more than one walk.** The 0.4 % is inside a
+  walk's spread.
+- **The iCE40 and Gowin** with `block_window`: not measured, so not on.
 
 ## What was not done, and would be next
 
