@@ -92,6 +92,20 @@ The decision is conservative since alpha lookahead can still mask
 more pixels at writeback. `an_occluded_piece_sends_no_write_commands`
 checks the command stream and the contents of both buffers.
 
+**Writing during blending.** Once a pixel can be written and all
+texture taps have issued, the colour burst can start while the texture
+queue and blender drain. A one-cycle primitive without textures can
+even launch more pixels during the burst. For these pieces `gk` counts
+completed results, including masked pixels. The write port waits for
+the result at its cursor and uses it for both halves of a 32-bit
+colour. The depth burst still follows the last colour beat.
+
+Copy, fill, ghost pixels for alpha compare and the streaming rectangle
+path keep their own schedules. The test
+`colour_writes_follow_the_blender_without_overtaking_it` saves the
+machine at an early write request, compares prompt and stalled
+transfers and checks that stalled data stays stable.
+
 **The registers** `[W: Reality Display Processor/Interface]`: START, END,
 CURRENT and STATUS, as `docs/n64.md` 3.4 lists them — START taken once
 and held while pending, END starting a transfer or extending the last
@@ -1059,6 +1073,18 @@ blender and before the Z-buffer: 11.38 ns, with the flow at
 16 996 signals. Before the blender: 11.04 ns, with the flow at
 `fd8ceef4`, 500 826 bits into 316 106 features over 3 392 tiles,
 14 744 signals.) **It routes without `--region` now.** (This said the flow did not route this design unless the whole die was loaded: its router gave up with two nodes oversubscribed. That was the flow as it was on this branch's base; the region and routing fixes since are why the command above has lost `--region 0,0,147,208 --max-pips 90000000`, and the 10.02 ns before textures was measured the old way, so the two figures are not one flow's.) The latest paths are still the reciprocal's: its table's two halves through the nine-by-eight and the subtraction into the operand register of S's and T's multipliers, at 10.8 to 11.4. The blender's are next: its blue product's register, `mm_b`, at 10.5 to 10.7, through the selects of M and of B and memory's coverage from the read buffer; then SHADE into the combiner's input register, at 10.5. (Before the blender the next were a coordinate's shift, corner and clamp, at 9.5, and shade's correction to a covered sample, at 9.2.)
+
+**Drawing cost with overlapped writes.** On 2026-12-15 the
+`clocks_a_pixel` simulation measured these counts for 38,320 pixels.
+The memory model grants each request one clock later and accepts a
+word every clock. Real throughput also depends on memory contention.
+
+| Triangle | Clocks before | Clocks with overlapped writes | Clocks per pixel now |
+|---|---:|---:|---:|
+| Flat | 103,861 | 67,821 | 1.77 |
+| Point sampled | 125,025 | 91,285 | 2.38 |
+| Filtered, perspective, blended, depth | 256,013 | 212,473 | 5.54 |
+| Two cycles, two filtered textures, perspective, shaded, blended, depth | 380,257 | 336,717 | 8.79 |
 
 **Drawing cost with the texture queue.** On 2026-12-14 the same
 `clocks_a_pixel` simulation drew 38,320 pixels with perspective,

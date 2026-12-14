@@ -1552,8 +1552,8 @@ module n64_rdp #(
     reg  [4:0]  gcnt;
     reg  [3:0]  gi;
     // The piece's ghost: after its end (`bg_p`) or before its start
-    // (`fg_p`); the pixels launched into the pipeline so far; whether the
-    // one launching is the ghost; and the ghost at stage 1.
+    // (`fg_p`); the pixel cursor (see overlap below); whether the one
+    // launching is the ghost; and the ghost at stage 1.
     reg         bg_p, fg_p, gh1;
     reg  [4:0]  gk;
     reg  [1:0]  fs, hold;
@@ -1602,7 +1602,14 @@ module n64_rdp #(
     wire        paired = state == S_SEND || state == S_PAIR;
     wire        ready_pixel = state == S_PAIR && {1'b0, gi} < rwords[4:0]
                             && {1'b0, gi} < j[4:0];
-    wire        go       = (state == S_PIX || (state == S_RDAT && rd_valid && stream)
+    // Start writing as the blender finishes the first visible pixels.
+    // A ghost needs gk to locate its alpha test. A streaming rectangle
+    // can reuse the buffer for a second piece. Leave both on their own
+    // schedules. The test must stay constant through the depth write.
+    wire        overlap = !om_cyc[1] && !acn
+                        && !(p_rect && !two && img_size == 2'd2 && !tex_path && om_imrd);
+    wire        blending = state == S_PIX || (overlap && (state == S_BREQ || state == S_BDAT));
+    wire        go       = (blending || (state == S_RDAT && rd_valid && stream)
                          || ready_pixel)
                          && gcnt != 5'd0 && hold == 2'd0;
     wire        offer    = go && !tex_path;
@@ -1637,7 +1644,7 @@ module n64_rdp #(
     wire        available = state == S_RDAT && (!zph || !om_imrd)
                           && img_size == 2'd2 && !acn
                           && {1'b0, gi} + {4'd0, two && !e_lm} < j[4:0];
-    wire        consume = (state == S_PIX || available) && queued
+    wire        consume = (blending || available) && queued
                         && (hold == 2'd0 || !head[32]);
     wire        g_v      = tex_path ? (consume && head[32]) : offer;
     wire        g_gh     = bg_p ? gk == pn : fg_p && gk == 5'd0;
@@ -2761,7 +2768,11 @@ module n64_rdp #(
         end
     end
 
-    assign wr_valid = state == S_BDAT || (state == S_PAIR && !j[4]);
+    // In order, one result per pixel, even for a masked pixel. Both
+    // halves of a 32-bit colour must wait for the same result. The
+    // depth burst follows the entire colour burst.
+    wire buffered = !overlap || zph || {1'b0, b_i} < gk;
+    assign wr_valid = (state == S_BDAT && buffered) || (state == S_PAIR && !j[4]);
     assign cmd_valid = state == S_FREQ || state == S_CANCEL || state == S_BREQ || state == S_LRQ
                     || state == S_RREQ || state == S_AHEAD || state == S_SEND || read_ahead || next_load;
     assign cmd_we   = state == S_BREQ || state == S_SEND;
@@ -2879,7 +2890,7 @@ module n64_rdp #(
             // A pixel into this pipeline, or a copied one into the buffer.
             if (g_v && !(g_gh && bg_p))
                 xq <= xq + 10'd1;
-            if (g_v)
+            if (overlap ? vn : g_v)
                 gk <= gk + 5'd1;
             if (g_v || c_we)
                 gi <= gi + 4'd1;
@@ -2890,6 +2901,8 @@ module n64_rdp #(
 
             if (hold != 2'd0)
                 hold <= hold - 2'd1;
+            if (offer && two)
+                hold <= 2'd2;
             if (consume && head[32] && two)
                 hold <= 2'd2;
             if (t_v) begin
@@ -3305,12 +3318,14 @@ module n64_rdp #(
                     end
                 end
                 S_PIX: begin
-                    if (offer) begin
+                    if (offer)
                         gcnt <= gcnt - 5'd1;
-                        hold <= two ? 2'd2 : 2'd0;
-                    end
                     if (gcnt == 5'd0 && chain) begin
                         state <= S_AHEAD;
+                    end else if (overlap && any_put && (gcnt == 5'd0 || (!tex_path && !two))) begin
+                        // All texture taps have issued. The queue and
+                        // blender can drain while the port takes data.
+                        state <= S_BREQ;
                     end else if (gcnt == 5'd0 && idle_pipe) begin
                         if (any_put) begin
                             state <= S_BREQ;
@@ -3355,12 +3370,16 @@ module n64_rdp #(
                     end
                 end
                 S_BREQ: begin
+                    if (overlap && offer)
+                        gcnt <= gcnt - 5'd1;
                     bcnt <= blen;
                     if (cmd_ready)
                         state <= S_BDAT;
                 end
                 S_BDAT: begin
-                    if (wr_ready) begin
+                    if (overlap && offer)
+                        gcnt <= gcnt - 5'd1;
+                    if (wr_valid && wr_ready) begin
                         wa    <= wa + 23'd1;
                         j     <= j + 12'd1;
                         nleft <= nleft - 12'd1;

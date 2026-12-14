@@ -1368,8 +1368,13 @@ fn a_broken_rdp_does_not_pass() {
         ),
         (
             "in 2-cycle mode an untextured pixel follows the last a clock on",
-            "hold <= two ? 2'd2 : 2'd0;",
-            "hold <= 2'd0;",
+            "if (offer && two)",
+            "if (1'b0)",
+        ),
+        (
+            "the write overtakes the blender",
+            "wire buffered = !overlap || zph || {1'b0, b_i} < gk;",
+            "wire buffered = 1'b1;",
         ),
         (
             "cvg_x_alpha is ignored",
@@ -3029,11 +3034,16 @@ fn a_flat_blend_can_read_and_write_at_independent_rates() {
 /// alpha-compare ghost and a depth and colour read. Stop on the first
 /// request for depth, before the port has granted it.
 fn textured_piece(mid: bool) -> Rdp<'static> {
+    filtered_row(mid, true, false)
+}
+
+fn filtered_row(mid: bool, ghost: bool, rgba32: bool) -> Rdp<'static> {
     let op = |n: u64| n << 56;
+    let width = if rgba32 { 8_u64 } else { 16 };
     let list = [
-        op(0x3f) | 2 << 51 | 15 << 32 | 0x6000,
+        op(0x3f) | (2 + u64::from(rgba32)) << 51 | (width - 1) << 32 | 0x6000,
         op(0x3e) | 0x8000,
-        op(0x2d) | 64 << 12 | 4,
+        op(0x2d) | (width << 2) << 12 | 4,
         op(0x3d) | 2 << 51 | 31 << 32 | 0x4000,
         op(0x35) | 2 << 51 | 7 << 24,
         op(0x33) | 7 << 24 | 31 << 12,
@@ -3051,9 +3061,10 @@ fn textured_piece(mid: bool) -> Rdp<'static> {
             | 3 << 38
             | 3 << 36
             | 2 << 8
-            | 0x75,
+            | 0x74
+            | u64::from(ghost),
         op(0x3c) | 1 << 52 | 10 << 47 | 2 << 28 | 2 << 15 | 2 << 9 | 2 << 37 | 5 << 32 | 1 << 6 | 2,
-        op(0x24) | 64 << 44 | 4 << 32,
+        op(0x24) | (width << 2) << 44 | 4 << 32,
         0x0010_0010_0400_0000,
         op(0x29),
     ];
@@ -3075,12 +3086,56 @@ fn textured_piece(mid: bool) -> Rdp<'static> {
     r.port(false, 1, Some(0x2000 + 8 * list.len() as u32));
     for _ in 0..500 {
         if r.get("cmd_valid") != 0 && r.get("cmd_addr") == 0x4000 {
-            assert_eq!(r.get("cmd_len"), 15);
+            assert_eq!(r.get("cmd_len"), width - 1);
             return r;
         }
         r.clock();
     }
     panic!("missing depth read");
+}
+
+/// Let memory catch up with a slow filter, then stall it until every
+/// result has arrived. The early burst must write exactly the same
+/// pixels, including both halves of each RGBA32 value.
+#[test]
+fn colour_writes_follow_the_blender_without_overtaking_it() {
+    for rgba32 in [false, true] {
+        let mut r = filtered_row(true, false, rgba32);
+        for _ in 0..400 {
+            if r.get("cmd_valid") == 1 && r.get("cmd_we") == 1 {
+                break;
+            }
+            r.clock();
+        }
+        assert_eq!(r.get("cmd_addr"), 0x3000);
+        assert_eq!(r.get("cmd_len"), 15);
+        assert_eq!(r.get("idle_pipe"), 0);
+        let ss = SaveState::of(&r);
+        let start = ss.save(&mut r);
+        assert!(r.settle(500));
+        let expected = r.mem.clone();
+        ss.restore(&mut r, &start);
+        for _ in 0..100 {
+            assert_eq!(r.get("cmd_valid"), 1);
+            assert_eq!(r.get("cmd_addr"), 0x3000);
+            r.beats(false, false, None);
+        }
+        assert_eq!(r.get("idle_pipe"), 1);
+        for _ in 0..200 {
+            if matches!(r.state, RamState::Write { .. }) {
+                assert_eq!(r.get("wr_valid"), 1);
+                let word = (r.get("wr_data"), r.get("wr_be"));
+                r.beats(false, false, None);
+                assert_eq!(word, (r.get("wr_data"), r.get("wr_be")));
+            }
+            r.clock();
+            if r.get("irq") != 0 {
+                break;
+            }
+        }
+        assert_eq!(r.get("irq"), 1);
+        assert_eq!(r.mem, expected);
+    }
 }
 
 /// Even with no response at all, the texture unit can finish the entire
