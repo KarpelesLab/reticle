@@ -6,6 +6,7 @@ mod n64_bench;
 mod sdram_model;
 
 use n64_bench::{cast, elaborate_top, file};
+use reticle::ir::Design;
 use reticle::logic::Logic;
 use reticle::sim::{SimOptions, Simulator};
 
@@ -164,16 +165,14 @@ fn lines_and_io_cross_in_order() {
     }
 }
 
-#[test]
-fn a_faster_processor_reads_the_version_and_stores_it_across_the_link() {
-    use reticle::ir::memfile::MemoryFiles;
+fn console() -> Design {
     let mut sources = n64_bench::core_sources();
     sources.extend([
         file("ip/util/cdc_sync/rtl/cdc_sync.v"),
         file("ip/memory/fifo_async/rtl/fifo_async.v"),
         file("examples/n64/rtl/n64_cpu_link.v"),
     ]);
-    let design = elaborate_top(
+    elaborate_top(
         &sources,
         "n64_core",
         &[
@@ -182,21 +181,23 @@ fn a_faster_processor_reads_the_version_and_stores_it_across_the_link() {
             ("FPU", "1".to_owned()),
             ("CACHE", "1".to_owned()),
             ("CPU_ASYNC", "1".to_owned()),
+            ("BUFFER_LINES", "1".to_owned()),
+            ("L2", "1".to_owned()),
             ("COUNT_NUM", "1".to_owned()),
             ("COUNT_DEN", "2".to_owned()),
         ],
-    );
-    // LUI t0,0xa430 / LW t1,4(t0) / SW t1,12(t0) / BEQ zero,zero,-1 / NOP
+    )
+}
+
+fn boot<'d>(design: &'d Design, program: &str) -> Link<'d> {
+    use reticle::ir::memfile::MemoryFiles;
     let mut files = MemoryFiles::new();
-    files.insert(
-        "sw/boot.hex",
-        "3c08a430\n8d090004\nad09000c\n1000ffff\n00000000\n",
-    );
+    files.insert("sw/boot.hex", program);
     let options = SimOptions {
         files: Some(Box::new(files)),
         ..SimOptions::default()
     };
-    let mut link = Link(Simulator::new(&design, options).unwrap());
+    let mut link = Link(Simulator::new(design, options).unwrap());
     for name in [
         "clk",
         "cpu_clk",
@@ -219,6 +220,17 @@ fn a_faster_processor_reads_the_version_and_stores_it_across_the_link() {
     link.edge(true, true);
     link.set("rst_n", 1);
     link.0.run_for(20);
+    link
+}
+
+#[test]
+fn a_faster_processor_reads_the_version_and_stores_it_across_the_link() {
+    let design = console();
+    // LUI t0,0xa430 / LW t1,4(t0) / SW t1,12(t0) / BEQ zero,zero,-1 / NOP
+    let mut link = boot(
+        &design,
+        "3c08a430\n8d090004\nad09000c\n1000ffff\n00000000\n",
+    );
     let mut transactions = Vec::new();
     let mut ticks = 0;
     let mut clocks = 0;
@@ -251,4 +263,78 @@ fn a_faster_processor_reads_the_version_and_stores_it_across_the_link() {
         ]
     );
     assert_eq!(ticks, clocks / 2);
+}
+
+/// Exercise the real cache line sequencer on both sides of an eviction.
+/// The first load fills four words. Store its third word plus one in
+/// the second slot, displace the dirty line and report the second load
+/// through MI. Neither the CPU nor the bridge can fabricate write data
+/// from the last beat alone.
+#[test]
+fn a_dirty_line_crosses_before_the_conflicting_refill() {
+    let design = console();
+    let mut link = boot(
+        &design,
+        concat!(
+            "3c088000\n", // LUI t0,0x8000
+            "bd090000\n", // CACHE Index_Store_Tag_D,0(t0) uses cleared TagLo
+            "8d090008\n", // LW t1,8(t0)
+            "25290001\n", // ADDIU t1,t1,1
+            "ad090004\n", // SW t1,4(t0)
+            "8d0a2000\n", // LW t2,8192(t0)
+            "3c08a430\n", // LUI t0,0xa430
+            "ad0a000c\n", // SW t2,12(t0)
+            "1000ffff\n00000000\n",
+        ),
+    );
+    let mut reads = 0;
+    let mut sent = 0;
+    let mut command = Vec::new();
+    let mut written = Vec::new();
+    let mut reported = None;
+    // The refill cache clears 1,024 sets on the slower clock at startup.
+    for t in 0..8000 {
+        let bus = t % 3 == 0;
+        if bus {
+            link.set("s_cmd_ready", 1);
+            link.set("s_wr_ready", u32::from(t % 5 != 0));
+            link.set("s_rd_valid", u32::from(reads != 0));
+            link.set("s_rd_last", u32::from(reads == 1));
+            link.set("s_rd_data", 0x1200 + sent);
+            link.0.run_for(20);
+            if reads != 0 {
+                reads -= 1;
+                sent += 1;
+            }
+            if link.get("m_cmd_valid") != 0 {
+                let write = link.get("m_cmd_we") != 0;
+                command.push((write, link.get("m_cmd_addr"), link.get("m_cmd_len")));
+                if !write {
+                    assert_eq!(reads, 0);
+                    reads = link.get("m_cmd_len") + 1;
+                }
+            }
+            if link.get("m_wr_valid") != 0 && t % 5 != 0 {
+                assert_eq!(link.get("m_wr_be"), 3);
+                written.push(link.get("m_wr_data"));
+            }
+            if link.get("bus_req") == 1
+                && link.get("bus_ready") == 1
+                && link.get("bus_addr") == 0x0430_000c
+            {
+                assert_eq!(link.get("bus_we"), 1);
+                reported = Some(link.get("bus_wdata"));
+                break;
+            }
+        }
+        link.edge(t % 2 == 0, bus);
+    }
+    assert_eq!(command, [(false, 0, 7), (true, 0, 7), (false, 0x1000, 7)]);
+    assert_eq!(
+        written,
+        [
+            0x1200, 0x1201, 0x1204, 0x1206, 0x1204, 0x1205, 0x1206, 0x1207
+        ]
+    );
+    assert_eq!(reported, Some(0x1208_1209));
 }
