@@ -596,8 +596,8 @@ const FAULTS: &[Fault] = &[
     Fault {
         name: "the instruction behind a mispredicted transfer is kept",
         file: CORE,
-        find: "assign m_flush    = m_redirect | dbg_redirect;",
-        replace: "assign m_flush    = (m_redirect | dbg_redirect) & ~m_do_br;",
+        find: "assign m_flush    = m_trap | m_redir_nt | dbg_redirect;",
+        replace: "assign m_flush    = (m_trap | m_redir_nt | dbg_redirect) & ~m_do_br;",
     },
     // Added 2026-12-10 with the `irq` programs (`Gen.i_prio`, `i_divov`).
     Fault {
@@ -681,11 +681,25 @@ const FAULTS: &[Fault] = &[
         find: "else        wfi_wake <= wfi_wake_d;",
         replace: "else        wfi_wake <= wfi_wake | wfi_wake_d;",
     },
+    // On the decision, which is X's since 2026-12-14 (`x_bad`); M's
+    // `m_ill` makes only the cause.
     Fault {
         name: "WFI is legal in U",
         file: CORE,
-        find: "(m_wfi & ((priv == PRV_U) | ((priv == PRV_S) & mstatus_tw)))",
-        replace: "(m_wfi & (priv == PRV_S) & mstatus_tw)",
+        find: "(x_wfi & ((priv == PRV_U) | ((priv == PRV_S) & mstatus_tw)))",
+        replace: "(x_wfi & (priv == PRV_S) & mstatus_tw)",
+    },
+    Fault {
+        name: "ECALL is not an exception",
+        file: CORE,
+        find: "| x_ecall | (x_ebreak & ~x_ebk_dbg & ~dbg_mode);",
+        replace: "| (x_ebreak & ~x_ebk_dbg & ~dbg_mode);",
+    },
+    Fault {
+        name: "EBREAK is not an exception",
+        file: CORE,
+        find: "| x_ecall | (x_ebreak & ~x_ebk_dbg & ~dbg_mode);",
+        replace: "| x_ecall;",
     },
     Fault {
         name: "time reads the cycle count",
@@ -843,10 +857,12 @@ const FAULTS: &[Fault] = &[
         replace: "csr_rdata = {54'd0, mseccfg_useed, mseccfg_sseed, 8'd0};",
     },
     Fault {
+        // Planted on what M's decision reads (until 2026-12-14 `trig_bp`
+        // itself, which now only makes the cause).
         name: "a trigger never fires a breakpoint (TRIGGERS=2)",
         file: CORE,
-        find: "assign trig_bp   = m_valid & ~m_irq & bp_q;",
-        replace: "assign trig_bp   = 1'b0;",
+        find: "assign trig_bp_q  = bp_q;",
+        replace: "assign trig_bp_q  = 1'b0;",
     },
 ];
 

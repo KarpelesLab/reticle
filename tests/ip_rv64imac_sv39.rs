@@ -226,11 +226,34 @@ const FAULTS: &[Fault] = &[
         find: "mstatus_sie  <= mstatus_spie;",
         replace: "mstatus_sie  <= mstatus_sie;",
     },
+    // Whether M traps is decided in X since 2026-12-14 (`x_bad`, into
+    // `m_xbad`); M's `m_ill` makes only the cause. These are planted on the
+    // decision.
     Fault {
         name: "TSR is ignored",
         file: "rv64imac.v",
-        find: "((priv == PRV_S) & mstatus_tsr)",
-        replace: "1'b0",
+        find: "(x_sret & ((priv == PRV_U) | ((priv == PRV_S) & mstatus_tsr)))",
+        replace: "(x_sret & (priv == PRV_U))",
+    },
+    Fault {
+        name: "MRET below M is legal",
+        file: "rv64imac.v",
+        find: "| (x_mret & (priv != PRV_M))",
+        replace: "| (x_mret & 1'b0)",
+    },
+    Fault {
+        name: "TVM is ignored by SFENCE.VMA",
+        file: "rv64imac.v",
+        find: "((x_sfence | x_svfence) & ((priv == PRV_U) | ((priv == PRV_S) & mstatus_tvm)))",
+        replace: "((x_sfence | x_svfence) & (priv == PRV_U))",
+    },
+    // The software-pending bits and Sstc's STIP, against the masks, a
+    // clock ahead (`irq_ss_r`, 2026-12-14).
+    Fault {
+        name: "a software-pending interrupt is never taken",
+        file: "rv64imac.v",
+        find: "irq_ss_r   <= irq_soft_d | (sstc_on & stip_d & irq_mask_a_d[5]);",
+        replace: "irq_ss_r   <= sstc_on & stip_d & irq_mask_a_d[5];",
     },
     Fault {
         name: "U reads counters scounteren forbids",
@@ -246,12 +269,15 @@ const FAULTS: &[Fault] = &[
     // and went unnoticed in both.
     // A CSR access's legality is decided in X and registered into M
     // (`m_csr_bad`, 2026-12-12): kept once set, an illegal access leaves
-    // every later one illegal.
+    // every later one illegal. Since 2026-12-14 it reaches the decision
+    // that M traps through `m_xbad`, with every other exception known in
+    // X, and `m_csr_bad` makes only the cause (kept there, the fault went
+    // unnoticed: no later access traps for it), so it is planted on that.
     Fault {
         name: "a CSR access's illegality is kept for the accesses after it",
         file: "rv64imac.v",
-        find: "m_csr_bad   <= x_csr_bad;",
-        replace: "m_csr_bad   <= m_csr_bad | x_csr_bad;",
+        find: "m_xbad      <= x_bad;",
+        replace: "m_xbad      <= m_xbad | x_bad;",
     },
     Fault {
         name: "a delegated interrupt ignores SIE and the mode",
@@ -1248,6 +1274,14 @@ const SSTC_FAULTS: &[Fault] = &[
         find: "wire csr_stc_bad = x_csr_stc & (priv == PRV_S) & (~menvcfg_stce | ~mcen[1]);",
         replace: "wire csr_stc_bad = 1'b0;",
     },
+    // Taken a clock ahead into `irq_ss_r` with the software bits since
+    // 2026-12-14.
+    Fault {
+        name: "the Sstc timer is never taken",
+        file: "rv64imac.v",
+        find: "irq_ss_r   <= irq_soft_d | (sstc_on & stip_d & irq_mask_a_d[5]);",
+        replace: "irq_ss_r   <= irq_soft_d;",
+    },
 ];
 
 fn sstc_caught_by(sources: &[(String, String)], image: &[u8]) -> Option<String> {
@@ -2022,10 +2056,11 @@ const DBG_FAULTS: &[Fault] = &[
         replace: "assign dbg_target    = dbg_do_resume ? 63'd0",
     },
     Fault {
+        // Decided in X since 2026-12-14 (`x_ebk_dbg`), where it was M's.
         name: "a dcsr-selected EBREAK does not enter debug",
         file: "rv64imac.v",
-        find: "assign dbg_ebreak_sel = m_ebreak",
-        replace: "assign dbg_ebreak_sel = 1'b0 & m_ebreak",
+        find: "wire x_ebk_dbg = x_ebreak & dbg_ebk_en;",
+        replace: "wire x_ebk_dbg = 1'b0 & x_ebreak & dbg_ebk_en;",
     },
     Fault {
         name: "program-buffer execution never ends (no EBREAK)",
@@ -2038,6 +2073,14 @@ const DBG_FAULTS: &[Fault] = &[
         file: "rv64imac.v",
         find: "dcause_q <= trig_dbg ? 3'd2 : dbg_ebreak_sel ? 3'd1 : 3'd3;",
         replace: "dcause_q <= dbg_ebreak_sel ? 3'd1 : 3'd3;",
+    },
+    // The entry's own term for it, written on the matcher's register
+    // since 2026-12-14 (`trig_dbg_q & ~irq_any`).
+    Fault {
+        name: "a trigger with action 1 never enters debug mode",
+        file: "rv64imac.v",
+        find: "(trig_dbg_q & ~irq_any)",
+        replace: "1'b0",
     },
     Fault {
         name: "an abstract read reaches seed (EXT_ZKR=1)",

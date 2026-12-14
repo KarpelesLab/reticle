@@ -623,6 +623,7 @@ module rv64imac #(
     wire [11:0] dbg_scsr_addr;
     wire [63:0] dbg_scsr_wval;
     wire        dbg_ebreak_sel; // an EBREAK here selects debug entry (dcsr)
+    wire        dbg_ebk_en;    // ... dcsr's ebreak bit for the current privilege
     wire        dbg_gpr_rd;    // abstract Access Register: read a GPR now
 
     // ASID width: the Sv39 maximum of 16 bits, so a `satp` write keeps the
@@ -1287,6 +1288,8 @@ module rv64imac #(
     // Decoded in X (see `x_sys`, `x_csr_known`).
     reg [6:0]  m_sys;
     reg        m_csr_bad;  // the CSR access is illegal (`x_csr_bad`)
+    reg        m_xbad;     // an exception known in X (`x_bad`, below)
+    reg        m_ebk_dbg;  // an EBREAK that enters debug mode (`x_ebk_dbg`)
     reg        m_csr_satp;
     reg        m_csr_irq;
     reg        m_csr_seed;
@@ -1706,7 +1709,7 @@ module rv64imac #(
     wire        x_csr_dbg  = (x_csra == 12'h7B0) | (x_csra == 12'h7B1);
     // A CSR whose write changes what is registered a clock ahead of its use
     // and so must refetch: which interrupts are taken (`irq_mask_m`: mstatus,
-    // sstatus, mie, sie, mideleg), the software-pending bits (`irq_soft`:
+    // sstatus, mie, sie, mideleg), the software-pending bits (`irq_ss_r`:
     // mip, sip), Sstc's STIP (`stip_r`: menvcfg.STCE, stimecmp), and the
     // triggers matched in X (tselect, tdata1, tdata2) — and Zkr's `seed`,
     // whose value is registered from the port (`seed_r`): an access's
@@ -1849,6 +1852,10 @@ module rv64imac #(
     wire [63:0]      trig_t2_rd;   // tdata2 of the selected trigger
     wire             trig_bp;      // a trigger fires a breakpoint exception
     wire             trig_dbg;     // ... or requests entry to debug mode
+    // The same two before an interrupt masks them: what the matcher
+    // registered for the instruction in M (`bp_q`, `dbg_q`).
+    wire             trig_bp_q;
+    wire             trig_dbg_q;
     wire [63:0]      trig_tval;    // the xtval it gives
     // The hart is in debug mode (DEBUG only; 0 otherwise). Drives dcsr/dpc
     // access rules, the trigger `dmode` write-enable, and the park below.
@@ -1978,6 +1985,19 @@ module rv64imac #(
     wire x_csr_bad   = ~x_csr_known | x_csr_rowr
                      | ~csr_prv_ok | ~csr_cnt_ok | csr_tvm_bad | csr_stc_bad | csr_dbg_bad
                      | csr_seed_bad;
+    // Every exception the instruction in X will raise in M but a page or
+    // access fault (the access's) and a trigger's (`bp_q`): what
+    // `m_exc | m_ill | m_ecall | m_ebreak_exc` make in M, decided here on
+    // the same state and registered (`m_xbad`; why that state cannot
+    // change in between is at `m_exc_nt`).
+    wire x_ebk_dbg = x_ebreak & dbg_ebk_en;
+    wire x_bad = x_exc | (x_csr & x_csr_bad)
+               | (x_mret & (priv != PRV_M))
+               | (x_sret & ((priv == PRV_U) | ((priv == PRV_S) & mstatus_tsr)))
+               | (x_wfi & ((priv == PRV_U) | ((priv == PRV_S) & mstatus_tw)))
+               | ((x_sfence | x_svfence) & ((priv == PRV_U) | ((priv == PRV_S) & mstatus_tvm)))
+               | x_ecall | (x_ebreak & ~x_ebk_dbg & ~dbg_mode);
+    assign dbg_ebreak_sel = m_ebk_dbg;
     wire csr_wsel    = (m_f3[1:0] == 2'b01);
     wire csr_wr      = csr_wsel | (m_ir[19:15] != 5'd0);
     wire csr_bad     = m_csr_bad;
@@ -2008,7 +2028,7 @@ module rv64imac #(
     // Whether any interrupt is taken at all (`irq_any`, which is all the
     // decision that M traps needs) is split the same way: the software
     // bits SSIP, STIP and SEIP's own, which only a CSR write changes, are
-    // checked against the masks a clock ahead too (`irq_soft`), and only
+    // checked against the masks a clock ahead too (`irq_ss_r`, with Sstc's STIP), and only
     // the four lines are live, against the masks' union (`irq_mask_a`). It
     // is the same as `irq_set != 0`, since the two masks never share a bit.
     //
@@ -2021,25 +2041,30 @@ module rv64imac #(
     reg  [11:0] irq_mask_m;
     reg  [11:0] irq_mask_s;
     reg  [11:0] irq_mask_a;
-    reg         irq_soft;
     reg         stip_r;
+    reg         irq_ss_r;
     wire [11:0] irq_mask_m_d = mie_w[11:0] & ~mideleg_w[11:0] & {12{m_irq_en}};
     wire [11:0] irq_mask_s_d = mie_w[11:0] & mideleg_w[11:0] & {12{s_irq_en}};
     wire [11:0] irq_mask_a_d = irq_mask_m_d | irq_mask_s_d;
+    wire        irq_soft_d   = (mip_se & irq_mask_a_d[9]) | (mip_st & ~sstc_on & irq_mask_a_d[5])
+                             | (mip_ss & irq_mask_a_d[1]);
+    wire        stip_d       = (EXT_SSTC != 0) & (mtime >= stimecmp_r);
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             irq_mask_m <= 12'd0;
             irq_mask_s <= 12'd0;
             irq_mask_a <= 12'd0;
-            irq_soft   <= 1'b0;
             stip_r     <= 1'b0;
+            irq_ss_r   <= 1'b0;
         end else begin
             irq_mask_m <= irq_mask_m_d;
             irq_mask_s <= irq_mask_s_d;
             irq_mask_a <= irq_mask_a_d;
-            irq_soft   <= (mip_se & irq_mask_a_d[9]) | (mip_st & ~sstc_on & irq_mask_a_d[5])
-                        | (mip_ss & irq_mask_a_d[1]);
-            stip_r     <= (EXT_SSTC != 0) & (mtime >= stimecmp_r);
+            stip_r     <= stip_d;
+            // The software bits against the masks, and Sstc's STIP, as
+            // `irq_any` will read them in the next clock: `stip_r` and
+            // `irq_mask_a` will be `stip_d` and `irq_mask_a_d`.
+            irq_ss_r   <= irq_soft_d | (sstc_on & stip_d & irq_mask_a_d[5]);
         end
     end
     // `mip` as the interrupt logic sees it: STIP from `stip_r` under Sstc.
@@ -2048,7 +2073,17 @@ module rv64imac #(
     wire [11:0] irq_to_s = mip_i & irq_mask_s;
     wire        irq_s    = (irq_to_m == 12'd0);
     wire [11:0] irq_set  = irq_s ? irq_to_s : irq_to_m;
-    wire        irq_any  = irq_soft | (sstc_on & stip_r & irq_mask_a[5])
+    // What is not a line (SSIP, STIP and SEIP's own bit, and Sstc's STIP)
+    // is made a clock ahead as one bit (`irq_ss_r`), from the inputs of
+    // the registers it was made from in this clock: it is
+    // `irq_soft | (sstc_on & stip_r & irq_mask_a[5])`, where `irq_soft`
+    // was the register `irq_ss_r` takes `irq_soft_d` into, in every clock
+    // but the one after a write to `menvcfg` (`sstc_on` read a clock
+    // early), which refetches, so that no instruction is in M then.
+    // The four lines are read as they are: a line a program raises with a
+    // store is taken on the instruction after the store (the model's
+    // contract, and the corpus's), which a registered line would delay.
+    wire        irq_any  = irq_ss_r
                          | (irq_external & irq_mask_a[11]) | (irq_s_external & irq_mask_a[9])
                          | (irq_timer & irq_mask_a[7])    | (irq_software & irq_mask_a[3]);
     wire [3:0]  irq_code = irq_set[11] ? 4'd11
@@ -2085,8 +2120,19 @@ module rv64imac #(
     // program-buffer execution and returns to the park). Both terms are 0
     // when DEBUG = 0, so this is the plain `m_ebreak` then.
     wire m_ebreak_exc = m_ebreak & ~dbg_ebreak_sel & ~dbg_mode;
-    wire m_exc_any = m_valid & ~m_irq
-                   & (trig_bp | m_exc | m_ill | m_ecall | m_ebreak_exc | m_pf | m_acc_fault);
+    // Every exception but the access's own (a page or access fault) is
+    // known in X: `m_exc | m_ill | m_ecall | m_ebreak_exc` reads only the
+    // instruction's decode and state that cannot change between X and M
+    // without flushing X (as `m_csr_bad`, above, says of the CSR checks:
+    // `priv`, `dbg_mode` and dcsr's ebreak bits change only with a
+    // redirect, and `mstatus`'s TSR, TW and TVM only by a write to it,
+    // which refetches). So it is decided there and registered as one flag
+    // (`m_xbad`), and the decision that M traps reads flip-flops and the
+    // access's faults. The terms above still make the cause.
+    // `m_exc_nt` is whether M takes an exception if no interrupt is
+    // taken: `trig_bp` is `trig_bp_q` there.
+    wire m_exc_nt  = m_valid & (m_xbad | trig_bp_q | m_pf | m_acc_fault);
+    wire m_exc_any = ~m_irq & m_exc_nt;
 
     // A store, SC or AMO is a store for translation and faults.
     wire m_is_st = m_store | (m_amo & ~m_lr);
@@ -2124,8 +2170,7 @@ module rv64imac #(
 
     // m_irq | m_exc_any, without `m_exc_any`'s `~m_irq`, which changes nothing
     // here and put the interrupt decision in front of the exception's.
-    wire        m_trap    = m_irq | (m_valid & (trig_bp | m_exc | m_ill | m_ecall | m_ebreak_exc
-                                                | m_pf | m_acc_fault));
+    wire        m_trap    = m_irq | m_exc_nt;
     wire [3:0]  trap_code = m_irq ? irq_code : exc_code;
     // Whether `medeleg` delegates the exception, `medeleg_r[exc_code]`,
     // looked up for each cause before it is known which cause it is (the
@@ -2798,10 +2843,12 @@ module rv64imac #(
     // m_trap | m_do_mret | m_do_sret | m_do_fence | m_do_br, written with
     // `m_ready` so that `m_trap` is its last term (`m_done` is `m_ready`
     // without a trap, and a trap redirects anyway).
-    assign m_redirect = ~dbg_defer
-                      & (m_trap
-                       | (m_valid & m_ready & (m_mret | m_sret | m_fencei | m_serial | m_misp)));
-    assign m_flush    = m_redirect | dbg_redirect;
+    wire   m_redir_nt = m_valid & m_ready & (m_mret | m_sret | m_fencei | m_serial | m_misp);
+    assign m_redirect = ~dbg_defer & (m_trap | m_redir_nt);
+    // `m_redirect | dbg_redirect`, without `m_redirect`'s `~dbg_defer`:
+    // every deferral is a debug redirect too, so the union is the same,
+    // and the debug entry's decision is not in front of M's.
+    assign m_flush    = m_trap | m_redir_nt | dbg_redirect;
     assign m_target   = (m_trap & trap_s) ? {trap_base_s, 1'b0}
                       : m_trap    ? {trap_base_m, 1'b0}
                       : m_do_mret ? mepc_w[63:1]
@@ -3001,6 +3048,8 @@ module rv64imac #(
             m_asid_all <= 1'b0;
             m_sys       <= 7'd0;
             m_csr_bad   <= 1'b0;
+            m_xbad      <= 1'b0;
+            m_ebk_dbg   <= 1'b0;
             m_csr_satp  <= 1'b0;
             m_csr_irq   <= 1'b0;
             m_csr_seed  <= 1'b0;
@@ -3123,6 +3172,8 @@ module rv64imac #(
                     m_asid_all <= (x_rs2 == 5'd0);
                     m_sys       <= x_sys;
                     m_csr_bad   <= x_csr_bad;
+                    m_xbad      <= x_bad;
+                    m_ebk_dbg   <= x_ebk_dbg;
                     m_csr_satp  <= x_csr_satp;
                     m_csr_irq   <= x_csr_irq;
                     m_csr_seed  <= x_csr_seed;
@@ -3560,15 +3611,19 @@ module rv64imac #(
                 end
             end
 
-            assign trig_bp   = m_valid & ~m_irq & bp_q;
-            assign trig_dbg  = (DEBUG != 0) & m_valid & ~m_irq & dbg_q;
-            assign trig_tval = tv_q;
+            assign trig_bp    = m_valid & ~m_irq & bp_q;
+            assign trig_dbg   = (DEBUG != 0) & m_valid & ~m_irq & dbg_q;
+            assign trig_bp_q  = bp_q;
+            assign trig_dbg_q = (DEBUG != 0) & dbg_q;
+            assign trig_tval  = tv_q;
         end else begin : g_no_trig
             assign trig_tsel  = {TSELW{1'b0}};
             assign trig_t1_rd = 64'd0;
             assign trig_t2_rd = 64'd0;
             assign trig_bp    = 1'b0;
             assign trig_dbg   = 1'b0;
+            assign trig_bp_q  = 1'b0;
+            assign trig_dbg_q = 1'b0;
             assign trig_tval  = 64'd0;
         end
     endgenerate
@@ -3617,23 +3672,31 @@ module rv64imac #(
             assign dbg_park = dmode_r & ~dexec_r;
             assign dbg_resume_prv = dprv_q;
 
-            // An EBREAK here selects debug entry when dcsr enables it for the
-            // current privilege.
-            assign dbg_ebreak_sel = m_ebreak
-                & (((priv == PRV_M) & ebreakm_q) | ((priv == PRV_S) & ebreaks_q)
-                 | ((priv == PRV_U) & ebreaku_q));
+            // An EBREAK selects debug entry when dcsr enables it for the
+            // current privilege: decided in X (`x_ebk_dbg`, from this) and
+            // registered into M (`m_ebk_dbg`), since neither changes in
+            // between (dcsr is written only in debug mode, which is entered
+            // and left only by a redirect; the privilege, above).
+            assign dbg_ebk_en = ((priv == PRV_M) & ebreakm_q) | ((priv == PRV_S) & ebreaks_q)
+                              | ((priv == PRV_U) & ebreaku_q);
 
             // Entry: a level halt request (or resethaltreq), a selected
             // EBREAK, or a trigger whose action is 1, taken at a clean commit
             // boundary (as an interrupt is) so the instruction re-runs from dpc.
             wire halt_now  = dm_halt_req | dm_haltonreset;
+            // `trig_dbg` is `dbg_q` where no interrupt is taken, and here,
+            // where M's instruction is valid and fresh and the hart is not in
+            // debug mode, `m_irq` is `irq_any` (written so, so that the
+            // interrupt's gating is not in front of the entry twice).
             wire enter_dbg = m_valid & ~dmode_r & ~m_busy & ~m_md
-                           & (halt_now | dbg_ebreak_sel | trig_dbg);
+                           & (halt_now | dbg_ebreak_sel | (trig_dbg_q & ~irq_any));
 
             // Program-buffer execution ends on an EBREAK (success) or any
             // exception (failure); both return to the park.
             wire pb_ebreak = dexec_r & m_valid & m_ebreak & ~m_busy;
-            wire pb_fault  = dexec_r & m_valid & m_exc_any;
+            // `m_exc_any` without its `~m_irq`: in debug mode no interrupt
+            // is taken, and `dexec_r` is set only in debug mode.
+            wire pb_fault  = dexec_r & m_exc_nt;
             wire pb_start  = dmode_r & ~dexec_r & dm_exec_valid;
 
             assign dbg_defer     = enter_dbg | pb_ebreak | pb_fault;
@@ -3832,7 +3895,7 @@ module rv64imac #(
             assign dbg_scsr_we    = 1'b0;
             assign dbg_scsr_addr  = 12'd0;
             assign dbg_scsr_wval  = 64'd0;
-            assign dbg_ebreak_sel = 1'b0;
+            assign dbg_ebk_en     = 1'b0;
             // The DMI ports: inert, so an unconnected DM does nothing.
             assign dmi_req_ready  = 1'b0;
             assign dmi_resp_valid = 1'b0;
