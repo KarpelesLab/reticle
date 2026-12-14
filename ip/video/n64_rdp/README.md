@@ -375,15 +375,24 @@ pixel.
   coverage and shade are not delayed to meet the texel, they are
   computed late — and a pixel the combiner reads no texture for goes
   straight to the pixel pipeline, at the rate it had.
-- **TMEM has one address, so a filtered pixel is four clocks**: it is
-  offered four times, a texel each, the corner the fractions are
-  nearest first, then that corner's two neighbours, then the far
-  corner, which only `mid_texel` reads. The filter accumulates: the
-  first texel times thirty-two and a half, plus each neighbour's
-  difference from it times its fraction. The four channels' products
-  are two DSP48E1s, two differences fourteen bits apart in one
-  operand. The part does this in one clock from four copies of TMEM;
-  this is the area's side of that trade.
+- **The filter uses three taps** for ordinary filtering. It starts
+  at the nearest corner and adds each neighbour's difference from
+  that corner weighted by its fraction. The third tap forwards the
+  completed sum. Mid-texel mode still issues all four taps so that
+  exactly halfway in both directions it can average all four. Two
+  channels share a DSP48E1, with their differences fourteen bits apart.
+- **Texture work overlaps depth and colour reads.** The texture unit
+  starts as soon as a piece requests memory. Each result carries its
+  texture index and a bit saying whether it launches a pixel. The
+  queue holds 64 results. Even two textures for sixteen pixels, one
+  extra pixel for alpha compare and one priming texel use at most 35.
+  The combiner waits for each pixel's memory, including its neighbour
+  for a first blend pass from the right. Ghosts and 32-bit images wait
+  for the whole piece. The queue is save region 12 of the console.
+  `textures_run_a_piece_ahead_of_stalled_depth` holds the first request
+  for 170 clocks, checks all 35 results queued and 105 or 140 taps
+  issued, then restores and replays the piece.
+
 - **Copy mode** goes down the same pipeline — its S a quarter of DsDx a
   pixel, no clamp, no perspective, one texel — and leaves it before the
   texel is made four channels: the sixteen bits or the palette's entry,
@@ -477,8 +486,8 @@ nothing here built or measured.
 3. **TMEM in block RAM**, the three loads, copy mode. **Done**, and
    with the next item a texel's decode and the filter: its texels are
    fetched one a clock through the one address TMEM has, the texel the
-   fractions make the base first, four clocks a filtered pixel where
-   the part takes one. That is the area's side of the trade; four
+   fractions make the base first. At this stage filtering took four
+   clocks. The ordinary path now takes three. That is the area's side of the trade; four
    copies of TMEM and of the decode would buy the clocks back.
 4. **Textured rectangles, then triangles. Done**, as above: the
    reciprocal is a priority encoder over fifteen bits, a 64-entry table

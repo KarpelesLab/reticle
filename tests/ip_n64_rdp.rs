@@ -1361,8 +1361,8 @@ fn a_broken_rdp_does_not_pass() {
         ),
         (
             "in 2-cycle mode a pixel with one texture follows the last a clock on",
-            "hold <= (two && !filt) ? 2'd2 : 2'd0;",
-            "hold <= 2'd0;",
+            "if (consume && head[32] && two)",
+            "if (1'b0)",
         ),
         (
             "in 2-cycle mode an untextured pixel follows the last a clock on",
@@ -2943,6 +2943,93 @@ fn a_flat_blend_can_read_and_write_at_independent_rates() {
     }
 }
 
+/// One full piece, with two filtered textures, TEX1 lookahead, the
+/// alpha-compare ghost and a depth and colour read. Stop on the first
+/// request for depth, before the port has granted it.
+fn textured_piece(mid: bool) -> Rdp<'static> {
+    let op = |n: u64| n << 56;
+    let list = [
+        op(0x3f) | 2 << 51 | 15 << 32 | 0x6000,
+        op(0x3e) | 0x8000,
+        op(0x2d) | 64 << 12 | 4,
+        op(0x3d) | 2 << 51 | 31 << 32 | 0x4000,
+        op(0x35) | 2 << 51 | 7 << 24,
+        op(0x33) | 7 << 24 | 31 << 12,
+        op(0x35) | 2 << 51 | 4 << 41 | 4 << 4,
+        op(0x35) | 2 << 51 | 4 << 41 | 4 << 32 | 1 << 24 | 4 << 4,
+        op(0x3a) | 0x1234_5660,
+        op(0x3b) | 0x80c0_40ff,
+        op(0x2f)
+            | 1 << 52
+            | 1 << 45
+            | u64::from(mid) << 44
+            | 1 << 43
+            | 1 << 42
+            | 3 << 38
+            | 3 << 36
+            | 2 << 8
+            | 0x75,
+        op(0x3c) | 1 << 52 | 10 << 47 | 2 << 28 | 2 << 15 | 2 << 9 | 2 << 37 | 5 << 32 | 1 << 6 | 2,
+        op(0x24) | 64 << 44 | 4 << 32,
+        0x0010_0010_0400_0000,
+        op(0x29),
+    ];
+    let mut r = Rdp::new(rdp_design());
+    for (i, w) in list.into_iter().enumerate() {
+        for k in 0..4 {
+            r.mem.insert(
+                0x1000 + 4 * i as u32 + k,
+                (w >> (48 - 16 * k)) as u32 & 0xffff,
+            );
+        }
+    }
+    for i in 0..32 {
+        r.mem.insert(0x2000 + i, ((i * 0x197a) & 0xffff) | 1);
+        r.mem.insert(0x3000 + i, row_pixel(i));
+        r.mem.insert(0x4000 + i, 0xfffc);
+    }
+    r.port(false, 0, Some(0x2000));
+    r.port(false, 1, Some(0x2000 + 8 * list.len() as u32));
+    for _ in 0..500 {
+        if r.get("cmd_valid") != 0 && r.get("cmd_addr") == 0x4000 {
+            assert_eq!(r.get("cmd_len"), 15);
+            return r;
+        }
+        r.clock();
+    }
+    panic!("missing depth read");
+}
+
+/// Even with no response at all, the texture unit can finish the entire
+/// piece. Compare the replay, including both buffer images, against the
+/// unstalled path. A forgotten queue word or tag changes the next pixel.
+#[test]
+fn textures_run_a_piece_ahead_of_stalled_depth() {
+    for mid in [false, true] {
+        let mut r = textured_piece(mid);
+        let ss = SaveState::of(&r);
+        let start = ss.save(&mut r);
+        assert!(r.settle(500));
+        assert!(r.mem[&0x3000] != row_pixel(0) && r.mem[&0x4000] != 0xfffc);
+        let expected = r.mem.clone();
+        ss.restore(&mut r, &start);
+        let mut taps = 0;
+        for _ in 0..170 {
+            taps += r.get("t_v");
+            r.beats(false, false, None);
+        }
+        assert_eq!(taps, 35 * if mid { 4 } else { 3 });
+        assert_eq!(r.get("tex_in"), 35);
+        assert_eq!(r.get("tex_out"), 0);
+        let full = ss.save(&mut r);
+        assert!(r.settle(500));
+        assert_eq!(r.mem, expected);
+        ss.restore(&mut r, &full);
+        assert!(r.settle(500));
+        assert_eq!(r.mem, expected);
+    }
+}
+
 /// Run a texture load and an image-reading, depth-tested rectangle.
 /// Check each command on the port, including reads of zero-filled memory
 /// where an unnecessary second burst is invisible in the picture.
@@ -3216,9 +3303,9 @@ struct MemPort {
 }
 
 /// The save ports of `n64_rdp`, gathered for the round-trip test: the
-/// scalar vector `ss_o`/`ss_i`/`ss_we`, and the three addressed memory
-/// ports — TMEM's six banks, the tile descriptors, and the per-piece
-/// buffers.
+/// scalar vector `ss_o`/`ss_i`/`ss_we`, and the four addressed memory
+/// ports — TMEM's six banks, the tile descriptors, the per-piece buffers
+/// and the texture results.
 struct SaveState {
     o: NetHandle,
     i: NetHandle,
@@ -3261,6 +3348,7 @@ impl SaveState {
                 ("tmem", mem("tmem", 10, 1024, 48).1),
                 ("tile", mem("tile", 3, 8, 95).1),
                 ("buf", mem("buf", 4, 16, 117).1),
+                ("tex", mem("tex", 6, 64, 34).1),
             ],
         }
     }
@@ -3346,14 +3434,14 @@ impl SaveState {
 /// traces must be identical. The scalar vector — every functional
 /// flip-flop of the stage and of its shade, texture, depth, combiner and
 /// filter submodules — rides `ss_o` and is loaded in the held `ss_we`; the
-/// three block/distributed RAMs (TMEM's six banks, the tile descriptors,
-/// the per-piece buffers) are streamed through their addressed ports, never
+/// four groups of RAMs (TMEM, the tile descriptors, the per-piece
+/// buffers and the texture queue) are streamed through their addressed ports, never
 /// a parallel restore, so the default build keeps inferring them as RAM.
 ///
 /// Why it is sharp. The scalar vector is compared whole after the restore,
 /// then every clock of the replay against the ground trace: a flip-flop the
 /// free-run moved that is dropped from the restore keeps its post-run value
-/// and shows at once, even where the continuation never reads it. The three
+/// and shows at once, even where the continuation never reads it. The four
 /// memories are read back and compared directly; since `restore` first
 /// scribbles each with a pattern the snapshot never held, a dropped memory
 /// stream shows whether or not the program would touch that word. The

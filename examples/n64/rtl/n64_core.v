@@ -394,13 +394,14 @@ module n64_core #(
     //   9  VI line buffer               (2048 x 24)
     //   10 PI DMA buffer                (64 x 16)
     //   11 SI PIF RAM                   (64 x 8)
+    //   12 RDP texture results          (64 x 34)
     //
     // The immutable boot ROM and cartridge image are not here, and the
     // external RDRAM is streamed over the SDRAM bus by the board, not
     // through this port. The outstanding transfer counters below belong
     // to the SDRAM interface and are zero at a save or restore boundary.
-    // Width is the body localparam `SS_W` (10023 without the caches,
-    // 11092 with them — the processor's pipelined front end
+    // Width is the body localparam `SS_W` (10035 without the caches,
+    // 11104 with them — the processor's pipelined front end
     // adds 1069 to its region, see `SS_CPU_W`); a port cannot see a body
     // localparam, so it is spelled out here as the same expression over the
     // parameters it depends on. Besides `CACHE`, the SI's save vector
@@ -409,9 +410,9 @@ module n64_core #(
     // none for the all-off default, so this adds the same term. At the
     // defaults every term is zero and the width is the one it always was.
     input  wire          ss_we,
-    input  wire [10022 + ((CACHE != 0) ? 1069 : 0)
+    input  wire [10034 + ((CACHE != 0) ? 1069 : 0)
                       + ((CPAK != 0) ? 3 : ((EEPROM != 0) || (RTC != 0)) ? 1 : 0):0] ss_i,
-    output wire [10022 + ((CACHE != 0) ? 1069 : 0)
+    output wire [10034 + ((CACHE != 0) ? 1069 : 0)
                       + ((CPAK != 0) ? 3 : ((EEPROM != 0) || (RTC != 0)) ? 1 : 0):0] ss_o,
     input  wire [3:0]    ss_mem_sel,
     input  wire [10:0]   ss_mem_addr,
@@ -445,10 +446,10 @@ module n64_core #(
     // carries no extra flip-flop). So the width tracks CACHE, matching
     // vr4300's own `SS_W`: 2581 with the caches, 1512 without. The
     // save-state test (`tests/n64_savestate.rs`) builds CACHE = 0, so it
-    // sees 1512 and the console's total `SS_W` stays 10023 there.
+    // sees 1512 and the console's total `SS_W` stays 10035 there.
     localparam SS_CPU_W   = (CACHE != 0) ? 2581 : 1512;
     localparam SS_RSP_W   = 1702;  // n64_rsp.ss_o
-    localparam SS_RDP_W   = 5163;  // n64_rdp.ss_o
+    localparam SS_RDP_W   = 5175;  // n64_rdp.ss_o
     localparam SS_RDRAM_W = 254;   // n64_rdram.ss_o (NPORTS = 7)
     localparam SS_MI_W    = 50;    // n64_mi.ss_o
     localparam SS_PI_W    = 357;   // n64_pi.ss_o
@@ -516,6 +517,7 @@ module n64_core #(
     wire ss_we_tmem  = mem_we & (ss_mem_sel == 4'd6);
     wire ss_we_tile  = mem_we & (ss_mem_sel == 4'd7);
     wire ss_we_buf   = mem_we & (ss_mem_sel == 4'd8);
+    wire ss_we_tex   = mem_we & (ss_mem_sel == 4'd12);
     wire ss_we_lbuf  = mem_we & (ss_mem_sel == 4'd9);
     wire ss_we_pibuf = mem_we & (ss_mem_sel == 4'd10);
     wire ss_we_pif   = mem_we & (ss_mem_sel == 4'd11);
@@ -538,6 +540,7 @@ module n64_core #(
     wire [47:0]  rdp_tmem_rd;
     wire [94:0]  rdp_tile_rd;
     wire [116:0] rdp_buf_rd;
+    wire [33:0]  rdp_tex_rd;
     wire [23:0]  vi_lbuf_rd;
     wire [15:0]  pi_buf_rd;
     wire [7:0]   si_pif_rd;
@@ -581,6 +584,7 @@ module n64_core #(
         : (ss_mem_sel == 4'd9)  ? {104'd0, vi_lbuf_rd}
         : (ss_mem_sel == 4'd10) ? {112'd0, pi_buf_rd}
         : (ss_mem_sel == 4'd11) ? {120'd0, si_pif_rd}
+        : (ss_mem_sel == 4'd12) ? {94'd0, rdp_tex_rd}
         :                         128'd0;
     // ------------------------------------------------------------------
     // Reset and time
@@ -1013,6 +1017,8 @@ module n64_core #(
                 .ss_tile_wd(ss_wd_g[94:0]), .ss_tile_rd(rdp_tile_rd),
                 .ss_buf_addr(ss_mem_addr[3:0]), .ss_buf_we(ss_we_buf),
                 .ss_buf_wd(ss_wd_g[116:0]), .ss_buf_rd(rdp_buf_rd),
+                .ss_tex_addr(ss_mem_addr[5:0]), .ss_tex_we(ss_we_tex),
+                .ss_tex_wd(ss_wd_g[33:0]), .ss_tex_rd(rdp_tex_rd),
                 .reg_req(bus_req && sel_dp), .reg_we(bus_we),
                 .reg_addr(bus_addr[19:2]), .reg_wdata(bus_wdata),
                 .reg_ready(dp_ready), .reg_rdata(dp_rdata), .irq(dp_irq),
@@ -1038,6 +1044,7 @@ module n64_core #(
             assign rdp_tmem_rd = 48'd0;
             assign rdp_tile_rd = 95'd0;
             assign rdp_buf_rd  = 117'd0;
+            assign rdp_tex_rd  = 34'd0;
             // Nothing behind the RSP's port: zero on a read, a write
             // dropped.
             reg dp_ack;

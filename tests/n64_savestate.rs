@@ -15,7 +15,7 @@
 //! a block RAM: each core's own `ss_o`, in the fixed order of `n64_core`'s
 //! `SS_*` localparams, then the console's timing accumulators, reset and
 //! handshake flops. Reading `ss_o` is combinational, so a host paused with
-//! `pause` high samples the whole vector in one instant. The twelve
+//! `pause` high samples the whole vector in one instant. The thirteen
 //! writable on-chip memories share one addressed stream (`ss_mem_sel`
 //! picks the memory), each borrowing the one read/write port its array
 //! already has so the default build keeps block RAM.
@@ -125,9 +125,9 @@ fn design_ss() -> Design {
 }
 
 /// The width of `n64_core`'s save vector (`SS_W`).
-const SS_W: u32 = 10023;
+const SS_W: u32 = 10035;
 
-/// The twelve on-chip memories behind the addressed stream, as
+/// The thirteen on-chip memories behind the addressed stream, as
 /// `(ss_mem_sel, depth)`. The order and depths are `n64_core`'s header.
 const MEMS: &[(u64, u64)] = &[
     (0, 32),   // vr4300 general registers
@@ -142,6 +142,7 @@ const MEMS: &[(u64, u64)] = &[
     (9, 2048), // VI line buffer
     (10, 64),  // PI DMA buffer
     (11, 64),  // SI PIF RAM
+    (12, 64),  // RDP texture results
 ];
 
 /// The index in [`MEMS`] of RSP IMEM, which holds the spin loop the

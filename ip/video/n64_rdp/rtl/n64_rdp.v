@@ -493,11 +493,11 @@ module n64_rdp_wrap (
     assign texel = kept[9:0];
 endmodule
 
-// One channel of the texture filter. A filtered pixel's four texels
+// One channel of the texture filter. A filtered pixel's texels
 // come one a clock, the corner the fractions are nearest first: the
 // second and third are that corner's two neighbours, each weighted by
-// its fraction of thirty-two, and the fourth is the far corner, which
-// only the mean of four reads. Point sampled, a texel is the result.
+// its fraction of thirty-two. Only mid-texel mode requests the fourth
+// corner for the mean. Point sampled, a texel is the result.
 //
 // The product is made outside, of the neighbour less the first texel
 // with 256 added so that it is never below nothing; the 256 fractions
@@ -527,9 +527,10 @@ module n64_rdp_filt1 #(
     wire [13:0] acc_n = (slot == 2'd1 ? {1'b0, base, 5'd16} : acc) + prod - {wt, 8'd0};
     wire [9:0]  sum_n = sum + {2'd0, t};
     wire [9:0]  mean  = sum_n + 10'd2;
-    // Valid with a point-sampled texel, and with a filtered pixel's
-    // fourth.
-    assign res = !filt ? t : mid ? mean[9:2] : acc[12:5];
+    // Normally the second neighbour completes the weighted sum.
+    // Keep the fourth corner for the optional four-way average.
+    assign res = !filt ? t : slot == 2'd2 ? acc_n[12:5]
+               : mid ? mean[9:2] : acc[12:5];
     wire ss_load = (SS_ENABLE != 0) & ss_we;
     assign ss_o = (SS_ENABLE != 0) ? {base, acc, sum} : 32'd0;
     always @(posedge clk) begin
@@ -654,17 +655,17 @@ module n64_rdp #(
     // below. To restore, drive `ss_i` with a value previously read from
     // `ss_o` and hold `ss_we` high: while it is high the whole stage is
     // frozen at `ss_i` (its normal updates and its own writes of every
-    // memory are suppressed) so the three addressed memory ports can be
+    // memory are suppressed) so the four addressed memory ports can be
     // streamed back under it; the last `ss_we` edge leaves every scalar at
     // `ss_i`. Width is `SS_W`. Everything here is parameter-gated: with
     // `SS_ENABLE` zero `ss_we` does nothing, the memory save reads fold to
     // constants, and a consumer that leaves these ports unconnected pays
     // nothing — every array keeps its original ports and still infers as
-    // block RAM.
-    // Width is `SS_W` (5163); the ANSI header cannot see a body localparam,
+    // memory.
+    // Width is `SS_W` (5175); the ANSI header cannot see a body localparam,
     // so the literal is written here and checked against `SS_W` below.
-    output wire [5162:0]   ss_o,
-    input  wire [5162:0]   ss_i,
+    output wire [5174:0]   ss_o,
+    input  wire [5174:0]   ss_i,
     input  wire            ss_we,
 
     // TMEM and the palette copy, six byte banks on one 1024-word address:
@@ -688,7 +689,13 @@ module n64_rdp #(
     input  wire [3:0]   ss_buf_addr,
     input  wire         ss_buf_we,
     input  wire [116:0] ss_buf_wd,
-    output wire [116:0] ss_buf_rd
+    output wire [116:0] ss_buf_rd,
+
+    // Texture results for one piece, with the tile and launch flags.
+    input  wire [5:0]   ss_tex_addr,
+    input  wire         ss_tex_we,
+    input  wire [33:0]  ss_tex_wd,
+    output wire [33:0]  ss_tex_rd
 );
     // ---- save-state layout ----------------------------------------------------
     // The order each field occupies in `ss_o`/`ss_i`. The submodule
@@ -708,7 +715,8 @@ module n64_rdp #(
     localparam SS_AC   = SS_PIX  + 610;        // 1        a1_prev
     localparam SS_TQ   = SS_AC   + 1;          // 48       the TMEM read latches
     localparam SS_MAIN = SS_TQ   + 48;         // 2047     the main block
-    localparam SS_W    = SS_MAIN + 2047;
+    localparam SS_FIFO = SS_MAIN + 2047;        // 12       texture cursors
+    localparam SS_W    = SS_FIFO + 12;
 
     // `ss_load` gates every scalar restore and freezes the stage: nonzero
     // `SS_ENABLE` and `ss_we` high. A memory save write is gated by that
@@ -1541,16 +1549,18 @@ module n64_rdp #(
     wire        la       = need_n && e_lm;
     assign      lb       = need_n && !e_lm;
     wire        has2     = need_0 && need_1;
-    // Through a palette a point-sampled texel is fetched four times too:
-    // the same texel, each tap reading its own copy of the entry, weighed
-    // by the filter.
+    // Point sampling through a palette uses the filter too. Each tap
+    // reads its own copy of the entry for the same texel.
     wire        filt     = (om_filt || om_tlut) && !copy_mode;
     // Depth in this primitive: read before a piece, written after it;
     // and a triangle's, brought to the line's first pixel with the rest.
     wire        z_rd     = om_zcmp && !om_cyc[1];
     wire        z_wr     = om_zupd && !om_cyc[1];
     wire        z_attr   = p_z && (om_zcmp || om_zupd) && !om_zsrc;
-    wire        fs_last  = !filt || fs == 2'd3;
+    // Without mid-texel averaging the opposite corner has zero
+    // weight. Issue just the base and the two adjacent taps.
+    wire [1:0]  last_tap = om_mid ? 2'd3 : 2'd2;
+    wire        fs_last  = !filt || fs == last_tap;
     // A flat one-cycle rectangle can launch each pixel as its colour
     // arrives. The blender reads that entry several clocks later. No
     // texture taps, ghost pixels or second passes can slow the launch.
@@ -1565,7 +1575,11 @@ module n64_rdp #(
                          || ready_pixel)
                          && gcnt != 5'd0 && hold == 2'd0;
     wire        offer    = go && !tex_path;
-    wire        t_v      = go && tex_path;
+    // Texture coordinates and TMEM depend on neither depth nor colour.
+    // Advance them even while the memory port is stalled. The consumer
+    // below enforces the combiner's two-cycle spacing.
+    wire        t_v      = tex_path && gcnt != 5'd0
+                         && (state == S_RREQ || state == S_RDAT || state == S_PIX);
     // The texture being fetched: the second, or the first; whether the
     // pixel comes here when it is made; and whether S, T and W move on a
     // pixel after it.
@@ -1579,8 +1593,22 @@ module n64_rdp #(
                          : (bg_p && gcnt == 5'd1) ? 1'b0
                          : !la ? g_last : has2 ? !grp : gcnt != (bg_p ? 5'd2 : 5'd1);
     assign      t_step   = t_v && fs_last && g_step;
-    wire        res_v, res_lau;
-    wire        g_v      = copy_mode ? 1'b0 : tex_path ? (res_v && res_lau) : offer;
+    // One piece has at most sixteen pixels, one ghost and one priming
+    // texel. Two textures per pixel give at most 35 results. Even if
+    // RDRAM stalls for the whole piece the six-bit cursors cannot wrap.
+    reg  [5:0]  tex_in, tex_out;
+    reg  [33:0] results [0:63];
+    wire [33:0] head = results[tex_out];
+    wire        queued = tex_in != tex_out;
+    // In a 16-bit read, j counts complete pixels. Wait for the word
+    // to the right as well when the first blend pass can read it.
+    // Ghosts and 32-bit images wait for the whole piece.
+    wire        available = state == S_RDAT && (!zph || !om_imrd)
+                          && img_size == 2'd2 && !acn
+                          && {1'b0, gi} + {4'd0, two && !e_lm} < j[4:0];
+    wire        consume = (state == S_PIX || available) && queued
+                        && (hold == 2'd0 || !head[32]);
+    wire        g_v      = tex_path ? (consume && head[32]) : offer;
     wire        g_gh     = bg_p ? gk == pn : fg_p && gk == 5'd0;
 
     // Stage 1: coverage, and where SHADE is taken.
@@ -2296,8 +2324,30 @@ module n64_rdp #(
     end
     reg  [31:0] tx_g;
     wire [31:0] tex_res;
-    assign res_v   = vg && (!filt || slot_g == 2'd3);
-    assign res_lau = tg_g[0];
+    wire res_v = vg && (!filt || slot_g == last_tap);
+    wire ss_tex_wr = (SS_ENABLE != 0) && ss_tex_we;
+    wire [5:0] tex_aw = ss_tex_wr ? ss_tex_addr : tex_in;
+    wire [33:0] tex_wd = ss_tex_wr ? ss_tex_wd : {tg_g, tex_res};
+    assign ss_tex_rd = (SS_ENABLE != 0) ? results[ss_tex_addr] : 34'd0;
+    assign ss_o[SS_FIFO +: 12] = {tex_in, tex_out};
+    always @(posedge clk) begin
+        if (ss_tex_wr || (res_v && !ss_load))
+            results[tex_aw] <= tex_wd;
+    end
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            tex_in  <= 6'd0;
+            tex_out <= 6'd0;
+        end else if (ss_load) begin
+            {tex_in, tex_out} <= ss_i[SS_FIFO +: 12];
+        end else if (state == S_CHUNK) begin
+            tex_in  <= 6'd0;
+            tex_out <= 6'd0;
+        end else begin
+            if (res_v)   tex_in  <= tex_in + 6'd1;
+            if (consume) tex_out <= tex_out + 6'd1;
+        end
+    end
     n64_rdp_filt #(.SS_ENABLE (SS_ENABLE)) u_filt (
         .clk  (clk),
         .v    (vg),
@@ -2422,14 +2472,14 @@ module n64_rdp #(
         wt_g   <= wt_f;
         mid_g  <= mid_f;
         vg     <= vf && !copy_mode;
-        // A texture made: the first, with the one before it kept, or the
-        // second.
-        if (res_v) begin
-            if (tg_g[1]) begin
-                t1_cur <= tex_res;
+        // Retain the preceding texel in consumer order, even if TMEM
+        // has already supplied the entire piece.
+        if (consume) begin
+            if (head[33]) begin
+                t1_cur <= head[31:0];
             end else begin
                 t0_prev <= t0_cur;
-                t0_cur  <= tex_res;
+                t0_cur  <= head[31:0];
             end
         end
       end
@@ -2592,7 +2642,7 @@ module n64_rdp #(
         : 117'd0;
     wire        idle_pipe = !(v1 || v2 || v3 || v2b || v3b || v4 || vb0 || vb1 || vn
                               || va || vq1 || vq2 || vq3 || vq4
-                              || vb || vc || vd || ve || vf || vg);
+                              || vb || vc || vd || ve || vf || vg || queued);
     // A pixel's place in the piece as its words go out: a word a pixel
     // for depth, and two for a 32-bit colour.
     wire [3:0]  b_i   = (img_size == 2'd3 && !zph) ? {1'b0, j[3:1]} : j[3:0];
@@ -2773,7 +2823,25 @@ module n64_rdp #(
             if (t_step)
                 xt <= xt + 10'd1;
             if (vb)
-                slot <= filt ? slot + 2'd1 : 2'd0;
+                slot <= (filt && slot != last_tap) ? slot + 2'd1 : 2'd0;
+
+            if (hold != 2'd0)
+                hold <= hold - 2'd1;
+            if (consume && head[32] && two)
+                hold <= 2'd2;
+            if (t_v) begin
+                fs <= fs_last ? 2'd0 : fs + 2'd1;
+                if (fs_last) begin
+                    if (pro) begin
+                        pro <= 1'b0;
+                    end else if (!g_last) begin
+                        grp <= 1'b1;
+                    end else begin
+                        grp  <= 1'b0;
+                        gcnt <= gcnt - 5'd1;
+                    end
+                end
+            end
 
             case (state)
                 S_IDLE: begin
@@ -3167,25 +3235,9 @@ module n64_rdp #(
                     end
                 end
                 S_PIX: begin
-                    if (hold != 2'd0)
-                        hold <= hold - 2'd1;
                     if (offer) begin
                         gcnt <= gcnt - 5'd1;
                         hold <= two ? 2'd2 : 2'd0;
-                    end
-                    if (t_v) begin
-                        fs <= fs_last ? 2'd0 : fs + 2'd1;
-                        if (fs_last) begin
-                            if (pro) begin
-                                pro <= 1'b0;
-                            end else if (!g_last) begin
-                                grp <= 1'b1;
-                            end else begin
-                                grp  <= 1'b0;
-                                gcnt <= gcnt - 5'd1;
-                                hold <= (two && !filt) ? 2'd2 : 2'd0;
-                            end
-                        end
                     end
                     if (gcnt == 5'd0 && chain) begin
                         state <= S_AHEAD;
