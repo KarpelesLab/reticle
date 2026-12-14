@@ -1242,3 +1242,27 @@ specified: that ROM has 5 800 lines of CP1 tests saying what hardware
 does, and a model of the FPU must agree with them before any RTL is
 written. An FPU that is merely IEEE-correct would pass a casual test
 and fail there; it should not be merged as done.
+
+### Snapshot of CP1 and the primary caches
+
+With `SS_ENABLE=1`, hold `ce` low for the entire transfer. In addition to
+`ss_o`, the general registers and TLB entries, read the following regions
+on `aux_save_dout`. The 128-bit transfer word has the same layout for reads
+and writes. Hold the bank and address through a rising clock edge before
+sampling. Raise `aux_save_we` for one edge to write `aux_save_din`.
+
+| Bank | Addresses | Contents |
+|---|---|---|
+| 0 | all | idle |
+| 1 | 0–31 | physical CP1 registers in bits 63–0 |
+| 1 | 32–35 | FCSR, operands and pending operation, including partial results |
+| 1 | 36 | registered I-cache and D-cache outputs |
+| 2 | 0–2047 | I-cache word in bits 31–0, D-cache word in 63–32, I tag in 84–64 and D tag in 106–85 for the first 512 words |
+| 3 | 0–2047 | I-cache words 2048–4095 in bits 31–0 |
+
+The controller borrows the cache read ports during banks 2 and 3. It keeps
+the live read outputs separately until the first enabled CPU edge. This
+also preserves the old value when the last running clock read and wrote the
+same address. Capturing dirty lines preserves data that has yet to reach
+main memory. The console maps these banks to selectors 13–15. The snapshot
+format requires matching processor parameters at both ends.

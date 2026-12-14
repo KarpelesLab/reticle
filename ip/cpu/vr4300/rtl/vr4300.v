@@ -266,14 +266,11 @@ module vr4300 #(
     // `tlb_save_we`. Every such write is gated by `SS_ENABLE`, so at the
     // default 0 none of them exists and the arrays infer as before.
     //
-    // What is NOT captured: with FPU, vr4300_fpu's 32 registers and FCSR
-    // and its working state; with CACHE, the caches' data and tag
-    // memories. All are `ce`-gated — a pause holds them — but none is
-    // saved; this save-state is complete for the base integer core
-    // (FPU = 0, CACHE = 0), which is what the tests exercise. Extending it
-    // means a `*_save_*` port on `u_fpu.fgr` and on each cache memory
-    // alongside these, and the FPU's scalars added to `ss_o` under the FPU
-    // generate.
+    // The auxiliary stream carries CP1 and the cache arrays and read
+    // registers. Bank 1, addresses 0..35 are vr4300_fpu's save words
+    // and address 36 the cache read registers. Banks 2 and 3 use the
+    // clocked cache ports described below. Bank 0 is idle. Only access
+    // these banks with ce low. They leave the scalar layout unchanged.
     //
     // The pipelined front end (`PREFETCH = 2`, cached) IS carried, in its
     // own region above the 1512 base, so that a warm pipeline restores
@@ -289,7 +286,12 @@ module vr4300 #(
     input  wire [4:0]    tlb_save_addr,
     input  wire          tlb_save_we,
     input  wire [93:0]   tlb_save_din,
-    output wire [93:0]   tlb_save_dout
+    output wire [93:0]   tlb_save_dout,
+    input  wire [1:0]    aux_save_bank,
+    input  wire [10:0]   aux_save_addr,
+    input  wire          aux_save_we,
+    input  wire [127:0]  aux_save_din,
+    output wire [127:0]  aux_save_dout
 );
     localparam [2:0] S_FETCH = 3'd0;
     localparam [2:0] S_EXEC  = 3'd1;
@@ -1958,6 +1960,16 @@ module vr4300 #(
     wire [8:0]  dt_wa   = seq ? c_idx : maddr[12:4];
     wire [21:0] dt_wd   = seq ? c_tag : {2'b11, x_pa[31:12]};
 
+    wire aux_active = (SS_ENABLE != 0) && !ce;
+    wire aux_reg = aux_active && aux_save_bank == 2'd1;
+    wire aux_fpu = aux_reg && aux_save_addr < 11'd36;
+    wire aux_latch = aux_reg && aux_save_addr == 11'd36;
+    wire scan = aux_active && aux_save_bank[1];
+    wire [127:0] fpu_save_rd;
+    wire [106:0] cache_save_rd;
+    assign aux_save_dout = aux_fpu ? fpu_save_rd
+                         : (aux_latch || scan) ? {21'd0, cache_save_rd} : 128'd0;
+
     generate
         if (CACHE != 0) begin : g_cache
             reg [31:0] ic_data [0:4095];
@@ -1969,28 +1981,70 @@ module vr4300 #(
             reg [21:0] dc_tag  [0:511];
             reg [31:0] ic_q_r;
             reg [20:0] ic_tq_r;
-            reg [31:0] dc_q_r;
             reg [21:0] dt_q_r;
-            always @(posedge clk) if (ce) begin
-                if (ic_we) ic_data[{c_idx, c_cnt}] <= bus_rdata;
-                ic_q_r <= ic_data[ic_ra];
-                if (it_we) ic_tag[c_idx] <= {c_tag[21], c_tag[19:0]};
-                ic_tq_r <= ic_tag[ic_ra[11:3]];
+            // One read clock per word. Bank 2 holds the lower half of
+            // the I-cache alongside the D-cache, and both tags in its
+            // first 512 words. Bank 3 holds the upper half of the I-cache.
+            wire [11:0] ia = {aux_save_bank[0], aux_save_addr};
+            wire [11:0] ir_addr = scan ? ia : ic_ra;
+            wire [10:0] dr_addr = scan ? aux_save_addr : dc_ra;
+            wire lower = !aux_save_bank[0];
+            wire tags = lower && aux_save_addr[10:9] == 0;
+            wire scan_we = scan && aux_save_we;
+            wire [11:0] iw_addr = scan ? ia : {c_idx, c_cnt};
+            wire [10:0] dw_addr = scan ? aux_save_addr : dc_wa;
+            wire [8:0] it_addr = scan ? aux_save_addr[8:0] : c_idx;
+            wire [8:0] dt_addr = scan ? aux_save_addr[8:0] : dt_wa;
+            wire [31:0] dw_data = scan ? aux_save_din[63:32] : dc_wd;
+            wire [3:0] dw_en = scan ? {4{scan_we && lower}} : dc_we;
+            wire [8:0] it_read = scan ? aux_save_addr[8:0] : ic_ra[11:3];
+            wire [8:0] dt_read = scan ? aux_save_addr[8:0] : dc_ra[10:2];
+
+            always @(posedge clk) if (ce || scan) begin
+                if (scan ? scan_we : ic_we)
+                    ic_data[iw_addr] <= scan ? aux_save_din[31:0] : bus_rdata;
+                ic_q_r <= ic_data[ir_addr];
+                if (scan ? (scan_we && tags) : it_we)
+                    ic_tag[it_addr] <= scan ? aux_save_din[84:64] : {c_tag[21], c_tag[19:0]};
+                ic_tq_r <= ic_tag[it_read];
             end
-            always @(posedge clk) if (ce) begin
-                if (dc_we[3]) dc_b3[dc_wa] <= dc_wd[31:24];
-                if (dc_we[2]) dc_b2[dc_wa] <= dc_wd[23:16];
-                if (dc_we[1]) dc_b1[dc_wa] <= dc_wd[15:8];
-                if (dc_we[0]) dc_b0[dc_wa] <= dc_wd[7:0];
-                dc_q_r <= {dc_b3[dc_ra], dc_b2[dc_ra], dc_b1[dc_ra], dc_b0[dc_ra]};
-                if (dt_we) dc_tag[dt_wa] <= dt_wd;
-                dt_q_r <= dc_tag[dc_ra[10:2]];
+            reg [7:0] dq3, dq2, dq1, dq0;
+            always @(posedge clk) if (ce || scan) begin
+                if (dw_en[3]) dc_b3[dw_addr] <= dw_data[31:24];
+                if (dw_en[2]) dc_b2[dw_addr] <= dw_data[23:16];
+                if (dw_en[1]) dc_b1[dw_addr] <= dw_data[15:8];
+                if (dw_en[0]) dc_b0[dw_addr] <= dw_data[7:0];
+                dq3 <= dc_b3[dr_addr];
+                dq2 <= dc_b2[dr_addr];
+                dq1 <= dc_b1[dr_addr];
+                dq0 <= dc_b0[dr_addr];
+                if (scan ? (scan_we && tags) : dt_we)
+                    dc_tag[dt_addr] <= scan ? aux_save_din[106:85] : dt_wd;
+                dt_q_r <= dc_tag[dt_read];
             end
-            assign ic_q  = ic_q_r;
-            assign ic_tq = ic_tq_r;
-            assign dc_q  = dc_q_r;
-            assign dt_q  = dt_q_r;
+
+            // The first scan borrows the registered read ports. Preserve
+            // their live outputs until the first running clock consumes
+            // them, including a read-before-write collision on entry.
+            wire [106:0] raw = {dt_q_r, ic_tq_r, dq3, dq2, dq1, dq0, ic_q_r};
+            reg [106:0] saved;
+            reg borrowed;
+            wire load_q = aux_latch && aux_save_we;
+            always @(posedge clk or negedge rst_n) begin
+                if (!rst_n) borrowed <= 1'b0;
+                else if (ce) borrowed <= 1'b0;
+                else if (scan || load_q) borrowed <= 1'b1;
+            end
+            always @(posedge clk) begin
+                if (load_q) saved <= aux_save_din[106:0];
+                else if (scan && !borrowed) saved <= raw;
+            end
+            wire [106:0] live = (SS_ENABLE != 0 && borrowed) ? saved : raw;
+            assign {dt_q, ic_tq, dc_q, ic_q} = live;
+            assign cache_save_rd = aux_latch ? live :
+                {tags ? raw[106:64] : 43'd0, lower ? raw[63:32] : 32'd0, raw[31:0]};
         end else begin : g_nocache
+            assign cache_save_rd = 107'd0;
             assign ic_q  = 32'd0;
             assign ic_tq = 21'd0;
             assign dc_q  = 32'd0;
@@ -2035,7 +2089,11 @@ module vr4300 #(
 
     generate
         if (FPU != 0) begin : g_fpu
-            vr4300_fpu u_fpu (
+            vr4300_fpu #(.SS_ENABLE(SS_ENABLE)) u_fpu (
+                .ss_addr  (aux_save_addr[5:0]),
+                .ss_we    (aux_fpu && aux_save_we),
+                .ss_wd    (aux_save_din),
+                .ss_rd    (fpu_save_rd),
                 .clk      (clk),
                 .rst_n    (rst_n),
                 .ce       (ce),
@@ -2054,6 +2112,7 @@ module vr4300 #(
                 .cond     (fp_cond)
             );
         end else begin : g_nofpu
+            assign fpu_save_rd = 128'd0;
             assign fp_done    = 1'b0;
             assign fp_fault   = 1'b0;
             assign fp_rd_val  = 64'd0;

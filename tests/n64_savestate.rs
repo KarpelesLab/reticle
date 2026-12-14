@@ -6,19 +6,20 @@
 //! out, which `tests/n64_console.rs` holds (the console is byte-for-byte
 //! unchanged, the DSP count stays 40, and every memory stays block RAM).
 //! This test builds it with the port on and drives the round-trip on the
-//! real hardware model — the processor with its caches, the RSP, the RDP,
+//! hardware model — the processor, the RSP, the RDP,
 //! RDRAM's arbiter, the MI, PI, RI, VI, AI and SI, and the console's own
-//! timing and handshake glue — a system clock at a time.
+//! timing and handshake glue — a system clock at a time. The second test
+//! includes both caches and CP1, including a divide in progress.
 //!
 //! The port has two halves, exactly as the SNES and NES consoles'. The
-//! wire vector `ss_o`/`ss_i` carries every console flip-flop that is not in
-//! a block RAM: each core's own `ss_o`, in the fixed order of `n64_core`'s
+//! wire vector `ss_o`/`ss_i` carries the base scalar state, each core's own `ss_o`, in the fixed order of `n64_core`'s
 //! `SS_*` localparams, then the console's timing accumulators, reset and
 //! handshake flops. Reading `ss_o` is combinational, so a host paused with
 //! `pause` high samples the whole vector in one instant. The thirteen
 //! writable on-chip memories share one addressed stream (`ss_mem_sel`
 //! picks the memory), each borrowing the one read/write port its array
-//! already has so the default build keeps block RAM.
+//! already has so the default build keeps block RAM. Regions 13..15 hold
+//! the CP1 registers and working state, cache read latches and cache RAMs.
 //!
 //! ## The pause, and why the replay is quiescent
 //!
@@ -37,12 +38,12 @@
 //! reaches the console, so the controller's state between the two replays
 //! does not matter and the run is a function of the captured console state
 //! alone — the replay steps the core alone, its SDRAM inputs frozen idle.
-//! The console is built without the processor's caches and FPU, whose
-//! working state `ss_o` does not carry (vr4300's header says so); the loop
-//! needs neither, so the save is complete for the base integer core.
+//! The first test uses the base integer core. The second fills both caches
+//! and takes the snapshot during a divide, after all cache misses finish.
 //!
 //! | Test | What it proves |
 //! |------|----------------|
+//! | `a_cached_loop_resumes_mid_divide_on_a_fresh_console` | A cold second console restores the FPU and caches and retires a loop with no backing RAM available. |
 //! | `the_whole_console_saves_runs_restores_and_replays` | a rich mid-flight state saved through the port, run on, then restored from the saved image and run the same clocks, is bit-for-bit identical on every watched output each clock; and restoring a corrupted IMEM image makes the replay differ |
 //!
 //! ## What this would and would not catch
@@ -102,19 +103,13 @@ fn example() -> bool {
 
 /// The console (built as `n64_core`, which the bench clocks against the
 /// SDRAM model) with its save-state port on and the bench's fast video
-/// clock, 8 MiB of RDRAM, the caches and the FPU.
+/// clock and 8 MiB of RDRAM. This loop needs neither caches nor CP1.
 fn design_ss() -> Design {
     elaborate_top(
         &core_sources(),
         "n64_core",
         &[
             ("EXPANSION", "1".to_owned()),
-            // The processor's save-state is complete for the base integer
-            // core: its caches and FPU keep working state that `ss_o` does
-            // not capture (vr4300's header says so). The test runs its spin
-            // loop out of the RSP's on-chip memories, which needs neither,
-            // so building without them makes the save complete and the save
-            // point quiescent without changing what the program does.
             ("CACHE", "0".to_owned()),
             ("FPU", "0".to_owned()),
             ("VCLK_NUM", "2".to_owned()),
@@ -127,22 +122,25 @@ fn design_ss() -> Design {
 /// The width of `n64_core`'s save vector (`SS_W`).
 const SS_W: u32 = 10103;
 
-/// The thirteen on-chip memories behind the addressed stream, as
+/// The sixteen regions behind the addressed stream, as
 /// `(ss_mem_sel, depth)`. The order and depths are `n64_core`'s header.
 const MEMS: &[(u64, u64)] = &[
-    (0, 32),   // vr4300 general registers
-    (1, 32),   // vr4300 TLB entries
-    (2, 1024), // RSP IMEM
-    (3, 1024), // RSP DMEM
-    (4, 32),   // RSP scalar registers
-    (5, 32),   // RSP vector registers
-    (6, 1024), // RDP TMEM
-    (7, 8),    // RDP tile descriptors
-    (8, 16),   // RDP per-piece buffers
-    (9, 2048), // VI line buffer
-    (10, 64),  // PI DMA buffer
-    (11, 64),  // SI PIF RAM
-    (12, 64),  // RDP texture results
+    (0, 32),    // vr4300 general registers
+    (1, 32),    // vr4300 TLB entries
+    (2, 1024),  // RSP IMEM
+    (3, 1024),  // RSP DMEM
+    (4, 32),    // RSP scalar registers
+    (5, 32),    // RSP vector registers
+    (6, 1024),  // RDP TMEM
+    (7, 8),     // RDP tile descriptors
+    (8, 16),    // RDP per-piece buffers
+    (9, 2048),  // VI line buffer
+    (10, 64),   // PI DMA buffer
+    (11, 64),   // SI PIF RAM
+    (12, 64),   // RDP texture results
+    (13, 37),   // CP1 state and registered cache outputs
+    (14, 2048), // I-cache low half, data and both tag arrays
+    (15, 2048), // I-cache high half
 ];
 
 /// The index in [`MEMS`] of RSP IMEM, which holds the spin loop the
@@ -257,7 +255,7 @@ impl Ports {
 type Sample = Vec<Logic>;
 
 /// Reads the whole writable state: the scalar vector and every memory,
-/// each read combinationally with `pause` high and no clock stepped.
+/// with `pause` high. The cache arrays have clocked read ports.
 fn save(console: &mut Console<'_>, p: &Ports) -> (Logic, Vec<Vec<Logic>>) {
     let vector = console.sim.get(p.ss_o);
     let mut images = Vec::new();
@@ -266,6 +264,10 @@ fn save(console: &mut Console<'_>, p: &Ports) -> (Logic, Vec<Vec<Logic>>) {
         let image = (0..depth)
             .map(|a| {
                 console.sim.set(p.mem_addr, Logic::from_u64(a, 11));
+                if sel >= 14 {
+                    // Clocked read, borrowing the normal cache ports.
+                    console.sim.step();
+                }
                 console.sim.get(p.mem_rd)
             })
             .collect();
@@ -451,4 +453,101 @@ fn the_whole_console_saves_runs_restores_and_replays() {
         MEMS.iter().map(|(_, d)| d).sum::<u64>(),
         rdram.len()
     );
+}
+
+/// A second console starts with cold caches, an empty register file and
+/// an idle divider. Neither the loop nor its dirty data is copied to the
+/// second console's RDRAM. Everything it retires must come from the image.
+#[test]
+fn a_cached_loop_resumes_mid_divide_on_a_fresh_console() {
+    if !example() {
+        return;
+    }
+    let design = elaborate_top(
+        &core_sources(),
+        "n64_core",
+        &[
+            ("SS_ENABLE", "1".to_owned()),
+            ("CACHE", "1".to_owned()),
+            ("FPU", "1".to_owned()),
+            ("CPU_BYPASS", "2".to_owned()),
+        ],
+    );
+    let body = "
+main:   li    t0, 0x80001FFC
+        li    t1, 0x12345678
+        li    t2, 0x3F800000
+        mtc1  t2, f2
+        li    t2, 0x40400000
+        mtc1  t2, f4
+        li    t2, 1
+        ctc1  t2, 31
+again:  sw    t1, 0(t0)
+        div.s f6, f2, f4
+        mfc1  t3, f6
+        lw    t1, 0(t0)
+        cfc1  t4, 31
+        b     again
+        addiu t1, t1, 1
+";
+    let program = assemble(&format!("{PRELUDE}\n{body}"), ENTRY, &[]).expect("cached loop");
+    let rom = rom_image(ENTRY, &program);
+    let stub = boot_stub(u32::try_from(program.words.len() * 4).expect("small"));
+    let sdram = n64_bench::sdram_design();
+    let mut source = Console::new(&design, &sdram, &stub, &rom, Setup::default());
+    let p = Ports::of(&source);
+    let store = u64::from(program.symbol("again")) | 0xFFFF_FFFF_0000_0000;
+    let mut stores = 0;
+    let mut at_store = false;
+    source.run_until(200_000, "third store", |c| {
+        let now = c.last.is_some_and(|s| s.pc == store);
+        if now && !at_store {
+            stores += 1;
+        }
+        at_store = now;
+        stores == 3
+    });
+    for _ in 0..21 {
+        source.clock();
+    }
+    assert_eq!(source.traps, 0);
+    assert_ne!(source.rdram_word(0x1ffc), 0x1234_567a);
+    source.input("pause", 1);
+    let (vector, images) = save(&mut source, &p);
+    assert_eq!(vector.width(), 11174);
+    assert_eq!(images[13][32].slice(123, 120).to_u64(), Some(4), "F_DIV");
+    assert_eq!(
+        images[14][511].slice(106, 105).to_u64(),
+        Some(3),
+        "valid dirty line"
+    );
+    assert_eq!(images[14][2047].slice(63, 32).to_u64(), Some(0x1234_567a));
+    assert_eq!(images[13][2].to_u64(), Some(0x3f80_0000));
+    source.input("pause", 0);
+    let expected = record(&mut source, &p, 600, true);
+    let wrote = |reg: u64, data: u64| {
+        expected.iter().any(|s| {
+            s[0].to_u64() == Some(1) && s[2].to_u64() == Some(reg) && s[3].to_u64() == Some(data)
+        })
+    };
+    assert!(wrote(9, 0x1234_567a), "the dirty data word was loaded");
+    assert!(wrote(11, 0x3eaa_aaaa), "1/3 rounded toward zero");
+    assert!(wrote(12, 0x1005), "inexact cause and flag, rounding mode 1");
+
+    let mut dest = Console::new(&design, &sdram, &stub, &[], Setup::default());
+    let q = Ports::of(&dest);
+    restore(&mut dest, &q, &vector, &images);
+    dest.input("pause", 1);
+    let (back, memories) = save(&mut dest, &q);
+    assert_eq!(back, vector);
+    for (bank, (a, b)) in memories.iter().zip(&images).enumerate() {
+        for (addr, (actual, want)) in a.iter().zip(b).enumerate() {
+            assert_eq!(actual, want, "bank {bank}, word {addr}");
+        }
+    }
+    dest.input("pause", 0);
+    let actual = record(&mut dest, &q, 600, true);
+    for (cycle, (a, b)) in actual.iter().zip(&expected).enumerate() {
+        assert_eq!(a, b, "clock {cycle} after restore");
+    }
 }

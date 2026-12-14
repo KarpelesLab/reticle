@@ -72,13 +72,15 @@
 //   that was the simple thing. The cycle counts are this unit's own and
 //   are not the part's. FCR0 reads A00 and the other control registers
 //   read zero.
-module vr4300_fpu (
+module vr4300_fpu #(
+    parameter SS_ENABLE = 0
+) (
     input  wire        clk,
     input  wire        rst_n,
     // Clock enable: low holds every flip-flop and register here, so the
     // core's `ce` pauses the operation in flight with its state preserved.
     // The register file keeps its single-write-port shape under it. This
-    // unit's state is not part of the save-state (see vr4300.v's note).
+    // unit's state is accessible through the save port while paused.
     input  wire        ce,
 
     input  wire [31:0] ir,
@@ -96,7 +98,14 @@ module vr4300_fpu (
     output wire [63:0] rd_val,
     output wire [31:0] st_word,
     output wire [63:0] st_long,
-    output wire        cond
+    output wire        cond,
+
+    // With ce low, words 0..31 hold the physical registers (independent
+    // of Status.FR), 32..35 the control and work registers.
+    input  wire [5:0]   ss_addr,
+    input  wire         ss_we,
+    input  wire [127:0] ss_wd,
+    output wire [127:0] ss_rd
 );
     localparam [3:0] F_IDLE  = 4'd0;
     localparam [3:0] F_ALIGN = 4'd1;
@@ -387,9 +396,29 @@ module vr4300_fpu (
     wire        fgr_we = mv_we | res_we;
     wire [4:0]  fgr_wa = mv_we ? a_idx : fd;
     wire [63:0] fgr_wd = mv_we ? mv_data : k_res;
+    wire save_wr = (SS_ENABLE != 0) && !ce && ss_we;
+    wire save_fgr = save_wr && !ss_addr[5];
+    wire [4:0] write_addr = save_fgr ? ss_addr[4:0] : fgr_wa;
     always @(posedge clk) begin
-        if (ce && fgr_we) fgr[fgr_wa] <= fgr_wd;
+        if (save_fgr || (ce && fgr_we))
+            fgr[write_addr] <= save_fgr ? ss_wd[63:0] : fgr_wd;
     end
+
+    // Keep the operands, partial remainder and pending writeback as
+    // well as FCSR. The save boundary can split a divide or square root.
+    wire [123:0] control = {state, c_fs, c_c, c_cause, c_en, c_fl, c_rm,
+                            x_s, x_x, x_m, r_s, r_x, sticky, t_s,
+                            i_word, i_rm, cnt, low8};
+    wire [122:0] operand = {y_s, y_x, y_m, sh};
+    wire [121:0] partial = {mag, rem};
+    wire [74:0] result = {k_res, k_flags, k_apply, k_wr, k_cw, k_c, k_ctc};
+    assign ss_rd = (SS_ENABLE == 0) ? 128'd0
+                 : !ss_addr[5] ? {64'd0, fgr[ss_addr[4:0]]}
+                 : ss_addr == 6'd32 ? {4'd0, control}
+                 : ss_addr == 6'd33 ? {5'd0, operand}
+                 : ss_addr == 6'd34 ? {6'd0, partial}
+                 : ss_addr == 6'd35 ? {53'd0, result}
+                 : 128'd0;
 
     // An operation that is finished the moment it is classified.
     task finish;
@@ -438,6 +467,16 @@ module vr4300_fpu (
             k_cw    <= 1'b0;
             k_c     <= 1'b0;
             k_ctc   <= 1'b0;
+        end else if (save_wr) begin
+            case (ss_addr)
+                6'd32: {state, c_fs, c_c, c_cause, c_en, c_fl, c_rm,
+                        x_s, x_x, x_m, r_s, r_x, sticky, t_s,
+                        i_word, i_rm, cnt, low8} <= ss_wd[123:0];
+                6'd33: {y_s, y_x, y_m, sh} <= ss_wd[122:0];
+                6'd34: {mag, rem} <= ss_wd[121:0];
+                6'd35: {k_res, k_flags, k_apply, k_wr, k_cw, k_c, k_ctc} <= ss_wd[74:0];
+                default: ;
+            endcase
         end else if (ce) begin
             case (state)
                 F_IDLE: if (start) begin

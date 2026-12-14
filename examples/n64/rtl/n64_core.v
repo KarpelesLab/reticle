@@ -403,6 +403,13 @@ module n64_core #(
     //   10 PI DMA buffer                (64 x 16)
     //   11 SI PIF RAM                   (64 x 8)
     //   12 RDP texture results          (64 x 34)
+    //   13 CP1 registers and work       (32 x 64, 4 x 128), then
+    //      cache read registers         (1 x 107, address 36)
+    //   14 I-cache low half + D-cache   (2048 x 64, tags in [106:64]
+    //                                    on the first 512 words)
+    //   15 I-cache high half            (2048 x 32)
+    // Regions 14 and 15 use synchronous reads. With pause high, hold
+    // the selector and address through one rising edge before sampling.
     //
     // The immutable boot ROM and cartridge image are not here, and the
     // external RDRAM is streamed over the SDRAM bus by the board, not
@@ -582,6 +589,7 @@ module n64_core #(
     assign ss_o[SS_SI    +: SS_SI_W]    = si_ss_o;
 
     // The addressed read-back: the selected memory's word, zero-extended.
+    wire [127:0] cpu_aux_rd;
     assign ss_mem_rd =
           (ss_mem_sel == 4'd0)  ? {64'd0,  gpr_save_dout}
         : (ss_mem_sel == 4'd1)  ? {34'd0,  tlb_save_dout}
@@ -596,7 +604,7 @@ module n64_core #(
         : (ss_mem_sel == 4'd10) ? {112'd0, pi_buf_rd}
         : (ss_mem_sel == 4'd11) ? {120'd0, si_pif_rd}
         : (ss_mem_sel == 4'd12) ? {94'd0, rdp_tex_rd}
-        :                         128'd0;
+        :                         cpu_aux_rd;
     // ------------------------------------------------------------------
     // Reset and time
     // ------------------------------------------------------------------
@@ -709,7 +717,10 @@ module n64_core #(
         .gpr_save_addr(ss_mem_addr[4:0]), .gpr_save_we(ss_we_gpr),
         .gpr_save_din(ss_wd_g[63:0]), .gpr_save_dout(gpr_save_dout),
         .tlb_save_addr(ss_mem_addr[4:0]), .tlb_save_we(ss_we_tlb),
-        .tlb_save_din(ss_wd_g[93:0]), .tlb_save_dout(tlb_save_dout)
+        .tlb_save_din(ss_wd_g[93:0]), .tlb_save_dout(tlb_save_dout),
+        .aux_save_bank(ss_frozen && ss_mem_sel >= 4'd13 ? ss_mem_sel[1:0] : 2'd0),
+        .aux_save_addr(ss_mem_addr), .aux_save_we(mem_we),
+        .aux_save_din(ss_wd_g), .aux_save_dout(cpu_aux_rd)
     );
 
     // ------------------------------------------------------------------
