@@ -1079,8 +1079,15 @@ module rv64imac #(
     wire       d_guess = (BRANCH_PRED == 2) ? bht_rd[1]
                        : (BRANCH_PRED == 1) ? d_imm[31]
                        :                      1'b0;
-    wire d_pred = (BRANCH_PRED != 0) & d_legal & (has_c | ~d_bt[0])
-                & (d_is_jal | (d_is_branch & d_guess));
+    // `d_legal`'s own terms for JAL and a branch, which are all of it
+    // that matters here (the opcodes are exclusive): `d_legal` itself
+    // feeds X's registers and the register file's read, and the placer
+    // put it by them, so that the prediction crossed to X and back on its
+    // way to the fetch's enables (the cached build's latest path, out of
+    // `q_data` into `f_pc`'s enable).
+    wire d_pred_ok = ~d_fault & ~(d_c & c_illegal)
+                   & (d_is_jal | (d_is_branch & (d_f3 != 3'b010) & (d_f3 != 3'b011) & d_guess));
+    wire d_pred = (BRANCH_PRED != 0) & d_pred_ok & (has_c | ~d_bt[0]);
     assign d_redirect_f = d_go_f & d_pred;
 
     // -----------------------------------------------------------------
