@@ -137,8 +137,10 @@ module vr4300_muldiv #(
     wire [31:0] pp0 = mcand_r[23:0]  * mbyte;
     wire [31:0] pp1 = mcand_r[47:24] * mbyte;
     wire [23:0] pp2 = mcand_r[63:48] * mbyte;
-    wire [71:0] partial = {40'd0, pp0} + {16'd0, pp1, 24'd0} + {pp2, 48'd0};
-    wire [71:0] mul_sum = {8'd0, hi_r} + partial;
+    // The low and high products occupy disjoint lanes. Concatenate
+    // them as in the FPU, leaving one three-input add per byte.
+    wire [71:0] pp02 = {pp2, 16'd0, pp0};
+    wire [71:0] mul_sum = {8'd0, hi_r} + {16'd0, pp1, 24'd0} + pp02;
 
     // One quotient bit: the remainder takes the dividend's next bit and
     // gives up the divisor if it can.

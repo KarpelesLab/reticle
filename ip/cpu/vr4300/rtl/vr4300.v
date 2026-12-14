@@ -1164,7 +1164,11 @@ module vr4300 #(
     // The TLB is searched for the address in hand, or for EntryHi, in
     // the state before TLB — FETCH or MEM finding it needs a
     // translation, EXEC decoding TLBP — and answers in TLB.
-    wire        probing  = in_exec & d_tlbp;
+    // Only TLBP consumes a lookup started in an execute state. Offer
+    // EntryHi throughout execute so decode does not feed every entry.
+    wire [28:0] lookup = state == S_FETCH ? {fpc[63:62], fpc[39:13]}
+                       : state == S_MEM   ? {maddr[63:62], maddr[39:13]}
+                       :                    {ehi_r, ehi_vpn2};
     wire        tlb_we;
     wire [4:0]  tlb_widx;
     wire        tlb_hit;
@@ -1203,8 +1207,8 @@ module vr4300 #(
         .wg        (entrylo0[0] & entrylo1[0]),
         .wlo0      (entrylo0[25:1]),
         .wlo1      (entrylo1[25:1]),
-        .lr        (probing ? ehi_r    : xva[63:62]),
-        .lvpn2     (probing ? ehi_vpn2 : xva[39:13]),
+        .lr        (lookup[28:27]),
+        .lvpn2     (lookup[26:0]),
         .lasid     (ehi_asid),
         .hit       (tlb_hit),
         .hidx      (tlb_hidx),
