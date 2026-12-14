@@ -1,9 +1,9 @@
 # n64_rdram — the Nintendo 64's RDRAM, on SDRAM, and the RI registers
 
-The console's memory as everything in the console sees it: one port per
-client, arbitrated by fixed priority onto one client port of
-[`sdram_burst`](../sdram_burst), with the RDRAM Interface's eight
-registers beside it. It is step 3 of [`docs/n64.md`](../../../docs/n64.md),
+Each client has one port to the console's memory. The arbiter shares
+one [`sdram_burst`](../sdram_burst) port among these clients by priority,
+with optional CPU aging. The RDRAM Interface's eight registers sit
+beside it. It is step 3 of [`docs/n64.md`](../../../docs/n64.md),
 and the port is that page's §3.3.
 
 **The ninth bit of each byte is stored, for the ports that are told
@@ -78,6 +78,7 @@ And two things are the console's and not the SDRAM's:
 | parameter | default | |
 |---|---|---|
 | `NPORTS` | 7 | clients; port 0 has the highest priority |
+| `CPU_BYPASS` | 0 | fixed priority by default, or 1 to 3 competing grants before the last port moves ahead of ports 2 through `NPORTS-2` |
 | `EXPANSION` | 1 | 1 is 8 MiB, the console with an Expansion Pak; 0 is 4 MiB |
 | `SDRAM_BASE` | 0 | where RDRAM's word 0 is in the SDRAM |
 | `NINTH_WR` | 0 | the ports that write the ninth bits, a bit a port |
@@ -88,9 +89,26 @@ And two things are the console's and not the SDRAM's:
 
 All clients share one SDRAM port. Its controller executes commands in
 order, so a read granted after a write sees the write, whoever made
-each. The arbiter grants the lowest-numbered port that is asking. In
-the console that gives VI first choice, followed by AI, RDP, RSP, PI,
+each. By default the lowest-numbered requesting port wins. In the
+console that gives VI first choice, followed by AI, RDP, RSP, PI,
 SI and the processor. Commands already accepted keep their place.
+
+With `CPU_BYPASS` set to 1, 2 or 3, a waiting processor takes priority
+over RDP, RSP, PI and SI once that many of their commands have been
+accepted. VI and AI keep priority and their grants leave the count
+unchanged. A transaction with a coverage burst counts once. Stalls
+and declined grants cost nothing. The count resets when the CPU wins
+or drops its request. This bounds the number of competing commands,
+while the wait in clocks still depends on burst lengths, VI and AI
+traffic and SDRAM availability. The count occupies the top two bits of
+the save state, expanding it from `NPORTS + 247` to `NPORTS + 249` bits.
+
+This option also lets the arbiter choose the next owner on the clock
+that SDRAM accepts the current read command or final write beat. A
+coverage transfer and its data stay together. With a ready controller,
+sustained requests and room for replies, plain reads can be granted
+every two clocks and single-word writes every three. The default
+setting keeps the separate selection clock.
 
 The arbiter can queue three SDRAM reads. A tag for each records
 the receiving port, whether this burst carries coverage or data,
@@ -107,6 +125,11 @@ when only plain reads could overlap. The same wait is now 45 clocks.
 `a_full_read_queue_limits_commands_and_routes_back_to_back_results`
 checks that a fourth command waits and that replies go to the right
 ports when there is no gap between bursts.
+
+In `a_stream_of_bursts_leaves_room_for_the_processor`, the processor
+reads one word while port 2 requests twelve 16-word reads in the same
+row. The word takes 212 clocks with fixed priority and 52 clocks with
+`CPU_BYPASS=2` in the SDRAM model.
 
 ## What is not there
 
@@ -266,6 +289,10 @@ latency 2, against the datasheet model.
 |---|---|---|
 | `clients_read_back_what_was_written` | a word stored in the wrong place, a byte enable on the wrong byte, a port given another's data or a wrong `rd_last`, over 360 random bursts with stalls from three clients at once; a word's bytes in the wrong order in the SDRAM; any command that breaks the datasheet at this clock | what the traffic does not provoke; a misreading of the datasheet the model shares with the controller |
 | `the_lowest_numbered_port_is_served_first` | the arbiter's order, including the processor's port being last | starvation over a long run, which fixed priority allows by design |
+| `a_stream_of_bursts_leaves_room_for_the_processor` | delayed CPU service behind a sustained stream of 16-word reads with `CPU_BYPASS=2` | latency with VI and AI active |
+| `cpu_aging_preserves_video_and_audio_priority` | lost deadline priority at each limit, an idle clock between plain reads or a reply routed to the new owner | a full controller queue |
+| `cpu_aging_counts_accepted_commands_and_survives_restore` | credit for a stall, declined grant or withdrawn request, or a count lost on restore | restore during a coverage transfer |
+| `the_last_write_beat_can_select_the_next_owner` | a premature or late grant with stalls on the last data or coverage word | ordering within a burst |
 | `the_processors_word_goes_in_big_end_first` | `n64_rdram_cpu`'s byte order and each byte enable alone | |
 | `a_cache_line_is_one_transaction` | a line that is not one command of `2 * len + 1`, a word of it in the wrong place or order, either way, a line that runs past its last word, and a command opened for memory beyond the port | whether the bench drives `len`, the address and the data as `vr4300` does: it imitates the processor's README, and the console's tests are where the two meet |
 | `above_eight_megabytes_nothing_answers` | the processor's unmapped range and `RI_ERROR`'s Over | the non-zero words a console returns there |
@@ -274,7 +301,8 @@ latency 2, against the datasheet model.
 | `a_repeated_write_is_the_run_the_executor_writes` | MI's repeat mode, with `n64_mi` beside the bridge: 660 stores — a byte, a halfword, a word and a doubleword at every offset of a doubleword pair, at eleven counts, in the middle of 2 KiB and across its end — each made on the executor too and the 6 KiB around it compared, every word; MI_MODE read armed before and used up after; a store beyond the port and a read leaving it armed | what the executor has wrong, which only the ROM's five tests stand against; the three things the section above lists as chosen |
 | `the_ninth_bits_are_stored_for_the_ports_that_have_them` | the ninth bits lost, or kept for the wrong word or byte; a port that should not see or write them doing so; a write by such a port or by the processor disturbing them; the pair of a word written one byte at a time; a burst from an odd word; where each pair is in the SDRAM, by value | whether a console keeps the bits when the processor writes a word; what the RDP puts in them |
 
-`clients_read_back_what_was_written` now sends all eighteen bits from
+`clients_read_back_what_was_written` runs with both fixed priority and
+`CPU_BYPASS=2`. It sends all eighteen bits from
 all three clients, of which one writes and reads the ninth bits, one
 reads them and one has neither, and checks every pair against the
 ninth region afterwards.

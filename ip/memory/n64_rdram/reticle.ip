@@ -1,7 +1,7 @@
 # n64_rdram: the Nintendo 64's RDRAM as its clients see it, and the RI's
-# registers. `n64_rdram` arbitrates the console's clients, by fixed
-# priority, onto one client port of `sdram_burst`, which it does not
-# instantiate: the console does, and wires the `m_*` side to it.
+# registers. `n64_rdram` arbitrates the console's clients by priority
+# with optional CPU aging. The console wires the `m_*` side to one
+# client port of `sdram_burst`.
 # `n64_rdram_cpu` is the processor's side: one 32-bit word of `vr4300`'s
 # bus as one two-word transaction on a port, and one write as a run of
 # them when MI's repeat mode is armed.
@@ -12,7 +12,7 @@
 name n64_rdram
 version 0.1.0
 license MIT
-description "Nintendo 64 RDRAM on SDRAM: the console's clients arbitrated by fixed priority onto one sdram_burst port, big-endian sixteen-bit words, 4 or 8 MiB, with the RI registers; the ninth bits stored a byte a word for the ports that have them"
+description "Nintendo 64 RDRAM on SDRAM with priority arbitration and optional CPU aging, big-endian sixteen-bit words, 4 or 8 MiB, RI registers and per-port ninth bits"
 
 top n64_rdram
 target xc7
@@ -21,6 +21,7 @@ source rtl/n64_rdram.v
 source rtl/n64_rdram_cpu.v
 
 param NPORTS int 7 1..8
+param CPU_BYPASS int 0 0..3
 param EXPANSION int 1 0..1
 param SDRAM_BASE int 0 0..16777215
 param NINTH_WR int 0 0..255

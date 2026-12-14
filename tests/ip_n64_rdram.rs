@@ -63,7 +63,8 @@ fn w16(word: u32) -> u16 {
 /// fourth port, and the controller under it.
 const BENCH: &str = "
 module n64_rdram_tb #(
-    parameter EXPANSION = 1
+    parameter EXPANSION = 1,
+    parameter CPU_BYPASS = 0
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -136,7 +137,10 @@ module n64_rdram_tb #(
     // Port 0 writes and reads the ninth bits, as the RDP does; port 1
     // only reads them, as the VI does; port 2 and the processor have
     // neither.
-    n64_rdram #(.NPORTS(4), .EXPANSION(EXPANSION), .NINTH_WR(1), .NINTH_RD(3)) dut (
+    n64_rdram #(
+        .NPORTS(4), .EXPANSION(EXPANSION), .NINTH_WR(1), .NINTH_RD(3),
+        .CPU_BYPASS(CPU_BYPASS)
+    ) dut (
         .clk(clk), .rst_n(rst_n),
         .cmd_valid({c_cmd_valid, cmd_valid}), .cmd_ready(a_cmd_ready),
         .cmd_we({c_cmd_we, cmd_we}), .cmd_addr({c_cmd_addr, cmd_addr}),
@@ -200,7 +204,7 @@ module n64_rdram_tb #(
 endmodule
 ";
 
-fn bench_design(expansion: bool) -> Design {
+fn bench_design(expansion: bool, cpu_bypass: u32) -> Design {
     let mut sources = n64_bench::package("ip/memory/n64_rdram");
     sources.extend(n64_bench::package("ip/bus/n64_mi"));
     sources.push(n64_bench::file("ip/memory/sdram_burst/rtl/sdram_burst.v"));
@@ -208,18 +212,21 @@ fn bench_design(expansion: bool) -> Design {
     n64_bench::elaborate_top(
         &sources,
         "n64_rdram_tb",
-        &[("EXPANSION", u32::from(expansion).to_string())],
+        &[
+            ("EXPANSION", u32::from(expansion).to_string()),
+            ("CPU_BYPASS", cpu_bypass.to_string()),
+        ],
     )
 }
 
 fn design8() -> &'static Design {
     static DESIGN: OnceLock<Design> = OnceLock::new();
-    DESIGN.get_or_init(|| bench_design(true))
+    DESIGN.get_or_init(|| bench_design(true, 0))
 }
 
 fn design4() -> &'static Design {
     static DESIGN: OnceLock<Design> = OnceLock::new();
-    DESIGN.get_or_init(|| bench_design(false))
+    DESIGN.get_or_init(|| bench_design(false, 0))
 }
 
 struct Rng(u64);
@@ -835,7 +842,12 @@ fn read_req(addr: u32, words: u32) -> Req {
 
 #[test]
 fn clients_read_back_what_was_written() {
-    let mut b = Bench::new(design8(), true, 0xC0FF_EE11);
+    check_random_bursts(design8());
+    check_random_bursts(&bench_design(true, 2));
+}
+
+fn check_random_bursts(design: &Design) {
+    let mut b = Bench::new(design, true, 0xC0FF_EE11);
     // A few rows, in several SDRAM banks and at both ends of the
     // console's memory, so that rows are opened and closed.
     let rows: [u32; 6] = [
@@ -930,6 +942,36 @@ fn the_lowest_numbered_port_is_served_first() {
     );
     println!("the processor waited {waited} clocks behind three bursts of eight");
     b.check();
+}
+
+/// A processor word and a steady stream of sixteen-word bursts compete
+/// on the same SDRAM bank. Check both the CPU latency and all the data.
+#[test]
+fn a_stream_of_bursts_leaves_room_for_the_processor() {
+    let aged = bench_design(true, 2);
+    let run = |design| {
+        let mut b = Bench::new(design, true, 5);
+        for i in 0..12 {
+            b.clients[2].pending.push_back(read_req(0x100 + 16 * i, 16));
+        }
+        let start = b.cycle;
+        let word = b.cpu(false, 0x200, 0, 0);
+        let waited = b.cycle - start;
+        assert_eq!(
+            word,
+            (u32::from(b.held(0x100)) << 16) | u32::from(b.held(0x101))
+        );
+        b.drain(20_000);
+        assert_eq!(b.grants, vec![2; 12]);
+        b.check();
+        waited
+    };
+    let fixed_wait = run(design8());
+    let aged_wait = run(&aged);
+    println!(
+        "CPU read amid twelve bursts of sixteen words took {fixed_wait} clocks with fixed priority and {aged_wait} with CPU_BYPASS=2"
+    );
+    assert!(aged_wait * 2 < fixed_wait);
 }
 
 #[test]
@@ -1446,7 +1488,7 @@ struct RdNets {
 }
 
 impl<'d> Rd<'d> {
-    fn new(design: &'d Design) -> Rd<'d> {
+    fn reset(design: &'d Design) -> Rd<'d> {
         let options = CompileOptions {
             zero_init: true,
             ..CompileOptions::default()
@@ -1474,9 +1516,7 @@ impl<'d> Rd<'d> {
             rdc: 0,
             nets,
         };
-        // Every top-level input to zero, then a read command on port 0
-        // held for the whole run: a read of eight words that also fetches
-        // the ninth bits. Reset is released after two edges.
+        // Zero the inputs and release reset after two edges.
         let names: Vec<String> = rd
             .sim
             .nets()
@@ -1495,6 +1535,11 @@ impl<'d> Rd<'d> {
         rd.sim.step();
         rd.sim.step();
         rd.set("rst_n", 1, 1);
+        rd
+    }
+
+    fn new(design: &'d Design) -> Rd<'d> {
+        let mut rd = Self::reset(design);
         // Port 0: a read of eight words at word 0x100, with the ninth
         // bits (cmd_nine bit 0). Held for the whole run, so when one read
         // ends the arbiter grants it again.
@@ -1583,6 +1628,170 @@ impl<'d> Rd<'d> {
 
     fn ss_o(&mut self) -> Logic {
         self.sim.get(self.nets.ss_o)
+    }
+}
+
+fn aged_design(bypass: u32) -> Design {
+    n64_bench::elaborate_top(
+        &n64_bench::package("ip/memory/n64_rdram"),
+        "n64_rdram",
+        &[
+            ("SS_ENABLE", "1".to_owned()),
+            ("NPORTS", "7".to_owned()),
+            ("NINTH_WR", "4".to_owned()),
+            ("CPU_BYPASS", bypass.to_string()),
+        ],
+    )
+}
+
+/// The CPU and RDP request continuously. Each accepted one-word read
+/// returns while the next grant is visible. VI and AI join precisely
+/// when the CPU reaches the limit, then the CPU starts over.
+#[test]
+fn cpu_aging_preserves_video_and_audio_priority() {
+    const CPU: u64 = 1 << 6;
+    const RDP: u64 = 1 << 2;
+    for limit in 1..=3 {
+        let design = aged_design(limit);
+        let mut r = Rd::reset(&design);
+        let net = |name: &str| r.sim.net(&format!("{}.{name}", r.sim.top_name())).unwrap();
+        let grant = net("cmd_ready");
+        let returning = net("rd_valid");
+        let mut previous = 0;
+        r.set("m_cmd_ready", 1, 1);
+        r.set("m_rd_last", 1, 1);
+        for expected in (0..limit)
+            .map(|_| RDP)
+            .chain([1, 2, CPU])
+            .chain((0..limit).map(|_| RDP))
+            .chain([CPU])
+        {
+            let deadlines = if expected == 1 { 3 } else { expected & 2 };
+            r.set("cmd_valid", 7, CPU | RDP | deadlines);
+            r.sim.step();
+            assert_eq!(r.u(grant), expected, "limit {limit}");
+            r.set("m_rd_valid", 1, u64::from(previous != 0));
+            r.sim.settle();
+            assert_eq!(r.u(returning), previous);
+            r.sim.step();
+            r.set("m_rd_valid", 1, 0);
+            assert_eq!(r.u(grant), 0);
+            assert_eq!(r.u(r.nets.m_cmd_valid), 1);
+            previous = expected;
+        }
+    }
+}
+
+/// Save a half-used allowance with an SDRAM command stalled. Restoring
+/// it must give the same next two grants. Withdrawing the CPU request
+/// must instead start a fresh allowance. A declined grant uses none.
+#[test]
+fn cpu_aging_counts_accepted_commands_and_survives_restore() {
+    const CPU: u64 = 1 << 6;
+    const DMA: u64 = 1 << 4;
+    let design = aged_design(2);
+    let mut r = Rd::reset(&design);
+    let grant = r
+        .sim
+        .net(&format!("{}.cmd_ready", r.sim.top_name()))
+        .unwrap();
+    r.set("cmd_valid", 7, CPU | DMA);
+    r.sim.step();
+    assert_eq!(r.u(grant), DMA);
+    r.set("cmd_valid", 7, CPU);
+    r.sim.step();
+    assert_eq!(r.u(r.nets.m_cmd_valid), 0);
+    r.set("cmd_valid", 7, CPU | DMA);
+    r.sim.step();
+    assert_eq!(r.u(grant), DMA);
+    r.sim.step();
+    for _ in 0..8 {
+        assert_eq!(r.u(r.nets.m_cmd_valid), 1);
+        assert_eq!(r.u(grant), 0);
+        r.sim.step();
+    }
+    let saved = r.ss_o();
+    assert_eq!(saved.width(), 256);
+    assert_eq!(field(&saved, 254, 2), 1);
+    // First run from the live state, then replay from the snapshot.
+    for _ in 0..2 {
+        r.set("m_cmd_ready", 1, 1);
+        for expected in [DMA, CPU] {
+            r.sim.step();
+            assert_eq!(r.u(grant), expected);
+            r.sim.step();
+        }
+        assert_eq!(field(&r.ss_o(), 254, 2), 0);
+        r.set("m_cmd_ready", 1, 0);
+        r.sim.set(r.nets.ss_i, saved.clone());
+        r.set("ss_we", 1, 1);
+        r.sim.step();
+        r.set("ss_we", 1, 0);
+        assert_eq!(r.ss_o(), saved);
+    }
+
+    // Withdraw the waiting request for one clock after restoring.
+    r.set("cmd_valid", 7, DMA);
+    r.sim.step();
+    r.set("cmd_valid", 7, CPU | DMA);
+    r.set("m_cmd_ready", 1, 1);
+    for expected in [DMA, DMA, CPU] {
+        r.sim.step();
+        assert_eq!(r.u(grant), expected);
+        r.sim.step();
+    }
+}
+
+/// With or without a coverage burst, an accepted write has exclusive
+/// use of the bus through its final beat. The CPU gets the next clock.
+#[test]
+fn the_last_write_beat_can_select_the_next_owner() {
+    const CPU: u64 = 1 << 6;
+    const RDP: u64 = 1 << 2;
+    let design = aged_design(1);
+    for coverage in [false, true] {
+        let mut r = Rd::reset(&design);
+        let net = |name: &str| r.sim.net(&format!("{}.{name}", r.sim.top_name())).unwrap();
+        let grant = net("cmd_ready");
+        let wr_valid = net("m_wr_valid");
+        let addr = net("m_cmd_addr");
+        r.set("cmd_valid", 7, CPU | RDP);
+        r.set("cmd_we", 7, RDP);
+        r.set("cmd_len", 28, 1 << 8);
+        r.set("cmd_nine", 7, if coverage { RDP } else { 0 });
+        r.set("m_cmd_ready", 1, 1);
+        r.sim.step();
+        assert_eq!(r.u(grant), RDP);
+        r.sim.step();
+        assert_eq!(r.u(r.nets.m_cmd_valid), 1);
+        r.sim.step();
+        r.set("wr_valid", 7, RDP);
+        r.set("m_wr_ready", 1, 1);
+        r.sim.step(); // first of two data words
+        assert_eq!(r.u(grant), 0);
+        r.set("wr_valid", 7, 0);
+        r.sim.step(); // producer stalls on the last word
+        assert_eq!(r.u(grant), 0);
+        r.set("wr_valid", 7, RDP);
+        r.set("m_wr_ready", 1, 0);
+        r.sim.step(); // consumer stalls on the last word
+        assert_eq!(r.u(grant), 0);
+        r.set("m_wr_ready", 1, 1);
+        r.sim.step();
+        if coverage {
+            assert_eq!(r.u(grant), 0);
+            assert_eq!(r.u(r.nets.m_cmd_valid), 1);
+            assert_eq!(r.u(addr), u64::from(NINTH_BASE));
+            r.set("wr_valid", 7, 0);
+            r.set("m_wr_ready", 1, 0);
+            r.sim.step();
+            assert_eq!(r.u(wr_valid), 1);
+            r.sim.step(); // stalled coverage beat
+            assert_eq!(r.u(grant), 0);
+            r.set("m_wr_ready", 1, 1);
+            r.sim.step();
+        }
+        assert_eq!(r.u(grant), CPU);
     }
 }
 

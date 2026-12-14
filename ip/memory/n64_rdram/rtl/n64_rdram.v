@@ -11,9 +11,9 @@
 //   packed vector.
 //
 //   The clients are arbitrated onto ONE client port of `sdram_burst`
-//   (the `m_*` side), by fixed priority: port 0 first. The console
-//   gives port 0 to the VI, which has a deadline, and the last port to
-//   the processor, which is the one client that can simply wait.
+//   (the `m_*` side). Lower numbered ports have priority. CPU_BYPASS
+//   lets the last port pass a stream of graphics requests after a
+//   bounded number of grants. Ports 0 and 1 (VI and AI) keep priority.
 //   Reads return independently of grants. Three tags track the
 //   outstanding bursts in order. A read of ninth bits and data uses
 //   two tags, one for each burst. All commands use one SDRAM port
@@ -98,7 +98,11 @@ module n64_rdram #(
     parameter LEN_BITS    = NPORTS * 4,
     parameter DATA_BITS   = NPORTS * 18,
     parameter BE_BITS     = NPORTS * 2,
-    parameter SS_ENABLE   = 0           // 1: wire up the save-state port
+    parameter SS_ENABLE   = 0,          // 1: wire up the save-state port
+    // 0: fixed priority. 1 to 3: allow this many non-deadline grants
+    // ahead of a waiting last port, and overlap arbitration with the
+    // end of a transfer. The last port is the CPU in the console.
+    parameter CPU_BYPASS  = 0
 ) (
     input  wire                 clk,
     input  wire                 rst_n,
@@ -162,17 +166,17 @@ module n64_rdram #(
     // state loads on the `ss_we` edge and stays at `ss_i`. Everything is
     // parameter-gated: with `SS_ENABLE` zero `ss_we` does nothing, so a
     // consumer that leaves it off pays nothing. Width is `NPORTS + 247`
-    // (save-state supports at most eight ports).
-    output wire [NPORTS+246:0]  ss_o,
-    input  wire [NPORTS+246:0]  ss_i,
+    // plus two age bits when CPU_BYPASS is enabled (up to eight ports).
+    output wire [NPORTS+246+((CPU_BYPASS != 0) ? 2 : 0):0] ss_o,
+    input  wire [NPORTS+246+((CPU_BYPASS != 0) ? 2 : 0):0] ss_i,
     input  wire                 ss_we
 );
     localparam PW = (NPORTS <= 2) ? 1 : $clog2(NPORTS);
 
     // Save-state layout, low field first. The variable-width fields (the
     // one-hot `grant`, `NPORTS` wide, and the granted port `who`, carried
-    // in a fixed three-bit slot) are at the bottom; everything above is
-    // fixed. `SS_W` must equal the port width `NPORTS + 247`.
+    // in a fixed three-bit slot) are at the bottom. The optional count
+    // of bypassed requests occupies the two high bits.
     localparam SS_GRANT   = 0;                  // grant        (NPORTS)
     localparam SS_WHO     = SS_GRANT + NPORTS;  // who, padded  (3)
     localparam SS_STATE   = SS_WHO + 3;         // state        (4)
@@ -198,7 +202,8 @@ module n64_rdram #(
     localparam SS_ERRACK  = SS_RILAT + 4;       // err_ack      (1)
     localparam SS_ERROVER = SS_ERRACK + 1;      // err_over     (1)
     localparam SS_READS   = SS_ERROVER + 1;     // tags, occupancy, coverage, position
-    localparam SS_W       = SS_READS + 61;       // NPORTS + 247
+    localparam SS_AGE     = SS_READS + 61;      // NPORTS + 247
+    localparam SS_W       = SS_AGE + ((CPU_BYPASS != 0) ? 2 : 0);
     wire ss_load = (SS_ENABLE != 0) & ss_we;
 
     localparam [3:0] S_IDLE  = 4'd0,   // nobody granted
@@ -242,7 +247,32 @@ module n64_rdram #(
     wire [4:0]        n_span = {1'b0, c_len} + {4'd0, c_addr[0]};
     wire [3:0]        n_len  = n_span[4:1];
 
-    // The highest-priority port that is asking.
+    // Count competing client commands accepted while the last port
+    // waits. A coverage burst belongs to its data command. Stalls,
+    // abandoned grants and service of the two deadline ports do not
+    // consume this allowance. Dropping a request forgets its age.
+    wire promote;
+    generate
+        if (CPU_BYPASS != 0) begin : g_age
+            reg [1:0] skipped;
+            assign ss_o[SS_AGE +: 2] = skipped;
+            assign promote = cmd_valid[NPORTS-1] && skipped == CPU_BYPASS;
+            always @(posedge clk or negedge rst_n) begin
+                if (!rst_n)
+                    skipped <= 2'd0;
+                else if (ss_load)
+                    skipped <= ss_i[SS_AGE +: 2];
+                else if (!cmd_valid[NPORTS-1] || grant[NPORTS-1])
+                    skipped <= 2'd0;
+                else if (state == S_GRANT && cmd_valid[who] && who >= 2 && !promote)
+                    skipped <= skipped + 2'd1;
+            end
+        end else begin : g_fixed
+            assign promote = 1'b0;
+        end
+    endgenerate
+
+    // The highest-priority eligible port.
     reg  [PW-1:0]     pick;
     reg               any;
     integer           i;
@@ -250,7 +280,7 @@ module n64_rdram #(
         pick = {PW{1'b0}};
         any  = 1'b0;
         for (i = NPORTS - 1; i >= 0; i = i - 1) begin
-            if (cmd_valid[i]) begin
+            if (cmd_valid[i] && (i < 2 || i == NPORTS - 1 || !promote)) begin
                 pick = i[PW-1:0];
                 any  = 1'b1;
             end
@@ -301,6 +331,14 @@ module n64_rdram #(
                                : g_wr_be;
 
     wire wr_take = (state == S_WR) ? m_wr_ready : (state == S_SINK);
+    // Select a new owner while the old one finishes. The registered
+    // grant is visible only after acceptance of a read command or the
+    // final write beat, including any second burst for the ninth bits.
+    wire finish_read = state == S_CMD && m_cmd_valid && m_cmd_ready && !c_we;
+    wire finish_write = m_wr_ready && left == 4'd0
+                     && (state == S_NWR || (state == S_WR && !c_nw && g_wr_valid));
+    wire arbitrate = state == S_IDLE || state == S_RD
+                  || (CPU_BYPASS != 0 && (finish_read || finish_write));
     wire rd_give = state == S_ZERO || (m_rd_valid && !first[OW+2]);
     wire rd_end = state == S_ZERO ? left == 4'd0 : m_rd_last;
     wire [PW-1:0] reader = state == S_ZERO ? who : first[PW-1:0];
@@ -428,13 +466,7 @@ module n64_rdram #(
         end else begin
             set_ack <= 1'b0;
             case (state)
-                S_IDLE, S_RD: begin
-                    if (any) begin
-                        who   <= pick;
-                        grant <= {{(NPORTS-1){1'b0}}, 1'b1} << pick;
-                        state <= S_GRANT;
-                    end
-                end
+                S_IDLE, S_RD: begin end
                 S_GRANT: begin
                     grant <= {NPORTS{1'b0}};
                     if (g_valid) begin
@@ -504,6 +536,11 @@ module n64_rdram #(
                 end
                 default: state <= S_IDLE;
             endcase
+            if (arbitrate && any) begin
+                who   <= pick;
+                grant <= {{(NPORTS-1){1'b0}}, 1'b1} << pick;
+                state <= S_GRANT;
+            end
         end
     end
 
