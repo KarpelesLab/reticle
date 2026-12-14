@@ -133,8 +133,8 @@ The default build runs the processor, RCP and SDRAM on **62.5 MHz**.
 
 A console has three rates — the processor's 93.75 MHz, the RCP's 62.5
 and a video clock. `docs/n64.md` §4 planned the first two from one PLL.
-A processor clock of 93.75 MHz leaves 10.667 ns per cycle, less than
-the longest path measured in the CPU timing harness below.
+A processor clock of 93.75 MHz leaves 10.667 ns per cycle. The processor
+and the console each need to meet their own clock period.
 
 A board can supply a separate, faster `cpu_clk` to `n64_core` with
 `CPU_ASYNC=1`, `CACHE=1` and `SS_ENABLE=0`. All other combinations use
@@ -149,9 +149,9 @@ The bridge queues one request for an entire cache line read. It queues
 each write beat separately, waiting for the console to accept the last
 beat before reporting completion. This also orders single-word I/O.
 The crossing adds latency to a miss. `tests/n64_cpu_link.rs` checks
-ordering, stalls, reset in flight and a processor accessing MI at a
-3:2 clock ratio in simulation. Check both clocks in the routed design
-before using it on a board.
+ordering, stalls, reset in flight, dirty evictions and a VI interrupt
+waking the processor through MI at a 3:2 clock ratio in simulation.
+Check both clocks in the routed design before using it on a board.
 
 **Checked on the CPU alone.** On 15 December 2026 the
 [`vr4300_timing`](../../testdata/ip/vr4300_timing.v) harness with FPU
@@ -165,6 +165,14 @@ a 10.667 ns constraint, placement effort 1 and seed 3. All 21,399 and
 the selected arcs matched the route and block RAM ties, and all frame
 ECCs checked. This measures one placement of the processor. The full
 console needs a separate timing check.
+
+On the same harness and device, Reticle `c8e8d913` routed the processor
+from `f773d340` at 10.72 ns. Giving floating-point arithmetic its own
+first operand read port brought the estimate down to **10.45 ns**.
+All 21,574 signals with readers routed, all frame ECCs checked and the
+decoded interconnect matched the route and block RAM ties. This trial
+changed only the FPU read ports relative to `f773d340`. The margin
+of 0.22 ns applies to that standalone placement.
 
 The earlier estimates of 68 and 82.6 MHz were for previous versions.
 At 82.6 MHz the longest path ran from the adder's overflow and trap

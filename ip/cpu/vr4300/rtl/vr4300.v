@@ -1241,9 +1241,8 @@ module vr4300 #(
     // -----------------------------------------------------------------
     // FETCH: what happens between instructions, and the fetch.
     // -----------------------------------------------------------------
-    // An access the core makes is answered by `a_ready` with `a_rdata`:
-    // the bus's own answer, or the cache's.
-    wire        a_ready;
+    // Fetches and data reads share the result from the bus or cache.
+    wire        fetch_ready, data_ready;
     wire [31:0] a_rdata;
     wire        c_idle;
     wire in_fetch = (state == S_FETCH);
@@ -1260,7 +1259,7 @@ module vr4300 #(
 
     // The peek: a word that cannot be read counts as none, and Cause.CE
     // is the coprocessor number of a COPz instruction, else zero.
-    wire        pk_take = peek & (f_bad | (f_go & a_ready));
+    wire        pk_take = peek & (f_bad | (f_go & fetch_ready));
     wire [31:0] pk_word = f_bad ? 32'd0 : a_rdata;
     wire [1:0]  pk_ce   = (pk_word[31:28] == 4'b0100) ? pk_word[27:26] : 2'd0;
 
@@ -1600,8 +1599,6 @@ module vr4300 #(
     reg [63:0] ex_val;
     always @(*) begin
         case (d_res)
-            R_ADD32: ex_val = {{32{sum[31]}}, sum[31:0]};
-            R_ADD64: ex_val = sum;
             R_AND:   ex_val = a & opb;
             R_OR:    ex_val = a | opb;
             R_XOR:   ex_val = a ^ opb;
@@ -1639,10 +1636,10 @@ module vr4300 #(
     wire commit_fp    = in_fp & fp_done & ~fp_fault;
     wire commit_md    = (state == S_MD) & md_done;
     wire commit_probe = (state == S_TLB) & (tlb_for == T_PROBE);
-    wire mem1_done    = m_bus1 & a_ready;
+    wire mem1_done    = m_bus1 & data_ready;
     wire commit_mem   = (m_ready & ~m_cop & m_sc_fail)
                       | (mem1_done & (~m_dword | m_skip2))
-                      | (in_mem2 & a_ready);
+                      | (in_mem2 & data_ready);
     wire commit_cop;
     wire retire       = (checked & ~xl_ok) | commit_exec | commit_md | commit_probe | commit_mem
                       | commit_fp | commit_cop;
@@ -1723,7 +1720,14 @@ module vr4300 #(
     // The state selects the load data before the cache answers.
     // Only the enable needs the hit or the memory acknowledgement.
     assign rf_wa = (in_mem | in_mem2) ? rt : ex_dest;
-    assign rf_wd = (in_mem | in_mem2) ? ld_val : ex_val;
+    // Form the other results while the carry propagates. Add and
+    // subtract select zero in ex_val and enter only at the last gate.
+    wire        from_mem = in_mem | in_mem2;
+    wire        add32 = !from_mem && d_res == R_ADD32;
+    wire        add64 = !from_mem && d_res == R_ADD64;
+    wire [63:0] other = from_mem ? ld_val : ex_val;
+    assign rf_wd = other | ({64{add64}} & sum)
+                         | ({64{add32}} & {{32{sum[31]}}, sum[31:0]});
 
     // -----------------------------------------------------------------
     // The caches (README.md, "The caches", has the manual's sections).
@@ -1892,7 +1896,10 @@ module vr4300 #(
     wire s_hit   = acc_hit & ~in_fetch & m_store & dt_ok & d_hit;
     wire d_cmiss = acc_hit & ~in_fetch & dt_ok & ~d_hit;
 
-    assign a_ready = acc_c ? (f_hit | l_hit | s_hit) : (bus_ready & c_idle);
+    // The cache tags are synchronous. Keep the instruction match off
+    // the data retirement path and the data match off the fetch path.
+    assign fetch_ready = acc_c ? f_hit : (bus_ready & c_idle);
+    assign data_ready  = acc_c ? (l_hit | s_hit) : (bus_ready & c_idle);
     assign a_rdata = ~acc_c ? bus_rdata : in_fetch ? ic_q : dc_q;
 
     // The CACHE instruction, once its address is translated (if it has
@@ -2349,8 +2356,8 @@ module vr4300 #(
                         state   <= S_TLB;
                         tlb_for <= T_FETCH;
                     end else if (f_go) begin
-                        fetch_busy <= ~a_ready;
-                        if (a_ready & ~peek) begin
+                        fetch_busy <= ~fetch_ready;
+                        if (fetch_ready & ~peek) begin
                             ir    <= a_rdata;
                             state <= S_EXEC;
                             xl_ok <= 1'b0;

@@ -147,24 +147,25 @@ module vr4300_fpu #(
     reg [1:0]  c_rm;        // FCSR 1:0
     wire [31:0] fcsr = {7'd0, c_fs, c_c, 5'd0, c_cause, c_en, c_fl, c_rm};
 
-    // One port reads the register a move, a load or a store names — `ft`
-    // for the loads and stores, `fs` for everything else — as Status.FR
-    // makes it; that is also the first operand of an operation. The
-    // other reads `ft` as it is.
+    // Moves, loads and stores read the register selected by Status.FR
+    // and the instruction, including the half preserved on a word write.
     wire        mem_op = (op != 6'd17);
     wire [4:0]  a_raw  = mem_op ? ft : fs;
     wire [4:0]  a_idx  = {a_raw[4:1], a_raw[0] & fr};
     wire        a_hi   = ~fr & a_raw[0];
-    wire [63:0] ra     = fgr[a_idx];
+    // Arithmetic always reads fs. Keep the load/store selection off
+    // the register-to-classification and magnitude comparison paths.
+    wire [63:0] ra     = fgr[{fs[4:1], fs[0] & fr}];
+    wire [63:0] old    = fgr[a_idx];
     wire [63:0] rb     = fgr[ft];
-    wire [31:0] a_word = a_hi ? ra[63:32] : ra[31:0];
+    wire [31:0] a_word = a_hi ? old[63:32] : old[31:0];
 
     assign rd_val  = (rs == 5'd0) ? {{32{a_word[31]}}, a_word}
-                   : (rs == 5'd1) ? ra
+                   : (rs == 5'd1) ? old
                    : (fs == 5'd0) ? 64'h0000_0000_0000_0A00
                    : (fs == 5'd31) ? {32'd0, fcsr} : 64'd0;
     assign st_word = a_word;
-    assign st_long = ra;
+    assign st_long = old;
     assign cond    = c_c;
 
     // -----------------------------------------------------------------
@@ -396,7 +397,7 @@ module vr4300_fpu #(
     wire        mv_word = mem_op ? ~ld_dword : (rs == 5'd4);
     wire [63:0] mv_src  = mem_op ? ld_data : gpr;
     wire [63:0] mv_data = ~mv_word ? mv_src
-                        : a_hi ? {mv_src[31:0], ra[31:0]} : {ra[63:32], mv_src[31:0]};
+                        : a_hi ? {mv_src[31:0], old[31:0]} : {old[63:32], mv_src[31:0]};
     wire        mv_we   = ld_we | (start & (state == F_IDLE) & ((rs == 5'd4) | (rs == 5'd5)));
 
     wire        res_we  = in_done & k_wr & ~f_fault;
