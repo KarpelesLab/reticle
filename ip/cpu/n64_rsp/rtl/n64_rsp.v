@@ -107,7 +107,9 @@
 //   does (it does not: the processor wins and the RSP's access is lost);
 //   here the processor waits.
 module n64_rsp #(
-    parameter SS_ENABLE = 0
+    parameter SS_ENABLE = 0,
+    // Use clocked snapshot reads for the large on-chip RAMs.
+    parameter SS_SYNC = 0
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -181,7 +183,8 @@ module n64_rsp #(
     // word-addressed exactly as the processor's register port sees them
     // (DMEM's sixteen byte lanes gathered into the 32-bit word index its
     // low two bits choose); the two register files by register number.
-    // Every `ss_*_rd`/`ss_*_dout` is a combinational read, so a save is
+    // With SS_SYNC, IMEM and DMEM reads use one pause clock. Otherwise
+    // every `ss_*_rd`/`ss_*_dout` is combinational, so a save is
     // one settle and no clock; every write lands on an `ss_*_we` edge.
     input  wire [9:0]    ss_imem_addr,
     input  wire          ss_imem_we,
@@ -297,7 +300,19 @@ module n64_rsp #(
     // lanes below the first byte's taking the next line.
     // -----------------------------------------------------------------
     reg  [31:0] imem [0:1023];
-    reg  [31:0] im_q;
+    // During a pause the read ports can scan memory while a separate
+    // register holds the prefetched instruction and vector of data.
+    // The first edge after resume consumes those saved outputs.
+    reg         load_q;
+    reg [159:0] port_q;
+    always @(posedge clk) begin
+        load_q <= ss_load;
+        if (ss_load) port_q <= {ss_i[SS_IM +: 32], ss_i[SS_DM +: 128]};
+    end
+    wire replay_q = (SS_ENABLE != 0) && load_q;
+    wire scan = (SS_SYNC != 0) && ss_load;
+    reg  [31:0] im_raw;
+    wire [31:0] im_q = replay_q ? port_q[159:128] : im_raw;
     wire [9:0]  im_addr;
     wire        im_we;
     wire [31:0] im_wd;
@@ -313,15 +328,10 @@ module n64_rsp #(
     wire [31:0] im_wd_mx = im_ss_wr ? ss_imem_wd   : im_wd;
     always @(posedge clk) begin
         if (im_we_mx) imem[im_aw_mx] <= im_wd_mx;
-        // On a commit the address already points past im_q. Reading
-        // it again on restore would skip the prefetched instruction.
-        if (ss_load) im_q <= ss_i[SS_IM +: 32];
-        else         im_q <= imem[im_addr];
+        im_raw <= imem[scan ? ss_imem_addr : im_addr];
     end
-    // The read is behind the same gate: with SS_ENABLE zero the
-    // `imem[...]` read vanishes, so IMEM keeps only its clocked read. An
-    // asynchronous read port would force it to flip-flops even unused.
-    assign ss_imem_rd = (SS_ENABLE != 0) ? imem[ss_imem_addr] : 32'd0;
+    assign ss_imem_rd = (SS_ENABLE == 0) ? 32'd0
+                      : (SS_SYNC != 0) ? im_raw : imem[ss_imem_addr];
 
     wire [127:0] dl_addr;           // eight bits a lane, lane 0 at the top
     wire [15:0]  dl_we;             // bit i is lane i
@@ -351,12 +361,11 @@ module n64_rsp #(
                                            : dl_wd[127 - 8 * g -: 8];
             always @(posedge clk) begin
                 if (dm_we_mx) mem[dm_aw_mx] <= dm_wd_mx;
-                if (ss_load) q <= ss_i[SS_DM + 127 - 8 * g -: 8];
-                else         q <= mem[ad];
+                q <= mem[scan ? ss_dmem_addr[9:2] : ad];
             end
-            assign dl_q[127 - 8 * g -: 8] = q;
+            assign dl_q[127 - 8 * g -: 8] = replay_q ? port_q[127 - 8 * g -: 8] : q;
             assign ss_dmem_q[127 - 8 * g -: 8] =
-                (SS_ENABLE != 0) ? mem[ss_dmem_addr[9:2]] : 8'd0;
+                (SS_ENABLE == 0) ? 8'd0 : (SS_SYNC != 0) ? q : mem[ss_dmem_addr[9:2]];
         end
     endgenerate
     assign ss_dmem_rd = (ss_dmem_addr[1:0] == 2'd0) ? ss_dmem_q[127:96]

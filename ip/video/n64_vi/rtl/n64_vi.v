@@ -126,7 +126,9 @@ module n64_vi #(
     parameter FILTER = 0,
     // Overlap two ordered read bursts. The save vector describes the
     // single-burst fetcher, so save-state builds keep that fetcher.
-    parameter READ_AHEAD = 0
+    parameter READ_AHEAD = 0,
+    // Use clocked snapshot reads for the large on-chip RAMs.
+    parameter SS_SYNC = 0
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -357,7 +359,9 @@ module n64_vi #(
     // The line buffers: two of 1024 pixels
     // ------------------------------------------------------------------
     reg [23:0] lbuf [0:2047];
-    reg [23:0] lq;
+    reg [23:0] raw_lq, saved_lq;
+    reg        load_q;
+    wire [23:0] lq = (SS_ENABLE != 0 && load_q) ? saved_lq : raw_lq;
     reg [19:0] xacc;           // the framebuffer pixel wanted, 10.10
     reg        show;           // `lq` is a pixel to give
 
@@ -847,9 +851,9 @@ module n64_vi #(
     always @(posedge clk) begin
         if (lb_we_mx)
             lbuf[lb_aw_mx] <= lb_wd_mx;
-        lq <= lbuf[{disp_sel, xacc[19:10]}];
-        // `lq` rides the vector; it is restored here, where it is written.
-        if (ss_load) lq <= ss_i[SS_LQ +: SS_LQ_W];
+        raw_lq <= lbuf[(SS_SYNC != 0 && ss_load) ? ss_lbuf_addr : {disp_sel, xacc[19:10]}];
+        load_q <= ss_load;
+        if (ss_load) saved_lq <= ss_i[SS_LQ +: SS_LQ_W];
         // The resample/gamma pipeline. A second clocked read of the buffer
         // gives the resample neighbour `lq1`; stage B blends it toward `lq`
         // by the fraction (or keeps `lq` with resample off), stage G gammas
@@ -871,7 +875,8 @@ module n64_vi #(
     // SS_ENABLE zero the `lbuf[...]` read vanishes, so the buffer keeps
     // only its clocked read. An ungated async read would force it to
     // flip-flops even unused.
-    assign ss_lbuf_rd = (SS_ENABLE != 0) ? lbuf[ss_lbuf_addr] : 24'd0;
+    assign ss_lbuf_rd = (SS_ENABLE == 0) ? 24'd0 :
+                        (SS_SYNC != 0) ? raw_lq : lbuf[ss_lbuf_addr];
 
     // The output: at FILTER zero the nearest pixel `lq` on `show`, byte-for-
     // byte as before; with FILTER the resampled, gamma'd pixel two clocks

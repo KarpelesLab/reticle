@@ -600,7 +600,9 @@ module n64_rdp_filt #(
 endmodule
 
 module n64_rdp #(
-    parameter SS_ENABLE = 0             // 1: wire up the save-state ports
+    parameter SS_ENABLE = 0,
+    // Use clocked snapshot reads for the large on-chip RAMs.
+    parameter SS_SYNC = 0
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -1224,26 +1226,33 @@ module n64_rdp #(
     reg  [7:0]  pl_e [0:1023];
     reg  [7:0]  pl_o [0:1023];
     reg  [1:0]  cor_c, cor_d, cor_e;
-    reg  [7:0]  q_le, q_lo, q_he, q_ho, q_pe, q_po;
+    wire [7:0]  q_le, q_lo, q_he, q_ho, q_pe, q_po;
+    reg  [7:0]  r_le, r_lo, r_he, r_ho, r_pe, r_po;
+    wire [47:0] raw_tq = {r_le, r_lo, r_he, r_ho, r_pe, r_po};
+    reg         load_q;
+    reg  [47:0] saved_tq;
+    always @(posedge clk) begin
+        load_q <= ss_load;
+        if (ss_load) saved_tq <= ss_i[SS_TQ +: 48];
+    end
+    assign {q_le, q_lo, q_he, q_ho, q_pe, q_po} =
+        (SS_ENABLE != 0 && load_q) ? saved_tq : raw_tq;
+    wire scan_tmem = (SS_SYNC != 0) && ss_load;
     wire [9:0]  tm_ad = loading ? tw_word : tr_word;
     wire [9:0]  pl_ad = loading ? tw_word : {pal_ix, cor_e};
     wire        pl_we = tw_half;
-    // Each bank's one write is muxed with the save port; each read latch
-    // freezes at `ss_i` during a restore. The save read is combinational,
-    // all six banks on `ss_tmem_addr`, behind the `SS_ENABLE` ternary so
-    // the default build adds no port.
-    assign ss_tmem_rd = (SS_ENABLE != 0)
-        ? {tm_le[ss_tmem_addr], tm_lo[ss_tmem_addr], tm_he[ss_tmem_addr],
-           tm_ho[ss_tmem_addr], pl_e[ss_tmem_addr], pl_o[ss_tmem_addr]}
-        : 48'd0;
+    // While paused, use the same registered outputs for streaming.
+    // Keep their pre-pause values separately for the first running edge.
+    assign ss_tmem_rd = (SS_ENABLE == 0) ? 48'd0 : (SS_SYNC != 0) ? raw_tq :
+        {tm_le[ss_tmem_addr], tm_lo[ss_tmem_addr], tm_he[ss_tmem_addr],
+         tm_ho[ss_tmem_addr], pl_e[ss_tmem_addr], pl_o[ss_tmem_addr]};
     wire        le_we = ss_tmem_wr | ((tw_even && !tw_half) & ~ss_load);
     wire [9:0]  le_aw = ss_tmem_wr ? ss_tmem_addr : tm_ad;
     wire [7:0]  le_wd = ss_tmem_wr ? ss_tmem_wd[47:40] : tw_de;
     always @(posedge clk) begin
         if (le_we)
             tm_le[le_aw] <= le_wd;
-        if (ss_load) q_le <= ss_i[SS_TQ + 40 +: 8];
-        else         q_le <= tm_le[tm_ad];
+        r_le <= tm_le[scan_tmem ? ss_tmem_addr : tm_ad];
     end
     wire        lo_we = ss_tmem_wr | ((tw_odd && !tw_half) & ~ss_load);
     wire [9:0]  lo_aw = ss_tmem_wr ? ss_tmem_addr : tm_ad;
@@ -1251,8 +1260,7 @@ module n64_rdp #(
     always @(posedge clk) begin
         if (lo_we)
             tm_lo[lo_aw] <= lo_wd;
-        if (ss_load) q_lo <= ss_i[SS_TQ + 32 +: 8];
-        else         q_lo <= tm_lo[tm_ad];
+        r_lo <= tm_lo[scan_tmem ? ss_tmem_addr : tm_ad];
     end
     wire        he_we = ss_tmem_wr | ((tw_even && tw_half) & ~ss_load);
     wire [9:0]  he_aw = ss_tmem_wr ? ss_tmem_addr : tm_ad;
@@ -1260,8 +1268,7 @@ module n64_rdp #(
     always @(posedge clk) begin
         if (he_we)
             tm_he[he_aw] <= he_wd;
-        if (ss_load) q_he <= ss_i[SS_TQ + 24 +: 8];
-        else         q_he <= tm_he[tm_ad];
+        r_he <= tm_he[scan_tmem ? ss_tmem_addr : tm_ad];
     end
     wire        ho_we = ss_tmem_wr | ((tw_odd && tw_half) & ~ss_load);
     wire [9:0]  ho_aw = ss_tmem_wr ? ss_tmem_addr : tm_ad;
@@ -1269,8 +1276,7 @@ module n64_rdp #(
     always @(posedge clk) begin
         if (ho_we)
             tm_ho[ho_aw] <= ho_wd;
-        if (ss_load) q_ho <= ss_i[SS_TQ + 16 +: 8];
-        else         q_ho <= tm_ho[tm_ad];
+        r_ho <= tm_ho[scan_tmem ? ss_tmem_addr : tm_ad];
     end
     wire        pe_we = ss_tmem_wr | ((tw_even && pl_we) & ~ss_load);
     wire [9:0]  pe_aw = ss_tmem_wr ? ss_tmem_addr : pl_ad;
@@ -1278,8 +1284,7 @@ module n64_rdp #(
     always @(posedge clk) begin
         if (pe_we)
             pl_e[pe_aw] <= pe_wd;
-        if (ss_load) q_pe <= ss_i[SS_TQ + 8 +: 8];
-        else         q_pe <= pl_e[pl_ad];
+        r_pe <= pl_e[scan_tmem ? ss_tmem_addr : pl_ad];
     end
     wire        po_we = ss_tmem_wr | ((tw_odd && pl_we) & ~ss_load);
     wire [9:0]  po_aw = ss_tmem_wr ? ss_tmem_addr : pl_ad;
@@ -1287,8 +1292,7 @@ module n64_rdp #(
     always @(posedge clk) begin
         if (po_we)
             pl_o[po_aw] <= po_wd;
-        if (ss_load) q_po <= ss_i[SS_TQ + 0 +: 8];
-        else         q_po <= pl_o[pl_ad];
+        r_po <= pl_o[scan_tmem ? ss_tmem_addr : pl_ad];
     end
     assign ss_o[SS_TQ +: 48] = (SS_ENABLE != 0) ? {q_le, q_lo, q_he, q_ho, q_pe, q_po} : 48'd0;
 

@@ -119,7 +119,9 @@ module n64_console #(
     parameter L2               = 0,
     parameter BUFFER_LINES     = 0,
     // Enable two outstanding reads for the VI (without save states).
-    parameter VI_READ_AHEAD    = 0
+    parameter VI_READ_AHEAD    = 0,
+    // Use clocked snapshot reads for the large on-chip RAMs.
+    parameter SS_SYNC = 0
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -284,7 +286,7 @@ module n64_console #(
     n64_core #(
         .BOOT_FILE(BOOT_FILE), .EXPANSION(EXPANSION),
         .CPU_BYPASS(CPU_BYPASS),
-        .L2(L2), .BUFFER_LINES(BUFFER_LINES), .VI_READ_AHEAD(VI_READ_AHEAD),
+        .L2(L2), .BUFFER_LINES(BUFFER_LINES), .VI_READ_AHEAD(VI_READ_AHEAD), .SS_SYNC(SS_SYNC),
         .COUNT_NUM(COUNT_NUM), .COUNT_DEN(COUNT_DEN),
         .VCLK_NUM(VCLK_NUM), .VCLK_DEN(VCLK_DEN), .RSP_STUB(RSP_STUB),
         .FPU(FPU), .RSP(RSP), .CACHE(CACHE), .RDP(RDP), .SS_ENABLE(SS_ENABLE),

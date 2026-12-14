@@ -235,7 +235,9 @@ module n64_core #(
     parameter L2               = 0,
     parameter BUFFER_LINES     = 0,
     // Enable two outstanding reads for the VI (without save states).
-    parameter VI_READ_AHEAD    = 0
+    parameter VI_READ_AHEAD    = 0,
+    // Use clocked snapshot reads for the large on-chip RAMs.
+    parameter SS_SYNC = 0
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -386,7 +388,7 @@ module n64_core #(
     // The writable on-chip memories cannot ride a wire, so they share one
     // addressed stream: `ss_mem_sel` picks the memory, `ss_mem_addr` the
     // word, and the stream borrows the one read/write port each array
-    // already has — `ss_mem_rd` is that memory's word combinationally,
+    // already has. Read timing is given below. Selecting a word
     // and raising `ss_mem_we` (with `ss_we`/`pause` high, so the owning
     // core is frozen) writes `ss_mem_wd` into it. One region a memory:
     //
@@ -408,7 +410,8 @@ module n64_core #(
     //   14 I-cache low half + D-cache   (2048 x 64, tags in [106:64]
     //                                    on the first 512 words)
     //   15 I-cache high half            (2048 x 32)
-    // Regions 14 and 15 use synchronous reads. With pause high, hold
+    // Regions 14 and 15 use synchronous reads, as do regions 2, 3, 6
+    // and 9 with SS_SYNC enabled. With pause high, hold
     // the selector and address through one rising edge before sampling.
     //
     // The immutable boot ROM and cartridge image are not here, and the
@@ -1035,7 +1038,7 @@ module n64_core #(
 
     generate
         if (RSP != 0) begin : g_rsp
-            n64_rsp #(.SS_ENABLE(SS_ENABLE)) rsp (
+            n64_rsp #(.SS_SYNC(SS_SYNC), .SS_ENABLE(SS_ENABLE)) rsp (
                 .clk(clk), .rst_n(core_rst_n),
                 .ss_o(rsp_ss_o), .ss_i(rsp_ss_i), .ss_we(core_we),
                 .ss_imem_addr(ss_mem_addr[9:0]), .ss_imem_we(ss_we_imem),
@@ -1089,7 +1092,7 @@ module n64_core #(
         end
 
         if (RDP != 0) begin : g_rdp
-            n64_rdp #(.SS_ENABLE(SS_ENABLE)) rdp (
+            n64_rdp #(.SS_SYNC(SS_SYNC), .SS_ENABLE(SS_ENABLE)) rdp (
                 .clk(clk), .rst_n(core_rst_n),
                 .ss_o(rdp_ss_o), .ss_i(rdp_ss_i), .ss_we(core_we),
                 .ss_tmem_addr(ss_mem_addr[9:0]), .ss_tmem_we(ss_we_tmem),
@@ -1153,7 +1156,7 @@ module n64_core #(
     // VI, AI, SI
     // ------------------------------------------------------------------
 
-    n64_vi #(.SS_ENABLE(SS_ENABLE), .FILTER(VI_FILTER), .READ_AHEAD(VI_READ_AHEAD)) vi (
+    n64_vi #(.SS_SYNC(SS_SYNC), .SS_ENABLE(SS_ENABLE), .FILTER(VI_FILTER), .READ_AHEAD(VI_READ_AHEAD)) vi (
         .clk(clk), .rst_n(core_rst_n), .vclk_en(vclk_en),
         .ss_o(vi_ss_o), .ss_i(vi_ss_i), .ss_we(core_we),
         .ss_lbuf_addr(ss_mem_addr[10:0]), .ss_lbuf_we(ss_we_lbuf),

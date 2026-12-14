@@ -115,6 +115,7 @@ fn design_ss() -> Design {
             ("VCLK_NUM", "2".to_owned()),
             ("VCLK_DEN", "2".to_owned()),
             ("SS_ENABLE", "1".to_owned()),
+            ("SS_SYNC", "1".to_owned()),
         ],
     )
 }
@@ -264,8 +265,8 @@ fn save(console: &mut Console<'_>, p: &Ports) -> (Logic, Vec<Vec<Logic>>) {
         let image = (0..depth)
             .map(|a| {
                 console.sim.set(p.mem_addr, Logic::from_u64(a, 11));
-                if sel >= 14 {
-                    // Clocked read, borrowing the normal cache ports.
+                if matches!(sel, 2 | 3 | 6 | 9 | 14 | 15) {
+                    // Clocked read when the RAM ports are shared.
                     console.sim.step();
                 }
                 console.sim.get(p.mem_rd)
@@ -468,6 +469,7 @@ fn a_cached_loop_resumes_mid_divide_on_a_fresh_console() {
         "n64_core",
         &[
             ("SS_ENABLE", "1".to_owned()),
+            ("SS_SYNC", "1".to_owned()),
             ("CACHE", "1".to_owned()),
             ("FPU", "1".to_owned()),
             ("CPU_BYPASS", "2".to_owned()),
