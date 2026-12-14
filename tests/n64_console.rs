@@ -1163,12 +1163,39 @@ fn a_cic_6103_entry_point_is_adjusted() {
     // because its own boot code subtracts that (the wiki's ROM Header
     // page). The stub is told the seed and must do the same, or it
     // copies the program a megabyte away and jumps there.
-    let program = hello();
+    // Have the guest read both SP banks before it starts the RSP.
+    let program = program(
+        "
+main:   li    t0, 0xA4000000
+        lw    t1, 0(t0)
+        lw    t2, 0x1000(t0)
+        li    t3, 0xA0000000
+        sw    t1, 0x380(t3)
+        sw    t2, 0x384(t3)
+        la    a0, msg
+        li    a1, 4
+        jal   print
+        nop
+done:   b     done
+        nop
+msg:    .ascii \"boot\"
+",
+        &[],
+    );
     let setup = Setup {
         cic_seed: 0x78,
         ..Setup::default()
     };
-    let console = boot_and_print(design8(), &program, ENTRY + 0x10_0000, setup, HELLO, 40_000);
+    let console = boot_and_print(
+        design8(),
+        &program,
+        ENTRY + 0x10_0000,
+        setup,
+        "boot",
+        40_000,
+    );
+    assert_eq!(console.rdram_word(0x380), 0xFFFF_FFFF, "DMEM");
+    assert_eq!(console.rdram_word(0x384), 0x17D7, "IMEM");
     let at = ENTRY & 0x00FF_FFFF;
     assert_eq!(
         console.rdram_word(at),

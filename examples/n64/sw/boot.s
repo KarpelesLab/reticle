@@ -162,6 +162,13 @@ sized:
         nop
         li    t0, 0x00100000
         subu  s1, s1, t0
+        # First words left in SP memory at a 6103 IPL3 handoff.
+        # Some programs check both before starting the RSP.
+        li    t1, 0xA4000000
+        li    t0, 0xFFFFFFFF
+        sw    t0, 0(t1)
+        li    t0, 0x17D7
+        sw    t0, 0x1000(t1)
 not6103:
         li    t0, 0x85
         bne   s6, t0, not6106

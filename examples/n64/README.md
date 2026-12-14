@@ -613,6 +613,13 @@ Each thing it leaves, and where that was read:
 | *the historical way:* `8000_0300` television system, `8000_030C` reset type, `8000_0318` memory size | from `tv_type`; 0 (cold); measured | libdragon's `boot/README.md`, which lists these three as what a ROM expecting Nintendo's IPL3 reads |
 | *the historical way:* the copy and the entry point | 1 MiB from ROM offset `0x1000` to the header's word at offset 8, less `0x100000` for CIC seed `78` (6103) and `0x200000` for `85` (6106) | wiki, *ROM Header* and *CIC-NUS*; *PIF-NUS* for the seeds |
 
+**6103 direct boot.** With seed `78` the stub also writes `FFFF_FFFF`
+to the first word of SP DMEM and `0000_17D7` to the first word of SP IMEM.
+These are observations in the executor at the entry point of two cartridges
+after IPL3 ran. Changing either word in a direct boot prevented one program
+from reaching its first drawn frame. The synthetic test
+`a_cic_6103_entry_point_is_adjusted` reads both through the processor.
+
 **Cartridge base in low memory.** The historical path also stores the uncached
 cartridge address `B000_0000` at `8000_0308`. This is a compatibility requirement
 observed in the executor. A program read the word, converted it to a physical
@@ -1566,7 +1573,7 @@ written there and assembled by `tests/n64_asm`.
 | `a_full_width_line_is_fetched_inside_its_line` | a row of 640 pixels, of sixteen bits or of thirty-two, not fetched within a line of NTSC's length — which is what happened to every 32-bit row while the VI asked for the ninth bits of every word (4 700 clocks of 3 972). With no contention the grants for a 16-bit row span 1,193 clocks unfiltered or 1,839 filtered. A 32-bit row spans 2,404 clocks either way. | the same with anything else on RDRAM: the processor sits in a cached loop. An RDP or a DMA taking a transaction between each two of the VI's has about 1 600 clocks of a line to do it in, which this does not try |
 | `a_program_reads_a_controller_and_finds_the_rsp_halted` | a joybus frame built by a program, copied both ways by SI DMA, not coming back with the pad wires' state; SP_STATUS not reading halted; the RDP's status at reset; the span registers' stub hanging; the PIF's ROM lockout | a second controller, an accessory, EEPROM |
 | `a_program_plays_a_buffer_and_the_samples_come_out` | a program's eight samples not coming out of `aud_*`, in order, 200 video clocks apart; the AI's interrupt at the buffer's start | the rate on the real video clock: the tests run the enable every cycle |
-| `a_cic_6103_entry_point_is_adjusted` | the stub not subtracting what a 6103's boot code would | 6106, which is the same four instructions and is not run |
+| `a_cic_6103_entry_point_is_adjusted` | the adjusted address and both SP words at handoff | 6106, tested in the executor alone |
 | `the_console_top_is_the_two_halves_wired` | `n64_console.v` wiring the core and the controller differently from how the tests carry them | |
 | `the_project_resolves_and_elaborates` | `reticle.proj` not building | |
 | `the_console_synthesises_for_the_xc7a100t` | the console not mapping onto the part; the stub not being in the boot ROM's block RAM; the size leaving the range this page states | timing, placement, routing |

@@ -743,6 +743,26 @@ fn cartridge(block: &[u32], expect: u32) -> Vec<u8> {
     rom
 }
 
+#[test]
+fn direct_boot_uses_the_cic_seed_for_the_entry_and_sp_memory() {
+    for (seed, adjust) in [(0x3F, 0), (0x78, 0x10_0000), (0x85, 0x20_0000)] {
+        let mut rom = cartridge(&[0; BLOCK_WORDS as usize], 0);
+        rom[8..12].copy_from_slice(&(0x8000_1000u32 + adjust).to_be_bytes());
+        let mut m = Machine::new(&rom);
+        m.boot_direct_with_seed(seed);
+        assert_eq!(m.cpu.gpr[22], u64::from(seed));
+        assert_eq!(m.cpu.pc, 0xFFFF_FFFF_8000_1000);
+        assert_eq!(
+            m.bus.spmem_word(0x1000),
+            if seed == 0x78 { 0x17D7 } else { 0 }
+        );
+        if seed == 0x78 {
+            assert_eq!(m.bus.spmem_word(0), 0xFFFF_FFFF);
+        }
+        assert!(m.run_until_text("PASS\n", 10_000), "seed {seed:#x}");
+    }
+}
+
 /// The whole path with nothing fetched: a cartridge image built above is
 /// booted by the stub's path (`Machine::boot_direct`: the program copied to
 /// the header's entry point, the low-memory words written), prints through

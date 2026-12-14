@@ -1170,8 +1170,24 @@ impl Machine {
     /// `[L]`. Programs deriving PI addresses from the cartridge base
     /// also need the uncached mapping at `8000_0308`. No checksum is looked at.
     pub fn boot_direct(&mut self) {
+        self.boot_direct_with_seed(0x3F);
+    }
+
+    /// Direct boot with the same seed-dependent handoff as the RTL stub.
+    pub fn boot_direct_with_seed(&mut self, seed: u8) {
         self.boot_ipl3();
-        let entry = self.bus.rom_word(8).unwrap_or(0);
+        self.cpu.gpr[22] = u64::from(seed);
+        let adjust = match seed {
+            0x78 => {
+                // Observed at entry after a 6103 boot in the executor.
+                self.bus.spmem[0] = 0xFFFF_FFFF;
+                self.bus.spmem[0x400] = 0x17D7;
+                0x10_0000
+            }
+            0x85 => 0x20_0000,
+            _ => 0,
+        };
+        let entry = self.bus.rom_word(8).unwrap_or(0).wrapping_sub(adjust);
         let base = entry & 0x1FFF_FFFF;
         for i in 0..(1 << 20) / 4 {
             let w = self.bus.rom_word(0x1000 + 4 * i).unwrap_or(0);
