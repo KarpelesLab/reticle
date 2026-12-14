@@ -525,16 +525,17 @@ Writing a bitstream for the ZCU104 (xczu7ev-ffvc1156):
                      criticality. This is the default for a 7-series design
                      with a clock's period (a create_clock, or a PLL or
                      MMCM the flow derives one through); the flag still
-                     drives a design with none. iCE40 (with the timing
-                     file) and UltraScale+: only with this flag. On the
+                     drives a design with none. iCE40: the default
+                     whenever the timing file is there, a period or not.
+                     UltraScale+: only with this flag. On the
                      UltraScale+ it weighs each connection's delay against
                      congestion and runs at least four routing passes;
                      docs/fpga-uray.md says what it did on the part. The
                      delays are a model, not a measurement, everywhere.
   --no-timing-driven Place and route for wirelength and congestion alone,
                      as a build without --timing-driven was before
-                     December 2026: on the 7 series up to about four
-                     times quicker on the designs measured, for
+                     December 2026: on the 7 series and the iCE40 up to
+                     about four times quicker on the designs measured, for
                      iterating, and a design with a fast clock may then
                      miss it on the part. A build with a
                      clock's period is still timed after routing, and a
@@ -1358,7 +1359,8 @@ fn named_top(design: &Design, name: &str) -> Option<reticle::ir::ModuleId> {
 enum TimingDriven {
     /// Neither flag: the backend's default. On the 7 series that is
     /// timing-driven for a design with a clock's period and not for one
-    /// without; on every other family it is not timing-driven.
+    /// without; on the iCE40 it is timing-driven whenever the timing figures
+    /// are there; on every other family it is not timing-driven.
     Default,
     /// `--timing-driven`: placed and routed for time, a period or not.
     On,
@@ -4000,11 +4002,14 @@ fn write_ice40_bitstream(
     laps.lap("read the database");
     let mut fabric = IceFabric::build(db, package).map_err(|e| e.to_string())?;
     // The timing figures beside the chip database, when they are there:
-    // with them every build reports each clock's longest path, and
-    // `--timing-driven` places and routes by them. See `icestorm::timing`.
-    // Not by default, a period or not, unlike the 7 series: see
-    // `TimingDriven` and docs/fpga.md, "Timing after routing".
-    let driven = timing_driven(args)? == TimingDriven::On;
+    // with them every build reports each clock's longest path, and is placed
+    // and routed by them unless `--no-timing-driven` says otherwise, a period
+    // or not: measured over the thirteen `testdata/fpga/ice40up` designs, 5 %
+    // earlier for four times the time to pack, place and route (seconds, on
+    // these). See `icestorm::timing` and docs/fpga-placement.md, "The other
+    // fabrics". `--timing-driven` without the figures is refused, as before.
+    let asked = timing_driven(args)?;
+    let driven = asked != TimingDriven::Off;
     let timing_file = root.join(timing_name);
     if let Ok(text) = std::fs::read_to_string(&timing_file) {
         let mut timing = reticle::fpga::icestorm::timing::TimingDb::parse(&text)
@@ -4013,7 +4018,7 @@ fn write_ice40_bitstream(
             reticle::fpga::icestorm::timing::TimingDb::lut_setup_for(&device.speed_grade);
         fabric.timing = Some(timing);
         fabric.timing_driven = driven;
-    } else if driven {
+    } else if asked == TimingDriven::On {
         return Err(format!(
             "`--timing-driven` needs the timing figures, `{}`, which are not there",
             timing_file.display()
