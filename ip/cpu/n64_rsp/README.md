@@ -138,8 +138,11 @@ The port groups consecutive eight-byte units into one burst up to
 the next 32-byte boundary or the end of the DMA row, whichever comes
 first. The skip applies only between rows. On a read the two SP memory
 writes for one unit can overlap the first two beats of the next unit.
-On a write the port pauses between units while the DMA fetches the next
-two words from SP memory.
+On a write the DMA used to pause between units to fetch two more words
+from SP memory. It now reads them while the previous four beats go out.
+Each burst runs at one beat per ready clock. If the third beat stalls,
+the high word goes into the free half of the buffer. The low word stays
+on the SP memory port until the fourth beat leaves.
 
 **While a transfer runs the processor is answered.** A read of any SP
 register comes at once, SP_STATUS with DMA_BUSY set and the two
@@ -159,10 +162,11 @@ each of them.
 
 **The rule: a read or a write of DMEM or IMEM by the processor is
 answered while a transfer runs, with the memory as it is in that
-clock.** It is made in a clock in which the transfer has neither memory
-— every clock but the two of a put and the two in which it asks for the
-words it sends — so it waits three clocks at most, and the transfer
-loses none.
+clock.** DMA takes two clocks to put an incoming unit or request
+the first outgoing one. During a streaming write the first beat of
+each unit leaves the memory free for the processor. The other three
+can use it for the next unit, for longer if the receiver stalls.
+The old three-clock bound assumed no such overlap.
 
 **This package used to make such an access wait for the transfer's
 end**, and its table of choices said so: "it waits for the transfer;
@@ -297,6 +301,7 @@ VRSQH read the lane that the low three bits of the element field name.
 | `the_rdp_reads_dmem_while_the_rsp_runs` | the XBUS port: seven cases run with an RDP asking for eight bytes of DMEM after eight bytes at random addresses without a pause — 24 348 reads — every answer compared with what DMEM held in the cycle of the read, and every case still ending as the executor says, so the port takes nothing from the core, a DMA or the processor | what the RDP does with it; that only 801 of those reads fall while the core runs, the cases being short; it learns the cycle of a read from an internal net |
 | `a_broken_xbus_does_not_pass` | that test being unable to fail: a read made while the core has the memory, the second half of a line answered with the first, the RDP's address taking the memory from a DMA — each caught | |
 | `sp_dma_groups_units_without_crossing_a_row_or_a_skip` | read and write command lengths and data at an SDRAM row boundary, IMEM wrap, a skip, and gaps during the overlapping puts | contention with the processor |
+| `sp_dma_streams_writes_and_holds_a_stalled_beat` | a bubble at a unit boundary or a changed word under backpressure, stopping at each of the sixteen beats in turn | queueing a second transfer |
 | `the_processor_reaches_a_memory_while_a_transfer_runs` | a processor held by a transfer, which is what this package did: 8 KiB go out of IMEM and 2 KiB into half of DMEM while the processor makes 3 328 reads and writes of both memories, each answered within seven clocks (six is the slowest counted) and each read compared with a model of the memory; then RDRAM, DMEM and IMEM are compared, so an access that took the memory from the transfer shows in what the transfer moved | what the processor sees in a word the running transfer writes, or what a transfer sends of a word written under it: the test keeps out of both. Anything with the core running, since a transfer stops it. It would not have caught the old behaviour being *wrong* — only a document could — it catches it coming back |
 | `a_broken_arbiter_does_not_pass` | that test being unable to fail: the memories made to wait for the transfer again, the processor given the memory in the clock a transfer asks for its second word, and in the clocks of a put — each caught | |
 

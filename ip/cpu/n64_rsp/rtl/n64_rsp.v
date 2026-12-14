@@ -1134,18 +1134,21 @@ module n64_rsp #(
     wire dma_act  = dma_busy & (state == S_IDLE);
     wire dma_far  = dma_ram[23];            // past 8 MiB
     wire dma_put  = dma_act & ((dma_st == D_PUT) | (dma_st == D_MORE));
-    // The clocks in which a transfer has the memories: the two of a put,
-    // and the two in which it asks for the words it sends. In every other
-    // clock the processor may have them, even during a burst.
-    wire dma_mem_use = dma_put | (dma_act & ((dma_st == D_GET0) | (dma_st == D_GET1)));
-    wire [9:0]  dma_word = {dma_mem[11:3], dma_half};
+    // A write fetches its first unit before the command. For another
+    // unit in the same burst, ask for its high word during beat one
+    // and the low word on beats two and three (counting from zero).
+    // The processor can still take the memory on beat zero.
+    wire dma_last = (dma_left == 10'd1);
+    wire more_out = dma_act && dma_st == D_WDATA && !dma_last && !(&dma_ram[4:3]);
+    wire dma_mem_use = (more_out && dma_beat != 2'd0) | dma_put | (dma_act & ((dma_st == D_GET0) | (dma_st == D_GET1)));
+    wire [9:0]  dma_word = {dma_mem[11:3], more_out ? dma_beat[1] : dma_half};
     wire [31:0] dm_q_w;
     wire [31:0] dma_q    = dma_mem[12] ? im_q : dm_q_w;
     // On the second put of a continuing read, a new beat may have
     // shifted the word up by sixteen bits. A stalled port leaves it put.
     wire [31:0] dma_pd   = !dma_half ? dma_buf[63:32]
                           : dma_beat[0] ? dma_buf[47:16] : dma_buf[31:0];
-    wire        dma_last = (dma_left == 10'd1);
+
 
     assign cmd_valid = dma_act & (dma_st == D_CMD);
     assign cmd_we    = dma_out;
@@ -1557,24 +1560,36 @@ module n64_rsp #(
                     D_GET2: begin
                         dma_buf[31:0] <= dma_q;
                         dma_mem[11:3] <= dma_mem[11:3] + 9'd1;
-                        // A nonzero beat while fetching the next unit
-                        // marks a write whose command was already granted.
-                        dma_st <= dma_far ? D_ADV : dma_beat[0] ? D_WDATA : D_CMD;
+                        dma_st <= dma_far ? D_ADV : D_CMD;
+                        dma_half <= 1'b0;
                         dma_beat <= 2'd0;
                     end
-                    D_WDATA: if (wr_ready) begin
-                        dma_buf  <= {dma_buf[47:0], 16'd0};
-                        dma_beat <= dma_beat + 2'd1;
-                        if (dma_beat == 2'd3) begin
-                            if (dma_last || &dma_ram[4:3])
-                                dma_st <= D_ADV;
-                            else begin
+                    D_WDATA: begin
+                        // The next unit replaces the words just sent.
+                        // If beat two stalls, save the returned high
+                        // word once in the free half and mark it with
+                        // dma_half. The low word stays on the RAM port.
+                        if (wr_ready) begin
+                            dma_beat <= dma_beat + 2'd1;
+                            if (more_out && dma_beat == 2'd2)
+                                dma_buf <= {dma_buf[47:32], dma_half ? dma_buf[31:0] : dma_q, 16'd0};
+                            else if (more_out && dma_beat == 2'd3)
+                                dma_buf <= {dma_buf[47:16], dma_q};
+                            else
+                                dma_buf <= {dma_buf[47:0], 16'd0};
+                            if (dma_beat == 2'd3) begin
                                 dma_half <= 1'b0;
-                                dma_beat <= 2'd1;
-                                dma_ram  <= dma_ram + 21'd1;
-                                dma_left <= dma_left - 10'd1;
-                                dma_st   <= D_GET0;
+                                if (!more_out)
+                                    dma_st <= D_ADV;
+                                else begin
+                                    dma_ram  <= dma_ram + 21'd1;
+                                    dma_mem[11:3] <= dma_mem[11:3] + 9'd1;
+                                    dma_left <= dma_left - 10'd1;
+                                end
                             end
+                        end else if (more_out && dma_beat == 2'd2 && !dma_half) begin
+                            dma_buf[31:0] <= dma_q;
+                            dma_half <= 1'b1;
                         end
                     end
                     default: begin                          // D_ADV

@@ -238,6 +238,7 @@ struct Rdram {
     /// Sixteen-bit words by their address.
     mem: HashMap<u32, u16>,
     state: RamState,
+    pause_write: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -293,6 +294,7 @@ impl<'d> Rsp<'d> {
                 rd_last: net("rd_last"),
                 mem: HashMap::new(),
                 state: RamState::Idle,
+                pause_write: false,
             },
             sim,
             clocks: 0,
@@ -398,8 +400,8 @@ impl<'d> Rsp<'d> {
                 }
             }
             RamState::Write { addr, left } => {
-                drive.1 = true;
-                if self.get(self.ram.wr_valid) == 1 {
+                drive.1 = !self.ram.pause_write;
+                if drive.1 && self.get(self.ram.wr_valid) == 1 {
                     let data = u16::try_from(self.get(self.ram.wr_data) & 0xFFFF).expect("16");
                     let be = self.get(self.ram.wr_be);
                     let old = self.ram.mem.get(&addr).copied().unwrap_or(0);
@@ -1373,6 +1375,43 @@ fn sp_dma_groups_units_without_crossing_a_row_or_a_skip() {
             let want = (i % 32 < 28).then_some(0x4000 + i);
             assert_eq!(r.ram.mem.get(&(0x3fc + u32::from(i))).copied(), want);
         }
+    }
+}
+
+/// Each granted write supplies a beat on every clock, even across
+/// eight-byte units. Stop the receiver at each beat in turn, including
+/// while the next pair of words is being read out of SP memory.
+#[test]
+fn sp_dma_streams_writes_and_holds_a_stalled_beat() {
+    for pause in 0..16 {
+        let mut r = Rsp::new(rsp_design());
+        for i in 0..8 {
+            r.port(R_DMEM + u64::from(i), Some(0x1234_5678 + i * 0x0101_0101));
+        }
+        r.port(R_REGS, Some(0));
+        r.port(R_REGS + 1, Some(0x400));
+        r.port(R_REGS + 3, Some(31));
+        for _ in 0..20 {
+            if matches!(r.ram.state, RamState::Write { .. }) {
+                break;
+            }
+            r.clock();
+        }
+        for i in 0..16 {
+            let expected = if i % 2 == 0 { 0x1234 } else { 0x5678 } + i / 2 * 0x101;
+            r.ram.pause_write = i == pause;
+            for _ in 0..if i == pause { 4 } else { 1 } {
+                assert_eq!(r.get(r.ram.wr_valid), 1);
+                assert_eq!(r.get(r.ram.wr_data), expected);
+                r.clock();
+            }
+            if r.ram.pause_write {
+                r.ram.pause_write = false;
+                assert_eq!(r.get(r.ram.wr_data), expected);
+                r.clock();
+            }
+        }
+        assert!(matches!(r.ram.state, RamState::Idle));
     }
 }
 
