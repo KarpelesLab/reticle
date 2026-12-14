@@ -766,6 +766,7 @@ fn a_program_built_here_boots_prints_and_copies_by_dma() {
 
     let mut m = Machine::new(&cartridge(&block, sum));
     m.boot_direct();
+    assert_eq!(m.bus.rdram_word(0x308), 0xB000_0000);
     assert!(
         m.run_until_text("PASS\n", 10_000),
         "the program did not print PASS in 10 000 steps; it printed {:?}",

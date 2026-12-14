@@ -594,7 +594,7 @@ own that this machine can run.
 **The historical way (`boot_ipl3` 0)** is for a ROM laid out as
 cartridges were, whose boot code is Nintendo's and cannot be here: the
 stub does that code's part too. It finds the memory size by writing
-above 4 MiB, writes the three low-memory words, copies a megabyte from
+above 4 MiB, writes four low-memory words, copies a megabyte from
 ROM offset `0x1000` to the header's entry point by PI DMA and jumps
 there.
 
@@ -613,13 +613,15 @@ Each thing it leaves, and where that was read:
 | *the historical way:* `8000_0300` television system, `8000_030C` reset type, `8000_0318` memory size | from `tv_type`; 0 (cold); measured | libdragon's `boot/README.md`, which lists these three as what a ROM expecting Nintendo's IPL3 reads |
 | *the historical way:* the copy and the entry point | 1 MiB from ROM offset `0x1000` to the header's word at offset 8, less `0x100000` for CIC seed `78` (6103) and `0x200000` for `85` (6106) | wiki, *ROM Header* and *CIC-NUS*; *PIF-NUS* for the seeds |
 
-**Four words the stub no longer writes.** It used to write `8000_0304`
-(ROM type), `8000_0308` (the ROM's base, `B000_0000`), `8000_0310` and
-`8000_0314` from recollection. Running in lockstep with the executor
-showed them as a difference in RDRAM: the executor, written from the
-same documents by somebody else, writes only the three words
-libdragon's README names. The documents support the executor, and the
-four are gone.
+**Cartridge base in low memory.** The historical path also stores the uncached
+cartridge address `B000_0000` at `8000_0308`. This is a compatibility requirement
+observed in the executor. A program read the word, converted it to a physical
+address and added a ROM offset for a PI transfer. With the word zero it read
+outside the cartridge. Supplying the base let it progress to video.
+`a_program_copies_a_block_by_pi_dma_and_checks_it` exercises that sequence
+using synthetic data and compares the result with direct cartridge reads.
+The other words once set from recollection (`8000_0304`, `8000_0310` and
+`8000_0314`) remain untouched.
 
 **One page was opened and closed, and what was seen of it is this.** A
 search of the wiki for the state a console boots into fetched its

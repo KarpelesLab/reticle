@@ -38,12 +38,9 @@
 # The historical way (bit 16 clear), for a ROM laid out as cartridges
 # were: what the PIF ROM *and* the cartridge's boot code leave.
 #
-#   - 8000_0300 the television system, 8000_030C the reset type (0,
-#     cold), 8000_0318 the size of RDRAM in bytes, found by writing above
-#     4 MiB. (Four more low-memory words this stub once wrote from
-#     recollection - 304, 308, 310, 314 - are gone: no document read
-#     names them, and the executor, written from the same documents,
-#     never had them.)
+#   - 8000_0300 the television system, 8000_0308 the uncached cartridge
+#     base used to construct later PI DMA addresses, 8000_030C the reset
+#     type (0, cold), 8000_0318 the size of RDRAM measured above 4 MiB.
 #   - COPY_LEN bytes of the cartridge from offset 1000 copied by PI DMA
 #     to the address in the header's word at offset 8 - less 10_0000 or
 #     20_0000 when the cartridge's CIC seed says its boot code would
@@ -154,6 +151,7 @@ tags:   cache 8, 0(t0)                    # Index_Store_Tag, instructions
 sized:
         li    t1, LOWMEM
         sw    s4, 0x00(t1)                # the television system
+        sw    a0, 0x08(t1)                # cartridge base (CART)
         sw    zero, 0x0C(t1)              # the reset type: cold
         sw    s0, 0x18(t1)                # the memory size
 

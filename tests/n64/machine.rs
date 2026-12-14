@@ -1167,7 +1167,8 @@ impl Machine {
     /// `[W: ROM Header]`. The three low-memory words libdragon's
     /// compatibility boot code documents are written — TV type at
     /// `8000_0300`, reset type at `8000_030C`, memory size at `8000_0318`
-    /// `[L]`. No checksum is looked at.
+    /// `[L]`. Programs deriving PI addresses from the cartridge base
+    /// also need the uncached mapping at `8000_0308`. No checksum is looked at.
     pub fn boot_direct(&mut self) {
         self.boot_ipl3();
         let entry = self.bus.rom_word(8).unwrap_or(0);
@@ -1178,6 +1179,7 @@ impl Machine {
         }
         let size = (self.bus.rdram.len() * 4) as u32;
         self.bus.set_rdram_word(0x300, 1);
+        self.bus.set_rdram_word(0x308, 0xB000_0000);
         self.bus.set_rdram_word(0x30C, 0);
         self.bus.set_rdram_word(0x318, size);
         self.cpu.jump(u64::from(entry) | 0xFFFF_FFFF_0000_0000);

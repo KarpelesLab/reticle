@@ -528,6 +528,7 @@ fn a_program_prints_through_the_text_port() {
     assert_eq!(String::from_utf8_lossy(&held), HELLO);
     // What the stub leaves in low memory.
     assert_eq!(console.rdram_word(0x300), 1, "the television system");
+    assert_eq!(console.rdram_word(0x308), 0xB000_0000, "the cartridge base");
     assert_eq!(console.rdram_word(0x30C), 0, "the reset type");
     assert_eq!(console.rdram_word(0x318), 0x0080_0000, "the memory size");
     // It is running the program, in RDRAM, and nothing trapped.
@@ -901,7 +902,7 @@ fn a_program_copies_a_block_by_pi_dma_and_checks_it() {
         "
         .equ  DEST,  {DEST:#x}
         .equ  LEN,   {LEN}
-        .equ  ROM_PI, 0x10001000 - {ENTRY:#x}     # a label's place on the bus
+        .equ  ROM_OFF, 0x1000 - {ENTRY:#x}        # a label's offset in the image
         .equ  ROM_K1, 0xB0001000 - {ENTRY:#x}     # and where the processor reads it
         .equ  WORDS, {words_n}
 
@@ -913,7 +914,12 @@ main:   move  s0, zero                    # what went wrong, a bit each
         li    t1, DEST
         sw    t1, 0x00(t0)                # PI_DRAM_ADDR
         la    t1, data
-        li    t2, ROM_PI
+        li    t2, ROM_OFF
+        addu  t1, t1, t2
+        li    t2, 0x80000000
+        lw    t2, 0x308(t2)               # the boot stub's uncached cartridge base
+        li    t3, 0x1fffffff
+        and   t2, t2, t3                  # physical address for PI DMA
         addu  t1, t1, t2
         sw    t1, 0x04(t0)                # PI_CART_ADDR
         li    t1, LEN - 1

@@ -694,6 +694,7 @@ fn the_boot_stub_leaves_what_the_executor_starts_from() {
             );
         }
         if !ipl3 {
+            assert_eq!(console.rdram_word(0x308), m.bus.rdram_word(0x308));
             continue;
         }
         // The cartridge's first 4 KiB, read back out of the RSP's data
