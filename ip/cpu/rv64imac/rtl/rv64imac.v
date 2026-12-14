@@ -1484,7 +1484,12 @@ module rv64imac #(
     wire [62:0] x_pc_imm  = x_pc + {{32{x_imm[31]}}, x_imm[31:1]};
     wire [62:0] x_pc_next = x_pc + (x_c ? 63'd1 : 63'd2);
     wire        x_taken   = x_branch & x_cond;
-    wire [62:0] x_npc     = x_jalr              ? x_sum[63:1]
+    // JALR's target is rs1 plus the immediate: `x_addr`, which is
+    // `x_sum` for JALR (it takes the immediate and does not subtract)
+    // without the choice of rs2 or the immediate, or the subtraction, in
+    // front of the adder. Taken from `x_sum`, `m_npc` was the PMP build's
+    // latest endpoints (37 of 40 on one placement).
+    wire [62:0] x_npc     = x_jalr              ? x_addr[63:1]
                           : (x_jal | x_taken)   ? x_pc_imm
                           :                       x_pc_next;
     wire x_tgt_bad = ~has_c & (x_jal | x_jalr | x_taken) & x_npc[0];

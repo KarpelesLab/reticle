@@ -681,6 +681,13 @@ const FAULTS: &[Fault] = &[
         find: "else        wfi_wake <= wfi_wake_d;",
         replace: "else        wfi_wake <= wfi_wake | wfi_wake_d;",
     },
+    // JALR's target is `x_addr` since 2026-12-14 (it was `x_sum`).
+    Fault {
+        name: "JALR's target ignores rs1",
+        file: CORE,
+        find: "x_jalr              ? x_addr[63:1]",
+        replace: "x_jalr              ? x_pc_imm",
+    },
     // On the decision, which is X's since 2026-12-14 (`x_bad`); M's
     // `m_ill` makes only the cause.
     Fault {
