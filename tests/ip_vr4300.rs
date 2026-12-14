@@ -998,10 +998,19 @@ fn the_pipelined_cached_core_runs_the_cache_corpus_as_the_model_does() {
     let cases = cache_corpus();
     assert!(cases.len() >= 20, "only {} cases", cases.len());
     let (steps, clocks) = run_all_on(cache_pipe_design(), cases, Bus::Prompt);
+    let no_scan = design_mode(&sources(), true, false, true, "2", "0");
     let mut failures = Vec::new();
     for (i, case) in cases.iter().enumerate() {
         let seed = 0x9192_0000u64.wrapping_add(u64::try_from(i).expect("fits"));
-        if let Err(why) = run_case(cache_pipe_design(), case, Bus::Waits(3, seed)) {
+        let bus = Bus::Waits(3, seed);
+        let scanned = run_case(cache_pipe_design(), case, bus);
+        assert_eq!(
+            run_case(&no_scan, case, bus),
+            scanned,
+            "{}: lookup or operand selection changed the trace or cycle count",
+            case.name
+        );
+        if let Err(why) = scanned {
             failures.push(why);
         }
     }
@@ -1106,7 +1115,15 @@ fn the_pipelined_console_config_runs_the_cp1_and_cache_programs() {
     let mut failures = Vec::new();
     for (i, case) in cases.iter().enumerate() {
         let seed = 0x9192_F00Du64.wrapping_add(u64::try_from(i).expect("fits"));
-        if let Err(why) = run_case(design, case, Bus::Waits(3, seed)) {
+        let bus = Bus::Waits(3, seed);
+        let scanned = run_case(design, case, bus);
+        assert_eq!(
+            run_case(board_pipe_design(), case, bus),
+            scanned,
+            "{}: predecoded operands changed the trace or cycle count after a stall",
+            case.name
+        );
+        if let Err(why) = scanned {
             failures.push(why);
         }
     }

@@ -962,8 +962,24 @@ module vr4300 #(
 
     assign gpr_save_dout = (SS_ENABLE != 0) ? regs[gpr_save_addr] : 64'd0;
 
-    wire [63:0] a = (rs == 5'd0) ? 64'd0 : regs[rs];
-    wire [63:0] b = (rt == 5'd0) ? 64'd0 : regs[rt];
+    // Save operand selects, subtraction and zero-register tests with
+    // the instruction. Scan builds derive them from the restored word.
+    function [3:0] operands;
+        input [31:0] ins;
+        reg special;
+        begin
+            special = ins[31:26] == 6'd0;
+            operands[3] = special ? (ins[4] | ins[1])
+                                  : (ins[31:26] == 6'd1 || ins[31:27] == 5'd5);
+            operands[2] = special;
+            operands[1] = ins[25:21] != 5'd0;
+            operands[0] = ins[20:16] != 5'd0;
+        end
+    endfunction
+    reg [3:0] ir_ops;
+    wire [3:0] ops = (DO_PIPE && SS_ENABLE == 0) ? ir_ops : operands(ir_use);
+    wire [63:0] a = ops[1] ? regs[rs] : 64'd0;
+    wire [63:0] b = ops[0] ? regs[rt] : 64'd0;
 
     // Save-state capture of the scalar regions (combinational, no
     // flip-flops of its own, so it is always driven whatever SS_ENABLE is).
@@ -1049,12 +1065,11 @@ module vr4300 #(
     // The logic unit only sees SPECIAL or zero-extended immediates.
     // The adder only sees SPECIAL or sign-extended immediates.
     wire [63:0] opb = op == 6'd0 ? b : {48'd0, imm};
-    wire [63:0] arg = op == 6'd0 ? b : simm;
+    wire [63:0] arg = ops[2] ? b : simm;
     // Of SPECIAL operations using the adder, SUB, DSUB and SLT
     // set fn[1], and ordered traps set fn[4]. For immediates only
     // REGIMM traps and SLTI/SLTIU subtract.
-    wire negate = op == 6'd0 ? (fn[4] | fn[1])
-                              : (op == 6'd1 || op[5:1] == 5'd5);
+    wire negate = ops[3];
     wire [63:0] addb  = negate ? ~arg : arg;
     wire [64:0] sum65 = {1'b0, a} + {1'b0, addb} + {64'd0, negate};
     wire [63:0] sum   = sum65[63:0];
@@ -1166,9 +1181,13 @@ module vr4300 #(
     // translation, EXEC decoding TLBP — and answers in TLB.
     // Only TLBP consumes a lookup started in an execute state. Offer
     // EntryHi throughout execute so decode does not feed every entry.
-    wire [28:0] lookup = state == S_FETCH ? {fpc[63:62], fpc[39:13]}
-                       : state == S_MEM   ? {maddr[63:62], maddr[39:13]}
-                       :                    {ehi_r, ehi_vpn2};
+    // Both execute states are odd. Of the other two lookup
+    // owners, only MEM sets bit 1. Avoid sending a state decoder
+    // across the TLB. Keep the inactive lookup word in scan mode.
+    wire q_entry = SS_ENABLE != 0 ? (state != S_FETCH && state != S_MEM) : state[0];
+    wire [28:0] lookup = q_entry ? {ehi_r, ehi_vpn2}
+                       : state[1] ? {maddr[63:62], maddr[39:13]}
+                       :            {fpc[63:62], fpc[39:13]};
     wire        tlb_we;
     wire [4:0]  tlb_widx;
     wire        tlb_hit;
@@ -1605,7 +1624,6 @@ module vr4300 #(
             R_NOR:   ex_val = ~(a | opb);
             R_SLT:   ex_val = {63'd0, lt};
             R_SLTU:  ex_val = {63'd0, ltu};
-            R_SHIFT: ex_val = sh_res;
             R_LUI:   ex_val = {{32{imm[15]}}, imm, 16'd0};
             R_LINK:  ex_val = npc4;
             R_HI:    ex_val = hi;
@@ -1720,13 +1738,15 @@ module vr4300 #(
     // The state selects the load data before the cache answers.
     // Only the enable needs the hit or the memory acknowledgement.
     assign rf_wa = (in_mem | in_mem2) ? rt : ex_dest;
-    // Form the other results while the carry propagates. Add and
-    // subtract select zero in ex_val and enter only at the last gate.
+    // Form the other results while the carry propagates. Sums and
+    // shifts select zero in ex_val and enter only at the last gate.
     wire        from_mem = in_mem | in_mem2;
     wire        add32 = !from_mem && d_res == R_ADD32;
     wire        add64 = !from_mem && d_res == R_ADD64;
     wire [63:0] other = from_mem ? ld_val : ex_val;
-    assign rf_wd = other | ({64{add64}} & sum)
+    wire        shifted = !from_mem && d_res == R_SHIFT;
+    assign rf_wd = other | ({64{shifted}} & sh_res)
+                         | ({64{add64}} & sum)
                          | ({64{add32}} & {{32{sum[31]}}, sum[31:0]});
 
     // -----------------------------------------------------------------
@@ -2185,6 +2205,14 @@ module vr4300 #(
     // -----------------------------------------------------------------
     // The sequential core.
     // -----------------------------------------------------------------
+    // Select the word by the state that owns the instruction
+    // register. Late cache hits and completions control only the
+    // write enable. The word and its operand selects are ready together.
+    wire fetch_ir = in_fetch && !f_need && f_go && fetch_ready && !peek;
+    wire next_ir = in_exec && (cf_squash || !(d_mem || d_md || d_tlbp || d_fp || defer));
+    wire held_ir = pipe_hold && (commit_mem || commit_fp || commit_md || (checked && !xl_ok));
+    wire [31:0] new_ir = in_fetch ? a_rdata : in_exec ? ic_q : id_word;
+
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             state      <= S_FETCH;
@@ -2194,6 +2222,7 @@ module vr4300 #(
             bd         <= 1'b0;
             bpc        <= 64'd0;
             ir         <= 32'd0;
+            ir_ops     <= 4'b0100;
             maddr      <= 64'd0;
             mem_hi     <= 32'd0;
             xl_pfn     <= 20'd0;
@@ -2369,7 +2398,7 @@ module vr4300 #(
                     end else if (f_go) begin
                         fetch_busy <= ~fetch_ready;
                         if (fetch_ready & ~peek) begin
-                            ir    <= a_rdata;
+                            if (!DO_PIPE) ir <= a_rdata;
                             state <= S_EXEC;
                             xl_ok <= 1'b0;
                         end
@@ -2411,9 +2440,7 @@ module vr4300 #(
                     // on a bubble or a single-cycle instruction. A
                     // redirect discards it through the normal PC guard
                     // or overwrites it in FETCH.
-                    if (DO_CPF & cfwd & cf_hit)  ir <= ic_q;
-                    if (DO_PIPE && (cf_squash || !(d_mem || d_md || d_tlbp || d_fp || defer)))
-                        ir <= ic_q;
+                    if (DO_CPF & cfwd & cf_hit) ir <= ic_q;
                 end
                 S_FP: begin
                     if (fp_done & fp_fault) begin
@@ -2585,8 +2612,8 @@ module vr4300 #(
             if (pf_issue & bus_ready) ir <= bus_rdata;
             // On a held stream the next word is already in id_word,
             // one instruction ahead of the one still completing in ir.
-            if (pipe_hold && (commit_mem || commit_fp || commit_md || (checked && !xl_ok)))
-                ir <= id_word;
+            if (DO_PIPE && (fetch_ir || next_ir || held_ir))
+                {ir_ops, ir} <= {operands(new_ir), new_ir};
 
             // Only a real delay slot needs the branch address. Keep
             // this enable independent of the other retirement paths.
