@@ -509,6 +509,61 @@ fn the_two_engines_agree_on_every_eligible_design() {
     println!("{checked} designs, {cycles} cycles, {comparisons} value comparisons");
 }
 
+/// A wire between two blocks sharing the same input clock must not
+/// force a single-clock bench to generate explicit edges. Both registers
+/// sample the pre-edge value, including through two levels of wiring.
+#[test]
+fn a_wire_copy_of_an_input_clock_is_the_same_edge() {
+    let text = "module copies
+  net %clk u1 wire
+  net %first u1 wire
+  net %second u1 wire
+  net %a u4 reg
+  net %b u4 reg
+  port clk in %clk
+  port a out %a
+  port b out %b
+  assign %first = %clk
+  assign %second = %first
+  process pa seq posedge %clk
+    %a <= add(%a, 4'd1)
+  end
+  process pb seq posedge %second
+    %b <= %a
+  end
+end
+";
+    for (source, direct) in [
+        (text.to_owned(), true),
+        (text.replace("= %first", "= not(%first)"), false),
+    ] {
+        let mut map = SourceMap::new();
+        let file = map.add("copies.rtl", source.clone()).unwrap();
+        let design = Design::parse_text(&source, file).expect("parses");
+        let mut sim = CompiledSim::new(
+            &design,
+            CompileOptions {
+                zero_init: true,
+                ..CompileOptions::default()
+            },
+        )
+        .expect("eligible");
+        if direct {
+            assert_eq!(sim.clock(), sim.net("copies.clk"));
+            let a = sim.net("copies.a").unwrap();
+            let b = sim.net("copies.b").unwrap();
+            for i in 0..12 {
+                sim.step();
+                assert_eq!(sim.get(a).to_u64(), Some(i + 1));
+                assert_eq!(sim.get(b).to_u64(), Some(i));
+            }
+        } else {
+            assert_eq!(sim.clocks().len(), 2);
+            assert!(sim.clock().is_none());
+        }
+    }
+}
+
 /// The one-clock designs of the corpus again, driven the way a
 /// multi-clock testbench drives compiled mode: the clock set like any
 /// input and [`CompiledSim::advance`] taking whichever edge that made,

@@ -720,9 +720,68 @@ impl<'d> Lowerer<'d> {
         }
     }
 
+    /// A direct copy of an input clock has the same edges as that
+    /// input. Follow only whole, singly driven scalar wires with no
+    /// delay. Keep generated clocks and logic in their own domains.
+    fn input_clock(&self, original: SigId) -> SigId {
+        if self.sim.sig_drivers[original.idx()].is_empty() {
+            return original;
+        }
+        let mut sig = original;
+        let mut seen = BTreeSet::new();
+        while self.sig_width(sig) == 1 && seen.insert(sig) {
+            let ids = &self.sim.sig_drivers[sig.idx()];
+            if ids.is_empty() {
+                let top = &self.sim.instances[0];
+                if top
+                    .m
+                    .ports
+                    .iter()
+                    .any(|p| p.dir == crate::ir::PortDir::In && top.nets[p.net.index()] == sig)
+                {
+                    return sig;
+                }
+                break;
+            }
+            let [id] = ids.as_slice() else { break };
+            let d = &self.sim.drivers[id.idx()];
+            if d.delay != 0
+                || d.fall.is_some()
+                || d.turnoff.is_some()
+                || d.weak
+                || !matches!(
+                    d.target,
+                    Target::Sig {
+                        lo: 0,
+                        width: 1,
+                        ..
+                    }
+                )
+            {
+                break;
+            }
+            sig = match d.source {
+                DriverSource::Sig(other) => other,
+                DriverSource::Expr(e) => {
+                    let Some(ExprKind::Net(n)) =
+                        self.module(d.inst).exprs.get(e).map(|node| &node.kind)
+                    else {
+                        break;
+                    };
+                    self.sig_of(d.inst, *n)
+                }
+                _ => break,
+            };
+        }
+        original
+    }
+
     /// The domain that runs on exactly the clock edges `key` lists,
     /// numbered in the order domains are first met.
     fn domain_of(&mut self, mut key: Vec<(SigId, Polarity)>) -> u32 {
+        for (sig, _) in &mut key {
+            *sig = self.input_clock(*sig);
+        }
         key.sort_by_key(|(sig, polarity)| (*sig, polarity_rank(*polarity)));
         key.dedup();
         let at = match self.domain_keys.iter().position(|k| *k == key) {
