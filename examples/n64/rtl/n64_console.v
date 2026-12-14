@@ -121,7 +121,9 @@ module n64_console #(
     // Enable two outstanding reads for the VI.
     parameter VI_READ_AHEAD    = 0,
     // Use clocked snapshot reads for the large on-chip RAMs.
-    parameter SS_SYNC = 0
+    parameter SS_SYNC = 0,
+    // Permit a registered pause one clock after the idle sample.
+    parameter SS_PREPARE = 0
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -277,6 +279,10 @@ module n64_console #(
     // borrows SDRAM client 2. Hold request, address, direction and data
     // through ss_ram_ready. Addresses count 16-bit words, RDRAM first,
     // then the packed ninth bits. Addresses outside that range fail.
+    // With SS_PREPARE set, assert ss_prepare before sampling ss_idle
+    // and hold through the first paused edge. This prevents the card
+    // from starting another prefetch while pause is being registered.
+    input  wire          ss_prepare,
     output wire          ss_idle,
     input  wire          ss_ram_req,
     input  wire          ss_ram_we,
@@ -298,7 +304,7 @@ module n64_console #(
     n64_core #(
         .BOOT_FILE(BOOT_FILE), .EXPANSION(EXPANSION),
         .CPU_BYPASS(CPU_BYPASS),
-        .L2(L2), .BUFFER_LINES(BUFFER_LINES), .VI_READ_AHEAD(VI_READ_AHEAD), .SS_SYNC(SS_SYNC),
+        .L2(L2), .BUFFER_LINES(BUFFER_LINES), .VI_READ_AHEAD(VI_READ_AHEAD), .SS_SYNC(SS_SYNC), .SS_PREPARE(SS_PREPARE),
         .COUNT_NUM(COUNT_NUM), .COUNT_DEN(COUNT_DEN),
         .VCLK_NUM(VCLK_NUM), .VCLK_DEN(VCLK_DEN), .RSP_STUB(RSP_STUB),
         .FPU(FPU), .RSP(RSP), .CACHE(CACHE), .RDP(RDP), .SS_ENABLE(SS_ENABLE),
@@ -323,7 +329,7 @@ module n64_console #(
         .blk_rdata(blk_rdata), .blk_rvalid(blk_rvalid), .blk_rready(blk_rready),
         .blk_done(blk_done), .blk_err(blk_err),
         .ss_we(ss_we), .ss_i(ss_i), .ss_o(ss_o),
-        .ss_idle(ss_idle), .ss_ram_req(ss_ram_req), .ss_ram_we(ss_ram_we),
+        .ss_prepare(ss_prepare), .ss_idle(ss_idle), .ss_ram_req(ss_ram_req), .ss_ram_we(ss_ram_we),
         .ss_ram_addr(ss_ram_addr), .ss_ram_wd(ss_ram_wd),
         .ss_ram_ready(ss_ram_ready), .ss_ram_error(ss_ram_error), .ss_ram_rd(ss_ram_rd),
         .ss_mem_sel(ss_mem_sel), .ss_mem_addr(ss_mem_addr),

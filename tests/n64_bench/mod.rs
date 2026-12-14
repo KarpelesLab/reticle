@@ -276,6 +276,7 @@ pub fn sd_cached_with_snapshot(expansion: bool, snapshot: bool) -> Design {
             ("ROM_SOURCE", "2".to_owned()),
             ("SS_ENABLE", u32::from(snapshot).to_string()),
             ("SS_SYNC", u32::from(snapshot).to_string()),
+            ("SS_PREPARE", u32::from(snapshot).to_string()),
             ("VCLK_NUM", "2".to_owned()),
             ("VCLK_DEN", "2".to_owned()),
         ],

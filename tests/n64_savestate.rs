@@ -692,9 +692,20 @@ fn a_snapshot_keeps_the_card_quiet_and_preserves_its_cache() {
     );
     let blocks = c.get(asked);
     assert!(blocks > 0);
+    // The host requests a clean boundary. Stay armed long enough
+    // for the cache to have started another read in its absence.
+    c.input("ss_prepare", 1);
+    for _ in 0..12_000 {
+        c.clock();
+    }
+    assert_eq!(c.get(asked), blocks, "a prefetch raced the pause");
+    c.run_until(10_000, "registered pause boundary", |c| c.get(idle) == 1);
+    c.clock(); // sample high now, freeze at the following edge
     let cart = c.sdram.mem.get(&0x30_0000).copied();
     assert!(cart.is_some());
     c.input("pause", 1);
+    c.clock();
+    c.input("ss_prepare", 0);
     // With the SD cache the 4 MiB layout packs the ninth bits directly
     // after the data, leaving the rest of SDRAM to the cartridge.
     assert!(ram_word(&mut c, 0x2f_ffff, Some(0x0302)).is_some());

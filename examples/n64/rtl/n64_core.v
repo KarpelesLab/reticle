@@ -237,7 +237,9 @@ module n64_core #(
     // Enable two outstanding reads for the VI.
     parameter VI_READ_AHEAD    = 0,
     // Use clocked snapshot reads for the large on-chip RAMs.
-    parameter SS_SYNC = 0
+    parameter SS_SYNC = 0,
+    // Permit a registered pause one clock after the idle sample.
+    parameter SS_PREPARE = 0
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -444,6 +446,10 @@ module n64_core #(
     // borrows SDRAM client 2. Hold request, address, direction and data
     // through ss_ram_ready. Addresses count 16-bit words, RDRAM first,
     // then the packed ninth bits. Addresses outside that range fail.
+    // With SS_PREPARE set, assert ss_prepare before sampling ss_idle
+    // and hold through the first paused edge. This prevents the card
+    // from starting another prefetch while pause is being registered.
+    input  wire          ss_prepare,
     output wire          ss_idle,
     input  wire          ss_ram_req,
     input  wire          ss_ram_we,
@@ -1478,7 +1484,7 @@ module n64_core #(
             .SDRAM_RUN(SD_RUN), .SDRAM_PREFETCH(SD_PREFETCH)
         ) cart (
             .clk(clk), .rst_n(core_rst_n), .s_rst_n(rst_n),
-            .ss_idle(cart_idle), .ss_pause(ss_frozen),
+            .ss_idle(cart_idle), .ss_pause(ss_frozen || (SS_PREPARE != 0 && ss_prepare)),
             .rom_base_lba(rom_base_lba), .rom_blocks(rom_blocks),
             .cart_req(cs_req && !ss_frozen), .cart_we(cs_we), .cart_addr(cs_addr),
             .cart_wdata(cs_wdata), .cart_ready(cs_ready),
@@ -1616,8 +1622,12 @@ module n64_core #(
     // cannot start a prefetch while paused. Its contents are disposable.
     wire quiet_ram = reads_pending == 0 && !write_pending && !rom_pending &&
                      !m_cmd_valid && !m_wr_valid && !k_cmd_valid && !k_wr_valid;
+    // A registered pause leaves one running edge before the freeze.
+    // No transfer may launch there. The arbiter itself is captured,
+    // but the VI pending count lives outside the snapshot.
     assign ss_idle = ss_on && core_rst_n && !hold && quiet_ram && cart_idle &&
-                     !cart_req && !bus_req && ram_idle && vi_idle && ld_state == 0 && !ld_valid;
+                     !cart_req && !bus_req && ram_idle && vi_idle &&
+                     (SS_PREPARE == 0 || !v_cmd_valid) && ld_state == 0 && !ld_valid;
 
     localparam [22:0] MAIN_WORDS = EXPANSION != 0 ? 23'h400000 : 23'h200000;
     localparam [22:0] SAVE_WORDS = EXPANSION != 0 ? 23'h600000 : 23'h300000;

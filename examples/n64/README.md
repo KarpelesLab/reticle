@@ -211,6 +211,12 @@ devices. A host must store three parts together.
    The L2 contains only clean data and starts cold after resume.
    A cached SD cartridge must finish its current transfer and
    waits to prefetch again until the console runs.
+   With `SS_PREPARE=1`, first raise `ss_prepare` to inhibit new background
+   reads. Wait for `ss_idle`, then register `pause` so the next rising edge
+   is the first paused edge. Hold `ss_prepare` through that edge. This
+   also excludes a video command that could leave a reply outstanding
+   at the pause boundary. The high fanout pause can then come from a
+   flip-flop. With the default `SS_PREPARE=0` this extra input is ignored.
 2. Hold each on-chip address and selector through one rising edge before
    sampling `ss_mem_rd`. Set `SS_SYNC=1` to reuse the registered read ports
    for RSP IMEM and DMEM, texture memory and the VI line buffer. The cache
