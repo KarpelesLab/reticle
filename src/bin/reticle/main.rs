@@ -227,12 +227,12 @@ Options:
                      Primitive inference and physical implementation are
                      outside this check.
   --report           Print the mapping report to stderr
-  --place-seed <n>   The seed of the anneal's random choices
-                     (`--place-refine anneal` or `both`, and the default but
-                     on the 7 series). Placements of one design under
-                     different seeds differ, and on a large design so does
-                     what they make of its timing. The 7 series' default,
-                     `sweep`, reads none, nor do `descend` and `wander`.
+  --place-seed <n>   The seed of the anneal's random choices, read only
+                     under `--place-refine anneal` or `both`. Placements of
+                     one design under different seeds differ, and on a
+                     large design so does what they make of its timing.
+                     Every family's default, `sweep`, reads none, nor do
+                     `descend` and `wander`.
   --route-attempts <n>
                      7 series: how many placements to try when a route does
                      not converge, each with the next seed (default 2), and
@@ -389,14 +389,18 @@ Options:
   --place-global <auto|always>
                      Which designs the global placement (SimPL's rounds of
                      solving and spreading) places: `auto` a design dense
-                     enough to need it (the default but on the 7 series),
-                     `always` every one (the 7 series' default).
+                     enough to need it, `always` every one (the default on
+                     the 7 series, the ECP5, the iCE40 and Gowin; `auto`
+                     is the default only where no family names one).
   --place-refine <sweep|anneal|both|descend|wander>
                      What improves the legalised placement: the anneal's
                      schedule with every choice made in a fixed order and
                      no random number, then `wander`'s passes (`sweep`, the
-                     7 series' default); the seeded anneal (`anneal`, the
-                     default but on the 7 series); a greedy descent over
+                     default of every family with a bitstream flow: the 7
+                     series, the ECP5, the iCE40 and Gowin, the last three
+                     without the passes, see `--place-wander`); the seeded
+                     anneal (`anneal`, the default before December 2026,
+                     with `--place-global auto`); a greedy descent over
                      every site near each cell (`descend`); passes that take
                      each cell's first move under a falling threshold and
                      then the descent (`wander`); or the anneal and then
@@ -411,6 +415,12 @@ Options:
                      sites it leaves, as a single cell swaps with the one in
                      its way. On under the 7 series' default refinement,
                      off otherwise.
+  --place-wander <on|off>
+                     Whether `sweep` and `both` make `wander`'s threshold
+                     passes between their anneal and their descent. On by
+                     default and under a refinement named by
+                     `--place-refine`; off under the ECP5's and the
+                     iCE40's default refinement.
   --place-walks <n>  How many placements to refine from the legalised one,
                      keeping the one whose timing estimate is the earliest
                      (or, untimed, whose wirelength is the least): each
@@ -1035,6 +1045,7 @@ fn spec_for(usage: &str) -> Spec {
                 "place-reach",
                 "place-walks",
                 "place-displace",
+                "place-wander",
                 "timing-endpoints",
                 "routed-netlist",
                 "vivado-placement",
@@ -3525,14 +3536,11 @@ fn write_gowin_bitstream(
     let graph = fabric.arch.build_graph();
     let netlist = Netlist::build(design, top, device, &graph).map_err(|e| e.to_string())?;
     laps.lap("build the graph and the netlist");
-    let (placement, place_report) = place(
-        &netlist,
-        &fabric.arch,
-        &graph,
-        constraints,
-        &place_options(args)?,
-    )
-    .map_err(|e| e.to_string())?;
+    // No seed chooses the placement: see `apicula::place_options`.
+    let mut placing = place_options(args)?;
+    family_placement(args, &mut placing, &reticle::fpga::apicula::place_options());
+    let (placement, place_report) =
+        place(&netlist, &fabric.arch, &graph, constraints, &placing).map_err(|e| e.to_string())?;
     laps.lap("place");
     if args.flag("report") {
         eprint!("{}", place_report.to_text());
@@ -3875,7 +3883,40 @@ fn place_options(args: &Args) -> Result<reticle::fpga::place::PlaceOptions, Stri
             ));
         }
     };
+    place_options.wander = match args.option("place-wander") {
+        None | Some("on") => true,
+        Some("off") => false,
+        Some(other) => {
+            return Err(format!(
+                "`--place-wander` takes `on` or `off`, not `{other}`"
+            ));
+        }
+    };
     Ok(place_options)
+}
+
+/// A family's own way of placing, `family`, for what the command line does
+/// not name: every design placed globally or not (`--place-global`), and the
+/// refinement with or without the threshold passes (`--place-wander`).
+///
+/// A refinement asked for by name keeps the passes' default unless
+/// `--place-wander` says, so that `--place-global auto --place-refine anneal`
+/// is the placement the family made before its own default was given, as on
+/// the 7 series (`xray::PLACE_REFINE`).
+fn family_placement(
+    args: &Args,
+    options: &mut reticle::fpga::place::PlaceOptions,
+    family: &reticle::fpga::place::PlaceOptions,
+) {
+    if args.option("place-global").is_none() {
+        options.global_always = family.global_always;
+    }
+    if args.option("place-refine").is_none() {
+        options.refine = family.refine;
+        if args.option("place-wander").is_none() {
+            options.wander = family.wander;
+        }
+    }
 }
 
 /// Refuses a netlist in which something reads a signal nothing drives.
@@ -3983,7 +4024,9 @@ fn write_ice40_bitstream(
 
     // Pack, place, route, configure, and the two checks; see
     // `reticle::fpga::icestorm::implement`.
-    let place_options = place_options(args)?;
+    // No seed chooses the placement: see `icestorm::place_options`.
+    let mut place_options = place_options(args)?;
+    family_placement(args, &mut place_options, &icestorm::place_options());
     let built = icestorm::implement(
         design,
         top,
@@ -4178,7 +4221,9 @@ fn write_ecp5_bitstream(
     check_driverless(&netlist)?;
     laps.lap("build the netlist");
 
-    let place_options = place_options(args)?;
+    // No seed chooses the placement: see `trellis::place_options`.
+    let mut place_options = place_options(args)?;
+    family_placement(args, &mut place_options, &trellis::place_options());
     let (placement, place_report) =
         place::place(&netlist, &fabric.arch, &graph, constraints, &place_options)
             .map_err(|e| e.to_string())?;

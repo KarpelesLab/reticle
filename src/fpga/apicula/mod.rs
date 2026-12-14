@@ -315,6 +315,21 @@ impl From<GowinError> for ApiculaError {
     }
 }
 
+/// How the Gowin flow places when the command line names no refinement: the
+/// placement no seed chooses ([`super::place::PlaceOptions::seedless`]).
+///
+/// Until 2026-12-14 it was the seeded anneal. The evidence is thin, because
+/// this flow routes nothing clocked yet: on `examples/primer20k`'s two
+/// designs it gave the anneal's wirelength and routed wires exactly, at
+/// every seed, in four fifths of the placement time
+/// (`docs/fpga-placement.md`, "The other fabrics"). It is the default so
+/// that every flow's placement is one placement, not because it measured
+/// better here.
+#[must_use]
+pub fn place_options() -> super::place::PlaceOptions {
+    super::place::PlaceOptions::seedless()
+}
+
 /// How much of the fabric to load.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApiculaOptions {

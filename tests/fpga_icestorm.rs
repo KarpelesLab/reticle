@@ -893,6 +893,8 @@ fn implement_source_on(
 ) -> Result<reticle::fpga::icestorm::Implemented, String> {
     let device = reticle::fpga::target(device).expect("the device ships");
     let (design, top, constraints) = synthesize_source_on(device, name, source, rcf);
+    // The flow's own placement, which no seed chooses, as `reticle fpga`
+    // places it.
     reticle::fpga::icestorm::implement(
         &design,
         top,
@@ -900,7 +902,7 @@ fn implement_source_on(
         &constraints,
         fabric,
         graph,
-        &reticle::fpga::place::PlaceOptions::default(),
+        &reticle::fpga::icestorm::place_options(),
     )
 }
 
@@ -1943,6 +1945,79 @@ fn the_timing_driven_flow_is_faster() {
             ));
         }
         eprintln!("{line}");
+    }
+}
+
+/// **No seed chooses this flow's placement**, timing-driven or not. Built
+/// twice at one seed and once at another with the flow's own options
+/// (`icestorm::place_options`), `uart_echo` gives the same image every time;
+/// the seeded anneal at the same two seeds does not, which is what makes the
+/// first assertions able to fail.
+///
+/// What it would catch: a seed or another varying input reaching the default
+/// placement or the timing rounds, or the default going back to the anneal.
+/// What it would not: whether the placement is a good one, which
+/// `docs/fpga-placement.md`, "The other fabrics", measured.
+#[cfg(feature = "verilog")]
+#[test]
+fn the_flows_placement_is_one_placement_whatever_the_seed() {
+    use reticle::fpga::place::PlaceOptions;
+    let Some(db) = chipdb_5k() else { return };
+    let mut fabric = IceFabric::build(db, "sg48").expect("the fabric builds");
+    let graph = fabric.arch.build_graph();
+    let device = reticle::fpga::target("ice40-up5k-sg48").expect("the device ships");
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("testdata/fpga/ice40up");
+    let source = std::fs::read_to_string(dir.join("uart_echo.v")).unwrap();
+    let rcf = std::fs::read_to_string(dir.join("uart_echo.rcf")).unwrap();
+    let (design, top, constraints) = synthesize_source("uart_echo", &source, &rcf);
+    for driven in [false, true] {
+        if driven {
+            let Some(tdb) = timing_db() else {
+                eprintln!("skipped the timing-driven half: no timing file");
+                continue;
+            };
+            fabric.timing = Some(tdb);
+            fabric.timing_driven = true;
+        }
+        let at = |options: PlaceOptions| {
+            reticle::fpga::icestorm::implement(
+                &design,
+                top,
+                device,
+                &constraints,
+                &fabric,
+                &graph,
+                &options,
+            )
+            .expect("uart_echo builds")
+            .image
+            .to_bin()
+        };
+        let seedless = |seed| {
+            at(PlaceOptions {
+                seed,
+                ..reticle::fpga::icestorm::place_options()
+            })
+        };
+        let one = seedless(1);
+        assert!(
+            one == seedless(1),
+            "two runs differ (timing-driven {driven})"
+        );
+        assert!(
+            one == seedless(2),
+            "the seed chose (timing-driven {driven})"
+        );
+        let anneal = |seed| {
+            at(PlaceOptions {
+                seed,
+                ..PlaceOptions::default()
+            })
+        };
+        assert!(
+            anneal(1) != anneal(2),
+            "the anneal reads the seed, so this test can fail (timing-driven {driven})"
+        );
     }
 }
 

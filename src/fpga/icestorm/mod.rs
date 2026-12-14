@@ -86,6 +86,21 @@ pub const LC_SET_NORESET: usize = 18;
 /// The bit that makes the set/reset asynchronous.
 pub const LC_ASYNC_SR: usize = 19;
 
+/// How this flow places when the command line names no refinement: the
+/// placement no seed chooses ([`super::place::PlaceOptions::seedless`]).
+///
+/// Until 2026-12-14 it was the seeded anneal. Measured over the thirteen
+/// `testdata/fpga/ice40up` designs (`docs/fpga-placement.md`, "The other
+/// fabrics"), against that anneal's mean over seeds 1 to 5: the longest
+/// register-to-register path 0.959 of its, 0.978 of its routed wires, 0.944
+/// of its wirelength and 0.63 of the time to pack, place and route, without
+/// `--timing-driven`; with it, 0.987, 0.981, 0.952 and the same time. The
+/// same image at any seed.
+#[must_use]
+pub fn place_options() -> super::place::PlaceOptions {
+    super::place::PlaceOptions::seedless()
+}
+
 /// The pattern nextpnr writes into every logic cell of every IP-connect
 /// and DSP tile of an UltraPlus part, as the twenty `LC_<k>` bits in the
 /// database's order: a lookup table passing its third input through.

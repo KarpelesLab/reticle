@@ -2379,6 +2379,23 @@ pub struct LutBits {
 /// [`TrellisFabric::clock_node_costs`].
 pub const CLOCK_PREFERENCE: f32 = 0.05;
 
+/// How this flow places when the command line names no refinement: the
+/// placement no seed chooses ([`super::place::PlaceOptions::seedless`]).
+///
+/// Until 2026-12-14 it was the seeded anneal.
+/// Measured over the seventeen designs `tests/fpga_trellis.rs` builds that
+/// route (`docs/fpga-placement.md`, "The other fabrics"), against that
+/// anneal's mean over seeds 1 to 5: 0.993 of its routed wires, 0.991 of its
+/// wirelength, 0.80 of its placement time, and the same bitstream at any
+/// seed. Two designs place worse: `block_ram_18bit_pair` (1251 against a
+/// mean of 859, 5 % more wires), whose two block RAMs the global placement
+/// leaves where a narrow window cannot move them far, and `usb_host_target`
+/// (12,853 against 11,830, though 0.4 % fewer wires).
+#[must_use]
+pub fn place_options() -> super::place::PlaceOptions {
+    super::place::PlaceOptions::seedless()
+}
+
 /// The Lattice tile type that holds a position's logic.
 pub const LOGIC_TILE: &str = "PLC2";
 

@@ -215,8 +215,28 @@ fn compile_all(
     reticle::fpga::bitstream::Bitstream,
     Routed,
 ) {
+    compile_placed(fabric, verilog_paths, rcf_path, &trellis::place_options())
+}
+
+/// [`compile_all`] placed by `place_options` rather than by the flow's own
+/// (`trellis::place_options`, which no seed chooses): for a test that pins
+/// a count one placement gives, made before that default.
+#[cfg(all(feature = "verilog", feature = "synth"))]
+fn compile_placed(
+    fabric: &trellis::TrellisFabric,
+    verilog_paths: &[&str],
+    rcf_path: &str,
+    place_options: &reticle::fpga::place::PlaceOptions,
+) -> (
+    reticle::fpga::bitstream::Bitstream,
+    Ecp5Stream,
+    usize,
+    reticle::fpga::route::RoutingReport,
+    reticle::fpga::bitstream::Bitstream,
+    Routed,
+) {
     use reticle::diag::Diagnostics;
-    use reticle::fpga::place::{Netlist, PlaceOptions, place};
+    use reticle::fpga::place::{Netlist, place};
     use reticle::fpga::route::{RouteOptions, route};
     use reticle::fpga::{Constraints, FpgaOptions, bitstream, synthesize_for, target};
     use reticle::source::SourceMap;
@@ -262,14 +282,8 @@ fn compile_all(
 
     let graph = fabric.arch.build_graph();
     let netlist = Netlist::build(&design, top, device, &graph).unwrap();
-    let (placement, report) = place(
-        &netlist,
-        &fabric.arch,
-        &graph,
-        &constraints,
-        &PlaceOptions::default(),
-    )
-    .unwrap();
+    let (placement, report) =
+        place(&netlist, &fabric.arch, &graph, &constraints, place_options).unwrap();
     assert_eq!(
         report.fixed,
         netlist.instances.iter().filter(|i| i.pin.is_some()).count(),
@@ -1184,10 +1198,15 @@ fn what_lattices_own_packer_writes_for_a_block_ram() {
 #[cfg(all(feature = "verilog", feature = "synth"))]
 fn a_block_ram_places_routes_and_every_bit_of_it_decodes() {
     let Some(fabric) = open() else { return };
-    let (bits, stream, pads, _report, _io, routed) = compile(
+    // Placed by the seeded anneal, the flow's default before 2026-12-14,
+    // because the counts below are that placement's: `trellis::place_options`
+    // places it differently (1331 set bits, not 1333). See `docs/fpga-placement.md`, "The other
+    // fabrics".
+    let (bits, stream, pads, _report, _io, routed) = compile_placed(
         &fabric,
-        "testdata/fpga/ecp5/block_ram_2048.v",
+        &["testdata/fpga/ecp5/block_ram_2048.v"],
         "testdata/fpga/ecp5/block_ram_2048.rcf",
+        &reticle::fpga::place::PlaceOptions::default(),
     );
     assert_eq!(pads, 37, "every port of the design is on a ball");
     assert!(
@@ -1925,13 +1944,18 @@ fn a_distributed_ram_and_two_reset_domains_share_a_die() {
     let Some(root) = chipdb() else { return };
     let db = trellis::open(&Disk(root), "", PART).unwrap();
     let fabric = db.load(&TrellisOptions::new()).unwrap();
-    let (_, stream, _, routing, _, routed) = compile_all(
+    // Placed by the seeded anneal, the flow's default before 2026-12-14,
+    // because the counts below are that placement's: `trellis::place_options`
+    // places it differently (7 flip-flops in a RAM's tile, under the bound of 8). See `docs/fpga-placement.md`, "The other
+    // fabrics".
+    let (_, stream, _, routing, _, routed) = compile_placed(
         &fabric,
         &[
             "testdata/fpga/ecp5/lutram_reset_64.v",
             "ip/memory/fifo_sync/rtl/fifo_sync.v",
         ],
         "testdata/fpga/ecp5/lutram_reset_64.rcf",
+        &reticle::fpga::place::PlaceOptions::default(),
     );
     // That `compile_all` returned at all is the headline: it unwraps
     // `route`, and this is the design that did not converge.
@@ -5291,10 +5315,15 @@ fn a_register_bit_nothing_drives_is_built_from_a_constant() {
     let Some(root) = chipdb() else { return };
     let db = trellis::open(&Disk(root), "", PART).unwrap();
     let fabric = db.load(&TrellisOptions::new()).unwrap();
-    let (_, stream, pads, _, _, routed) = compile(
+    // Placed by the seeded anneal, the flow's default before 2026-12-14,
+    // because the counts below are that placement's: `trellis::place_options`
+    // places it differently (an image of 182 set bits, not 187). See `docs/fpga-placement.md`, "The other
+    // fabrics".
+    let (_, stream, pads, _, _, routed) = compile_placed(
         &fabric,
-        "testdata/fpga/cynthion/wide_state.v",
+        &["testdata/fpga/cynthion/wide_state.v"],
         "testdata/fpga/cynthion/wide_state.rcf",
+        &reticle::fpga::place::PlaceOptions::default(),
     );
 
     // ---- 1. it builds ----
@@ -5430,6 +5459,58 @@ fn a_register_bit_nothing_drives_is_built_from_a_constant() {
     // **18 October 2026:** the placer and the router moved it again, to 187, on `perf(place): the anneal starts as wide as legalisation moved a cell`, `perf(route): a free first pass, a box from the second, and a charge of two a tile` and `perf(xray): a wire costs the router one, not one per tile it crosses`. Attributed by running these three tests on `origin/master` alone in a worktree, where they fail with the same numbers.
     assert_eq!(decoded.bits, 187, "the size of the finished image");
     assert_eq!(decoded.words.len(), 5, "four mapped LUTs and the constant");
+}
+
+/// **No seed chooses this flow's placement.** Built twice at one seed and
+/// once at another with the flow's own options (`trellis::place_options`), a
+/// 16-word FIFO lands on the same sites and gives the same bits every time;
+/// the seeded anneal on the same design at the same two seeds does not agree
+/// with itself, which is what makes the first assertions able to fail.
+///
+/// What it would catch: a seed or any other varying input (a `HashMap`'s
+/// order, an uninitialised count) reaching the default placement, or the
+/// default going back to the anneal. What it would not: whether the one
+/// placement is a good one, which `docs/fpga-placement.md`, "The other
+/// fabrics", measured.
+#[test]
+#[cfg(all(feature = "verilog", feature = "synth"))]
+fn the_flows_placement_is_one_placement_whatever_the_seed() {
+    use reticle::fpga::place::PlaceOptions;
+    let Some(fabric) = open() else { return };
+    let paths = [
+        "testdata/fpga/ecp5/fifo_sync_16.v",
+        "ip/memory/fifo_sync/rtl/fifo_sync.v",
+    ];
+    let rcf = "testdata/fpga/ecp5/fifo_sync_16.rcf";
+    let at = |options: PlaceOptions| {
+        let (bits, _, _, _, _, routed) = compile_placed(&fabric, &paths, rcf, &options);
+        (routed.placement, bits)
+    };
+    let seedless = |seed| {
+        at(PlaceOptions {
+            seed,
+            ..trellis::place_options()
+        })
+    };
+    let (one, bits_one) = seedless(1);
+    let (again, bits_again) = seedless(1);
+    let (other, bits_other) = seedless(2);
+    assert_eq!(one, again, "two runs placed differently");
+    assert!(bits_one == bits_again, "two runs gave different bits");
+    assert_eq!(one, other, "the seed chose the placement");
+    assert!(bits_one == bits_other, "the seed chose the bits");
+    let anneal = |seed| {
+        at(PlaceOptions {
+            seed,
+            ..PlaceOptions::default()
+        })
+        .0
+    };
+    assert_ne!(
+        anneal(1),
+        anneal(2),
+        "the anneal reads the seed, so this test can fail"
+    );
 }
 
 /// The sources of the ULPI USB device, top level first, the way
