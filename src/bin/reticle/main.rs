@@ -6004,8 +6004,8 @@ fn write_xc7_bitstream(
         };
         if let Some(first) = first_route.take() {
             // The second route, of the placement given other bels: kept only
-            // if it is whole, its clocks on the network, and its latest paths
-            // earlier by the sum of their logarithms.
+            // if it is whole, its clocks on the network, and its timing
+            // better with each domain measured against its own period.
             let longest = match &routed_at {
                 Ok((routing, _))
                     if fabric
@@ -6018,13 +6018,9 @@ fn write_xc7_bitstream(
                 _ => None,
             };
             let faster = longest.is_some_and(|longest| {
-                longest
-                    .iter()
-                    .zip(&first.longest)
-                    .filter(|(a, b)| **a > 0 && **b > 0)
-                    .map(|(a, b)| (*a as f64 / *b as f64).ln())
-                    .sum::<f64>()
-                    < 0.0
+                first.timing.as_ref().is_some_and(|timing| {
+                    reticle::fpga::route::prefer_route(&timing.periods, &longest, &first.longest)
+                })
             });
             if !faster {
                 eprintln!(

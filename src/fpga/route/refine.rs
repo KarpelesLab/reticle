@@ -26,8 +26,8 @@
 //! its branch is searched for again and kept if it is faster.
 //!
 //! Nothing is taken from another signal, so the routing stays legal, and every
-//! round ends with an analysis of the whole design: a round that made any
-//! domain's latest path later is put back and the refinement ends.
+//! round ends with an analysis of the whole design. A slower path in one
+//! domain is accepted only if the worst period violation shrank.
 
 use std::collections::BTreeMap;
 
@@ -119,9 +119,12 @@ pub(super) fn refine(
         if kept == 0 {
             break;
         }
-        // The round is kept only if no domain's latest path is later for it.
+        // Keep the old per-domain guard once all periods are met.
         let (_, _, _, after) = analysis(cx, routing, paths);
-        if after.iter().zip(&before).any(|(a, b)| a > b) {
+        if after.iter().zip(&before).any(|(a, b)| a > b)
+            && super::worst_period_ratio(&paths.periods, &after)
+                >= super::worst_period_ratio(&paths.periods, &before)
+        {
             for (signal, route) in saved {
                 replace(state, routing, signal, route);
             }

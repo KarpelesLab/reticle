@@ -642,8 +642,9 @@ pub struct Timing {
     /// [`Timing::refine_above`] critical has its inputs given the table's
     /// pins again, the latest the fastest, over wires no signal holds, and
     /// every other sink that critical its branch again for delay alone. A
-    /// round that makes any domain's latest path later is put back. Only with
-    /// [`Timing::paths`]. See `route::refine`.
+    /// round that makes any domain's latest path later is put back unless
+    /// it reduces the worst period violation. Only with [`Timing::paths`].
+    /// See `route::refine`.
     pub refine_rounds: u32,
     /// The criticality, before [`Timing::exponent`], from which a sink is
     /// refined: see [`Timing::refine_rounds`].
@@ -662,6 +663,40 @@ pub struct Timing {
     ///
     /// [`place::path_slack_against`]: crate::fpga::place::path_slack_against
     pub against_longest: bool,
+}
+
+/// The worst fraction of a clock period used by any late path. A domain
+/// that meets its period contributes one, as does an unconstrained design.
+fn worst_period_ratio(periods_ns: &[f64], longest_ps: &[u64]) -> f64 {
+    periods_ns
+        .iter()
+        .zip(longest_ps)
+        .filter(|(period, _)| **period > 0.0)
+        .map(|(period, path)| *path as f64 / (period * 1000.0))
+        .fold(1.0, f64::max)
+}
+
+/// Choose between complete legal routes, with each clock's period in
+/// nanoseconds and its longest path in picoseconds. Prefer the route
+/// closest to meeting all periods. Otherwise use the geometric mean of
+/// the delay ratios over the domains timed in both routes.
+#[must_use]
+pub fn prefer_route(periods_ns: &[f64], candidate_ps: &[u64], current_ps: &[u64]) -> bool {
+    let candidate = worst_period_ratio(periods_ns, candidate_ps);
+    let current = worst_period_ratio(periods_ns, current_ps);
+    match candidate.total_cmp(&current) {
+        std::cmp::Ordering::Less => true,
+        std::cmp::Ordering::Greater => false,
+        std::cmp::Ordering::Equal => {
+            candidate_ps
+                .iter()
+                .zip(current_ps)
+                .filter(|(a, b)| **a > 0 && **b > 0)
+                .map(|(a, b)| (*a as f64 / *b as f64).ln())
+                .sum::<f64>()
+                < 0.0
+        }
+    }
 }
 
 impl Timing {
@@ -4371,6 +4406,22 @@ mod tests {
     use crate::fpga::place::{Instance, NetPin, Signal};
     use crate::ir::{CellId, Id};
     use std::collections::BTreeSet;
+
+    #[test]
+    fn spare_time_on_one_clock_cannot_pay_for_another_clocks_miss() {
+        let periods = [4.0, 16.0, 0.0];
+        let closes = [3900, 15990, 9000];
+        let misses = [3100, 16020, 8000];
+        assert!(prefer_route(&periods, &closes, &misses));
+        assert!(!prefer_route(&periods, &misses, &closes));
+        // Both miss by 20 ps. The faster clock loses more of its period.
+        assert!(prefer_route(&periods, &misses, &[4020, 12000, 5000]));
+        // When both close, or neither clock is constrained, use all
+        // their common paths. Never switch routes for an exact tie.
+        assert!(prefer_route(&periods, &[3800, 16000, 0], &closes));
+        assert!(prefer_route(&[], &misses, &closes));
+        assert!(!prefer_route(&periods, &closes, &closes));
+    }
 
     /// A line of tiles, each with two source bels and two sink bels
     /// joined by `tracks` parallel tracks running the length of the row.
