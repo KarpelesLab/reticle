@@ -5,7 +5,9 @@
 // Commands address sixteen-bit words, with cmd_len counting beats after
 // the first. Snoop every write granted by n64_rdram, including this
 // processor's writes, in the grant cycle. See ../L2.md for ordering.
-module n64_l2 (
+module n64_l2 #(
+    parameter EXPANSION = 1
+) (
     input  wire        clk,
     input  wire        rst_n,
 
@@ -98,7 +100,10 @@ module n64_l2 (
     // tags but cannot change the data being returned to the processor.
     wire i_read = (cmd_len == 4'd15) && (cmd_addr[3:0] == 4'd0);
     wire d_read = (cmd_len == 4'd7) && (cmd_addr[2:0] == 3'd0);
-    wire cacheable = !cmd_we && (i_read || d_read);
+    // An access to absent RAM must reach RI even on repeated reads,
+    // since software can clear RI_ERROR.Ack between them.
+    wire present = (EXPANSION != 0) || !cmd_addr[21];
+    wire cacheable = present && !cmd_we && (i_read || d_read);
     wire request = (state == S_IDLE) && cmd_valid;
     wire take = request && cacheable && !snoop_valid && !inv_busy;
     wire bypass = request && !cacheable;
