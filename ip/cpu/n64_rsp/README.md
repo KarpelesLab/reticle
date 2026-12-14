@@ -43,7 +43,7 @@ testdata/ip/n64_rsp_timing.v     the RSP behind four pins, to time it
 | `reg_req`, `reg_we`, `reg_addr[19:2]`, `reg_wdata`, `reg_ready`, `reg_rdata` | the console's register port (`docs/n64.md` 3.2) for the megabyte at `0400_0000`: DMEM and IMEM, repeating to `0403_FFFF`; the eight SP registers at `0404_0000`; `SP_PC` at `0408_0000`. `reg_req` is held until `reg_ready`, which comes three clocks later at the soonest: the port is registered both ways. Anything else in the megabyte answers zero |
 | `irq` | the SP's interrupt, level, to `n64_mi` |
 | `dp_req`, `dp_we`, `dp_addr[2:0]`, `dp_wdata`, `dp_ready`, `dp_rdata` | COP0 registers 8 to 15, which are the RDP's command registers and belong to `n64_rdp`: a register port of the same kind, mastered from here |
-| `cmd_*`, `wr_*`, `rd_*` | the console's RDRAM port (`docs/n64.md` 3.3) as `n64_rdram` builds it, for SP DMA: `cmd_addr[21:0]` a sixteen-bit word's address, `cmd_valid` raised and held until the one cycle of `cmd_ready`, then four beats. Always four words a command — eight bytes, which is the unit a DMA moves in and can never cross a row. The ninth bits are sent as zero and ignored |
+| `cmd_*`, `wr_*`, `rd_*` | the console's RDRAM port (`docs/n64.md` 3.3) as `n64_rdram` builds it, for SP DMA: `cmd_addr[21:0]` a sixteen-bit word's address, `cmd_valid` raised and held until the one cycle of `cmd_ready`, then four, eight, twelve or sixteen beats. A command covers one to four eight-byte units within a 32-byte block and a single DMA row. The ninth bits are sent as zero and ignored |
 | `xbus_req`, `xbus_addr[11:3]`, `xbus_ready`, `xbus_data[63:0]` | DMEM for the RDP, when its command list is there (DPC_STATUS's XBUS): `xbus_req` held with the address until the cycle `xbus_ready` is up, in which `xbus_data` is the eight bytes at that address, the first highest. Read in any cycle in which neither the core, a DMA nor the processor has DMEM; answered two cycles after that, from a register. The core is not stopped |
 | `dbg_step`, `dbg_pc`, `dbg_reg`, `dbg_data` | the instruction completing on the next edge, for a testbench |
 
@@ -133,6 +133,13 @@ wiki's *DMA transfers* and what n64-systemtest's `sp_memory/dma.rs`
 measures, and libdragon's boot code does both of the odd cases — a read
 from beyond RDRAM to clear IMEM, and a transfer longer than a memory —
 on the executor every time the ROM boots.
+
+The port groups consecutive eight-byte units into one burst up to
+the next 32-byte boundary or the end of the DMA row, whichever comes
+first. The skip applies only between rows. On a read the two SP memory
+writes for one unit can overlap the first two beats of the next unit.
+On a write the port pauses between units while the DMA fetches the next
+two words from SP memory.
 
 **While a transfer runs the processor is answered.** A read of any SP
 register comes at once, SP_STATUS with DMA_BUSY set and the two
@@ -289,6 +296,7 @@ VRSQH read the lane that the low three bits of the element field name.
 | `instructions_take_the_clocks_the_header_says` | the table above drifting from the RTL | |
 | `the_rdp_reads_dmem_while_the_rsp_runs` | the XBUS port: seven cases run with an RDP asking for eight bytes of DMEM after eight bytes at random addresses without a pause — 24 348 reads — every answer compared with what DMEM held in the cycle of the read, and every case still ending as the executor says, so the port takes nothing from the core, a DMA or the processor | what the RDP does with it; that only 801 of those reads fall while the core runs, the cases being short; it learns the cycle of a read from an internal net |
 | `a_broken_xbus_does_not_pass` | that test being unable to fail: a read made while the core has the memory, the second half of a line answered with the first, the RDP's address taking the memory from a DMA — each caught | |
+| `sp_dma_groups_units_without_crossing_a_row_or_a_skip` | read and write command lengths and data at an SDRAM row boundary, IMEM wrap, a skip, and gaps during the overlapping puts | contention with the processor |
 | `the_processor_reaches_a_memory_while_a_transfer_runs` | a processor held by a transfer, which is what this package did: 8 KiB go out of IMEM and 2 KiB into half of DMEM while the processor makes 3 328 reads and writes of both memories, each answered within seven clocks (six is the slowest counted) and each read compared with a model of the memory; then RDRAM, DMEM and IMEM are compared, so an access that took the memory from the transfer shows in what the transfer moved | what the processor sees in a word the running transfer writes, or what a transfer sends of a word written under it: the test keeps out of both. Anything with the core running, since a transfer stops it. It would not have caught the old behaviour being *wrong* — only a document could — it catches it coming back |
 | `a_broken_arbiter_does_not_pass` | that test being unable to fail: the memories made to wait for the transfer again, the processor given the memory in the clock a transfer asks for its second word, and in the clocks of a put — each caught | |
 

@@ -1300,6 +1300,82 @@ fn processor_beside_a_transfer(design: &Design) -> Beside {
     out
 }
 
+/// Two 56-byte rows starting eight bytes before an SDRAM row boundary.
+/// The skip makes the second row start on the same 32-byte alignment.
+/// Check commands, IMEM wrap and skipped words in both directions.
+/// Pause at each of the first two beats of a continuing group in turn.
+#[test]
+fn sp_dma_groups_units_without_crossing_a_row_or_a_skip() {
+    for gap in [None, Some(12), Some(11)] {
+        let mut r = Rsp::new(rsp_design());
+        let busy = r.net_named("dma_busy");
+        for i in 0u16..64 {
+            r.ram.mem.insert(0x1fc + u32::from(i), 0x4000 + i);
+        }
+        for write in [false, true] {
+            let start = if write { 0x7f8 } else { 0x3f8 };
+            r.port(R_REGS, Some(0x1ff8));
+            r.port(R_REGS + 1, Some(start));
+            r.port(
+                R_REGS + if write { 3 } else { 2 },
+                Some(8 << 20 | 1 << 12 | 55),
+            );
+            let mut commands = Vec::new();
+            let mut paused = false;
+            for _ in 0..1000 {
+                if r.get(busy) == 0 {
+                    break;
+                }
+                if matches!(r.ram.state, RamState::Granted) {
+                    commands.push((r.get(r.ram.cmd_addr), r.get(r.ram.cmd_len) + 1));
+                    assert_eq!(r.get(r.ram.cmd_we), u64::from(write));
+                }
+                if let RamState::Read {
+                    addr,
+                    left,
+                    wait: 0,
+                } = r.ram.state
+                    && Some(left) == gap
+                    && !paused
+                {
+                    r.ram.state = RamState::Read {
+                        addr,
+                        left,
+                        wait: 3,
+                    };
+                    paused = true;
+                }
+                r.clock();
+            }
+            assert_eq!(r.get(busy), 0);
+            assert_eq!(paused, !write && gap.is_some());
+            let base = u64::from(start / 2);
+            assert_eq!(
+                commands,
+                [
+                    (base, 4),
+                    (base + 4, 16),
+                    (base + 20, 8),
+                    (base + 32, 4),
+                    (base + 36, 16),
+                    (base + 52, 8)
+                ]
+            );
+            if !write {
+                for i in 0..28 {
+                    let k = 2 * i + 4 * (i / 14);
+                    let address = R_IMEM + u64::from((1022 + i) % 1024);
+                    assert_eq!(r.port(address, None), ((0x4000 + k) << 16) | (0x4001 + k));
+                }
+            }
+        }
+        for i in 0u16..64 {
+            let want = (i % 32 < 28).then_some(0x4000 + i);
+            assert_eq!(r.ram.mem.get(&(0x3fc + u32::from(i))).copied(), want);
+        }
+    }
+}
+
 /// The console's processor is not held by an SP DMA: it reads and writes
 /// the RSP's two memories while one runs. libdragon's boot code relies on
 /// it — it executes from DMEM, with its stack there, while its own
@@ -1345,13 +1421,13 @@ fn a_broken_arbiter_does_not_pass() {
         ),
         (
             "the processor takes the memory while a transfer asks for its second word",
-            "(dma_st == D_PUT) | (dma_st == D_GET0) | (dma_st == D_GET1));",
-            "(dma_st == D_PUT) | (dma_st == D_GET0));",
+            "dma_put | (dma_act & ((dma_st == D_GET0) | (dma_st == D_GET1)));",
+            "dma_put | (dma_act & (dma_st == D_GET0));",
         ),
         (
             "the processor takes the memory from a transfer's put",
-            "(dma_st == D_PUT) | (dma_st == D_GET0) | (dma_st == D_GET1));",
-            "(dma_st == D_GET0) | (dma_st == D_GET1));",
+            "dma_put | (dma_act & ((dma_st == D_GET0) | (dma_st == D_GET1)));",
+            "dma_act & ((dma_st == D_GET0) | (dma_st == D_GET1));",
         ),
     ];
     for (what, find, replace) in faults {

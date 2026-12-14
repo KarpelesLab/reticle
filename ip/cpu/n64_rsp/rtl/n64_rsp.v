@@ -81,7 +81,7 @@
 //   address wrapping inside whichever memory it began in. RDRAM is
 //   reached through the console's RDRAM port (docs/n64.md 3.3, as
 //   n64_rdram builds it: `cmd_valid` raised and held until the one cycle
-//   of `cmd_ready`), eight bytes a command. An address past 8 MiB reads
+//   of `cmd_ready`), eight to 32 bytes a command. An address past 8 MiB reads
 //   as zeros and a write there goes nowhere, which the RSP sees to
 //   itself since the port cannot name such an address. While one runs
 //   the processor is still answered: SP_STATUS and the other registers
@@ -1127,27 +1127,36 @@ module n64_rsp #(
     localparam [3:0] D_GET2  = 4'd6;
     localparam [3:0] D_WDATA = 4'd7;
     localparam [3:0] D_ADV   = 4'd8;
+    localparam [3:0] D_MORE  = 4'd9;   // put one unit while the next arrives
 
     // It runs only while the core is between instructions, and the core
     // does not leave that while it is asked for.
     wire dma_act  = dma_busy & (state == S_IDLE);
     wire dma_far  = dma_ram[23];            // past 8 MiB
-    wire dma_put  = dma_act & (dma_st == D_PUT);
+    wire dma_put  = dma_act & ((dma_st == D_PUT) | (dma_st == D_MORE));
     // The clocks in which a transfer has the memories: the two of a put,
     // and the two in which it asks for the words it sends. In every other
-    // clock of a transfer — while RDRAM is asked, answers or takes its
-    // beats — they are free, and the processor may have them.
-    wire dma_mem_use = dma_act & ((dma_st == D_PUT) | (dma_st == D_GET0) | (dma_st == D_GET1));
+    // clock the processor may have them, even during a burst.
+    wire dma_mem_use = dma_put | (dma_act & ((dma_st == D_GET0) | (dma_st == D_GET1)));
     wire [9:0]  dma_word = {dma_mem[11:3], dma_half};
     wire [31:0] dm_q_w;
     wire [31:0] dma_q    = dma_mem[12] ? im_q : dm_q_w;
-    wire [31:0] dma_pd   = dma_half ? dma_buf[31:0] : dma_buf[63:32];
+    // On the second put of a continuing read, a new beat may have
+    // shifted the word up by sixteen bits. A stalled port leaves it put.
+    wire [31:0] dma_pd   = !dma_half ? dma_buf[63:32]
+                          : dma_beat[0] ? dma_buf[47:16] : dma_buf[31:0];
     wire        dma_last = (dma_left == 10'd1);
 
     assign cmd_valid = dma_act & (dma_st == D_CMD);
     assign cmd_we    = dma_out;
     assign cmd_addr  = {dma_ram[22:3], 2'b00};
-    assign cmd_len   = 4'd3;
+    // Transfer up to four eight-byte units in one RDRAM burst. Stop
+    // at a 32-byte boundary (so also at a 512-word row), or at the
+    // DMA row's end, before the skip is applied. The address tells
+    // the write side when to close the burst without another counter.
+    wire [2:0] room = 3'd4 - {1'b0, dma_ram[4:3]};
+    wire [2:0] burst = dma_left < {7'd0, room} ? dma_left[2:0] : room;
+    assign cmd_len   = {burst[1:0] - 2'd1, 2'b11};
     assign wr_valid  = dma_act & (dma_st == D_WDATA);
     assign wr_data   = {2'b00, dma_buf[63:48]};
     assign wr_be     = 2'b11;
@@ -1508,7 +1517,23 @@ module n64_rsp #(
                     D_RDATA: if (rd_valid) begin
                         dma_buf  <= {dma_buf[47:0], rd_data[15:0]};
                         dma_beat <= dma_beat + 2'd1;
-                        if (dma_beat == 2'd3) dma_st <= D_PUT;
+                        if (dma_beat == 2'd3) dma_st <= rd_last ? D_PUT : D_MORE;
+                    end
+                    // The port has no backpressure on reads. Store both
+                    // words of this unit in the next two clocks while
+                    // accepting zero, one or two beats of the next one.
+                    D_MORE: begin
+                        if (rd_valid) begin
+                            dma_buf  <= {dma_buf[47:0], rd_data[15:0]};
+                            dma_beat <= dma_beat + 2'd1;
+                        end
+                        dma_half <= ~dma_half;
+                        if (dma_half) begin
+                            dma_mem[11:3] <= dma_mem[11:3] + 9'd1;
+                            dma_ram  <= dma_ram + 21'd1;
+                            dma_left <= dma_left - 10'd1;
+                            dma_st   <= D_RDATA;
+                        end
                     end
                     // Two words into the memory, the address wrapping
                     // inside it.
@@ -1532,12 +1557,25 @@ module n64_rsp #(
                     D_GET2: begin
                         dma_buf[31:0] <= dma_q;
                         dma_mem[11:3] <= dma_mem[11:3] + 9'd1;
-                        dma_st <= dma_far ? D_ADV : D_CMD;
+                        // A nonzero beat while fetching the next unit
+                        // marks a write whose command was already granted.
+                        dma_st <= dma_far ? D_ADV : dma_beat[0] ? D_WDATA : D_CMD;
+                        dma_beat <= 2'd0;
                     end
                     D_WDATA: if (wr_ready) begin
                         dma_buf  <= {dma_buf[47:0], 16'd0};
                         dma_beat <= dma_beat + 2'd1;
-                        if (dma_beat == 2'd3) dma_st <= D_ADV;
+                        if (dma_beat == 2'd3) begin
+                            if (dma_last || &dma_ram[4:3])
+                                dma_st <= D_ADV;
+                            else begin
+                                dma_half <= 1'b0;
+                                dma_beat <= 2'd1;
+                                dma_ram  <= dma_ram + 21'd1;
+                                dma_left <= dma_left - 10'd1;
+                                dma_st   <= D_GET0;
+                            end
+                        end
                     end
                     default: begin                          // D_ADV
                         dma_st <= D_NEXT;
