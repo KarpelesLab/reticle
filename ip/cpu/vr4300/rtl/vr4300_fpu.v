@@ -382,9 +382,11 @@ module vr4300_fpu #(
                 & ((a_s & ~b_s) | (~a_s & ~b_s & ~m_gt & ~m_eq) | (a_s & b_s & m_gt));
 
     // What a move or a load writes: a word goes into the half that
-    // Status.FR picks, and the other half stays.
-    wire        mv_word = ld_we ? ~ld_dword : (rs == 5'd4);
-    wire [63:0] mv_src  = ld_we ? ld_data : gpr;
+    // Status.FR picks, and the other half stays. A load has mem_op
+    // set. Select the data before ld_we arrives from the cache.
+    // Only F_DONE writes a computed result.
+    wire        mv_word = mem_op ? ~ld_dword : (rs == 5'd4);
+    wire [63:0] mv_src  = mem_op ? ld_data : gpr;
     wire [63:0] mv_data = ~mv_word ? mv_src
                         : a_hi ? {mv_src[31:0], ra[31:0]} : {ra[63:32], mv_src[31:0]};
     wire        mv_we   = ld_we | (start & (state == F_IDLE) & ((rs == 5'd4) | (rs == 5'd5)));
@@ -394,8 +396,8 @@ module vr4300_fpu #(
     // One write port, so that the registers are a memory and not 2 048
     // flip-flops behind two 32-way multiplexers.
     wire        fgr_we = mv_we | res_we;
-    wire [4:0]  fgr_wa = mv_we ? a_idx : fd;
-    wire [63:0] fgr_wd = mv_we ? mv_data : k_res;
+    wire [4:0]  fgr_wa = in_done ? fd : a_idx;
+    wire [63:0] fgr_wd = in_done ? k_res : mv_data;
     wire save_wr = (SS_ENABLE != 0) && !ce && ss_we;
     wire save_fgr = save_wr && !ss_addr[5];
     wire [4:0] write_addr = save_fgr ? ss_addr[4:0] : fgr_wa;
@@ -480,6 +482,10 @@ module vr4300_fpu #(
         end else if (ce) begin
             case (state)
                 F_IDLE: if (start) begin
+                    // Start the scratch registers in parallel with the
+                    // operand classification. Exceptional paths skip them.
+                    mag <= rs[2] ? in_abs : fn[5] ? {a_m,11'd0} : 64'd0;
+                    rem <= fn == 6'd3 ? {5'd0, a_m} : 58'd0;
                     k_flags <= X_NONE;
                     k_res   <= 64'd0;
                     k_apply <= 1'b1;
@@ -512,7 +518,6 @@ module vr4300_fpu #(
                             end else begin
                                 r_s   <= in_int[63];
                                 r_x   <= 13'd63;
-                                mag   <= in_abs;
                                 state <= F_NORM;
                             end
                         end
@@ -564,7 +569,6 @@ module vr4300_fpu #(
                                     end else begin
                                         x_m   <= a_m;
                                         sh    <= {3'd0, b_m};
-                                        mag   <= 64'd0;
                                         low8  <= 8'd0;
                                         r_s   <= a_s ^ b_s;
                                         r_x   <= a_x + b_x + 13'd1;
@@ -582,8 +586,6 @@ module vr4300_fpu #(
                                         finish(X_Z, k_inf(is_s, a_s ^ b_s));
                                     end else begin
                                         y_m   <= b_m;
-                                        rem   <= {5'd0, a_m};
-                                        mag   <= 64'd0;
                                         r_s   <= a_s ^ b_s;
                                         r_x   <= a_x - b_x;
                                         cnt   <= 6'd0;
@@ -612,8 +614,6 @@ module vr4300_fpu #(
                                     sh    <= a_x[0] ? {2'd0, a_m, 1'b0} : {3'd0, a_m};
                                     r_x   <= {a_x[12], a_x[12:1]};
                                     r_s   <= 1'b0;
-                                    rem   <= 58'd0;
-                                    mag   <= 64'd0;
                                     cnt   <= 6'd0;
                                     state <= F_SQRT;
                                 end
@@ -649,7 +649,6 @@ module vr4300_fpu #(
                                 end else begin
                                     r_s   <= a_s;
                                     r_x   <= a_x;
-                                    mag   <= {a_m, 11'd0};
                                     state <= F_ROUND;
                                 end
                             end else if (fn[5:4] == 2'b11) begin

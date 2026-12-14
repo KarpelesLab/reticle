@@ -1088,9 +1088,30 @@ whatever the instruction enables — the TLB's entries, the register
 file, Status. It is 12 to 13 ns, and 13.6 on one seed of the cached
 build without the FPU. The row for Status.RE says how far to trust a
 single figure here: about half a nanosecond either way.
-**Not done:** giving the instructions that can overflow or trap a
-second clock in EXEC, which would take the adder out of every other
-instruction's commit as well.
+### Checked arithmetic in the pipelined core
+
+With `PREFETCH=2` and both caches, ADD, ADDI, SUB, their doubleword
+forms and conditional traps take one extra clock. EXEC registers the
+fault bit. On the next edge the core writes the result or takes the
+exception. Ordinary unsigned arithmetic, branches and memory operations
+retain their previous schedules. The adder no longer drives exception
+entry and the register file write enable on the same edge.
+
+The unused fourth selector in the TLB state identifies this check.
+No translation is active, so the pending fault occupies `xl_ok` until
+the instruction completes. This keeps the saved state the same size.
+`checked_operations_retire_once_and_keep_the_delay_slot` saves a pending
+overflow and a pending trap in a delay slot, then checks the destination,
+EPC, Cause.BD and the exception code before and after restoring.
+
+Instruction and data cache tags now compare directly with their own
+physical frames. The register file and CP1 data selectors also use the
+operation and state before the cache response arrives. In a seed 3
+processor timing trial with those changes, the split checks and the
+simplified adder inputs, 12 endpoints exceeded 10.667 ns. The longest
+path was 11.34 ns, ending at the FPU flags. The trial used Reticle
+`c8e8d913` on the grade 2 XC7A100T-FGG484 with FPU, caches and the
+pipelined front end enabled. All 21,515 signals with readers routed.
 
 ## Reverse endian
 

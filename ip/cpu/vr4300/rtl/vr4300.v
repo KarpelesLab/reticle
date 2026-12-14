@@ -37,8 +37,8 @@
 //             instructions. Otherwise the program counter is checked
 //             and translated and the instruction read.
 //     EXEC    decode, register read, the adder, the shifter, the
-//             branch decision, CP0. Everything but a load, a store, a
-//             multiply, a divide and TLBP ends here.
+//             branch decision and CP0. With the pipelined front end,
+//             signed overflow and conditional traps finish in TLB.
 //     MEM     the address EXEC computed is checked and translated and
 //             the first (or only) word transferred.
 //     MEM2    the second word of a doubleword.
@@ -48,6 +48,8 @@
 //             state before — the FETCH or MEM that found it needed
 //             them, the EXEC that decoded TLBP — so comparing and
 //             reading are two paths, and no clock more.
+//             T_ALU uses the same state for a pending arithmetic
+//             check without reading a translation.
 //     MD      waiting for vr4300_muldiv.
 //
 //   The bus is one port for instructions and data, since they never
@@ -313,6 +315,7 @@ module vr4300 #(
     localparam [1:0] T_FETCH = 2'd0;
     localparam [1:0] T_MEM   = 2'd1;
     localparam [1:0] T_PROBE = 2'd2;
+    localparam [1:0] T_ALU   = 2'd3;  // checked arithmetic, no translation
 
     // Cause.ExcCode.
     localparam [4:0] X_INT  = 5'd0;
@@ -659,9 +662,6 @@ module vr4300 #(
     reg        d_wide;      // a 64-bit instruction
     reg [3:0]  d_res;
     reg [1:0]  d_dest;
-    reg        d_sub;
-    reg        d_imm;       // the second operand is the immediate
-    reg        d_zimm;      // ... zero-extended
     reg        d_ovf;       // traps on 32-bit overflow
     reg        d_ovf64;     // ... on 64-bit overflow
     reg        d_branch;
@@ -696,9 +696,6 @@ module vr4300 #(
         d_wide   = 1'b0;
         d_res    = R_NONE;
         d_dest   = D_NONE;
-        d_sub    = 1'b0;
-        d_imm    = 1'b0;
-        d_zimm   = 1'b0;
         d_ovf    = 1'b0;
         d_ovf64  = 1'b0;
         d_branch = 1'b0;
@@ -753,30 +750,30 @@ module vr4300 #(
                     6'd32: begin d_res = R_ADD32; d_dest = D_RD; d_ovf = 1'b1; end
                     6'd33: begin d_res = R_ADD32; d_dest = D_RD; end
                     6'd34: begin
-                        d_res = R_ADD32; d_dest = D_RD; d_sub = 1'b1; d_ovf = 1'b1;
+                        d_res = R_ADD32; d_dest = D_RD; d_ovf = 1'b1;
                     end
-                    6'd35: begin d_res = R_ADD32; d_dest = D_RD; d_sub = 1'b1; end
+                    6'd35: begin d_res = R_ADD32; d_dest = D_RD; end
                     6'd36: begin d_res = R_AND; d_dest = D_RD; end
                     6'd37: begin d_res = R_OR;  d_dest = D_RD; end
                     6'd38: begin d_res = R_XOR; d_dest = D_RD; end
                     6'd39: begin d_res = R_NOR; d_dest = D_RD; end
-                    6'd42: begin d_res = R_SLT;  d_dest = D_RD; d_sub = 1'b1; end
-                    6'd43: begin d_res = R_SLTU; d_dest = D_RD; d_sub = 1'b1; end
+                    6'd42: begin d_res = R_SLT;  d_dest = D_RD; end
+                    6'd43: begin d_res = R_SLTU; d_dest = D_RD; end
                     6'd44: begin
                         d_res = R_ADD64; d_dest = D_RD; d_ovf64 = 1'b1; d_wide = 1'b1;
                     end
                     6'd45: begin d_res = R_ADD64; d_dest = D_RD; d_wide = 1'b1; end
                     6'd46: begin
-                        d_res = R_ADD64; d_dest = D_RD; d_sub = 1'b1;
+                        d_res = R_ADD64; d_dest = D_RD;
                         d_ovf64 = 1'b1; d_wide = 1'b1;
                     end
                     6'd47: begin
-                        d_res = R_ADD64; d_dest = D_RD; d_sub = 1'b1; d_wide = 1'b1;
+                        d_res = R_ADD64; d_dest = D_RD; d_wide = 1'b1;
                     end
-                    6'd48: begin d_trap = 1'b1; d_sub = 1'b1; d_cond = C_GE;  end
-                    6'd49: begin d_trap = 1'b1; d_sub = 1'b1; d_cond = C_GEU; end
-                    6'd50: begin d_trap = 1'b1; d_sub = 1'b1; d_cond = C_LT;  end
-                    6'd51: begin d_trap = 1'b1; d_sub = 1'b1; d_cond = C_LTU; end
+                    6'd48: begin d_trap = 1'b1; d_cond = C_GE;  end
+                    6'd49: begin d_trap = 1'b1; d_cond = C_GEU; end
+                    6'd50: begin d_trap = 1'b1; d_cond = C_LT;  end
+                    6'd51: begin d_trap = 1'b1; d_cond = C_LTU; end
                     6'd52: begin d_trap = 1'b1; d_cond = C_EQ; end
                     6'd54: begin d_trap = 1'b1; d_cond = C_NE; end
                     default: d_ri = 1'b1;
@@ -789,19 +786,19 @@ module vr4300 #(
                     5'd2:  begin d_branch = 1'b1; d_cond = C_LTZ; d_likely = 1'b1; end
                     5'd3:  begin d_branch = 1'b1; d_cond = C_GEZ; d_likely = 1'b1; end
                     5'd8:  begin
-                        d_trap = 1'b1; d_imm = 1'b1; d_sub = 1'b1; d_cond = C_GE;
+                        d_trap = 1'b1; d_cond = C_GE;
                     end
                     5'd9:  begin
-                        d_trap = 1'b1; d_imm = 1'b1; d_sub = 1'b1; d_cond = C_GEU;
+                        d_trap = 1'b1; d_cond = C_GEU;
                     end
                     5'd10: begin
-                        d_trap = 1'b1; d_imm = 1'b1; d_sub = 1'b1; d_cond = C_LT;
+                        d_trap = 1'b1; d_cond = C_LT;
                     end
                     5'd11: begin
-                        d_trap = 1'b1; d_imm = 1'b1; d_sub = 1'b1; d_cond = C_LTU;
+                        d_trap = 1'b1; d_cond = C_LTU;
                     end
-                    5'd12: begin d_trap = 1'b1; d_imm = 1'b1; d_cond = C_EQ; end
-                    5'd14: begin d_trap = 1'b1; d_imm = 1'b1; d_cond = C_NE; end
+                    5'd12: begin d_trap = 1'b1; d_cond = C_EQ; end
+                    5'd14: begin d_trap = 1'b1; d_cond = C_NE; end
                     5'd16: begin
                         d_branch = 1'b1; d_cond = C_LTZ;
                         d_res = R_LINK; d_dest = D_RA;
@@ -834,31 +831,31 @@ module vr4300 #(
             6'd22: begin d_branch = 1'b1; d_cond = C_LEZ; d_likely = 1'b1; end
             6'd23: begin d_branch = 1'b1; d_cond = C_GTZ; d_likely = 1'b1; end
             6'd8: begin
-                d_res = R_ADD32; d_dest = D_RT; d_imm = 1'b1; d_ovf = 1'b1;
+                d_res = R_ADD32; d_dest = D_RT; d_ovf = 1'b1;
             end
-            6'd9:  begin d_res = R_ADD32; d_dest = D_RT; d_imm = 1'b1; end
+            6'd9:  begin d_res = R_ADD32; d_dest = D_RT; end
             6'd10: begin
-                d_res = R_SLT; d_dest = D_RT; d_imm = 1'b1; d_sub = 1'b1;
+                d_res = R_SLT; d_dest = D_RT;
             end
             6'd11: begin
-                d_res = R_SLTU; d_dest = D_RT; d_imm = 1'b1; d_sub = 1'b1;
+                d_res = R_SLTU; d_dest = D_RT;
             end
             6'd12: begin
-                d_res = R_AND; d_dest = D_RT; d_imm = 1'b1; d_zimm = 1'b1;
+                d_res = R_AND; d_dest = D_RT;
             end
             6'd13: begin
-                d_res = R_OR; d_dest = D_RT; d_imm = 1'b1; d_zimm = 1'b1;
+                d_res = R_OR; d_dest = D_RT;
             end
             6'd14: begin
-                d_res = R_XOR; d_dest = D_RT; d_imm = 1'b1; d_zimm = 1'b1;
+                d_res = R_XOR; d_dest = D_RT;
             end
             6'd15: begin d_res = R_LUI; d_dest = D_RT; end
             6'd24: begin
-                d_res = R_ADD64; d_dest = D_RT; d_imm = 1'b1;
+                d_res = R_ADD64; d_dest = D_RT;
                 d_ovf64 = 1'b1; d_wide = 1'b1;
             end
             6'd25: begin
-                d_res = R_ADD64; d_dest = D_RT; d_imm = 1'b1; d_wide = 1'b1;
+                d_res = R_ADD64; d_dest = D_RT; d_wide = 1'b1;
             end
             6'd16: begin
                 if (!cp0_ok) begin
@@ -891,7 +888,7 @@ module vr4300 #(
                 if (FPU == 0 || !st_cu1) begin
                     d_cpu = 1'b1;
                 end else if (op != 6'd17) begin
-                    d_mem = 1'b1; d_imm = 1'b1;
+                    d_mem = 1'b1;
                 end else if (rs == 5'd0 || rs == 5'd1 || rs == 5'd2) begin
                     d_res = R_FP; d_dest = D_RT;
                 end else if (rs == 5'd8) begin
@@ -921,15 +918,15 @@ module vr4300 #(
                 else         d_ri  = 1'b1;
             end
             6'd26, 6'd27, 6'd44, 6'd45, 6'd52, 6'd55, 6'd60, 6'd63: begin
-                d_mem = 1'b1; d_imm = 1'b1; d_wide = 1'b1;
+                d_mem = 1'b1; d_wide = 1'b1;
             end
             6'd32, 6'd33, 6'd34, 6'd35, 6'd36, 6'd37, 6'd38, 6'd39,
             6'd40, 6'd41, 6'd42, 6'd43, 6'd46, 6'd48, 6'd56: begin
-                d_mem = 1'b1; d_imm = 1'b1;
+                d_mem = 1'b1;
             end
             6'd47: begin                                   // CACHE
                 d_cpu = ~cp0_ok;
-                if (CACHE != 0) begin d_mem = 1'b1; d_imm = 1'b1; end
+                if (CACHE != 0) begin d_mem = 1'b1; end
             end
             default: d_ri = 1'b1;
         endcase
@@ -1049,13 +1046,21 @@ module vr4300 #(
     // -----------------------------------------------------------------
     // The adder, the comparisons and the shifter.
     // -----------------------------------------------------------------
-    wire [63:0] opb   = d_imm ? (d_zimm ? {48'd0, imm} : simm) : b;
-    wire [63:0] addb  = d_sub ? ~opb : opb;
-    wire [64:0] sum65 = {1'b0, a} + {1'b0, addb} + {64'd0, d_sub};
+    // The logic unit only sees SPECIAL or zero-extended immediates.
+    // The adder only sees SPECIAL or sign-extended immediates.
+    wire [63:0] opb = op == 6'd0 ? b : {48'd0, imm};
+    wire [63:0] arg = op == 6'd0 ? b : simm;
+    // Of SPECIAL operations using the adder, SUB, DSUB and SLT
+    // set fn[1], and ordered traps set fn[4]. For immediates only
+    // REGIMM traps and SLTI/SLTIU subtract.
+    wire negate = op == 6'd0 ? (fn[4] | fn[1])
+                              : (op == 6'd1 || op[5:1] == 5'd5);
+    wire [63:0] addb  = negate ? ~arg : arg;
+    wire [64:0] sum65 = {1'b0, a} + {1'b0, addb} + {64'd0, negate};
     wire [63:0] sum   = sum65[63:0];
     wire        ltu   = ~sum65[64];
-    wire        lt    = (a[63] != opb[63]) ? a[63] : sum[63];
-    wire        eq    = (a == opb);
+    wire        lt    = (a[63] != arg[63]) ? a[63] : sum[63];
+    wire        eq    = (a == b);
     wire        ov32  = (a[31] == addb[31]) & (sum[31] != a[31]);
     wire        ov64  = (a[63] == addb[63]) & (sum[63] != a[63]);
     wire        a_zero = (a == 64'd0);
@@ -1085,10 +1090,6 @@ module vr4300 #(
         case (d_cond)
             C_EQ:    cond = eq;
             C_NE:    cond = ~eq;
-            C_LT:    cond = lt;
-            C_GE:    cond = ~lt;
-            C_LTU:   cond = ltu;
-            C_GEU:   cond = ~ltu;
             C_LEZ:   cond = a[63] | a_zero;
             C_GTZ:   cond = ~(a[63] | a_zero);
             C_LTZ:   cond = a[63];
@@ -1263,20 +1264,30 @@ module vr4300 #(
     // EXEC: the exceptions an instruction raises by itself.
     // -----------------------------------------------------------------
     wire e_ri    = d_ri | (d_wide & ~wide_ok);
-    wire e_tr    = d_trap & cond;
+    wire trap_eq = (a == (op == 6'd1 ? simm : b));
+    wire e_tr    = d_trap & (((d_cond == C_LT) && lt)
+                             || ((d_cond == C_GE) && !lt)
+                             || ((d_cond == C_LTU) && ltu)
+                             || ((d_cond == C_GEU) && !ltu)
+                             || ((d_cond == C_EQ) && trap_eq)
+                             || ((d_cond == C_NE) && !trap_eq));
     wire e_ov    = (d_ovf & ov32) | (d_ovf64 & ov64);
-    // The four the decode alone knows, and the two that wait for the
-    // adder. An instruction that leaves EXEC for another state — a load,
-    // a store, a multiply, TLBP, anything of CP1 — is none that can trap
-    // or overflow, so what starts it does not wait for the adder either.
+    // In mode 2, check signed overflow and conditional traps on a
+    // separate edge. The long carry path then ends at one bit instead
+    // of driving exception entry, the PC and every write enable.
+    // While S_TLB is serving T_ALU there is no address translation.
+    // Use its saved result flag xl_ok for the pending fault. As with
+    // translation, the retiring or faulting step clears that flag.
     wire e_early = d_cpu | e_ri | d_sys | d_brk;
-    wire e_any   = e_early | e_tr | e_ov;
+    wire checked = DO_PIPE && state == S_TLB && tlb_for == T_ALU;
+    wire defer = DO_PIPE && (d_trap || d_ovf || d_ovf64);
+    wire e_any   = e_early | (!DO_PIPE && (e_tr | e_ov));
     // A missed overlapped word decodes to garbage, so none of its
     // exceptions are real: `cf_squash` takes them out (constant 0 off the
     // cached overlap, where `e_fault` is its old self).
-    wire e_fault = in_exec & e_any & ~cf_squash;
+    wire e_fault = (in_exec & e_any & ~cf_squash) | (checked & xl_ok);
     wire [4:0] e_code = d_cpu ? X_CPU : e_ri ? X_RI : d_sys ? X_SYS
-                      : d_brk ? X_BP  : e_tr ? X_TR : X_OV;
+                      : d_brk ? X_BP  : (DO_PIPE ? d_trap : e_tr) ? X_TR : X_OV;
     wire [1:0] e_ce   = d_cpu ? d_cpu_ce : e_ri ? d_ri_ce : 2'd0;
 
     // -----------------------------------------------------------------
@@ -1609,7 +1620,7 @@ module vr4300 #(
     // -----------------------------------------------------------------
     // Where each kind of instruction ends.
     // -----------------------------------------------------------------
-    wire commit_exec  = exec_ok & ~d_mem & ~d_md & ~d_tlbp & ~d_fp;
+    wire commit_exec  = exec_ok & ~defer & ~d_mem & ~d_md & ~d_tlbp & ~d_fp;
     // Commit for an instruction that ends in EXEC and can raise none of
     // the two exceptions the adder decides — overflow (`e_ov`) and the
     // conditional trap (`e_tr`). It gates on the early exceptions only,
@@ -1629,7 +1640,7 @@ module vr4300 #(
                       | (mem1_done & (~m_dword | m_skip2))
                       | (in_mem2 & a_ready);
     wire commit_cop;
-    wire retire       = commit_exec | commit_md | commit_probe | commit_mem
+    wire retire       = (checked & ~xl_ok) | commit_exec | commit_md | commit_probe | commit_mem
                       | commit_fp | commit_cop;
 
     wire take_exc = f_int | e_int | f_fault | e_fault | m_fault | pk_take;
@@ -1669,15 +1680,15 @@ module vr4300 #(
     // instruction steps when it either finishes (`commit_exec`, gated by
     // `~e_any`) or faults (`e_fault = in_exec & e_any`); by absorption
     //   (in_exec & ~e_any & G) | (in_exec & e_any) == in_exec & (e_any | G)
-    // with G = ~d_mem & ~d_md & ~d_tlbp & ~d_fp, so this drops the
+    // with G = ~defer & ~d_mem & ~d_md & ~d_tlbp & ~d_fp. This drops the
     // inverter and a level of the serial commit_exec/retire/take_exc cone
     // on the net's worst input while staying bit-identical to
     // `retire | take_exc | f_nmi`. This enable was the console's latest
     // endpoint (`wired_late` and `random`; examples/n64/README.md).
     // `retire` and `take_exc` keep their exact values for the data paths
     // that select on them.
-    wire exec_step = in_exec & ~cf_squash & (e_any | (~d_mem & ~d_md & ~d_tlbp & ~d_fp));
-    wire step = exec_step
+    wire exec_step = in_exec & ~cf_squash & (e_any | (~defer & ~d_mem & ~d_md & ~d_tlbp & ~d_fp));
+    wire step = checked | exec_step
               | commit_md | commit_probe | commit_mem | commit_fp | commit_cop
               | f_int | e_int | f_fault | m_fault | pk_take | f_nmi | e_nmi;
 
@@ -1696,23 +1707,19 @@ module vr4300 #(
                                  : {52'hFFFF_FFFF_80000, vec_off};
 
     wire mem_writes_reg = (~m_store | m_sc) & ~m_fpld & ~m_cop;
-    // The general-register write an EXEC instruction makes. Everything
-    // but the overflow test is decode and state, so it is computed
-    // beside the 64-bit adder; only `e_ov`, which the adder decides,
-    // gates it from behind. It is equal to `commit_exec & (ex_dest !=
-    // 0)`: the `e_tr` that `commit_exec` also carries never matters
-    // here, because a trap sets no destination (`ex_dest` is zero for
-    // it), so the two agree bit for bit. This keeps the adder's whole
-    // exception cone — e_ov | e_tr | e_early, then exec_ok and
-    // commit_exec — off the register file's write enable, which was the
-    // latest endpoint once the TLB and CP0 enables came off it.
+    // Only arithmetic that can overflow needs a late write enable.
+    // A conditional trap has no destination. In mode 2 the deferred
+    // operation still owns ir, so its destination and result are live.
     wire gpr_commit = in_exec & ~e_early_pf & ~cf_squash
                     & ~d_mem & ~d_md & ~d_tlbp & ~d_fp
                     & (ex_dest != 5'd0);
-    assign rf_we = (gpr_commit & ~e_ov)
+    assign rf_we = (gpr_commit & (DO_PIPE ? ~defer : ~e_ov))
+                 | (checked && !xl_ok && ex_dest != 5'd0)
                  | (commit_mem & mem_writes_reg & (rt != 5'd0));
-    assign rf_wa = commit_mem ? rt : ex_dest;
-    assign rf_wd = commit_mem ? ld_val : ex_val;
+    // The state selects the load data before the cache answers.
+    // Only the enable needs the hit or the memory acknowledgement.
+    assign rf_wa = (in_mem | in_mem2) ? rt : ex_dest;
+    assign rf_wd = (in_mem | in_mem2) ? ld_val : ex_val;
 
     // -----------------------------------------------------------------
     // The caches (README.md, "The caches", has the manual's sections).
@@ -1780,8 +1787,14 @@ module vr4300 #(
     // once, with the segment's decode only picking the answer, was tried
     // to shorten the path from a hit to the program counter. The routed
     // estimate was 15.77 ns with it and 15.77 without, so it is not here.)
-    wire i_hit  = ic_tq[20] & (ic_tq[19:0] == x_pa[31:12]);
-    wire d_hit  = dt_q[21] & (dt_q[19:0] == x_pa[31:12]);
+    // Compare each tag with its own address. The shared x_pa mux
+    // includes a TLB state check that neither cache hit needs.
+    wire [19:0] i_frame = !fs_direct ? xl_pfn
+                          : fs_k ? {3'b000, fpc[28:12]} : fpc[31:12];
+    wire i_hit  = ic_tq[20] & (ic_tq[19:0] == i_frame);
+    wire [19:0] d_frame = !ms_direct ? xl_pfn
+                          : ms_k ? {3'b000, maddr[28:12]} : maddr[31:12];
+    wire d_hit  = dt_q[21] & (dt_q[19:0] == d_frame);
 
     // -----------------------------------------------------------------
     // The cached fetch overlap (`DO_CPF`).
@@ -1860,14 +1873,14 @@ module vr4300 #(
     // same S_EXEC_FWD as mode 1 and lets the guard sort the cycle out.
     wire        cf_next = fs_direct_d & ~fs_bad_d & fs_c_d & (npc[1:0] == 2'b00);
     // Hold the word after an ordinary data access, a multiply or divide,
-    // or a floating-point instruction. None can change an instruction
-    // cache line. CACHE must return through FETCH. An FP exception needs
+    // a deferred check or a floating-point instruction. These leave
+    // the instruction cache intact. CACHE must return through FETCH. An FP exception needs
     // the real lookahead at npc for its peek.
     // The stream's tag check assumes the kseg0 physical frame.
     wire        pipe_hold = DO_PIPE && cf_next && fs_k_d && ((in_mem && !m_cop)
-                           || in_mem2 || state == S_MD || (in_fp && !fp_fault));
+                           || in_mem2 || checked || state == S_MD || (in_fp && !fp_fault));
     wire        cf_enter = ((DO_CPF | DO_PIPE) & commit_exec & cf_next & ~fs_redirect)
-                         | (pipe_hold & (commit_mem | commit_md | commit_fp));
+                         | (pipe_hold & (commit_mem | commit_md | commit_fp | (checked & ~xl_ok)));
 
     wire f_hit   = acc_hit & in_fetch & ic_ok & i_hit;
     wire f_cmiss = acc_hit & in_fetch & ic_ok & ~i_hit;
@@ -2355,7 +2368,11 @@ module vr4300 #(
                         if (DO_PIPE & ~pipe_miss) state <= S_EXEC_FWD;
                         else                      state <= S_FETCH;
                     end else if (~e_any) begin
-                        if (d_mem) begin
+                        if (defer) begin
+                            state <= S_TLB;
+                            tlb_for <= T_ALU;
+                            xl_ok <= e_tr || e_ov;
+                        end else if (d_mem) begin
                             maddr <= sum;
                             state <= S_MEM;
                         end else if (d_md) begin
@@ -2373,7 +2390,7 @@ module vr4300 #(
                     // redirect discards it through the normal PC guard
                     // or overwrites it in FETCH.
                     if (DO_CPF & cfwd & cf_hit)  ir <= ic_q;
-                    if (DO_PIPE && (cf_squash || !(d_mem || d_md || d_tlbp || d_fp)))
+                    if (DO_PIPE && (cf_squash || !(d_mem || d_md || d_tlbp || d_fp || defer)))
                         ir <= ic_q;
                 end
                 S_FP: begin
@@ -2397,7 +2414,7 @@ module vr4300 #(
                     if (tlb_for == T_PROBE) begin
                         index_p <= ~tlb_hit;
                         index_i <= tlb_hit ? {1'b0, tlb_hidx} : 6'd0;
-                    end else begin
+                    end else if (!checked) begin
                         xl_ok  <= 1'b1;
                         xl_hit <= tlb_hit;
                         xl_v   <= t_lo[0];
@@ -2544,8 +2561,13 @@ module vr4300 #(
             if (pf_issue & bus_ready) ir <= bus_rdata;
             // On a held stream the next word is already in id_word,
             // one instruction ahead of the one still completing in ir.
-            if (pipe_hold && retire) ir <= id_word;
+            if (pipe_hold && (commit_mem || commit_fp || commit_md || (checked && !xl_ok)))
+                ir <= id_word;
 
+            // Only a real delay slot needs the branch address. Keep
+            // this enable independent of the other retirement paths.
+            if (commit_exec_ne && d_branch && !nullify)
+                bpc <= pc;
             // ---- an instruction completes ----
             if (retire) begin
                 // When the next instruction's word was prefetched during
@@ -2576,8 +2598,6 @@ module vr4300 #(
                     pc  <= npc;
                     npc <= (commit_exec_ne & taken) ? br_tgt : npc4;
                     bd  <= commit_exec_ne & d_branch;
-                    // The exception path reads bpc only when bd is set.
-                    if (d_branch) bpc <= pc;
                 end
             end
 

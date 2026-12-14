@@ -2743,3 +2743,67 @@ fn simulated_clocks_per_second() {
         n as f64 / took
     );
 }
+
+/// A faulting arithmetic instruction must suppress its register write,
+/// even as a branch delay slot. Saving the intermediate cycle and running
+/// that cycle again must preserve the pending fault and the branch PC.
+#[test]
+fn checked_operations_retire_once_and_keep_the_delay_slot() {
+    for (slot, code) in [(0x218b_0001, 12), (0x052c_002a, 13)] {
+        let boot = [0x3c08_8000, 0x3508_1000, 0x0100_0008, 0];
+        let body = [
+            0x2409_0029, // ADDIU r9,r0,41
+            0x2129_0001, // ADDI r9,r9,1
+            0x052e_002a, // TNEI r9,42
+            0x252b_0001, // ADDIU r11,r9,1
+            0x3c0c_7fff, // LUI r12,0x7fff
+            0x358c_ffff, // ORI r12,r12,0xffff
+            0x1000_0001, // BEQ r0,r0,+1
+            slot,        // ADDI r11,r12,1 or TEQI r9,42
+        ];
+        let mut image = BTreeMap::new();
+        for (base, words) in [(0x1fc0_0000, &boot[..]), (0x1000, &body[..])] {
+            for (index, &word) in words.iter().enumerate() {
+                image.insert(base + 4 * u32::try_from(index).unwrap(), word);
+            }
+        }
+        let mut core = Core::new(cache_pipe_design(), &image, Bus::Prompt);
+        for _ in boot {
+            assert!(!core.step().trap);
+        }
+        for index in 0..7 {
+            let ev = core.step();
+            assert!(!ev.trap);
+            assert_eq!(ev.pc, 0xffff_ffff_8000_1000 + 4 * index);
+            match index {
+                1 => assert_eq!((ev.reg, ev.value), (9, 42)),
+                3 => assert_eq!((ev.reg, ev.value), (11, 43)),
+                _ => {}
+            }
+        }
+        assert!(core.clock().is_none());
+        let pending = core.ss();
+        let gprs = core.save_gprs();
+        let tlb = core.save_tlb();
+        for replay in [false, true] {
+            if replay {
+                core.restore(&pending, &gprs, &tlb);
+            }
+            let ev = core.clock().expect("fault on the second cycle");
+            assert!(ev.trap);
+            assert_eq!(ev.pc, 0xffff_ffff_8000_101c);
+            assert_eq!(core.save_gprs(), gprs);
+            for (name, value) in [
+                ("epc", 0xffff_ffff_8000_1018),
+                ("cause_bd", 1),
+                ("cause_code", code),
+            ] {
+                let net = core
+                    .sim
+                    .net(&format!("{}.{name}", core.sim.top_name()))
+                    .unwrap();
+                assert_eq!(core.get(net), value, "{name}");
+            }
+        }
+    }
+}
