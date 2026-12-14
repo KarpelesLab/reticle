@@ -10,7 +10,10 @@ with the framebuffer and checks depth. It fetches display lists from
 RDRAM or from RSP DMEM over XBUS. Texture level-of-detail selection
 remains open. Scan-out is unfiltered by default.
 Set `VI_FILTER` on `n64_console` or `n64_core` for the optional horizontal filter.
-See [`docs/n64.md`](../../docs/n64.md) for the design plan.
+Set `VI_READ_AHEAD=1` to overlap two ordered video reads. On a missed
+deadline `vi_late` pulses, the previous complete row repeats and outstanding
+replies drain before the next fetch. Save-state builds keep the single-burst
+fetcher. See [`docs/n64.md`](../../docs/n64.md) for the design plan.
 
 **There is no game here and there will not be one.** Every commercial
 N64 cartridge is copyrighted. So is the boot ROM in the console's PIF

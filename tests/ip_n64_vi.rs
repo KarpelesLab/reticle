@@ -1196,6 +1196,85 @@ impl<'d> Filt<'d> {
     }
 }
 
+/// Stall two bursts of the second row across its deadline. The displayed
+/// line must repeat the first row exactly. Neither late burst may shift
+/// the third row, even when a burst starts partway through a 16-word block.
+#[test]
+fn read_ahead_drains_late_bursts_before_the_next_row() {
+    use std::collections::VecDeque;
+
+    let design = n64_bench::elaborate_top(
+        &n64_bench::package("ip/video/n64_vi"),
+        "n64_vi",
+        &[("READ_AHEAD", "1".to_owned())],
+    );
+    let mode = FMode {
+        origin: 0x20006,
+        v: (6, 14),
+        v_total: 17,
+        ..FMode::base()
+    };
+    let line = u64::from(mode.h_total) + 1;
+    let mut vi = Filt::new(&design, line);
+    vi.program(&mode);
+    let base = mode.origin / 2;
+    let mut reads = VecDeque::new();
+    let mut pixels = Vec::new();
+    let mut missed = 0;
+    let mut waited = 0;
+    let mut overlap = false;
+    for cycle in 0..20 * line {
+        let grant = vi.get("cmd_valid") == 1 && cycle % 3 == 0;
+        vi.put("cmd_ready", u64::from(grant));
+        vi.put("rd_valid", 0);
+        vi.put("rd_last", 0);
+        if let Some(&(addr, left)) = reads.front() {
+            // Let a few words arrive so the late row is partly filled.
+            if addr == base + mode.width + 5 && waited < line {
+                waited += 1;
+                overlap |= reads.len() == 2;
+            } else {
+                reads.pop_front();
+                vi.put("rd_valid", 1);
+                vi.put("rd_data", u64::from(fbword(addr).0));
+                vi.put("rd_last", u64::from(left == 1));
+                if left > 1 {
+                    reads.push_front((addr + 1, left - 1));
+                }
+            }
+        }
+        if grant {
+            let addr: u32 = n64_bench::cast(vi.get("cmd_addr"));
+            let len = n64_bench::cast::<u32>(vi.get("cmd_len")) + 1;
+            assert!((addr & 15) + len <= 16);
+            reads.push_back((addr, len));
+            assert!(reads.len() <= 2);
+        }
+        vi.sim.step();
+        missed += vi.get("late");
+        if vi.get("vid_valid") == 1 {
+            pixels
+                .push(["vid_r", "vid_g", "vid_b"].map(|name| n64_bench::cast::<u32>(vi.get(name))));
+        }
+        if vi.get("vid_frame") == 1 && !pixels.is_empty() {
+            break;
+        }
+    }
+    assert!(overlap);
+    assert_eq!(missed, 1);
+    let width = mode.h.1 - mode.h.0;
+    let want: Vec<_> = [0, 0, 2, 3]
+        .into_iter()
+        .flat_map(|row| {
+            (0..width).map(move |x| {
+                let c = fbword(base + row * mode.width + x).0;
+                [wide5(c >> 11), wide5(c >> 6), wide5(c >> 1)]
+            })
+        })
+        .collect();
+    assert_eq!(pixels, want);
+}
+
 /// Runs a filter mode and holds the scanned-out field to the reference.
 fn hold_mode(mode: &FMode, what: &str) {
     let line = u64::from(mode.h_total) + 1;

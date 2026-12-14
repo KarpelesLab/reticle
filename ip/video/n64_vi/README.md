@@ -34,7 +34,7 @@ rotated or re-timed for a display: that is the board's business.
 | `vid_vsync` | a level: high for `VSYNC_HEIGHT + 1` half-lines from the start of each field |
 | `vid_frame` | one cycle at the start of every field |
 | `vid_field` | a level: bit 0 of `VI_V_CURRENT`, which alternates in interlaced modes and is constant in progressive ones |
-| `late` | one cycle when a row had not been read in time; the line shown then is partly the line two before |
+| `late` | one cycle when the next row missed its display deadline |
 
 `vclk_en` is the video clock as an enable on `clk`: one pulse is a
 quarter of a pixel, as `VI_H_TOTAL` counts. With the usual NTSC
@@ -47,6 +47,21 @@ spaced as that enable is.
 Blanking is the absence of strobes. A board that wants a position
 counts lines from `vid_frame` and pixels from `vid_hsync`'s rise; the
 first active pixel of a line is `H_START` pixels after it.
+
+### Read-ahead and late rows
+
+By default the fetcher waits for the last word of a burst before asking for
+the next. A missed deadline can display a partially overwritten line buffer.
+With `READ_AHEAD=1` the port can have two read bursts outstanding. The memory
+must return them in order, with `rd_last` on the final word of **each** burst.
+This overlaps command latency without fetching extra words. If a row misses
+its deadline, the last complete buffer stays on display. The fetcher discards
+outstanding replies before writing the next row, so a late tail cannot appear
+at the left edge of that row. Before the first complete row, buffer contents
+are unspecified.
+
+With `SS_ENABLE=1` the fetcher always uses the original one-burst protocol
+to keep the snapshot format unchanged.
 
 ## The registers
 
@@ -278,6 +293,7 @@ the right colour.
 | `the_interrupt_comes_on_the_half_line_asked_for` | every case the wiki gives of `VI_V_INTR` | |
 | `sync_is_as_long_as_vi_burst_says` | both syncs, counted | whether a display wants these |
 | `the_registers_hold_what_the_wiki_says` | widths, reset values, the mirror, `TYPE` 0 | |
+| `read_ahead_drains_late_bursts_before_the_next_row` | two ordered bursts stalled across a deadline, the repeated row and every pixel of both following rows | |
 | `late_says_when_rdram_did_not_keep_up` | `late`, and recovery | |
 | `the_filter_reworks_the_picture_by_coverage` | `FILTER` on: the coverage read from the ninth bits, each of the three taps and its enable, the row edges, and the two-pixel lag and its two-tick flush (a column written late or a flush tick dropped leaves a stale word) — held to a self-authored, timing-agnostic reference | that the filter is a console's; anything vertical; the 32-bit coverage path |
 | `the_filter_resamples_and_gamma_corrects` | `FILTER` on: the horizontal bilinear resample across whole and fractional scales (the interpolation weight, the right-edge clamp, `REPLICATE` ignoring the fraction), and the output gamma and its dither — same reference | that the gamma curve or the dither pattern is a console's; anything vertical; the 32-bit path |

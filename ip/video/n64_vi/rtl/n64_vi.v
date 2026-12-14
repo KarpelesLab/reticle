@@ -123,7 +123,10 @@ module n64_vi #(
     parameter SS_ENABLE = 0,
     // The coverage-reading post-filter. Zero (the default) leaves the
     // block byte-identical to the unfiltered one; see the header.
-    parameter FILTER = 0
+    parameter FILTER = 0,
+    // Overlap two ordered read bursts. The save vector describes the
+    // single-burst fetcher, so save-state builds keep that fetcher.
+    parameter READ_AHEAD = 0
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -314,7 +317,25 @@ module n64_vi #(
     wire [4:0]  blen     = (left >= {7'd0, to_edge}) ? to_edge : left[4:0];
     wire [4:0]  blen_m1  = blen - 5'd1;
 
-    assign cmd_valid = (fs == F_CMD);
+    // In read-ahead mode wa and left advance on command acceptance.
+    // Count accepted bursts even on a line boundary. A late reply
+    // must drain before F_DATA can write a subsequent row.
+    localparam STREAM = (READ_AHEAD != 0) && (SS_ENABLE == 0);
+    reg [1:0] pending;
+    assign cmd_valid = STREAM ? (fs == F_DATA && left != 0 && pending < 2'd2)
+                              : (fs == F_CMD);
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n)
+            pending <= 2'd0;
+        else if (STREAM) begin
+            case ({cmd_valid && cmd_ready, rd_valid && rd_last})
+                2'b10: pending <= pending + 2'd1;
+                2'b01: pending <= pending - 2'd1;
+                default: ;
+            endcase
+        end
+    end
+
     // Only the post-filter consumes coverage. A 32-bit pixel already
     // has it in its low byte. Avoid a second SDRAM burst otherwise.
     assign cmd_nine  = (FILTER != 0) && !type32;
@@ -328,7 +349,9 @@ module n64_vi #(
                            (v_after[9:0] >= vs_new) && (v_after[9:0] < ve_new) &&
                            (npix != 10'd0);
     wire        after_first = (v_new < vs_new);
-    wire        new_sel  = primed ? ~disp_sel : disp_sel;
+    // On a miss repeat the complete row and refill the same back buffer.
+    wire        swap     = primed && (!STREAM || fs == F_IDLE);
+    wire        new_sel  = swap ? ~disp_sel : disp_sel;
 
     // ------------------------------------------------------------------
     // The line buffers: two of 1024 pixels
@@ -946,7 +969,7 @@ module n64_vi #(
                     late_q <= 1'b1;
                 // The buffer now shown is the one just filled; take its
                 // pixel count so the resample neighbour clamps to it.
-                if (FILTER != 0 && primed)
+                if (FILTER != 0 && swap)
                     show_n <= fill_n;
                 if (after_on) begin
                     if (after_first) begin
@@ -969,7 +992,7 @@ module n64_vi #(
                         if (yrow < yacc[21:10]) begin
                             yrow <= yrow + 12'd1;
                             off  <= off + row_step;
-                        end else begin
+                        end else if (!STREAM || pending == 0) begin
                             fs <= F_SIZE;
                         end
                     end
@@ -978,7 +1001,7 @@ module n64_vi #(
                         left <= type32 ? {n_src, 1'b0} : {1'b0, n_src};
                         wi   <= 10'd0;
                         half <= 1'b0;
-                        fs   <= F_CMD;
+                        fs   <= STREAM ? F_DATA : F_CMD;
                         if (FILTER != 0) begin
                             f_have <= 1'b0;
                             fwi    <= 10'd0;
@@ -991,9 +1014,16 @@ module n64_vi #(
                             fs <= F_DATA;
                     end
                     F_DATA: begin
+                        if (STREAM && cmd_valid && cmd_ready) begin
+                            // Only the last burst can stop short of the boundary.
+                            wa   <= {wa[21:4] + 18'd1, 4'd0};
+                            left <= left - {7'd0, blen};
+                        end
                         if (rd_valid) begin
-                            wa   <= wa + 22'd1;
-                            left <= left - 12'd1;
+                            if (!STREAM) begin
+                                wa   <= wa + 22'd1;
+                                left <= left - 12'd1;
+                            end
                             if (type32 && !half) begin
                                 hold <= rd_data[15:0];
                                 half <= 1'b1;
@@ -1018,8 +1048,8 @@ module n64_vi #(
                                     end
                                 end
                             end
-                            if (rd_last)
-                                fs <= (left == 12'd1)
+                            if (rd_last && (!STREAM || (left == 0 && pending == 2'd1)))
+                                fs <= (STREAM || left == 12'd1)
                                     ? ((FILTER != 0) ? F_FLUSH : F_IDLE)
                                     : F_CMD;
                         end

@@ -2197,7 +2197,7 @@ msg:    .ascii \"VIFILT @\"
 /// What one row's fetch took: the commands the VI was granted for the
 /// last whole field's rows, the most clocks from a row's first grant to
 /// its last, and how often `late` rose in that field.
-fn a_wide_line(depth32: bool, filter: bool) -> (usize, u64, usize) {
+fn a_wide_line(depth32: bool, filter: bool, ahead: bool) -> (usize, u64, usize) {
     // A line as long as NTSC's is at the console's clock — 3 094 quarter
     // pixels at 48.68 MHz are 3 972 clocks of 62.5 MHz, and the bench
     // runs the video clock at the system's — with 640 pixels of it
@@ -2240,7 +2240,19 @@ msg:    .ascii \"VI wide\\n\"
     );
     let program = program(&body, &[]);
     let mut ids = (0, 0, 0);
-    let design = if filter { design_filter() } else { design8() };
+    let stream;
+    let design = if ahead {
+        stream = feature_console(&[
+            ("VI_READ_AHEAD", "1"),
+            ("CPU_BYPASS", "2"),
+            ("VI_FILTER", if filter { "1" } else { "0" }),
+        ]);
+        &stream
+    } else if filter {
+        design_filter()
+    } else {
+        design8()
+    };
     let mut console = boot_with_design(design, &program, "VI wide\n", 200_000, |c| {
         ids = (
             c.watch("vid_frame", &[]),
@@ -2313,7 +2325,11 @@ fn a_full_width_line_is_fetched_inside_its_line() {
         return;
     }
     for (depth32, filter) in [(false, false), (true, false), (false, true), (true, true)] {
-        let (grants, longest, lates) = a_wide_line(depth32, filter);
+        let (grants, longest, lates) = a_wide_line(depth32, filter, false);
+        let (pipelined, span, missed) = a_wide_line(depth32, filter, true);
+        assert_eq!((pipelined, missed), (grants, 0));
+        println!("With read-ahead the same grants span {span} clocks");
+        assert!(span < longest, "overlap should shorten the fetch");
         println!(
             "640 pixels of {} bits (filter {filter}): {} commands a row, a row's last granted {longest} clocks \
              after its first, of a line of 3972; late {lates} time(s) in a field",

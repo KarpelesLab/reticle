@@ -233,7 +233,9 @@ module n64_core #(
     // A second level for cache refills and a line writeback buffer.
     // Both are omitted with CACHE off or save states enabled.
     parameter L2               = 0,
-    parameter BUFFER_LINES     = 0
+    parameter BUFFER_LINES     = 0,
+    // Enable two outstanding reads for the VI (without save states).
+    parameter VI_READ_AHEAD    = 0
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -425,7 +427,9 @@ module n64_core #(
     input  wire [10:0]   ss_mem_addr,
     input  wire          ss_mem_we,
     input  wire [127:0]  ss_mem_wd,
-    output wire [127:0]  ss_mem_rd
+    output wire [127:0]  ss_mem_rd,
+    // A row missed its display deadline.
+    output wire          vi_late
 );
     // -----------------------------------------------------------------
     // The SDRAM's layout
@@ -1137,9 +1141,8 @@ module n64_core #(
     // ------------------------------------------------------------------
     // VI, AI, SI
     // ------------------------------------------------------------------
-    wire vi_late;
 
-    n64_vi #(.SS_ENABLE(SS_ENABLE), .FILTER(VI_FILTER)) vi (
+    n64_vi #(.SS_ENABLE(SS_ENABLE), .FILTER(VI_FILTER), .READ_AHEAD(VI_READ_AHEAD)) vi (
         .clk(clk), .rst_n(core_rst_n), .vclk_en(vclk_en),
         .ss_o(vi_ss_o), .ss_i(vi_ss_i), .ss_we(core_we),
         .ss_lbuf_addr(ss_mem_addr[10:0]), .ss_lbuf_we(ss_we_lbuf),

@@ -117,7 +117,9 @@ module n64_console #(
     // A second level for cache refills and a line writeback buffer.
     // Both are omitted with CACHE off or save states enabled.
     parameter L2               = 0,
-    parameter BUFFER_LINES     = 0
+    parameter BUFFER_LINES     = 0,
+    // Enable two outstanding reads for the VI (without save states).
+    parameter VI_READ_AHEAD    = 0
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -266,7 +268,9 @@ module n64_console #(
     input  wire [10:0]   ss_mem_addr,
     input  wire          ss_mem_we,
     input  wire [127:0]  ss_mem_wd,
-    output wire [127:0]  ss_mem_rd
+    output wire [127:0]  ss_mem_rd,
+    // A row missed its display deadline.
+    output wire          vi_late
 );
     wire [2:0]  s_cmd_valid, s_cmd_ready, s_cmd_we;
     wire [71:0] s_cmd_addr;
@@ -280,7 +284,7 @@ module n64_console #(
     n64_core #(
         .BOOT_FILE(BOOT_FILE), .EXPANSION(EXPANSION),
         .CPU_BYPASS(CPU_BYPASS),
-        .L2(L2), .BUFFER_LINES(BUFFER_LINES),
+        .L2(L2), .BUFFER_LINES(BUFFER_LINES), .VI_READ_AHEAD(VI_READ_AHEAD),
         .COUNT_NUM(COUNT_NUM), .COUNT_DEN(COUNT_DEN),
         .VCLK_NUM(VCLK_NUM), .VCLK_DEN(VCLK_DEN), .RSP_STUB(RSP_STUB),
         .FPU(FPU), .RSP(RSP), .CACHE(CACHE), .RDP(RDP), .SS_ENABLE(SS_ENABLE),
@@ -306,7 +310,7 @@ module n64_console #(
         .blk_done(blk_done), .blk_err(blk_err),
         .ss_we(ss_we), .ss_i(ss_i), .ss_o(ss_o),
         .ss_mem_sel(ss_mem_sel), .ss_mem_addr(ss_mem_addr),
-        .ss_mem_we(ss_mem_we), .ss_mem_wd(ss_mem_wd), .ss_mem_rd(ss_mem_rd),
+        .ss_mem_we(ss_mem_we), .ss_mem_wd(ss_mem_wd), .ss_mem_rd(ss_mem_rd), .vi_late(vi_late),
         .tv_type(tv_type), .cic_seed(cic_seed), .boot_ipl3(boot_ipl3),
         .s_cmd_valid(s_cmd_valid), .s_cmd_ready(s_cmd_ready),
         .s_cmd_we(s_cmd_we), .s_cmd_addr(s_cmd_addr), .s_cmd_len(s_cmd_len),
