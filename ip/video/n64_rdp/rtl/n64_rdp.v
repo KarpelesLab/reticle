@@ -1583,6 +1583,10 @@ module n64_rdp #(
     // is drawn, its place in the piece.
     reg         v2, v3, v2b, v3b, v4;
     reg  [17:0] s2, s3, s2b, s3b, s4;
+    // The shade interpolators retain the last triangle's coefficients.
+    // For a rectangle, give both the combiner and the blender the
+    // executor's zero for this otherwise unspecified input.
+    wire [31:0] shade_in = p_rect ? 32'd0 : sh_now;
     reg  [31:0] sh2, c_t0, c_t1, c_tn;
     reg  [31:0] t0_cur, t0_prev, t1_cur;
     wire [35:0] nines;
@@ -2436,9 +2440,9 @@ module n64_rdp #(
         h1   <= hit;
         v2   <= v1;
         gh1  <= g_gh;
-        s2   <= {gh1, sh_now[7:0], cvg, put, i1};
+        s2   <= {gh1, shade_in[7:0], cvg, put, i1};
         if (v1) begin
-            sh2  <= sh_now;
+            sh2  <= shade_in;
             // With the texture a pixel ahead, the last made is the next
             // pixel's.
             c_t0 <= la ? t0_prev : t0_cur;

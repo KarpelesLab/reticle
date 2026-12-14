@@ -2569,6 +2569,61 @@ fn replacing_a_list_during_a_triangle_fetch_discards_old_beats() {
     }
 }
 
+/// Prime the interpolators with opaque red. With no new shade words,
+/// a rectangle sees zero in the combiner and zero shade alpha in the
+/// blender. The latter leaves the green destination intact.
+#[test]
+fn a_rectangle_does_not_inherit_shade_from_a_triangle() {
+    let mut r = Rdp::new(rdp_design());
+    let op = |n: u64| n << 56;
+    let pass = |d: u64| {
+        op(0x3c) | 15 << 37 | 31 << 32 | 15 << 24 | 7 << 21 | 7 << 18 | d << 6 | 7 << 3 | d
+    };
+    let list = [
+        op(0x3f) | 2 << 51 | 3 << 32 | 0x4000,
+        op(0x2d) | 16 << 12 | 12,
+        op(0x2f) | 3 << 38,
+        pass(4), // SHADE
+        op(0x0c) | 1 << 55 | 4 << 32 | 4 << 16,
+        4 << 48,
+        0,
+        4 << 48,
+        0x00ff_0000_0000_00ff,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        op(0x36) | 16 << 44 | 8 << 32 | 4,
+        pass(3), // PRIMITIVE
+        op(0x3a) | 0xff00_00ff,
+        // Force a blend of the primitive and memory by SHADE alpha.
+        op(0x2f) | 3 << 38 | 2 << 26 | 1 << 22 | 1 << 14 | 1 << 6,
+        op(0x36) | 16 << 44 | 12 << 32 | 8,
+        op(0x29),
+    ];
+    for (i, word) in list.iter().enumerate() {
+        for k in 0..4 {
+            r.mem
+                .insert(4 * i as u32 + k, (word >> (48 - 16 * k)) as u32 & 0xffff);
+        }
+    }
+    for i in 0..12 {
+        r.mem.insert(0x2000 + i, 0x3_07c1);
+    }
+    r.port(false, 0, Some(0));
+    r.port(false, 1, Some(8 * list.len() as u32));
+    assert!(r.settle(1000));
+    assert_eq!(r.get("irq"), 1);
+    for x in 0..4 {
+        assert_eq!(r.mem[&(0x2000 + x)] & 0xfffe, 0xf800);
+        assert_eq!(r.mem[&(0x2004 + x)] & 0xfffe, 0);
+        assert_eq!(r.mem[&(0x2008 + x)] & 0xfffe, 0x07c0);
+    }
+}
+
 /// Four rows at a nonzero base. Eight 32-bit texels consume two
 /// 64-bit words in each half. The odd rows swap pairs of texels.
 /// Cross a memory row and pause the input in the middle of a word.
