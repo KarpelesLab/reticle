@@ -1397,6 +1397,222 @@ and its arcs exactly the router's (*checked*, each build's own report).
   critical connection on the latest path; an estimate that knew which
   connections the router will favour would need the router's own model.
 
+## The other fabrics
+
+*Measured 2026-12-13 and 14, on the base `8eaadf64` and then this branch,
+with `reticle fpga --bitstream --timing --report`, the release build, two
+builds at a time on a machine shared with other work: the seconds are
+wall-clock and comparable only roughly; the wirelengths, wire counts and
+nanoseconds are the same on every run. The harness was a shell script, not
+committed. Every build in the tables routed every signal and passed the
+flow's own two checks — every set bit decoded with 0 unexplained, and the
+arcs were exactly the router's (CHECKED, each build's own report).*
+
+The 7-series flow stopped reading a seed on 2026-12-12 (the sections above).
+The ECP5, iCE40 and Gowin flows were still placed by the seeded anneal. The
+question was the same: make their placements one placement each, if that
+costs nothing.
+
+### The corpus, and what each flow can be judged by
+
+The designs each flow's tests build:
+
+- **ECP5**: the eighteen designs `tests/fpga_trellis.rs` places and routes
+  (`testdata/fpga/ecp5/*.v`, the small ones of `testdata/fpga/cynthion/`, and
+  the two USB designs, `usb_ulpi_device` and `usb_host_target`, the second
+  the largest at about 4,300 cells). `wide_state` is refused after routing at
+  every seed and under every refinement ("a clock that did not arrive on a
+  global clock network"), so it has no row: seventeen.
+- **iCE40**: the thirteen `testdata/fpga/ice40up` designs with their
+  constraints (`board_demo` with the two designs it instantiates).
+- **Gowin**: `examples/primer20k`'s two, since `tests/fpga_gowin.rs` places
+  nothing and the flow routes nothing clocked.
+
+**The ECP5 and Gowin flows have no timing model** (`docs/fpga.md`, "Timing
+after routing"), so they are judged by what the router used — the routed
+wires, the summary line's `over N wire(s)` — and by the placement's
+wirelength. The iCE40 is judged by its routed analysis, the longest
+register-to-register path of the slowest clock, as well.
+
+### The 7-series default, as it is: worse here
+
+`--place-refine sweep` alone was the first thing measured, against seeds 1
+to 5 of the anneal. Geometric means of each design's figure over the
+anneal's mean:
+
+| build | ECP5 wirelength | ECP5 wires | iCE40 path | iCE40 wirelength | iCE40 wires |
+|---|---|---|---|---|---|
+| `sweep` with its passes, as the 7 series has it but placed locally first | 1.113 | 1.009 | 1.019 | 1.112 | 1.025 |
+| `descend` | 1.093 | 0.995 | 1.021 | 1.364 | 1.037 |
+| `sweep`, macros displacing | 1.113 | 1.009 | 1.000 | 1.130 | 1.015 |
+
+**Eleven percent longer on both.** On `block_ram_1bit` the sweep ended
+*longer than legalisation left it* (603 against 576), which an anneal that
+keeps its best placement cannot do. What can is what runs after it:
+`wander`'s threshold passes take each cell's *first* move under a threshold,
+uphill or not, and nothing keeps the placement they started from.
+
+That reading was checked by building, for the experiment only, a switch that
+reverted the passes when they ended worse than they began: over four ECP5
+and ten iCE40 designs it reverted them **on every one**, and its placements
+were exactly those of no passes at all. So the passes were dropped here, not
+made conditional: `PlaceOptions::wander`, `--place-wander off`. On the 7
+series they stay; nothing here measured them there.
+
+### What was built, and what each part was worth
+
+- **`PlaceOptions::wander`** (`--place-wander <on|off>`): whether `sweep`
+  and `both` make the threshold passes. On by default, so the 7 series and
+  every library caller place as they did.
+- **`PlaceOptions::seedless()`**: every design placed globally
+  (`global_always`), then `Refine::Sweep` without the passes. One walk, no
+  displacing.
+- **`trellis::place_options()`, `icestorm::place_options()` and
+  `apicula::place_options()`**, each that, which `reticle fpga` applies for
+  whatever `--place-global`, `--place-refine` and `--place-wander` do not
+  say (`family_placement`); and the tests that build as the flow does.
+
+Over the experiment's subset (four ECP5 designs, ten iCE40), against the
+anneal's mean:
+
+| build | ECP5 wirelength | iCE40 wirelength | iCE40 path | iCE40 time |
+|---|---|---|---|---|
+| `sweep`, no passes | 1.046 | 0.983 | 0.972 | 0.85 |
+| `sweep`, no passes, global placement (**the default**) | 1.043 | 0.934 | 0.950 | 0.65 |
+| `sweep` with the passes, global placement | 1.149 | 1.107 | 0.990 | 0.89 |
+| the anneal, global placement, seed 1 | 1.084 | 0.947 | 0.955 | 0.65 |
+
+The global placement is worth having on these fabrics too, and cheaper: a
+placement it starts the anneal near is annealed in a narrower window.
+
+### Measured as built: the ECP5
+
+Seeds 1 to 5 of the anneal against the default, which is the same at seed
+2 (the bitstream's checksum, CHECKED for every design of all three flows):
+
+| design | wires, anneal mean (min to max) | wires, default | wirelength, anneal mean (min to max) | wirelength, default | placement s, anneal mean → default |
+|---|---|---|---|---|---|
+| `carry_chain_16` | 510 (505 to 515) | 515 | 436 (434 to 437) | 434 | 0.63 → 0.58 |
+| `block_ram_2048` | 692 (690 to 696) | 687 | 1366 (1365 to 1367) | 1365 | 0.45 → 0.45 |
+| `block_ram_never_written` | 452 (450 to 454) | 453 | 954 (953 to 955) | 953 | 0.46 → 0.43 |
+| `block_ram_1bit` | 282 (282 to 282) | 282 | 576 (576 to 576) | 576 | 0.45 → 0.44 |
+| `block_ram_18bit_pair` | 1076 (1065 to 1087) | 1128 | 859 (854 to 865) | 1251 | 0.51 → 0.51 |
+| `fifo_sync_16` | 814 (793 to 826) | 805 | 338 (330 to 343) | 323 | 0.64 → 0.60 |
+| `fifo_sync_32` | 1215 (1192 to 1235) | 1198 | 410 (404 to 419) | 410 | 0.76 → 0.65 |
+| `fifo_sync_64` | 1891 (1872 to 1903) | 1859 | 519 (495 to 546) | 501 | 0.83 → 0.60 |
+| `lutram_reset_64` | 6485 (6439 to 6511) | 6270 | 1388 (1370 to 1403) | 1067 | 2.02 → 1.01 |
+| `leds` | 0 (0 to 0) | 0 | 0 (0 to 0) | 0 | 0.18 → 0.18 |
+| `button_led` | 24 (24 to 25) | 24 | 46 (46 to 46) | 46 | 0.21 → 0.18 |
+| `clock_blink` | 1131 (1117 to 1140) | 1122 | 155 (139 to 160) | 158 | 0.63 → 0.65 |
+| `bidir_loopback` | 1151 (1118 to 1188) | 1152 | 218 (201 to 248) | 213 | 0.65 → 0.63 |
+| `bidir_bus` | 1717 (1689 to 1745) | 1697 | 483 (469 to 490) | 475 | 0.70 → 0.66 |
+| `target_ulpi_loopback` | 1289 (1272 to 1305) | 1279 | 295 (284 to 307) | 278 | 0.60 → 0.64 |
+| `usb_ulpi_device` | 19897 (19835 to 20089) | 19235 | 3553 (3333 to 3777) | 2997 | 11.81 → 4.03 |
+| `usb_host_target` | 61676 (61493 to 61948) | 61425 | 11835 (11625 to 12298) | 12853 | 65.47 → 20.62 |
+
+**0.993 of the anneal's routed wires and 0.991 of its wirelength (geometric
+means), in 0.80 of its placement time** — the large designs most: the
+placement of `usb_host_target` took 21 s against 65, `usb_ulpi_device`'s 4
+against 12. It is not better everywhere:
+
+- **`block_ram_18bit_pair`**: 1,251 against a mean of 859, and 5 % more
+  wires. Its cost is two block RAMs and the cells between them. Without the
+  global placement the sweep reaches 988; with it the anneal starts in a
+  window of 2 tiles (the mean distance legalisation moved a cell was 1.1)
+  and stops after six temperatures, where the anneal from one solve starts
+  at 4 tiles and runs thirty-five (each build's report, CHECKED). That the
+  two blocks are what the narrow window cannot move is a reading, not
+  checked further. A start window read from the cells that moved most, or per
+  kind, is the first thing to try; it was not, because the window is shared
+  with the 7 series and changing it there needs that corpus measured again.
+- **`usb_host_target`**: wirelength 12,853 against 11,835 (8.6 % longer),
+  and 0.4 % *fewer* routed wires; and `lutram_reset_64` the other way, 23 %
+  shorter. The wirelength the placer reports and the wires the router uses
+  do not move together closely on these.
+
+### Measured as built: the iCE40
+
+Without and with `--timing-driven`; the critical path in ns, the slowest
+clock's; the time is the flow's whole "pack, place, route and check" lap,
+since the placement happens inside `icestorm::implement`:
+
+| design | path, anneal mean (min to max) | path, default | wires, anneal mean → default | wirelength, anneal mean → default | s, anneal mean → default | timing-driven path, anneal mean (min to max) | timing-driven path, default | timing-driven s, anneal mean → default |
+|---|---|---|---|---|---|---|---|---|
+| `board_demo` | 19.67 (18.30 to 21.04) | 20.85 | 964 → 947 | 289 → 287 | 0.81 → 0.42 | 18.46 (16.31 to 20.03) | 18.39 | 2.44 → 1.19 |
+| `dsp_selftest` | 36.59 (34.34 to 38.90) | 36.53 | 8828 → 8440 | 4788 → 4222 | 6.16 → 3.29 | 34.38 (33.48 to 34.72) | 35.37 | 13.46 → 13.83 |
+| `dsp_speed` | 23.99 (22.74 to 25.33) | 24.13 | 5238 → 5191 | 1840 → 1740 | 8.16 → 5.78 | 23.20 (22.74 to 23.62) | 22.74 | 22.20 → 26.73 |
+| `io_od_blink` | 16.65 (16.65 to 16.65) | 16.65 | 247 → 244 | 82 → 77 | 0.54 → 0.49 | 16.65 (16.65 to 16.65) | 17.30 | 1.18 → 1.45 |
+| `ledda_breathe` | 25.57 (24.29 to 27.90) | 22.91 | 2556 → 2529 | 769 → 766 | 3.60 → 2.60 | 23.94 (22.66 to 24.94) | 25.34 | 6.92 → 8.06 |
+| `osc_count` | 26.10 (23.90 to 28.84) | 24.19 | 4672 → 4561 | 1527 → 1452 | 6.37 → 4.94 | 23.15 (22.38 to 23.74) | 23.60 | 20.66 → 22.01 |
+| `pll2f_uart` | 27.54 (25.83 to 28.76) | 26.53 | 6164 → 6103 | 1921 → 1871 | 8.37 → 6.35 | 26.76 (23.14 to 35.67) | 23.55 | 29.46 → 30.01 |
+| `pll_uart` | 23.58 (22.16 to 25.19) | 23.92 | 2906 → 2854 | 956 → 946 | 5.49 → 2.69 | 20.79 (20.49 to 21.31) | 21.15 | 13.83 → 14.22 |
+| `ram_selftest` | 43.11 (41.51 to 46.32) | 41.15 | 6947 → 6743 | 3274 → 3293 | 5.28 → 2.47 | 37.28 (35.90 to 37.92) | 36.69 | 13.04 → 13.96 |
+| `rgb_blink` | 18.87 (16.76 to 20.80) | 16.54 | 332 → 319 | 141 → 123 | 0.74 → 0.46 | 17.56 (16.18 to 18.19) | 16.05 | 1.04 → 0.89 |
+| `sbus_probe` | 77.24 (75.76 to 80.93) | 74.86 | 13877 → 13708 | 4375 → 4121 | 14.10 → 11.47 | 63.76 (61.95 to 65.26) | 63.10 | 78.95 → 57.72 |
+| `uart_echo` | 16.97 (15.98 to 18.19) | 15.41 | 631 → 614 | 134 → 107 | 0.31 → 0.16 | 15.30 (14.62 to 16.11) | 14.72 | 0.79 → 0.99 |
+| `warmboot_demo` | 18.53 (17.21 to 19.46) | 17.00 | 917 → 885 | 206 → 209 | 0.89 → 0.48 | 17.86 (17.00 to 18.89) | 17.55 | 2.74 → 3.72 |
+
+Untimed, **0.959 of the anneal's path, 0.978 of its wires, 0.944 of its
+wirelength, in 0.63 of the time**. Three designs are later than the anneal's
+mean — `board_demo` (20.85 against 19.67), `pll_uart` and `dsp_speed`, each
+within its seeds' spread. Timing-driven, 0.987 of the timing-driven anneal's
+path, 0.981 of its wires, in the same time.
+
+### Measured as built: the Gowin
+
+| design | wires, anneal mean (min to max) | wires, default | wirelength, anneal | wirelength, default | placement s, anneal mean → default |
+|---|---|---|---|---|---|
+| `key_led` | 13 (13 to 13) | 13 | 54 | 54 | 0.018 → 0.014 |
+| `buttons` | 55 (55 to 55) | 55 | 305 | 305 | 0.142 → 0.109 |
+
+The same placement quality exactly; every seed of the anneal gave these
+designs the same wires too. It is the default so that every flow's placement
+is one placement, **not because it measured better**: two designs of under
+thirty cells, on a flow that routes nothing clocked, are no evidence either
+way.
+
+### The iCE40 timing-driven by default
+
+`docs/fpga.md` left the iCE40 flow untimed by default because nothing had
+measured it. From the same builds, the default placement untimed against
+timing-driven:
+
+- **5.1 % earlier** (geometric mean of the path), and 8.9 % earlier than the
+  untimed anneal's mean; later on three of thirteen (`io_od_blink`, 16.65
+  to 17.30; `ledda_breathe`, 22.91 to 25.34; `warmboot_demo`, 17.00 to
+  17.55), earlier on the rest, by up to 16 % (`sbus_probe`, 74.86 to
+  63.10).
+- **4.2 times the time** to pack, place and route, which on these designs
+  is seconds: the most was `pll2f_uart`, 6.3 s to 30.0.
+
+So the iCE40 flow is timing-driven by default when IceStorm's timing file is
+beside the database, as every `reticle fetch icestorm` since November has it,
+a period or not (an oscillator or a PLL gives one anyway);
+`--no-timing-driven` builds as before. `--timing-driven` without the file is
+refused, as before.
+
+### What a seed does
+
+Under the three flows' defaults, nothing:
+`the_flows_placement_is_one_placement_whatever_the_seed` in
+`tests/fpga_trellis.rs` and `tests/fpga_icestorm.rs` builds a design twice
+at one seed and once at another, and the anneal at two seeds to show the
+test can fail; the iCE40's both untimed and timing-driven. `--place-seed`
+still chooses the placement under `--place-refine anneal` or `both`. None of
+these flows retries a placement with the next seed, so nothing else reads
+it. The old placement is `--place-global auto --place-refine anneal` (and
+on the iCE40 `--no-timing-driven`), which gave the pre-change bitstream
+(CHECKED on `clock_blink`, `uart_echo` and `key_led`).
+
+### What is left
+
+- **`block_ram_18bit_pair`'s start window**, above.
+- **The threshold passes on the 7 series.** They were measured there only
+  as part of the whole sweep. Whether they end worse than they began there
+  too was not looked at; if they do, `--place-wander off` is the experiment.
+- **The Gowin flow's evidence**, once it routes something clocked.
+- **More than one walk** (`--place-walks`) on these fabrics was not measured.
+
 ## What was not done, and would be next
 
 - **The cost function has no congestion term.** (RUDY was tried on

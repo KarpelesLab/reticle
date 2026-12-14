@@ -1262,6 +1262,12 @@ uses both, in legalisation and in every annealing move, beside the
 exclusion rule that was already there. `usb_mjpeg` builds at the default
 seed.
 
+*Since 2026-12-14 this flow's default placement reads no seed
+(`trellis::place_options`, `docs/fpga-placement.md`, "The other fabrics"),
+so "the default seed" above is the anneal's, now `--place-global auto
+--place-refine anneal`; `usb_mjpeg` was not built again under the new
+default.*
+
 Two tests, and they check different halves.
 `fpga::place::tests::a_block_that_sterilises_its_neighbour_is_not_placed_beside_one`
 is the rule itself on a five-column row of block RAMs, both directions

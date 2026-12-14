@@ -571,8 +571,9 @@ an oscillator's bel blocks the fabric's buffer onto its network.
 
 `reticle fetch icestorm` has always taken `timings_up5k.txt`; it is read
 now. With it beside the chip database, every build reports each clock's
-longest register-to-register path, and `--timing-driven` places and routes
-by it (`src/fpga/icestorm/timing.rs`).
+longest register-to-register path, and is placed and routed by it
+(`src/fpga/icestorm/timing.rs`) — by default since 2026-12-14, and before
+that only with `--timing-driven`; `--no-timing-driven` builds without it.
 
 **The figures.** icetime's format: per cell, `IOPATH` arcs and `SETUP`
 lines, each figure `min:typ:max` for rise and fall, in picoseconds. One
@@ -642,6 +643,13 @@ connection, from each node's delay by its wire's kind
 (`timing::node_delays`). A connection is estimated before routing at
 `1.76 + 0.12 * tiles` ns (`timing::WIRE`: a `LocalMux` and an `InMux` to the
 next tile, a span's multiplexer every four or twelve).
+
+*The table below was measured with the seeded anneal, before either
+default changed. Measured again with the placement no seed chooses (the
+default since 2026-12-14), over all thirteen `testdata/fpga/ice40up`
+designs: timing-driven 5.1 % earlier than untimed, later on three, for 4.2
+times the time to pack, place and route; `docs/fpga-placement.md`, "The
+other fabrics", has each design.*
 
 What it buys, five seeds each (`the_timing_driven_flow_is_faster`, ignored;
 the slowest clock's frequency by the analysis, least / median / most):

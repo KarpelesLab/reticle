@@ -1061,14 +1061,14 @@ out why.
 - **A design with no period** is not timing-driven by default, as before:
   there is nothing to drive toward, and no `note:` is printed.
 
-**Only the 7 series.** The default is the command line's, decided where
+**The 7 series, and since 14 December the iCE40.** The default is the command line's, decided where
 the CLI hands the 7-series timing to the placer
 (`src/bin/reticle/main.rs`, `TimingDriven`):
 
 | Backend | timing-driven mode | default |
 |---|---|---|
 | Xilinx 7 series (Project X-Ray) | placement and routing, by `xray::timing` | **on with a clock's period**, off without; `--no-timing-driven` turns it off |
-| iCE40 (Project IceStorm) | placement and routing, by `icestorm::timing`, with the timing file | **off**, unchanged: `--timing-driven` only. Not changed because neither its cost nor its gain was measured for this decision, no IceStorm database was on the machine that made it to check that a build with the flag still builds, and an iCE40 design with an oscillator or PLL has a period without any constraint, so the default would reach nearly every build |
+| iCE40 (Project IceStorm) | placement and routing, by `icestorm::timing`, with the timing file | **on whenever the timing file is there**, a period or not, since 14 December; `--no-timing-driven` turns it off. It was off at first, because neither its cost nor its gain had been measured for this decision and no IceStorm database was on the machine that made it. Measured since over the thirteen `testdata/fpga/ice40up` designs: the slowest clock's path 5.1 % earlier (geometric mean; later on three), for 4.2 times the time to pack, place and route — seconds on these. See `docs/fpga-placement.md`, "The other fabrics" |
 | UltraScale+ | routing, by the router's own model | **off**, unchanged: that model has no period, so "a design with a period" does not decide anything |
 | ECP5 (Project Trellis), Gowin (Apicula) | none | none |
 
@@ -1139,7 +1139,13 @@ Golden files are compared byte for byte, on three platforms, so every
 choice is pinned:
 
 - the single source of randomness is `place::Rng`, an xorshift seeded
-  from `PlaceOptions::seed` (default `0x5EED_1CE4_0000_0001`);
+  from `PlaceOptions::seed` (default `0x5EED_1CE4_0000_0001`). No
+  `--bitstream` flow's default placement reads it — the 7 series' since 12
+  December, the ECP5's, iCE40's and Gowin's since 14 December
+  (`--place-refine sweep`; `docs/fpga-placement.md`, "A placement no seed
+  chooses" and "The other fabrics") — and `PlaceOptions::default()`, which
+  the other flows and the library's callers place by, still does, as
+  `--place-refine anneal` and `both` do;
 - every iteration order is over a `Vec` or a `BTreeMap`, never a
   `HashMap`;
 - the router is not random at all: signals go in netlist order, sinks in
