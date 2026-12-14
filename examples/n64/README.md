@@ -41,6 +41,7 @@ XBUS failures in that run. The new connection has simulation coverage.
 examples/n64/
   reticle.proj          console sources and IP dependencies, including the optional SD host
   rtl/n64_l2.v          optional second level for CPU cache refills (see L2.md)
+  rtl/n64_cpu_link.v    optional clock crossing for the cached processor
   rtl/n64_core.v        the console without its SDRAM controller: the map, the clock, the reset
   rtl/n64_cart.v        the cartridge bus's devices: a ROM image in SDRAM, and IS-Viewer
   rtl/n64_cart_sd.v     the same cartridge bus with the ROM streamed off an SD card (ROM_SOURCE = 1 or 2)
@@ -126,16 +127,31 @@ RDRAM's own registers are the one place an answer is given with nothing
 behind it. There are no Rambus devices to have them; a console's boot
 code writes them, the stub here does not, and they read zero.
 
-### One clock
+### Processor and console clocks
 
-Everything runs on one clock of **62.5 MHz**: the processor, the RCP's
-blocks and the SDRAM.
+The default build runs the processor, RCP and SDRAM on **62.5 MHz**.
 
 A console has three rates — the processor's 93.75 MHz, the RCP's 62.5
 and a video clock. `docs/n64.md` §4 planned the first two from one PLL.
-The default build shares the RCP clock with the processor. A 93.75 MHz
-processor would have 10.667 ns per cycle, less than the longest path
-in the CPU timing harness.
+A processor clock of 93.75 MHz leaves 10.667 ns per cycle, less than
+the longest path measured in the CPU timing harness below.
+
+A board can supply a separate, faster `cpu_clk` to `n64_core` with
+`CPU_ASYNC=1`, `CACHE=1` and `SS_ENABLE=0`. All other combinations use
+`clk` for both domains. The uncached processor can withdraw a speculative
+read, and the snapshot interface assumes a common pause edge. Include
+`rtl/n64_cpu_link.v`, `ip/memory/fifo_async/rtl/fifo_async.v` and
+`ip/util/cdc_sync/rtl/cdc_sync.v` in a split-clock build. Keep reset
+asserted until both clocks are stable. Set `COUNT_NUM=1`, `COUNT_DEN=2`
+for a 93.75 MHz processor so Count still advances at 46.875 MHz.
+
+The bridge queues one request for an entire cache line read. It queues
+each write beat separately, waiting for the console to accept the last
+beat before reporting completion. This also orders single-word I/O.
+The crossing adds latency to a miss. `tests/n64_cpu_link.rs` checks
+ordering, stalls, reset in flight and a processor accessing MI at a
+3:2 clock ratio in simulation. Check both clocks in the routed design
+before using it on a board.
 
 **Checked on the CPU alone.** On 15 December 2026 the
 [`vr4300_timing`](../../testdata/ip/vr4300_timing.v) harness with FPU

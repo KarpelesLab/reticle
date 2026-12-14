@@ -319,7 +319,7 @@ module n64_console #(
         .BLKDEV(BLKDEV), .BLK_BLOCKS(BLK_BLOCKS),
         .SAVE_KIB(SAVE_KIB), .FLASH_KIB(FLASH_KIB)
     ) core (
-        .clk(clk), .rst_n(rst_n), .hold(hold), .pause(pause),
+        .clk(clk), .cpu_clk(clk), .rst_n(rst_n), .hold(hold), .pause(pause),
         .rom_base_lba(rom_base_lba), .rom_blocks(rom_blocks),
         .sd_clk(sd_clk), .sd_cmd_o(sd_cmd_o), .sd_cmd_oe(sd_cmd_oe),
         .sd_cmd_i(sd_cmd_i), .sd_dat_i(sd_dat_i),

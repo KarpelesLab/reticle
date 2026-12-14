@@ -6,18 +6,19 @@
 // What it does
 //   `n64_console` is this and `sdram_burst`, wired; a board whose SDRAM
 //   controller comes with its pins (`sdram_burst_xc7`) instantiates
-//   this and that instead. It has no vendor primitive and one clock.
+//   this and that instead. It has no vendor primitive.
 //   README.md has the map, the clocks and what a board has to supply;
 //   docs/n64.md is the plan.
 //
-//   One clock. Everything here runs on `clk`, 62.5 MHz: the rate of
+//   By default everything runs on `clk`, 62.5 MHz, the rate of
 //   the console's RCP, which is also a rate the multi-cycle `vr4300`
 //   closes on the part this is for, and one `sdram_burst` runs the
 //   SDRAM at with CAS latency 2. The processor's Count is kept honest
-//   whatever `clk` is: `count_tick` is pulsed COUNT_NUM times in every
-//   COUNT_DEN cycles, 3 in 4 of 62.5 MHz being the 46.875 MHz the
-//   part's Count advances at. The video clock is an enable made the
-//   same way.
+//   at either processor rate. `count_tick` pulses COUNT_NUM times in
+//   COUNT_DEN processor cycles. Use 3 in 4 at 62.5 MHz or 1 in 2 at
+//   93.75 MHz. With CPU_ASYNC, CACHE and no snapshots, supply the
+//   processor clock on cpu_clk. The RCP, video enable and memory
+//   controller stay on clk.
 //
 //   The map, decoded from the processor's bus (docs/n64.md §1):
 //
@@ -76,7 +77,7 @@ module n64_core #(
     parameter BOOT_FILE        = "sw/boot.hex",
     // 1: 8 MiB of RDRAM. 0: 4 MiB.
     parameter EXPANSION        = 1,
-    // Count advances COUNT_NUM times in COUNT_DEN cycles of `clk`.
+    // Count advances COUNT_NUM times in COUNT_DEN processor clocks.
     parameter COUNT_NUM        = 3,
     parameter COUNT_DEN        = 4,
     // The video clock is VCLK_NUM / VCLK_DEN of `clk`: NTSC's
@@ -239,9 +240,12 @@ module n64_core #(
     // Use clocked snapshot reads for the large on-chip RAMs.
     parameter SS_SYNC = 0,
     // Permit a registered pause one clock after the idle sample.
-    parameter SS_PREPARE = 0
+    parameter SS_PREPARE = 0,
+    // With caches and no snapshots, use the faster processor clock.
+    parameter CPU_ASYNC = 0
 ) (
     input  wire        clk,
+    input  wire        cpu_clk,
     input  wire        rst_n,
     // High: the processor and the RCP are held in reset, and the SDRAM
     // and the loader go on working. A board holds it while it loads a
@@ -642,6 +646,9 @@ module n64_core #(
         else if (!ss_frozen)   core_rst_n <= !hold && !draining;
     end
 
+    localparam DUAL = CPU_ASYNC != 0 && CACHE != 0 && SS_ENABLE == 0;
+    wire proc_clk, proc_rst_n, count_rst_n;
+
     // The accumulator holds less than COUNT_DEN; the sum may reach
     // COUNT_DEN + COUNT_NUM - 1.
     localparam AW = $clog2(COUNT_DEN);
@@ -650,8 +657,8 @@ module n64_core #(
     wire [CW-1:0] count_sum  = {{(CW-AW){1'b0}}, count_acc} + COUNT_NUM[CW-1:0];
     wire          count_tick = (count_sum >= COUNT_DEN[CW-1:0]);
     wire [CW-1:0] count_wrap = count_sum - COUNT_DEN[CW-1:0];
-    always @(posedge clk or negedge rst_n) begin
-        if (!rst_n)          count_acc <= {AW{1'b0}};
+    always @(posedge proc_clk or negedge count_rst_n) begin
+        if (!count_rst_n)    count_acc <= {AW{1'b0}};
         else if (ss_restore) count_acc <= ss_i_g[SS_CACC +: AW];
         else if (!ss_frozen) count_acc <= count_tick ? count_wrap[AW-1:0] : count_sum[AW-1:0];
     end
@@ -709,6 +716,76 @@ module n64_core #(
     wire        si_nmi;
     wire [4:0]  cpu_irq_in = {2'd0, si_pre_nmi, 1'b0, cpu_irq};
 
+    wire [31:0] proc_addr;
+    wire proc_req;
+    wire proc_we;
+    wire proc_fetch;
+    wire [3:0] proc_be;
+    wire [31:0] proc_wdata;
+    wire proc_ready;
+    wire [31:0] proc_rdata;
+    wire [2:0] proc_len;
+    wire [1:0] proc_size;
+    wire [1:0] proc_lo;
+    wire [4:0] proc_irq;
+    wire       proc_nmi;
+    generate
+        if (DUAL) begin : g_link
+            // Both resets assert together, including on a warm reset.
+            // The CPU starts only after two of its own clock edges.
+            (* ASYNC_REG = "TRUE" *) reg [1:0] reset_pipe;
+            (* ASYNC_REG = "TRUE" *) reg [5:0] irq_meta, irq_sync;
+            always @(posedge cpu_clk or negedge core_rst_n) begin
+                if (!core_rst_n) begin
+                    reset_pipe <= 2'd0;
+                    irq_meta <= 6'd0;
+                    irq_sync <= 6'd0;
+                end else begin
+                    reset_pipe <= {reset_pipe[0], 1'b1};
+                    irq_meta <= {si_nmi, cpu_irq_in};
+                    irq_sync <= irq_meta;
+                end
+            end
+            assign proc_clk = cpu_clk;
+            assign proc_rst_n = reset_pipe[1];
+            assign count_rst_n = reset_pipe[1];
+            assign proc_irq = irq_sync[4:0];
+            assign proc_nmi = irq_sync[5];
+            n64_cpu_link link (
+                .cpu_clk(cpu_clk), .cpu_rst_n(proc_rst_n),
+                .clk(clk), .rst_n(core_rst_n),
+                .cpu_addr(proc_addr), .bus_addr(bus_addr),
+                .cpu_req(proc_req), .bus_req(bus_req),
+                .cpu_we(proc_we), .bus_we(bus_we),
+                .cpu_fetch(proc_fetch), .bus_fetch(bus_fetch),
+                .cpu_be(proc_be), .bus_be(bus_be),
+                .cpu_wdata(proc_wdata), .bus_wdata(bus_wdata),
+                .cpu_ready(proc_ready), .bus_ready(bus_ready),
+                .cpu_rdata(proc_rdata), .bus_rdata(bus_rdata),
+                .cpu_len(proc_len), .bus_len(bus_len),
+                .cpu_size(proc_size), .bus_size(bus_size),
+                .cpu_lo(proc_lo), .bus_lo(bus_lo)
+            );
+        end else begin : g_direct
+            assign proc_clk = clk;
+            assign proc_rst_n = core_rst_n;
+            assign count_rst_n = rst_n;
+            assign proc_irq = cpu_irq_in;
+            assign proc_nmi = si_nmi;
+            assign bus_addr = proc_addr;
+            assign bus_req = proc_req;
+            assign bus_we = proc_we;
+            assign bus_fetch = proc_fetch;
+            assign bus_be = proc_be;
+            assign bus_wdata = proc_wdata;
+            assign proc_ready = bus_ready;
+            assign proc_rdata = bus_rdata;
+            assign bus_len = proc_len;
+            assign bus_size = proc_size;
+            assign bus_lo = proc_lo;
+        end
+    endgenerate
+
     // PREFETCH = 2 is the pipelined front end: at the console's 62.5 MHz
     // (16 ns) it closes timing on every placement seed, where the plain
     // overlap (1) has a seed over 16 ns — see vr4300's README, "The
@@ -717,18 +794,18 @@ module n64_core #(
     // restore stays clock-exact.
     vr4300 #(.COUNT_ON_STEP(0), .FPU(FPU), .CACHE(CACHE), .PREFETCH(2),
              .SS_ENABLE(SS_ENABLE)) cpu (
-        .clk(clk), .rst_n(core_rst_n),
-        .bus_addr(bus_addr), .bus_req(bus_req), .bus_we(bus_we),
-        .bus_fetch(bus_fetch), .bus_be(bus_be), .bus_wdata(bus_wdata),
-        .bus_ready(bus_ready), .bus_rdata(bus_rdata),
-        .bus_len(bus_len), .bus_size(bus_size), .bus_lo(bus_lo),
+        .clk(proc_clk), .rst_n(proc_rst_n),
+        .bus_addr(proc_addr), .bus_req(proc_req), .bus_we(proc_we),
+        .bus_fetch(proc_fetch), .bus_be(proc_be), .bus_wdata(proc_wdata),
+        .bus_ready(proc_ready), .bus_rdata(proc_rdata),
+        .bus_len(proc_len), .bus_size(proc_size), .bus_lo(proc_lo),
         // `irq` is Cause.IP6..IP2 (vr4300's header): bit 0 is IP2 (Int0, the
         // RCP's, `cpu_irq`), bit 1 IP3 (Int1, the cartridge's — nothing
         // drives it here), bit 2 IP4 (Int2, the reset button's pre-NMI). The
         // SI drives `si_pre_nmi` onto Int2 and `si_nmi` onto the NMI line;
         // both fold to zero at SI_RESET = SI_WATCHDOG = 0, so this is then
         // exactly `{4'd0, cpu_irq}` and `.nmi(1'b0)` as before.
-        .irq(cpu_irq_in), .nmi(si_nmi), .count_tick(count_tick),
+        .irq(proc_irq), .nmi(proc_nmi), .count_tick(count_tick),
         .dbg_step(dbg_step), .dbg_trap(dbg_trap), .dbg_pc(dbg_pc),
         .dbg_reg(dbg_reg), .dbg_data(dbg_data),
         // `ce` low is the save-state pause; a restore is done with `ce`

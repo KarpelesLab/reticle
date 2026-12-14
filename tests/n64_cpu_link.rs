@@ -1,0 +1,254 @@
+//! Check every beat on either side of the optional clock crossing.
+#![cfg(all(feature = "verilog", feature = "sim"))]
+
+mod n64_asm;
+mod n64_bench;
+mod sdram_model;
+
+use n64_bench::{cast, elaborate_top, file};
+use reticle::logic::Logic;
+use reticle::sim::{SimOptions, Simulator};
+
+struct Link<'d>(Simulator<'d>);
+
+impl Link<'_> {
+    fn set(&mut self, name: &str, value: u32) {
+        let net = self
+            .0
+            .net(&format!("{}.{name}", self.0.top_name()))
+            .unwrap();
+        let width = self.0.get(net).width();
+        self.0.set(net, Logic::from_u64(u64::from(value), width));
+    }
+
+    fn get(&self, name: &str) -> u32 {
+        let net = self
+            .0
+            .net(&format!("{}.{name}", self.0.top_name()))
+            .unwrap();
+        cast(
+            self.0
+                .get(net)
+                .to_u64()
+                .unwrap_or_else(|| panic!("unknown {name}")),
+        )
+    }
+
+    fn edge(&mut self, cpu: bool, bus: bool) {
+        self.set("cpu_clk", u32::from(cpu));
+        self.set("clk", u32::from(bus));
+        self.0.run_for(20);
+        self.set("cpu_clk", 0);
+        self.set("clk", 0);
+        self.0.run_for(20);
+    }
+
+    fn reset(&mut self) {
+        self.set("cpu_req", 0);
+        self.0.run_for(20);
+        self.set("bus_ready", 0);
+        self.set("cpu_rst_n", 0);
+        self.set("rst_n", 0);
+        self.0.run_for(20);
+        self.edge(true, true);
+        self.set("rst_n", 1);
+        self.edge(false, true);
+        self.set("cpu_rst_n", 1);
+        self.0.run_for(20);
+        assert_eq!(self.get("bus_req"), 0);
+        assert_eq!(self.get("cpu_ready"), 0);
+    }
+
+    fn transfer(&mut self, tag: u32, words: u32, write: bool) {
+        let fetch = u32::from(!write && words == 8);
+        let addr = (tag * 0x10204) & !(words * 4 - 1);
+        let size = if words > 1 { 2 } else { tag % 4 };
+        let lo = if size == 0 { tag / 4 % 4 } else { 0 };
+        let be = if size == 0 && write { 8 >> lo } else { 15 };
+        let word = |i: u32| 0xa1b2_0000 + 256 * tag + i;
+        self.set("cpu_req", 1);
+        self.set("cpu_we", u32::from(write));
+        self.set("cpu_fetch", fetch);
+        self.set("cpu_size", size);
+        self.set("cpu_lo", lo);
+        self.set("cpu_be", be);
+        let mut c = 0;
+        let mut b = 0;
+        for t in 0..1000 {
+            // Let either end run ahead, including a whole read line
+            // delivered without a processor clock.
+            let cpu = t % 2 == 0 && !(tag & 2 == 0 && (4..60).contains(&t));
+            let bus = t % 3 == 0 && !(tag & 4 != 0 && (0..27).contains(&t));
+            let ready = (t + tag) % 7 >= 2;
+            self.set("cpu_addr", addr + c * 4);
+            self.set("cpu_wdata", word(c));
+            self.set("cpu_len", words - c - 1);
+            self.set("bus_rdata", !word(b));
+            self.set("bus_ready", u32::from(ready));
+            self.0.run_for(20);
+            if self.get("bus_req") != 0 {
+                assert!(b < words);
+                assert_eq!(self.get("bus_addr"), addr + 4 * b);
+                assert_eq!(self.get("bus_len"), words - b - 1);
+                assert_eq!(self.get("bus_be"), be);
+                assert_eq!(self.get("bus_size"), size);
+                assert_eq!(self.get("bus_lo"), lo);
+                assert_eq!(self.get("bus_fetch"), fetch);
+                assert_eq!(self.get("bus_we"), u32::from(write));
+                if write {
+                    assert_eq!(self.get("bus_wdata"), word(b));
+                }
+                if bus && ready {
+                    b += 1;
+                }
+            }
+            if cpu && self.get("cpu_ready") != 0 {
+                if !write {
+                    assert!(c < b);
+                    assert_eq!(self.get("cpu_rdata"), !word(c));
+                }
+                c += 1;
+                if c == words {
+                    assert_eq!(b, words);
+                }
+            }
+            self.edge(cpu, bus);
+            if c == words {
+                self.set("cpu_req", 0);
+                self.0.run_for(20);
+                return;
+            }
+        }
+        panic!("transfer {tag} stalled after {b} bus and {c} CPU beats");
+    }
+}
+
+#[test]
+fn lines_and_io_cross_in_order() {
+    let design = elaborate_top(
+        &[
+            file("ip/util/cdc_sync/rtl/cdc_sync.v"),
+            file("ip/memory/fifo_async/rtl/fifo_async.v"),
+            file("examples/n64/rtl/n64_cpu_link.v"),
+        ],
+        "n64_cpu_link",
+        &[],
+    );
+    let mut link = Link(Simulator::new(&design, SimOptions::default()).unwrap());
+    link.reset();
+    for tag in 0..48 {
+        link.transfer(
+            tag,
+            [1, 4, 8][cast::<usize>(u64::from(tag % 3))],
+            tag & 1 == 0,
+        );
+        if tag == 13 {
+            // Abandon an outstanding read with answers in flight.
+            link.set("cpu_req", 1);
+            link.set("cpu_we", 0);
+            link.set("cpu_len", 7);
+            link.set("bus_ready", 1);
+            link.0.run_for(20);
+            link.edge(true, false);
+            for _ in 0..7 {
+                link.edge(false, true);
+            }
+            assert_eq!(link.get("bus_req"), 1);
+            link.reset();
+        }
+    }
+    for _ in 0..16 {
+        link.edge(true, true);
+        assert_eq!(link.get("bus_req"), 0);
+        assert_eq!(link.get("cpu_ready"), 0);
+    }
+}
+
+#[test]
+fn a_faster_processor_reads_the_version_and_stores_it_across_the_link() {
+    use reticle::ir::memfile::MemoryFiles;
+    let mut sources = n64_bench::core_sources();
+    sources.extend([
+        file("ip/util/cdc_sync/rtl/cdc_sync.v"),
+        file("ip/memory/fifo_async/rtl/fifo_async.v"),
+        file("examples/n64/rtl/n64_cpu_link.v"),
+    ]);
+    let design = elaborate_top(
+        &sources,
+        "n64_core",
+        &[
+            ("RSP", "0".to_owned()),
+            ("RDP", "0".to_owned()),
+            ("FPU", "1".to_owned()),
+            ("CACHE", "1".to_owned()),
+            ("CPU_ASYNC", "1".to_owned()),
+            ("COUNT_NUM", "1".to_owned()),
+            ("COUNT_DEN", "2".to_owned()),
+        ],
+    );
+    // LUI t0,0xa430 / LW t1,4(t0) / SW t1,12(t0) / BEQ zero,zero,-1 / NOP
+    let mut files = MemoryFiles::new();
+    files.insert(
+        "sw/boot.hex",
+        "3c08a430\n8d090004\nad09000c\n1000ffff\n00000000\n",
+    );
+    let options = SimOptions {
+        files: Some(Box::new(files)),
+        ..SimOptions::default()
+    };
+    let mut link = Link(Simulator::new(&design, options).unwrap());
+    for name in [
+        "clk",
+        "cpu_clk",
+        "rst_n",
+        "hold",
+        "ld_valid",
+        "s_cmd_ready",
+        "s_wr_ready",
+        "s_rd_valid",
+        "s_rd_last",
+        "pad_present",
+        "reset_btn",
+        "pause",
+        "boot_ipl3",
+    ] {
+        link.set(name, 0);
+    }
+    link.0.run_for(20);
+    link.edge(true, true);
+    link.edge(true, true);
+    link.set("rst_n", 1);
+    link.0.run_for(20);
+    let mut transactions = Vec::new();
+    let mut ticks = 0;
+    let mut clocks = 0;
+    for t in 0..800 {
+        let cpu = t % 2 == 0;
+        let bus = t % 3 == 0;
+        if cpu && link.get("proc_rst_n") == 1 {
+            clocks += 1;
+            ticks += link.get("count_tick");
+        }
+        if bus && link.get("bus_req") == 1 && link.get("bus_ready") == 1 {
+            let addr = link.get("bus_addr");
+            transactions.push(addr);
+            if link.get("bus_we") == 1 {
+                assert_eq!(link.get("bus_wdata"), 0x0202_0102);
+                assert_eq!(link.get("bus_be"), 15);
+                break;
+            }
+        }
+        link.edge(cpu, bus);
+    }
+    assert_eq!(
+        transactions,
+        [
+            0x1fc0_0000,
+            0x1fc0_0004,
+            0x0430_0004,
+            0x1fc0_0008,
+            0x0430_000c
+        ]
+    );
+    assert_eq!(ticks, clocks / 2);
+}
