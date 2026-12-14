@@ -36,6 +36,8 @@ enum Conflict {
     Stalled,
     AfterGrant,
     Beat(usize),
+    Crossing,
+    OtherWay,
 }
 
 struct Bench {
@@ -49,13 +51,24 @@ struct Bench {
 
 impl Bench {
     fn new() -> Option<Self> {
+        Self::with_expansion(true)
+    }
+
+    fn with_expansion(expansion: bool) -> Option<Self> {
         if !root().join("examples/n64/reticle.proj").is_file() {
             println!("skipping: examples/n64 is not in this copy of the crate");
             return None;
         }
-        static RTL: OnceLock<Design> = OnceLock::new();
-        let design =
-            RTL.get_or_init(|| elaborate_top(&[file("examples/n64/rtl/n64_l2.v")], "n64_l2", &[]));
+        static EXPANDED: OnceLock<Design> = OnceLock::new();
+        static BASE: OnceLock<Design> = OnceLock::new();
+        let build = |params: &[(&str, String)]| {
+            elaborate_top(&[file("examples/n64/rtl/n64_l2.v")], "n64_l2", params)
+        };
+        let design = if expansion {
+            EXPANDED.get_or_init(|| build(&[]))
+        } else {
+            BASE.get_or_init(|| build(&[("EXPANSION", "0".into())]))
+        };
         let sim = CompiledSim::new(
             design,
             CompileOptions {
@@ -120,6 +133,7 @@ impl Bench {
     fn snoop(&mut self, addr: u32, n: u32) {
         // A write occupies at least its command and data clocks before
         // another registered grant can arrive.
+        assert_eq!(addr >> 9, (addr + n - 1) >> 9, "write crosses a row");
         assert_eq!(self.write_busy, 0);
         self.write_busy = n + 2;
         self.set("snoop_valid", 1);
@@ -215,8 +229,15 @@ impl Bench {
                 || (valid && conflict == Conflict::Beat(sent))
             {
                 self.snoop(addr, 1);
-                assert_eq!(self.get("rd_valid") != 0, cpu);
+            } else if valid && sent + 1 == line.len() {
+                match conflict {
+                    // The new line is the last of three D lines touched.
+                    Conflict::Crossing => self.snoop(addr - 9, 16),
+                    Conflict::OtherWay => self.snoop(addr ^ 0x20_0000, 1),
+                    _ => {}
+                }
             }
+            assert_eq!(self.get("rd_valid") != 0, cpu);
             if kind == Hit && (cycle >= 1 || got != 0) {
                 assert!(cpu, "local hit did not stream one beat per clock");
             }
@@ -244,6 +265,7 @@ impl Bench {
     }
 
     fn transfer(&mut self, addr: u32, n: u32, kind: Access, conflict: Conflict) {
+        assert_eq!(addr >> 9, (addr + n - 1) >> 9, "request crosses a row");
         self.request(addr, n, kind, conflict);
         if kind == Store {
             self.idle(n);
@@ -372,4 +394,80 @@ fn snoops_on_every_beat_retire_the_old_read_but_never_cache_stale_words() {
         }
     }
     b.idle(8);
+}
+
+#[test]
+fn absent_memory_reaches_ri_on_every_line_read_without_the_expansion_pak() {
+    let Some(mut b) = Bench::with_expansion(false) else {
+        return;
+    };
+    for n in [8, 16] {
+        b.access(0, n, Miss);
+        b.access(0x20_0000 - n, n, Miss);
+        for a in [0x20_0000, 0x40_0000 - n] {
+            // The arbiter returns zeros and sets RI_ERROR.Ack. Software
+            // can clear that bit between two identical reads.
+            for word in a..a + n {
+                b.words.insert(word, 0);
+            }
+            b.access(a, n, Bypass);
+            b.access(a, n, Bypass);
+        }
+        b.access(0, n, Hit);
+        b.access(0x20_0000 - n, n, Hit);
+    }
+}
+
+#[test]
+fn a_poisoned_replacement_cannot_leave_its_victim_valid() {
+    let Some(mut b) = Bench::new() else { return };
+    for n in [8, 16] {
+        let victim = 32;
+        let replacement = victim + n * 1024;
+        let other = replacement ^ 0x20_0000;
+        b.access(victim, n, Miss);
+        b.access(other, n, Miss);
+        // The data array receives the replacement, but a write to its
+        // first words on the final beat prevents it from being installed.
+        b.transfer(replacement, n, Miss, Conflict::Crossing);
+        b.access(other, n, Hit);
+        b.access(victim, n, Miss);
+        b.access(other, n, Hit);
+        // Repeat, this time checking the replacement before the old line
+        // could evict it.
+        b.transfer(replacement, n, Miss, Conflict::Crossing);
+        b.access(replacement, n, Miss);
+        b.access(other, n, Hit);
+        b.access(victim, n, Miss);
+        b.access(other, n, Hit);
+        // Conversely, a write to the other way must invalidate just that
+        // way and let the new line be installed.
+        b.transfer(replacement, n, Miss, Conflict::OtherWay);
+        b.access(replacement, n, Hit);
+        b.access(other, n, Miss);
+        b.access(replacement, n, Hit);
+    }
+}
+
+#[test]
+fn writes_on_install_and_at_minimum_grant_spacing_evict_both_ways() {
+    let Some(mut b) = Bench::new() else { return };
+    for n in [8, 16] {
+        let a = n * 1023;
+        let other = a ^ 0x20_0000;
+        b.access(a, n, Miss);
+        // First clock after the last beat, while installing the new tag.
+        b.snoop(a, 1);
+        b.idle(1);
+        b.access(a, n, Miss);
+        b.access(other, n, Miss);
+        b.snoop(a + n - 1, 1);
+        b.idle(3);
+        b.snoop(other + n - 1, 1);
+        b.idle(1);
+        b.access(other, n, Miss);
+        b.access(a, n, Miss);
+        b.access(other, n, Hit);
+        b.access(a, n, Hit);
+    }
 }
