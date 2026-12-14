@@ -325,7 +325,7 @@ impl<'d> Rsp<'d> {
             // and every save port is idle: the functional tests never touch
             // them.
             ("ss_we", 1, 0),
-            ("ss_i", 1532, 0),
+            ("ss_i", 1702, 0),
             ("ss_imem_we", 1, 0),
             ("ss_imem_addr", 10, 0),
             ("ss_imem_wd", 32, 0),
@@ -1091,7 +1091,7 @@ fn instructions_take_the_clocks_the_header_says() {
         // The first is only there to be counted from.
         (0x0000_0000, 0, "NOP"),
         (0x2401_0001, 1, "ADDIU"),
-        (0x4A02_08D0, 3, "VADD"),
+        (0x4A02_08D0, 2, "VADD"),
         (0x4A01_00F0, 4, "VRCP"),
         (0xC801_2000, 3, "LQV of sixteen bytes"),
         (0xE803_2002, 2, "SQV of sixteen bytes"),
@@ -1949,4 +1949,36 @@ fn a_saved_state_restores_and_the_rsp_retraces_itself() {
          them exactly",
         snapshot.scalar.width()
     );
+}
+
+/// Restore right as a load commits. The data on the read port belongs
+/// to the previous clock's address, even if DMEM has since changed.
+#[test]
+fn a_restore_keeps_the_returning_load_and_the_prefetched_instruction() {
+    let mut r = Rsp::new(rsp_design());
+    let ss = SaveState::of(&r);
+    r.port(R_DMEM + 4, Some(0x1827_3645));
+    r.port(R_IMEM, Some(0x8c01_0010)); // LW r1,16(r0)
+    r.port(R_IMEM + 1, Some(0x2422_0001)); // ADDIU r2,r1,1
+    r.port(R_IMEM + 2, Some(0x0000_000d)); // BREAK
+    r.port(R_PC, Some(0));
+    r.port(R_STATUS, Some(1));
+    for _ in 0..16 {
+        if r.get(r.dbg_step) != 0 {
+            break;
+        }
+        r.clock();
+    }
+    assert_eq!(r.get(r.dbg_step), 1);
+    assert_eq!(r.get(r.dbg_data), 0x1827_3645);
+    let snap = ss.save(&mut r);
+    for _ in 0..5 {
+        r.clock();
+    }
+    ss.restore(&mut r, &snap);
+    assert_eq!(r.get(r.dbg_data), 0x1827_3645);
+    r.clock();
+    assert_eq!(r.get(r.dbg_step), 1);
+    assert_eq!(r.get(r.dbg_reg), 2);
+    assert_eq!(r.get(r.dbg_data), 0x1827_3646);
 }

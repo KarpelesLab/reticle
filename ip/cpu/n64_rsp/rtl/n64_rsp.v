@@ -38,23 +38,16 @@
 //             a load's bytes arrive in MEMW. Every kind of vector load
 //             and store is that one access and one turn of a sixteen-byte
 //             rotator, with a pattern of which bytes count.
-//     VEC     the eight lanes, four at a time: lanes 0 to 3 in VEC and 4
-//     VEC2    to 7 in VEC2, through four copies of n64_rsp_lane, from
-//             operands and products EXEC registered.
+//     VEC     the eight lanes together, from the operands and products
+//             registered in EXEC.
 //     RCP0-2  a reciprocal or a reciprocal square root: the magnitude,
 //             the normalising shift and the table, the result.
 //     DP      waiting for the RDP's register port.
 //
 //   So an instruction takes 1 clock; a store 2; a load 3; a vector
-//   computation 3; a reciprocal 4. tests/ip_n64_rsp.rs counts them, and
-//   over its corpus's cases without DMA they average 2.02, starts and
+//   computation 2; a reciprocal 4. tests/ip_n64_rsp.rs counts them, and
+//   over its corpus's cases without DMA they average 1.79, starts and
 //   all. The part does each in one.
-//
-//   The lanes are four and not eight to be small: eight copies were
-//   half of a design that was too large for its share of the part, and
-//   the second cycle is what that cost. The four always work on the low
-//   half of the accumulator and of the flags, which are turned round
-//   after each of the two cycles so that no multiplexer chooses a half.
 //
 //   The register port is the console's (docs/n64.md 3.2), for the whole
 //   megabyte at 0400_0000: DMEM and IMEM, repeating up to 0403_FFFF; the
@@ -169,18 +162,18 @@ module n64_rsp #(
     // — the program counter, the SP registers, the DMA engine, the vector
     // unit's accumulator, flags and operand latches, the reciprocal
     // pipeline, the processor-port and XBUS latches, and the eight
-    // registered products — concatenated in the fixed order documented at
-    // the `SS_*` localparams below. To restore, drive `ss_i` with a value
+    // registered products and memory read latches. The `SS_*` localparams
+    // below give the order. To restore, drive `ss_i` with a value
     // read from `ss_o` and hold `ss_we` high: while it is high the core is
     // frozen at `ss_i` (its normal updates and its own writes of the four
     // memories are suppressed) so the four addressed memory ports can be
     // streamed back under it; the last `ss_we` edge leaves every scalar at
-    // `ss_i`. Width is `SS_W` (1532). Everything here is parameter-gated:
+    // `ss_i`. Width is `SS_W` (1702). Everything here is parameter-gated:
     // with `SS_ENABLE` zero `ss_we` does nothing and the memory save
     // ports are compile-time dead, so the block RAMs keep inferring and a
     // consumer that leaves it off pays nothing.
-    output wire [1531:0] ss_o,
-    input  wire [1531:0] ss_i,
+    output wire [1701:0] ss_o,
+    input  wire [1701:0] ss_i,
     input  wire          ss_we,
 
     // The four memories are block RAM and cannot ride `ss_o`; each has an
@@ -212,7 +205,7 @@ module n64_rsp #(
     // nonzero and `ss_we` is high, it both selects the scalar restore
     // branch of the main process and holds every memory's ordinary write
     // enable clear so a streamed restore stands alone. The scalar vector
-    // runs [SS_SCALAR .. ] then the eight products [SS_P .. ]; the order
+    // holds the scalar registers, products and memory read latches. The order
     // inside SS_SCALAR matches the `ss_o` concatenation and the restore
     // branch, assigned side by side so they cannot drift.
     // -----------------------------------------------------------------
@@ -220,7 +213,10 @@ module n64_rsp #(
     localparam SS_SCALAR_W = 1260;
     localparam SS_P        = SS_SCALAR_W;       // 1260: eight 34-bit products
     localparam SS_P_W      = 272;               // 8 * 34
-    localparam SS_W        = SS_P + SS_P_W;     // 1532
+    localparam SS_IM       = SS_P + SS_P_W;     // IMEM read latch
+    localparam SS_DM       = SS_IM + 32;        // sixteen DMEM read latches
+    localparam SS_ROM      = SS_DM + 128;       // reciprocal table read address
+    localparam SS_W        = SS_ROM + 10;       // 1702
     wire ss_load = (SS_ENABLE != 0) & ss_we;
     localparam [3:0] S_IDLE = 4'd0;
     localparam [3:0] S_EXEC = 4'd1;
@@ -231,7 +227,6 @@ module n64_rsp #(
     localparam [3:0] S_RCP1 = 4'd6;
     localparam [3:0] S_RCP2 = 4'd7;
     localparam [3:0] S_DP   = 4'd8;
-    localparam [3:0] S_VEC2 = 4'd9;
     localparam [3:0] S_FETCH = 4'd10;
 
     // -----------------------------------------------------------------
@@ -317,7 +312,10 @@ module n64_rsp #(
     wire [31:0] im_wd_mx = im_ss_wr ? ss_imem_wd   : im_wd;
     always @(posedge clk) begin
         if (im_we_mx) imem[im_aw_mx] <= im_wd_mx;
-        im_q <= imem[im_addr];
+        // On a commit the address already points past im_q. Reading
+        // it again on restore would skip the prefetched instruction.
+        if (ss_load) im_q <= ss_i[SS_IM +: 32];
+        else         im_q <= imem[im_addr];
     end
     // The read is behind the same gate: with SS_ENABLE zero the
     // `imem[...]` read vanishes, so IMEM keeps only its clocked read. An
@@ -334,6 +332,8 @@ module n64_rsp #(
     // group the word index's low two bits choose; its line is the word
     // index's high eight bits. `ss_dmem_q` is every lane's byte at that
     // line, gathered below into the one 32-bit word the port reads.
+    assign ss_o[SS_IM +: 32]  = im_q;
+    assign ss_o[SS_DM +: 128] = dl_q;
     wire [127:0] ss_dmem_q;
     generate
         for (g = 0; g < 16; g = g + 1) begin : g_dm
@@ -350,7 +350,8 @@ module n64_rsp #(
                                            : dl_wd[127 - 8 * g -: 8];
             always @(posedge clk) begin
                 if (dm_we_mx) mem[dm_aw_mx] <= dm_wd_mx;
-                q <= mem[ad];
+                if (ss_load) q <= ss_i[SS_DM + 127 - 8 * g -: 8];
+                else         q <= mem[ad];
             end
             assign dl_q[127 - 8 * g -: 8] = q;
             assign ss_dmem_q[127 - 8 * g -: 8] =
@@ -871,20 +872,11 @@ module n64_rsp #(
     endfunction
 
     wire [15:0] rc_pick = vlane(qb, ve[2:0]);
-    // The eight lanes are computed four at a time, in two cycles, by four
-    // copies of the lane's logic: lanes 0 to 3 and then lanes 4 to 7. A
-    // reciprocal's last two cycles are its two.
-    wire in_vec  = (state == S_VEC);
-    wire in_vec2 = (state == S_VEC2);
+    // Each lane now owns its accumulator, flags and vector write
+    // enable. A reciprocal uses the same lanes on its final cycle.
     wire in_rcp1 = (state == S_RCP1);
     wire in_rcp2 = (state == S_RCP2);
-    // The second four: said by a register, since it chooses every
-    // lane's operands and decoding it from the state was four
-    // nanoseconds in front of the lanes' adders.
-    reg  ph1_r;
-    wire v_ph1   = ph1_r;
-    wire v_act   = in_vec | in_rcp1 | v_ph1;
-    wire vec_fin = v_ph1;
+    reg  vec_fin;
     wire [5:0] vfn = ir_r[5:0];
     wire [3:0] vee = ir_r[24:21];
     wire [2:0] vde = ir_r[13:11];
@@ -948,10 +940,10 @@ module n64_rsp #(
     // Kept from EXEC, so that the lanes' adders do not wait for it.
     reg  [14:0]  v_ctl_r;
     wire [127:0] bc_vt;
-    wire [63:0]  u_res;         // four lanes' results
-    wire [3:0]   u_res_we;
-    wire [3:0]   u_c, u_ne, u_cl, u_ch, u_ce;
-    wire [191:0] u_acc;
+    wire [127:0] u_res;
+    wire [7:0]   u_res_we;
+    wire [7:0]   u_c, u_ne, u_cl, u_ch, u_ce;
+    wire [383:0] u_acc;
     wire [271:0] p_all;         // the eight products, as registered
 
     generate
@@ -970,27 +962,22 @@ module n64_rsp #(
             assign p_all[34 * g +: 34] = p_r;
             assign ss_o[SS_P + 34 * g +: 34] = p_r;
         end
-        // The accumulator and the flags are kept so that the four lanes
-        // about to be computed are always the low half: each cycle of the
-        // two puts the new values in the high half and brings the other
-        // four down, and after both everything is where it was. The
-        // operands and products are picked by which cycle it is.
-        for (g = 0; g < 4; g = g + 1) begin : g_u
+        for (g = 0; g < 8; g = g + 1) begin : g_u
             n64_rsp_lane u_lane (
                 .func   (vfn),
                 .ctl    (v_ctl_r),
                 .e      (vee),
                 .vs_odd (ir_r[11]),
-                .vs     (v_ph1 ? vs_r[63 - 16 * g -: 16] : vs_r[127 - 16 * g -: 16]),
-                .vt     (v_ph1 ? vt_r[63 - 16 * g -: 16] : vt_r[127 - 16 * g -: 16]),
-                .p      (v_ph1 ? p_all[34 * (g + 4) +: 34] : p_all[34 * g +: 34]),
+                .vs     (vs_r[127 - 16 * g -: 16]),
+                .vt     (vt_r[127 - 16 * g -: 16]),
+                .p      (p_all[34 * g +: 34]),
                 .acc    (acc[48 * g +: 48]),
                 .c      (vco[g]),
                 .ne     (vco[8 + g]),
                 .cl     (vcc[g]),
                 .ch     (vcc[8 + g]),
                 .ce     (vce[g]),
-                .res    (u_res[63 - 16 * g -: 16]),
+                .res    (u_res[127 - 16 * g -: 16]),
                 .res_we (u_res_we[g]),
                 .acc_n  (u_acc[48 * g +: 48]),
                 .c_n    (u_c[g]),
@@ -1021,7 +1008,14 @@ module n64_rsp #(
     wire [9:0]  rom_addr = rc_sqrt ? {1'b1, n0[30:23], rc_sh[0]} : {1'b0, n0[30:22]};
     wire [4:0]  rc_left  = 5'd31 - rc_sh;
     wire [15:0] rom_q;
-    n64_rsp_rom u_rom (.clk(clk), .addr(rom_addr), .q(rom_q));
+    // The table is immutable. Re-reading the saved address restores
+    // its output latch on the restore edge, including a one-clock load.
+    wire [9:0] rom_read = ss_load ? ss_i[SS_ROM +: 10] : rom_addr;
+    reg [9:0] rom_last;
+    always @(posedge clk)
+        rom_last <= rom_read;
+    assign ss_o[SS_ROM +: 10] = (SS_ENABLE != 0) ? rom_last : 10'd0;
+    n64_rsp_rom u_rom (.clk(clk), .addr(rom_read), .q(rom_q));
     // RCP2: the entry with its leading one, shifted into place.
     wire [30:0] rc_val = {1'b1, rom_q, 14'd0} >> rc_amt;
     wire [31:0] rc_res = rc_zero ? 32'h7FFF_FFFF
@@ -1079,13 +1073,12 @@ module n64_rsp #(
     assign vw_we   = ld_vec   ? ld_lanes
                    : mtc2     ? (mt_we0 | mt_we1)
                    : v_single ? (vec_fin ? (8'h01 << vde) : 8'h00)
-                   : in_vec   ? {4'b0000, u_res_we}
-                   : in_vec2  ? {u_res_we, 4'b0000}
+                   : vec_fin  ? u_res_we
                    :            8'h00;
     assign vw_data = ld_vec   ? ld_merge
                    : mtc2     ? (({8{mt_new0}} & mt_mask) | ({8{mt_new1}} & ~mt_mask))
                    : v_single ? {8{sl_res}}
-                   :            {u_res, u_res};
+                   :            u_res;
 
     // -----------------------------------------------------------------
     // The SP's registers, as the RSP and the processor both reach them.
@@ -1305,7 +1298,7 @@ module n64_rsp #(
          vco, vcc, vce, vs_r, vt_r, rc_lane, div_in, div_out, div_dp, rc_data,
          rc_mask, rc_min, rc_zero, rc_amt,
          rp_busy, rq, rq_we, rq_addr, rq_wdata, rp_done, xb_busy, xb_done, xb_half,
-         xb_data, rp_out, spread_r, ph1_r, v_ctl_r, rp_mem, rp_imem, wq_sel, rp_data,
+         xb_data, rp_out, spread_r, vec_fin, v_ctl_r, rp_mem, rp_imem, wq_sel, rp_data,
          acc};
 
     integer k;
@@ -1371,7 +1364,7 @@ module n64_rsp #(
             xb_data  <= 64'd0;
             rp_out   <= 32'd0;
             spread_r <= 1'b0;
-            ph1_r    <= 1'b0;
+            vec_fin  <= 1'b0;
             v_ctl_r  <= 15'd0;
             rp_mem   <= 1'b0;
             rp_imem  <= 1'b0;
@@ -1393,14 +1386,14 @@ module n64_rsp #(
              vco, vcc, vce, vs_r, vt_r, rc_lane, div_in, div_out, div_dp, rc_data,
              rc_mask, rc_min, rc_zero, rc_amt,
              rp_busy, rq, rq_we, rq_addr, rq_wdata, rp_done, xb_busy, xb_done, xb_half,
-             xb_data, rp_out, spread_r, ph1_r, v_ctl_r, rp_mem, rp_imem, wq_sel, rp_data,
+             xb_data, rp_out, spread_r, vec_fin, v_ctl_r, rp_mem, rp_imem, wq_sel, rp_data,
              acc} <= ss_i[SS_SCALAR +: SS_SCALAR_W];
         end else begin
             // ---- the processor's port ----
             // A request is seen once: not again in the cycle it is being
             // answered, nor in the one after, when the processor has not
             // yet taken it away.
-            ph1_r    <= in_vec | in_rcp1;
+            vec_fin <= (in_exec & x_vec) | in_rcp1;
             xb_busy  <= xb_grant;
             xb_done  <= xb_busy;
             if (xb_grant) xb_half <= xbus_addr[3];
@@ -1489,7 +1482,6 @@ module n64_rsp #(
                 // A store is written here; a load's window arrives in the
                 // next cycle.
                 S_MEM: if (~m_store) state <= S_MEMW;
-                S_VEC: state <= S_VEC2;
                 S_RCP0: begin
                     rc_data <= rc_abs;
                     rc_mask <= rc_in[31];
@@ -1627,13 +1619,11 @@ module n64_rsp #(
             end
 
             // ---- the vector unit's results ----
-            if (v_act) begin
-                acc <= {u_acc, acc[383:192]};
-                vco <= {u_ne, vco[15:12], u_c, vco[7:4]};
-                vcc <= {u_ch, vcc[15:12], u_cl, vcc[7:4]};
-                vce <= {u_ce, vce[7:4]};
-            end
             if (vec_fin) begin
+                acc <= u_acc;
+                vco <= {u_ne, u_c};
+                vcc <= {u_ch, u_cl};
+                vce <= u_ce;
                 if (v_single & v_high) begin
                     div_in <= rc_lane;
                     div_dp <= 1'b1;

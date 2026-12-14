@@ -72,10 +72,10 @@ ends. Every start from idle costs one clock more. Counted by
 | scalar arithmetic, branches, the moves, BREAK, COP0 to the SP's registers | 1 |
 | a store, scalar or vector, of any kind | 2 |
 | a load, scalar or vector, of any kind | 3 |
-| a vector computation or select | 3 |
+| a vector computation or select | 2 |
 | VRCP, VRCPL, VRSQ, VRSQL | 4 |
 
-**Over the corpus's cases without DMA that is 2.02 clocks an
+**Over the corpus's cases without DMA that is 1.79 clocks an
 instruction**, counting every clock the core is not halted. (This page
 said 1.93: that was before the instruction was put in a register, which
 cost 0.04, and by a count that left a clock of each start out; [the
@@ -95,11 +95,20 @@ both directions, and a pattern of which bytes count; LTV and STV, which
 move a lane of each of eight registers, address the eight lane memories
 of the vector registers separately. It costs sixteen small block RAMs.
 
-**Speed was given up for area in one place.** The eight lanes are
-computed four at a time, in two cycles, by four copies of the lane's
-logic. Eight copies made a vector computation 2 clocks and cost about
-2 100 lookup tables more; the corpus took 2 139 fewer clocks with them,
-which is about 1.7 an instruction.
+**Vector throughput.** The previous implementation shared four lanes
+between the two halves of a vector. It took 2.02 clocks per instruction
+on the same cases. All eight lanes now use the operands and products
+registered in EXEC and write their results together in VEC. A reciprocal
+still finishes in its fourth clock. The timing and area measurements
+below describe the older implementations.
+
+**Saving a running core.** The 1,702 scalar bits include IMEM and DMEM
+read latches and the address that produced the reciprocal table output.
+The old restore read IMEM again using the current address. At retirement
+that address already points beyond the prefetched instruction. With
+eight lanes the vector replay test hit that boundary and diverged on
+the first clock. It now retraces all 40 clocks.
+
 ## What is implemented
 
 **The scalar core**: SLL SRL SRA SLLV SRLV SRAV, JR JALR, ADD ADDU SUB
