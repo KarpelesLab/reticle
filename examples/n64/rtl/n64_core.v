@@ -611,21 +611,23 @@ module n64_core #(
 
     // The addressed read-back: the selected memory's word, zero-extended.
     wire [127:0] cpu_aux_rd;
+    // One bank drives each read. Decode all enables together so the
+    // word from the first bank need not cross every later bank's mux.
     assign ss_mem_rd =
-          (ss_mem_sel == 4'd0)  ? {64'd0,  gpr_save_dout}
-        : (ss_mem_sel == 4'd1)  ? {34'd0,  tlb_save_dout}
-        : (ss_mem_sel == 4'd2)  ? {96'd0,  rsp_imem_rd}
-        : (ss_mem_sel == 4'd3)  ? {96'd0,  rsp_dmem_rd}
-        : (ss_mem_sel == 4'd4)  ? {96'd0,  rsp_regs_dout}
-        : (ss_mem_sel == 4'd5)  ?          rsp_vreg_dout
-        : (ss_mem_sel == 4'd6)  ? {80'd0,  rdp_tmem_rd}
-        : (ss_mem_sel == 4'd7)  ? {33'd0,  rdp_tile_rd}
-        : (ss_mem_sel == 4'd8)  ? {11'd0,  rdp_buf_rd}
-        : (ss_mem_sel == 4'd9)  ? {104'd0, vi_lbuf_rd}
-        : (ss_mem_sel == 4'd10) ? {112'd0, pi_buf_rd}
-        : (ss_mem_sel == 4'd11) ? {120'd0, si_pif_rd}
-        : (ss_mem_sel == 4'd12) ? {94'd0, rdp_tex_rd}
-        :                         cpu_aux_rd;
+          ({128{ss_mem_sel == 4'd0}} & {64'd0,  gpr_save_dout})
+        | ({128{ss_mem_sel == 4'd1}} & {34'd0,  tlb_save_dout})
+        | ({128{ss_mem_sel == 4'd2}} & {96'd0,  rsp_imem_rd})
+        | ({128{ss_mem_sel == 4'd3}} & {96'd0,  rsp_dmem_rd})
+        | ({128{ss_mem_sel == 4'd4}} & {96'd0,  rsp_regs_dout})
+        | ({128{ss_mem_sel == 4'd5}} & rsp_vreg_dout)
+        | ({128{ss_mem_sel == 4'd6}} & {80'd0,  rdp_tmem_rd})
+        | ({128{ss_mem_sel == 4'd7}} & {33'd0,  rdp_tile_rd})
+        | ({128{ss_mem_sel == 4'd8}} & {11'd0,  rdp_buf_rd})
+        | ({128{ss_mem_sel == 4'd9}} & {104'd0, vi_lbuf_rd})
+        | ({128{ss_mem_sel == 4'd10}} & {112'd0, pi_buf_rd})
+        | ({128{ss_mem_sel == 4'd11}} & {120'd0, si_pif_rd})
+        | ({128{ss_mem_sel == 4'd12}} & {94'd0,  rdp_tex_rd})
+        | ({128{ss_mem_sel >= 4'd13}} & cpu_aux_rd);
     // ------------------------------------------------------------------
     // Reset and time
     // ------------------------------------------------------------------
