@@ -62,24 +62,31 @@ after `xbus_ready`, or change, before the next.
 
 ## A multi-cycle machine
 
-One instruction is in flight at a time, in a register; the next is
-IMEM's output while it runs, and the one after that is asked for as it
-ends. Every start from idle costs one clock more. Counted by
+Instructions retire in order. IMEM supplies the next instruction while
+the current one runs. As it ends, the core requests the one after that. Every start from idle costs one clock more. Counted by
 `instructions_take_the_clocks_the_header_says`:
 
 | Instruction | Clocks |
 |---|---|
 | scalar arithmetic, branches, the moves, BREAK, COP0 to the SP's registers | 1 |
-| a store, scalar or vector, of any kind | 2 |
+| scalar or vector store except STV | 1 |
+| STV, which first sets up a read of eight registers | 2 |
 | a load answered by the aligned line read in EXEC | 2 |
 | a load that needs a window across two lines | 3 |
-| a vector computation or select | 2 |
+| a vector computation or select | 1 or 2 |
 | VRCP, VRCPL, VRSQ, VRSQL | 4 |
 
 **The 9,448 instructions in the corpus cases without DMA average
-1.64 clocks each**, counting every clock the core is running. Before
-reading DMEM in EXEC the same mix took 1.79 clocks per instruction.
+1.51 clocks each**, counting every clock the core is running. The same
+mix took 1.79 before reading DMEM in EXEC and 1.64 with that change alone.
 The mix includes sweeps of the vector loads, stores and functions.
+
+Once the vector lanes have latched their inputs, a following vector
+operation with function number below 48 can read both operands while
+the lanes finish. This saves a clock unless either source is the
+register being written. The new operation sees the updated accumulator
+and flags when its lanes run. A halt, single step or register request
+still stops the core at an instruction boundary.
 
 **The memory window.** DMEM is sixteen memories of
 bytes, one for each address modulo sixteen, each with its own address,
@@ -315,7 +322,7 @@ VRSQH read the lane that the low three bits of the element field name.
 |---|---|---|
 | `the_rsp_runs_the_corpus_as_the_executor_does` | any difference between the RTL and the executor over 26 programs: every instruction's address and the scalar register it wrote, then all 32 scalar and 32 vector registers, the accumulator, VCO, VCC, VCE, SP_PC, SP_STATUS, the interrupt and every word of DMEM, of IMEM and of the RDRAM the cases use | anything the executor has wrong; anything no program does; the DP registers; a DMA the processor starts while the RSP *runs* (the two cases that start them do so before it does) |
 | `the_rsp_runs_vectors_the_executor_generates_now` | the same over 18 more programs from another seed, so that the RTL cannot have been fitted to the committed ones | |
-| `a_broken_rsp_does_not_pass` | a corpus that cannot fail: seventeen faults, five of them in the DMA (a transfer running from DMEM on into IMEM, one reading from beyond RDRAM, the skip forgotten, the processor's write of a DMA register made to wait for the transfer, a queued transfer beginning where the last ended), each a rule somebody would write who had not been told — the wiki's lane for a reciprocal, a clamp of the wrong kind, a load that wraps like a store — each caught | faults outside those seventeen |
+| `a_broken_rsp_does_not_pass` | a corpus that cannot fail: eighteen faults, including a dependent vector read issued too soon, five of them in the DMA (a transfer running from DMEM on into IMEM, one reading from beyond RDRAM, the skip forgotten, the processor's write of a DMA register made to wait for the transfer, a queued transfer beginning where the last ended), each a rule somebody would write who had not been told — the wiki's lane for a reciprocal, a clamp of the wrong kind, a load that wraps like a store — each caught | faults outside those eighteen |
 | `the_committed_corpus_is_what_the_executor_writes` | a fix to the executor leaving stale vectors behind | |
 | `the_committed_tables_are_the_executors` | `n64_rsp_rom.v` drifting from the executor's tables | the tables being wrong: the ROM's exhaustive tests stand against that, with the caveat above |
 | `instructions_take_the_clocks_the_header_says` | the table above drifting from the RTL | |

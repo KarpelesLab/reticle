@@ -19,7 +19,7 @@
 //   testdata/ip/n64_rsp_corpus.txt. README.md says what that program was
 //   held to, and how much of the vector unit rests on recollection.
 //
-//   One instruction is in flight at a time, in a register. While it
+//   One instruction retires at a time. While the current instruction
 //   runs the one after it is IMEM's output, and as it ends the one after
 //   that is asked for, so that an instruction which ends in its first
 //   cycle takes one clock:
@@ -31,20 +31,21 @@
 //             clock more that every start from IDLE costs.
 //     EXEC    decode. Everything scalar that is not a load or store ends
 //             here, and so do the moves, BREAK and the COP0 moves to and
-//             from the SP's registers.
-//     MEM     a store, or a second read when a load needs a window
+//             from the SP's registers and all stores except STV.
+//     MEM     STV, or a second read when a load needs a window
 //             across two lines. EXEC already read one aligned line.
 //     MEMW    the load's bytes arrive and pass through a sixteen-byte
 //             rotator, with a pattern of which bytes count.
 //     VEC     the eight lanes together, from the operands and products
-//             registered in EXEC.
+//             registered in EXEC. A following vector instruction may
+//             read its own operands at the same time.
 //     RCP0-2  a reciprocal or a reciprocal square root: the magnitude,
 //             the normalising shift and the table, the result.
 //     DP      waiting for the RDP's register port.
 //
-//   So an instruction takes 1 clock; a store 2; a load 2 or 3; a vector
-//   computation 2; a reciprocal 4. tests/ip_n64_rsp.rs counts them, and
-//   over its corpus's cases without DMA they average 1.64, starts and
+//   Most stores take 1 clock, STV takes 2, loads take 2 or 3, vector
+//   operations take 1 or 2 and reciprocals take 4. tests/ip_n64_rsp.rs
+//   counts them. The cases without DMA average 1.51 clocks, starts and
 //   all. The part does each in one.
 //
 //   The register port is the console's (docs/n64.md 3.2), for the whole
@@ -430,9 +431,14 @@ module n64_rsp #(
     wire [31:0] a = (rs == 5'd0) ? 32'd0 : regs[rs];
     wire [31:0] b = (rt == 5'd0) ? 32'd0 : regs[rt];
 
-    // The vector registers: port A is always the register bits 15:11
+    // The vector registers. Port A reads the register bits 15:11
     // name, port B the one bits 20:16 name. For the two transposed
     // instructions each lane's memory is given a register of its own.
+    // Once the lanes own their registered operands the register
+    // ports can serve the following vector instruction.
+    wire overlap = state == S_VEC;
+    wire [31:0] candidate = overlap ? im_q : ir;
+    wire [5:0] issue_fn = candidate[5:0];
     wire [127:0] qa;
     wire [127:0] qb;
     wire         v_spread;
@@ -441,9 +447,9 @@ module n64_rsp #(
     wire [127:0] vw_data;
     n64_rsp_vreg #(.SS_ENABLE (SS_ENABLE)) u_vreg (
         .clk     (clk),
-        .ra      (rd),
+        .ra      (candidate[15:11]),
         .qa      (qa),
-        .rb      (rt),
+        .rb      (candidate[20:16]),
         .qb      (qb),
         .spread  (v_spread),
         .turn    (ir[10:8]),
@@ -658,8 +664,12 @@ module n64_rsp #(
     wire        m_vec   = (op == 6'd50) | (op == 6'd58);
     wire        m_store = (op == 6'd40) | (op == 6'd41) | (op == 6'd43) | (op == 6'd58);
     wire [4:0]  mk      = ir[15:11];
-    wire [3:0]  a15     = m_a[3:0];
-    wire [11:0] ae      = m_a - {8'd0, me};     // the address less the element
+    // STV needs the spread read that EXEC arms. Every other store
+    // already has its operands and may use the DMEM port in EXEC.
+    wire store_now = in_exec && x_mem && m_store && !(m_vec && mk == 5'd11);
+    wire [11:0] addr = store_now ? m_a_n : m_a;
+    wire [3:0]  a15     = addr[3:0];
+    wire [11:0] ae      = addr - {8'd0, me};     // the address less the element
     wire        in_mem  = (state == S_MEM);
     wire        in_memw = (state == S_MEMW);
 
@@ -682,7 +692,7 @@ module n64_rsp #(
     reg  [3:0]  w_s;
     reg  [3:0]  w_r;
     always @(*) begin
-        w_l = m_a[11:4];
+        w_l = addr[11:4];
         w_s = a15;
         w_r = a15;
         if (m_vec & ~m_store) begin
@@ -698,10 +708,10 @@ module n64_rsp #(
                 // The packed loads read a window that begins at the
                 // address rounded down to eight.
                 5'd6, 5'd7, 5'd8, 5'd9: begin
-                    w_s = {m_a[3], 3'b000}; w_r = ae[3:0];
+                    w_s = {addr[3], 3'b000}; w_r = ae[3:0];
                 end
                 5'd11: begin                                    // LTV
-                    w_s = {m_a[3], 3'b000}; w_r = me;
+                    w_s = {addr[3], 3'b000}; w_r = me;
                 end
                 default: ;
             endcase
@@ -710,9 +720,9 @@ module n64_rsp #(
                 5'd0, 5'd1, 5'd2, 5'd3, 5'd4, 5'd6, 5'd7: w_r = ae[3:0];
                 5'd5: begin w_s = 4'd0; w_r = ae[3:0]; end       // SRV
                 5'd8, 5'd10: begin                              // SHV, SWV
-                    w_s = {m_a[3], 3'b000}; w_r = ae[3:0];
+                    w_s = {addr[3], 3'b000}; w_r = ae[3:0];
                 end
-                5'd9, 5'd11: w_s = {m_a[3], 3'b000};            // SFV, STV
+                5'd9, 5'd11: w_s = {addr[3], 3'b000};            // SFV, STV
                 default: ;
             endcase
         end
@@ -773,7 +783,7 @@ module n64_rsp #(
     // not the processor's word. The word is kept off the rotator's vector
     // side now and selected straight into `dl_wd` below.
     wire [127:0] wd_wide;
-    wire         dm_rsp  = in_mem | look;
+    wire         dm_rsp  = in_mem | look | store_now;
     wire [127:0] rot_in  = in_memw ? dl_q : st_in;
     wire [3:0]   rot_n   = in_memw ? w_r  : (4'd0 - w_r);
     wire [127:0] rot_out = rot16(rot_in, rot_n);
@@ -870,8 +880,8 @@ module n64_rsp #(
         end
     endgenerate
 
-    wire m_wr   = in_mem & m_store;
-    wire m_done = (in_mem & m_store) | in_memw;
+    wire m_wr   = (in_mem & m_store) | store_now;
+    wire m_done = m_wr | in_memw;
     // LTV and STV give each lane's memory a register of its own, and say
     // so from a register: decoded from the state, this was the first two
     // nanoseconds of every read of a vector register.
@@ -903,8 +913,8 @@ module n64_rsp #(
     wire [3:0] vee = ir_r[24:21];
     wire [2:0] vde = ir_r[13:11];
     // What sign the multiply gives each operand.
-    wire mul_sa = (fn[2:0] != 3'd4) & (fn[2:0] != 3'd6);
-    wire mul_sb = (fn[2:0] != 3'd4) & (fn[2:0] != 3'd5);
+    wire mul_sa = (issue_fn[2:0] != 3'd4) & (issue_fn[2:0] != 3'd6);
+    wire mul_sb = (issue_fn[2:0] != 3'd4) & (issue_fn[2:0] != 3'd5);
 
     // What kind of instruction it is, for the lanes: decoded once here
     // and not eight times there. n64_rsp_lane says what the fields are.
@@ -918,12 +928,12 @@ module n64_rsp #(
     localparam [1:0] B_ACC = 2'd0, B_ZERO = 2'd1, B_HALF = 2'd2, B_Q = 2'd3;
     localparam [1:0] T_P = 2'd0, T_RND = 2'd1, T_AQ = 2'd2, T_NONE = 2'd3;
     // A multiply that begins the accumulator again, or adds to it.
-    wire [1:0] b_mul = vfn[3] ? B_ACC : B_ZERO;
-    wire [1:0] b_mlf = vfn[3] ? B_ACC : B_HALF;
+    wire [1:0] b_mul = issue_fn[3] ? B_ACC : B_ZERO;
+    wire [1:0] b_mlf = issue_fn[3] ? B_ACC : B_HALF;
     reg  [14:0] v_ctl;
     always @(*) begin
         v_ctl = {R_NONE, N_ADD, K_MID, B_ACC, T_NONE, 2'd0};
-        case (vfn)
+        case (issue_fn)
             6'd0, 6'd8:   v_ctl = {R_BIG, N_ADD, K_MID, b_mlf, T_P, 2'd0};  // VMULF, VMACF
             6'd1, 6'd9:   v_ctl = {R_BIG, N_ADD, K_UNS, b_mlf, T_P, 2'd0};  // VMULU, VMACU
             6'd4, 6'd12:  v_ctl = {R_BIG, N_ADD, K_LOW, b_mul, T_P, 2'd1};  // VMUDL, VMADL
@@ -971,7 +981,7 @@ module n64_rsp #(
     generate
         for (g = 0; g < 8; g = g + 1) begin : g_v
             wire [15:0] x_vs = qa[127 - 16 * g -: 16];
-            wire [15:0] x_vt = vlane(qb, bc_lane(ve, g));
+            wire [15:0] x_vt = vlane(qb, bc_lane(candidate[24:21], g));
             assign bc_vt[127 - 16 * g -: 16] = x_vt;
             wire signed [16:0] ma = {mul_sa & x_vs[15], x_vs};
             wire signed [16:0] mb = {mul_sb & x_vt[15], x_vt};
@@ -979,7 +989,7 @@ module n64_rsp #(
             reg  [33:0] p_r;
             always @(posedge clk) begin
                 if (ss_load)      p_r <= ss_i[SS_P + 34 * g +: 34];
-                else if (in_exec) p_r <= pp;
+                else if (in_exec || overlap) p_r <= pp;
             end
             assign p_all[34 * g +: 34] = p_r;
             assign ss_o[SS_P + 34 * g +: 34] = p_r;
@@ -1299,7 +1309,7 @@ module n64_rsp #(
             wire [3:0] k = g;
             assign dl_addr[127 - 8 * g -: 8] =
                 look    ? m_a_n[11:4]
-              : in_mem  ? ((k < w_s) ? w_l1 : w_l)
+              : (in_mem || store_now) ? ((k < w_s) ? w_l1 : w_l)
               : xb_free ? xbus_addr[11:4] : wd_addr[9:2];
             assign dl_we[g] = dm_rsp ? (m_wr & st_en[g])
                                      : (wd_we & (wd_addr[1:0] == k[3:2]));
@@ -1334,6 +1344,12 @@ module n64_rsp #(
     wire c0_halt  = c0_wr & (rd[2:0] == 3'd4) & b[1] & ~b[0];
     wire c0_dma   = c0_wr & (rd[2:1] == 2'b01);
     wire run_on   = ~(x_done & x_break) & ~sstep_n & ~c0_halt & ~c0_dma & ~rp_ask;
+    // Only ordinary vector operations can start beside an older
+    // one. A source collision waits for writeback. The accumulator
+    // and flags are consumed one cycle later, after this result.
+    wire chain_vec = overlap && run_on && im_q[31:25] == 7'b0100101
+                   && im_q[5:4] != 2'b11
+                   && im_q[15:11] != sa && im_q[20:16] != sa;
 
     wire sema_rd = (x_done & x_c0rd & (rd[2:0] == 3'd7))
                  | (rp_sp_rd & (rq_addr[4:2] == 3'd7));
@@ -1445,7 +1461,12 @@ module n64_rsp #(
             // A request is seen once: not again in the cycle it is being
             // answered, nor in the one after, when the processor has not
             // yet taken it away.
-            vec_fin <= (in_exec & x_vec) | in_rcp1;
+            vec_fin <= (in_exec & x_vec) | in_rcp1 | chain_vec;
+            if (overlap) begin
+                v_ctl_r <= v_ctl;
+                vs_r <= qa;
+                vt_r <= bc_vt;
+            end
             xb_busy  <= xb_grant;
             xb_done  <= xb_busy;
             if (xb_grant) xb_half <= xbus_addr[3];
@@ -1697,7 +1718,7 @@ module n64_rsp #(
 
             // ---- an instruction completes ----
             if (commit) begin
-                state <= run_on ? S_EXEC : S_IDLE;
+                state <= chain_vec ? S_VEC : run_on ? S_EXEC : S_IDLE;
                 spread_r <= 1'b0;
                 ir_r  <= im_q;
                 pc    <= npc;
