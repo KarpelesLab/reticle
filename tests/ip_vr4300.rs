@@ -128,6 +128,7 @@ fn design_full(
         fpu,
         cache,
         if prefetch { "1" } else { "0" },
+        "1",
     )
 }
 
@@ -140,6 +141,7 @@ fn design_mode(
     fpu: bool,
     cache: bool,
     prefetch: &str,
+    save: &str,
 ) -> Design {
     let mut map = SourceMap::new();
     let mut diags = Diagnostics::new();
@@ -162,13 +164,7 @@ fn design_mode(
         .with_param("FPU", if fpu { "1" } else { "0" })
         .with_param("CACHE", if cache { "1" } else { "0" })
         .with_param("PREFETCH", prefetch)
-        // Every vr4300 built here arms the save-state. Simulation does not
-        // care about RAM inference — which is the only thing SS_ENABLE = 0
-        // buys, and is checked by synthesising the core standalone, not
-        // here — so arming it costs the functional tests nothing: they
-        // hold `ce` high and `ss_we`/the save ports low, and the restore
-        // paths never fire. The round-trip test needs it on.
-        .with_param("SS_ENABLE", "1");
+        .with_param("SS_ENABLE", save);
     let design = elaborate(&refs, &options, &mut diags);
     assert!(!diags.has_errors(), "{}", diags.render(&map));
     design.expect("a design")
@@ -218,13 +214,20 @@ fn cache_no_prefetch_design() -> &'static Design {
 /// guard checks — so the cache corpus runs on it too.
 fn cache_pipe_design() -> &'static Design {
     static DESIGN: OnceLock<Design> = OnceLock::new();
-    DESIGN.get_or_init(|| design_mode(&sources(), true, false, true, "2"))
+    DESIGN.get_or_init(|| design_mode(&sources(), true, false, true, "2", "1"))
+}
+
+/// The board's running core, with no scan path. Compare its registered
+/// address guard against the guard that can resume from a saved ID slot.
+fn board_pipe_design() -> &'static Design {
+    static DESIGN: OnceLock<Design> = OnceLock::new();
+    DESIGN.get_or_init(|| design_mode(&sources(), true, true, true, "2", "0"))
 }
 
 /// The pipelined cached core with CP1, the console's own configuration.
 fn fpu_cache_pipe_design() -> &'static Design {
     static DESIGN: OnceLock<Design> = OnceLock::new();
-    DESIGN.get_or_init(|| design_mode(&sources(), true, true, true, "2"))
+    DESIGN.get_or_init(|| design_mode(&sources(), true, true, true, "2", "1"))
 }
 
 // ---------------------------------------------------------------------------
@@ -1095,6 +1098,11 @@ fn the_pipelined_console_config_runs_the_cp1_and_cache_programs() {
     assert!(cases.len() >= 14 && cases.iter().all(|c| c.fpu && c.cache));
     let design = fpu_cache_pipe_design();
     let (steps, clocks) = run_all_on(design, &cases, Bus::Prompt);
+    assert_eq!(
+        run_all_on(board_pipe_design(), &cases, Bus::Prompt),
+        (steps, clocks),
+        "disabling scan changed the CP1 trace length"
+    );
     let mut failures = Vec::new();
     for (i, case) in cases.iter().enumerate() {
         let seed = 0x9192_F00Du64.wrapping_add(u64::try_from(i).expect("fits"));
@@ -1571,8 +1579,13 @@ fn a_poorly_predictable_branch_stays_correct_through_the_refill() {
     for slot in [0x8d0d_2000, 0xdd0d_2000, 0xad0b_2000] {
         // LW, LD into r13 and SW from r11, all at 0x2000(r8).
         let expected = run(cache_design(), STEPS, slot, Bus::Slow(4)).0;
-        let actual = run(cache_pipe_design(), STEPS, slot, Bus::Slow(4)).0;
-        assert_eq!(actual, expected, "delay slot {slot:08x}");
+        let actual = run(cache_pipe_design(), STEPS, slot, Bus::Slow(4));
+        assert_eq!(actual.0, expected, "delay slot {slot:08x}");
+        assert_eq!(
+            run(board_pipe_design(), STEPS, slot, Bus::Slow(4)),
+            actual,
+            "board guard changed retirement or clocks for slot {slot:08x}"
+        );
     }
 }
 

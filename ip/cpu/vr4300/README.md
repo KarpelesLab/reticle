@@ -952,6 +952,19 @@ event redirects `pc`; the next instruction the stream holds then fails the
 guard and the stream refills from the new `pc`. Loads and stores never
 speculate — only the fetch does.
 
+With `SS_ENABLE = 0` the address comparison runs alongside the tag
+check as the word enters ID. A bubble leaves `pc` in place. A retire
+into forwarded EXEC advances to `npc`, including after a multi-cycle
+hold. A redirect goes through FETCH and discards the slot. Registering
+the match keeps a 30-bit comparison off the EXEC control path. With
+save states enabled, the core still compares the restored addresses
+directly, so the saved format stays the same.
+
+On the standalone `vr4300_timing` harness with FPU, caches and
+`PREFETCH = 2`, the longest routed path fell from 10.431 to 10.143 ns
+on the XC7A100T-2 (Reticle `01c4c921`, timing-driven placement, best
+rounds, effort 1, seed 3). The full console needs a separate timing run.
+
 **Holding a prediction across a multi-cycle instruction.** For a
 cached kseg0 successor, ordinary loads and stores, multiply and divide
 and successful CP1 operations keep the next decoded word in place.

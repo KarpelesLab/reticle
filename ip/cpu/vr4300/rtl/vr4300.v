@@ -1843,8 +1843,18 @@ module vr4300 #(
     // `ff_pc_q` tracks the address the cache actually read — so a matching
     // `id_pc` can never pass a stale word to EXEC.
     wire        pipe_pc_ok = (id_pc == pc[31:2]);
-    wire        pipe_ready = DO_PIPE & id_v & id_ok & pipe_pc_ok;
-    wire        pipe_miss  = DO_PIPE & id_v & pipe_pc_ok & ~id_ok;
+    // Judge the word entering ID against both possible successors
+    // while the cache checks its tag. A bubble keeps pc. Everything
+    // that can retire into S_EXEC_FWD advances to npc, even after
+    // holding this slot across a multi-cycle operation. Redirects go
+    // through FETCH, which invalidates the slot. An invalid slot still
+    // uses the original comparison to clear the refill flag below.
+    // A scan restore can supply an arbitrary ID pair, so that build
+    // keeps the comparison on the captured addresses.
+    reg         id_match;
+    wire        guard_match = (SS_ENABLE != 0) ? pipe_pc_ok : id_match;
+    wire        pipe_ready = DO_PIPE & id_v & id_ok & guard_match;
+    wire        pipe_miss  = DO_PIPE & id_v & guard_match & ~id_ok;
     assign      cf_squash  = cfwd & (DO_PIPE ? ~pipe_ready : ~cf_hit);
     // The stream does not hold `pc` and this is not a cache miss: a
     // misprediction. Re-point the stream at `pc`, once (`pipe_refill` holds
@@ -2222,6 +2232,7 @@ module vr4300 #(
             rp_tgt      <= 30'd0;
             rp_pend     <= 1'b0;
             id_word     <= 32'd0;
+            id_match    <= 1'b0;
             id_pc       <= 30'd0;
             id_ok       <= 1'b0;
             id_v        <= 1'b0;
@@ -2547,6 +2558,8 @@ module vr4300 #(
                     // Latch the word the cache produced into the register.
                     id_word <= ic_q;
                     id_pc   <= ff_pc_q;
+                    id_match <= cf_squash ? (ff_pc_q == pc[31:2])
+                                          : (ff_pc_q == npc[31:2]);
                     id_ok   <= nid_ok;
                     id_v    <= str_q;
                     if (pipe_pc_ok) pipe_refill <= 1'b0;
