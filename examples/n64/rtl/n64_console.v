@@ -111,7 +111,9 @@ module n64_console #(
     parameter SAVE_KIB         = 0,
     parameter FLASH_KIB        = 0,
     // Pass the optional horizontal coverage filter through to the VI.
-    parameter VI_FILTER        = 0
+    parameter VI_FILTER        = 0,
+    // Limit non-urgent grants ahead of the CPU (1..3), or use fixed priority.
+    parameter CPU_BYPASS      = 0
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -250,10 +252,11 @@ module n64_console #(
     // the all-off default. At the defaults every term is zero and the width
     // is the one it always was. This is the same expression `n64_core`'s port
     // uses, over the same parameters.
+    // Bounded priority adds two bits for the arbiter's bypass counter.
     input  wire          ss_we,
-    input  wire [10102 + ((CACHE != 0) ? 1069 : 0)
+    input  wire [10102 + ((CACHE != 0) ? 1069 : 0) + ((CPU_BYPASS != 0) ? 2 : 0)
                       + ((CPAK != 0) ? 3 : ((EEPROM != 0) || (RTC != 0)) ? 1 : 0):0] ss_i,
-    output wire [10102 + ((CACHE != 0) ? 1069 : 0)
+    output wire [10102 + ((CACHE != 0) ? 1069 : 0) + ((CPU_BYPASS != 0) ? 2 : 0)
                       + ((CPAK != 0) ? 3 : ((EEPROM != 0) || (RTC != 0)) ? 1 : 0):0] ss_o,
     input  wire [3:0]    ss_mem_sel,
     input  wire [10:0]   ss_mem_addr,
@@ -272,6 +275,7 @@ module n64_console #(
 
     n64_core #(
         .BOOT_FILE(BOOT_FILE), .EXPANSION(EXPANSION),
+        .CPU_BYPASS(CPU_BYPASS),
         .COUNT_NUM(COUNT_NUM), .COUNT_DEN(COUNT_DEN),
         .VCLK_NUM(VCLK_NUM), .VCLK_DEN(VCLK_DEN), .RSP_STUB(RSP_STUB),
         .FPU(FPU), .RSP(RSP), .CACHE(CACHE), .RDP(RDP), .SS_ENABLE(SS_ENABLE),

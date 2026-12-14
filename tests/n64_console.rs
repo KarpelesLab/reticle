@@ -1212,6 +1212,7 @@ fn the_console_top_carries_the_joybus_devices_out() {
     // fall inside the slice.
     let core = instance(&text, "n64_core #(");
     for forward in [
+        ".CPU_BYPASS(CPU_BYPASS)",
         ".PAD2(PAD2)",
         ".EEPROM(EEPROM)",
         ".RTC(RTC)",
@@ -1258,6 +1259,8 @@ fn the_console_top_carries_the_joybus_devices_out() {
         ss_o_width(&n64_bench::elaborate_top(&sources, "n64_console", &params))
     };
     let base = width(&[]);
+    assert_eq!(width(&[("CPU_BYPASS", "2")]), base + 2);
+    assert_eq!(width(&[("CPU_BYPASS", "3"), ("CPAK", "1")]), base + 5);
     assert_eq!(
         width(&[("CPAK", "1")]),
         base + 3,

@@ -227,7 +227,9 @@ module n64_core #(
     // store infers as block RAM, not flip-flops, and neither is on the save
     // vector, so SS_W is unchanged.
     parameter SAVE_KIB         = 0,
-    parameter FLASH_KIB        = 0
+    parameter FLASH_KIB        = 0,
+    // Limit non-urgent grants ahead of the CPU (1..3), or use fixed priority.
+    parameter CPU_BYPASS      = 0
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -409,10 +411,11 @@ module n64_core #(
     // for a block device (EEPROM or RTC), three for a Controller Pak, and
     // none for the all-off default, so this adds the same term. At the
     // defaults every term is zero and the width is the one it always was.
+    // Bounded priority adds two bits for the arbiter's bypass counter.
     input  wire          ss_we,
-    input  wire [10102 + ((CACHE != 0) ? 1069 : 0)
+    input  wire [10102 + ((CACHE != 0) ? 1069 : 0) + ((CPU_BYPASS != 0) ? 2 : 0)
                       + ((CPAK != 0) ? 3 : ((EEPROM != 0) || (RTC != 0)) ? 1 : 0):0] ss_i,
-    output wire [10102 + ((CACHE != 0) ? 1069 : 0)
+    output wire [10102 + ((CACHE != 0) ? 1069 : 0) + ((CPU_BYPASS != 0) ? 2 : 0)
                       + ((CPAK != 0) ? 3 : ((EEPROM != 0) || (RTC != 0)) ? 1 : 0):0] ss_o,
     input  wire [3:0]    ss_mem_sel,
     input  wire [10:0]   ss_mem_addr,
@@ -450,7 +453,7 @@ module n64_core #(
     localparam SS_CPU_W   = (CACHE != 0) ? 2581 : 1512;
     localparam SS_RSP_W   = 1733;  // n64_rsp.ss_o
     localparam SS_RDP_W   = 5212;  // n64_rdp.ss_o
-    localparam SS_RDRAM_W = 254;   // n64_rdram.ss_o (NPORTS = 7)
+    localparam SS_RDRAM_W = 254 + ((CPU_BYPASS != 0) ? 2 : 0); // n64_rdram.ss_o (NPORTS = 7)
     localparam SS_MI_W    = 50;    // n64_mi.ss_o
     localparam SS_PI_W    = 357;   // n64_pi.ss_o
     localparam SS_VI_W    = 540;   // n64_vi.ss_o
@@ -883,6 +886,7 @@ module n64_core #(
         // to read; nobody else sees them.
         .NINTH_WR(1 << P_DP), .NINTH_RD((1 << P_DP) | (1 << P_VI)),
         .NINTH_BASE(NINTH_AT),
+        .CPU_BYPASS(CPU_BYPASS),
         .SS_ENABLE(SS_ENABLE)
     ) rdram (
         .clk(clk), .rst_n(core_rst_n),
@@ -1460,7 +1464,7 @@ module n64_core #(
     assign l_cmd_ready = s_cmd_ready[2];
     assign l_wr_ready  = s_wr_ready[2];
 
-    // RDRAM can have two commands outstanding on port 0. The plain
+    // RDRAM can have three commands outstanding on port 0. The plain
     // SDRAM cartridge can have one read on port 1. The SD cache already
     // drains its own transfers across hold, and the loader never stops.
     // Track obligations to the controller across a core reset. The
