@@ -93,7 +93,10 @@
 //! the 7-series flow makes two ([`PlaceOptions::walks`]) and keeps the one
 //! whose estimate is the earlier. `docs/fpga-placement.md`, "A placement the
 //! seed does not choose" and "A placement no seed chooses", has what each
-//! was measured against. None of it asks anything of libm: the sequences
+//! was measured against. The ECP5, iCE40 and Gowin flows sweep too, every
+//! design placed globally and without the threshold passes
+//! ([`PlaceOptions::seedless`], [`PlaceOptions::wander`]), which on those
+//! fabrics ended longer than they began; "The other fabrics" there. None of it asks anything of libm: the sequences
 //! are integer arithmetic, and the thresholds and the box `+ - * /`,
 //! `floor` and `ceil`.
 //!
@@ -1833,6 +1836,23 @@ pub struct PlaceOptions {
     /// than that and took a quarter longer. See `docs/fpga-placement.md`, "A
     /// macro that displaces".
     pub displace: bool,
+    /// Whether [`Refine::Sweep`] and [`Refine::Both`] make
+    /// [`Refine::Wander`]'s threshold passes between their anneal and their
+    /// descent (`WANDER_THRESHOLDS`). On by default, as the 7-series flow has
+    /// them; off under the ECP5's and the iCE40's default refinement.
+    /// [`Refine::Wander`] makes them whatever this says, since they are what
+    /// it is.
+    ///
+    /// A threshold pass takes a cell's first move under the threshold,
+    /// uphill or not, and nothing keeps the placement it started from. After
+    /// an anneal on an ECP5 or an iCE40 the passes and the descent ended
+    /// longer than they found it on every one of fourteen ECP5 and iCE40
+    /// designs where it was checked; over sixteen ECP5 and thirteen iCE40
+    /// designs, the sweep with them placed 11 % longer on both than the
+    /// seeded anneal's mean, and without them 4 % longer and 3 % shorter
+    /// (placed locally, as the anneal was). See
+    /// `docs/fpga-placement.md`, "The other fabrics".
+    pub wander: bool,
     /// What the placement's estimate of each domain's longest path
     /// ([`TimingRound::longest_ps`]) takes a connection's delay to be, in
     /// place of [`PlaceTiming::wire`]'s line; `None` for that line. It is what
@@ -1989,8 +2009,35 @@ impl Default for PlaceOptions {
             reach: 6,
             walks: 1,
             displace: false,
+            wander: true,
             wire_curve: None,
             round_effort: None,
+        }
+    }
+}
+
+impl PlaceOptions {
+    /// The defaults with a placement no seed chooses, as the ECP5, iCE40 and
+    /// Gowin flows make it: every design placed globally
+    /// ([`PlaceOptions::global_always`]), then the anneal's schedule with its
+    /// choices made in a fixed order ([`Refine::Sweep`]) and the descent,
+    /// without the threshold passes between them ([`PlaceOptions::wander`]).
+    /// [`PlaceOptions::seed`] changes nothing it places.
+    ///
+    /// Measured against the seeded anneal over the designs each flow's tests
+    /// build, five seeds each (`docs/fpga-placement.md`, "The other
+    /// fabrics"): on seventeen ECP5 designs 0.7 % fewer routed wires and
+    /// 0.9 % shorter, in four fifths of the placement time; on thirteen iCE40
+    /// designs a 4 % earlier critical path, 2 % fewer wires and 6 % shorter,
+    /// in two thirds of the time. The 7-series flow makes its own
+    /// (`xray::PLACE_REFINE`), with the threshold passes.
+    #[must_use]
+    pub fn seedless() -> Self {
+        PlaceOptions {
+            global_always: true,
+            refine: Refine::Sweep,
+            wander: false,
+            ..PlaceOptions::default()
         }
     }
 }
@@ -10365,7 +10412,12 @@ fn improve(
     if options.refine != Refine::Anneal {
         // Only the wirelength stage wanders: a timing round starts from a
         // placement worth keeping.
-        let thresholds: &[f64] = if options.refine != Refine::Descend && weights.pins.is_empty() {
+        let wanders = match options.refine {
+            Refine::Wander => true,
+            Refine::Sweep | Refine::Both => options.wander,
+            Refine::Anneal | Refine::Descend => false,
+        };
+        let thresholds: &[f64] = if wanders && weights.pins.is_empty() {
             &WANDER_THRESHOLDS
         } else {
             &[]
@@ -16690,6 +16742,38 @@ mod tests {
         let (a, _) = at(1, Refine::Anneal);
         let (b, _) = at(2, Refine::Anneal);
         assert_ne!(a, b, "the anneal reads the seed, so this test can fail");
+    }
+
+    /// **`PlaceOptions::seedless`, the ECP5's, iCE40's and Gowin's default,
+    /// reads no seed either**, and ends no longer than legalisation left it.
+    /// It is the sweep without the threshold passes, so this would catch the
+    /// passes' switch (`PlaceOptions::wander`) letting a seed in, or the
+    /// options naming a refinement that anneals by the seed; it would not
+    /// catch the passes running when they should not, which change nothing a
+    /// seed reaches.
+    #[test]
+    fn the_seedless_options_give_one_placement_whatever_the_seed() {
+        let (arch, graph) = grid(10, 10);
+        let netlist = chain(40);
+        let at = |seed: u64| {
+            let options = PlaceOptions {
+                seed,
+                ..PlaceOptions::seedless()
+            };
+            let (placement, report) =
+                place(&netlist, &arch, &graph, &Constraints::new(), &options).unwrap();
+            (placement.to_text(&netlist, &graph), report)
+        };
+        let (one, report) = at(1);
+        let (two, _) = at(2);
+        assert_eq!(one, two, "the seedless options read the seed");
+        assert!(report.temperatures > 0, "the sweep did not anneal");
+        assert!(report.hpwl_after <= report.hpwl_before, "{report:?}");
+        assert!(!PlaceOptions::seedless().wander);
+        assert!(
+            PlaceOptions::default().wander,
+            "the 7 series keeps its passes"
+        );
     }
 
     /// **Walks: each its own placement, the best kept, and no seed read under
