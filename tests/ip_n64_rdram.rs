@@ -1586,6 +1586,65 @@ impl<'d> Rd<'d> {
     }
 }
 
+/// The same SDRAM port may take both commands before answering the first.
+/// It may also withhold ready through the first burst. Test the boundary
+/// cycle too, with no bubble between the two replies.
+#[test]
+fn ninth_bits_and_data_can_be_queued_together() {
+    for accept in [0, 3, 5] {
+        let mut rd = Rd::new(ss_design());
+        let net = |name: &str| {
+            rd.sim
+                .net(&format!("{}.{name}", rd.sim.top_name()))
+                .unwrap()
+        };
+        let addr = net("m_cmd_addr");
+        let valid = net("rd_valid");
+        let last = net("rd_last");
+        let data = net("rd_data");
+        rd.set("m_cmd_ready", 1, 1);
+        for _ in 0..8 {
+            if rd.u(rd.nets.m_cmd_valid) != 0 {
+                break;
+            }
+            rd.sim.step();
+        }
+        assert_eq!(rd.u(rd.nets.m_cmd_valid), 1);
+        assert_eq!(rd.u(addr), u64::from(NINTH_BASE) + 0x80);
+        assert_eq!(rd.u(rd.nets.m_cmd_len), 3);
+        rd.sim.step();
+        rd.set("cmd_valid", 2, 0);
+        let first = 4.max(accept + 1);
+        for t in 0..first + 8 {
+            let ninth = t < 4;
+            let payload = t >= first;
+            rd.set("m_cmd_ready", 1, u64::from(t >= accept));
+            rd.set("m_rd_valid", 1, u64::from(ninth || payload));
+            rd.set("m_rd_last", 1, u64::from(t == 3 || t == first + 7));
+            let word = if ninth {
+                (t << 8) | (3 - t)
+            } else {
+                0x1200 + t
+            };
+            rd.set("m_rd_data", 16, word);
+            rd.sim.settle();
+            assert_eq!(rd.u(rd.nets.m_cmd_valid), u64::from(t <= accept));
+            if t <= accept {
+                assert_eq!(rd.u(addr), 0x100);
+                assert_eq!(rd.u(rd.nets.m_cmd_len), 7);
+            }
+            assert_eq!(rd.u(valid), u64::from(payload));
+            assert_eq!(rd.u(last), u64::from(t == first + 7));
+            if payload {
+                let k = t - first;
+                let pair = if k % 2 == 0 { k / 2 } else { 3 - k / 2 };
+                assert_eq!(rd.u(data) & 0x3ffff, (pair << 16) | word);
+            }
+            rd.sim.step();
+        }
+    }
+}
+
 /// A read in flight — its ninth-bit buffer filled, the data words coming
 /// up — is saved off `ss_o`, the block free-run with the model answering
 /// for a run of clocks and its `ss_o` traced, then that state restored and

@@ -228,19 +228,18 @@ has to be read before it is written.
 * Any other port reads zeros in bits 17:16, and what it puts there on a
   write is ignored.
 
-Either parameter costs its port a second SDRAM command for each of its
-own, so a port's transactions take about twice as long: the VI's
-sixteen-word read is 31 clocks without the ninth bits and 59 with them,
-counted in the console (`a_full_width_line_is_fetched_inside_its_line`).
-**That is why there is `cmd_nine`**: a port says with each command
-whether this transaction has the ninth bits, and one that is low is an
-ordinary transaction — a write that leaves them, a read that returns
-zeros for them. A port that always wants them ties it high. The console
-gives the RDP both parameters and the VI the second, and the VI asks
-only while its pixels are sixteen bits, which is the only size whose
-coverage is in the ninth bits: with `cmd_nine` tied high a row of 640
-pixels of thirty-two bits took 4 700 clocks of a line of 3 972, and
-every row came late.
+A transaction that needs these bits costs a second SDRAM command.
+For reads, the controller offers the ordinary data command as soon as
+the same SDRAM port has accepted the ninth-bit command. The responses
+are ordered. The second command can be accepted before, on or after
+the last beat of the first response. The next client still waits for
+both. `ninth_bits_and_data_can_be_queued_together` checks all three cases.
+
+**The per-command `cmd_nine` input** lets a port skip the additional
+burst. A write with this input low leaves the ninth bits untouched.
+The console requests these bits for all RDP writes, depth and 16-bit
+image reads, and filtered 16-bit VI reads. See the VI README for the
+row timings.
 
 **Three things were decided here, and they are choices, not readings:**
 

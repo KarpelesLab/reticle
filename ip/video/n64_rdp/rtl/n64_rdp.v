@@ -632,6 +632,7 @@ module n64_rdp #(
 
     // The console's RDRAM port.
     output wire        cmd_valid,
+    output wire        cmd_nine,
     input  wire        cmd_ready,
     output wire        cmd_we,
     output wire [21:0] cmd_addr,
@@ -2602,6 +2603,10 @@ module n64_rdp #(
     assign wr_valid = state == S_BDAT;
     assign cmd_valid = state == S_FREQ || state == S_BREQ || state == S_LRQ || state == S_RREQ;
     assign cmd_we   = state == S_BREQ;
+    // Keep the hidden bits on every write. Only depth and 16-bit
+    // image reads consume them. Commands and TMEM loads use 16 data
+    // bits per word, and RGBA32 carries coverage in the pixel itself.
+    assign cmd_nine = state == S_BREQ || (state == S_RREQ && (zph || img_size != 2'd3));
     wire        img_rw   = state == S_BREQ || state == S_RREQ;
     assign cmd_addr = img_rw ? wa[21:0] : state == S_LRQ ? sw[21:0]
                     : {r_cur[22:3], 2'b00};

@@ -51,7 +51,7 @@ testdata/ip/n64_rdp_timing.v     the RDP behind four pins, to time it
 | `dp_clear` | a pulse that lowers it: `n64_mi`'s, for MI_MODE bit 11 |
 | `dp_req`, `dp_we`, `dp_addr[2:0]`, `dp_wdata`, `dp_ready`, `dp_rdata` | the same eight registers for the RSP, whose COP0 8 to 15 they are: `n64_rsp`'s `dp_*` port plugs in here. When both ports ask in one cycle the processor is answered first |
 | `xbus_req`, `xbus_addr[11:3]`, `xbus_ready`, `xbus_data[63:0]` | Connect to the matching `n64_rsp` ports. The RDP holds the request and address until the cycle with `xbus_ready` high, when the RSP supplies one command word with the lowest-addressed byte in bits 63:56. |
-| `cmd_*`, `wr_*`, `rd_*` | the console's RDRAM port (`docs/n64.md` 3.3) as `n64_rdram` builds it. The RDP holds `cmd_valid` until the one cycle of `cmd_ready`. A command read takes four 16-bit words. A write is a burst of one to sixteen words that does not cross a 512-word row. `wr_data[17]` is the ninth bit of the byte at the lower address and `[16]` the other's, each written with its byte's enable |
+| `cmd_*`, `wr_*`, `rd_*` | the console's RDRAM port (`docs/n64.md` 3.3) as `n64_rdram` builds it. The RDP requests ninth bits with `cmd_nine` on writes, depth reads and 16-bit image reads. Commands, texture loads and 32-bit image reads need only the ordinary data. The RDP holds `cmd_valid` until the one cycle of `cmd_ready`. A command read takes four 16-bit words. A write is a burst of one to sixteen words that does not cross a 512-word row. `wr_data[17]` is the ninth bit of the byte at the lower address and `[16]` the other's, each written with its byte's enable |
 | `busy` | high while a list is being fetched or drawn, for a testbench |
 
 ## What is implemented

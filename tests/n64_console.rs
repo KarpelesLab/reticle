@@ -2084,7 +2084,7 @@ msg:    .ascii \"VIFILT @\"
 /// What one row's fetch took: the commands the VI was granted for the
 /// last whole field's rows, the most clocks from a row's first grant to
 /// its last, and how often `late` rose in that field.
-fn a_wide_line(depth32: bool) -> (usize, u64, usize) {
+fn a_wide_line(depth32: bool, filter: bool) -> (usize, u64, usize) {
     // A line as long as NTSC's is at the console's clock — 3 094 quarter
     // pixels at 48.68 MHz are 3 972 clocks of 62.5 MHz, and the bench
     // runs the video clock at the system's — with 640 pixels of it
@@ -2127,11 +2127,12 @@ msg:    .ascii \"VI wide\\n\"
     );
     let program = program(&body, &[]);
     let mut ids = (0, 0, 0);
-    let mut console = boot_with(&program, "VI wide\n", 200_000, |c| {
+    let design = if filter { design_filter() } else { design8() };
+    let mut console = boot_with_design(design, &program, "VI wide\n", 200_000, |c| {
         ids = (
             c.watch("vid_frame", &[]),
             c.watch("vi_late", &[]),
-            c.watch("vi.cmd_ready", &[]),
+            c.watch("vi.cmd_ready", &["vi.cmd_nine"]),
         );
     });
     let (frame, late, grant) = ids;
@@ -2161,7 +2162,10 @@ msg:    .ascii \"VI wide\\n\"
         .iter()
         .filter(within)
         .filter(|e| e.1 == grant)
-        .map(|e| e.0)
+        .map(|e| {
+            assert_eq!(e.2[0], u64::from(filter && !depth32), "VI coverage burst");
+            e.0
+        })
         .collect();
     // A row's grants follow one another at once, and a row that is in
     // time is followed by a pause until the next line.
@@ -2176,9 +2180,9 @@ msg:    .ascii \"VI wide\\n\"
     (grants.len(), longest, lates)
 }
 
-/// The VI reads RDRAM's ninth bits in the console while its pixels are
-/// sixteen bits, so each of its bursts is then two SDRAM commands where
-/// it was one. This is whether a row still arrives before its line: 640
+/// Only a filtered 16-bit row needs a second burst for coverage.
+/// Check the request on every grant, and whether a row still arrives
+/// before its line ends: 640
 /// pixels across, on a line as long as NTSC's, sixteen bits a pixel and
 /// thirty-two. It is what found that the VI must not ask for the ninth
 /// bits of 32-bit pixels: with them every such row was late.
@@ -2195,10 +2199,10 @@ fn a_full_width_line_is_fetched_inside_its_line() {
     if !example() {
         return;
     }
-    for depth32 in [false, true] {
-        let (grants, longest, lates) = a_wide_line(depth32);
+    for (depth32, filter) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (grants, longest, lates) = a_wide_line(depth32, filter);
         println!(
-            "640 pixels of {} bits: {} commands a row, a row's last granted {longest} clocks \
+            "640 pixels of {} bits (filter {filter}): {} commands a row, a row's last granted {longest} clocks \
              after its first, of a line of 3972; late {lates} time(s) in a field",
             if depth32 { 32 } else { 16 },
             grants / 5

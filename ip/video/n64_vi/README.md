@@ -139,20 +139,15 @@ two clocks takes effect a line later than it would have. Nothing in
 the wiki's page says which clock a console takes them in.
 [Resources](#resources) has why.
 
-**Whether the console's RDRAM keeps up with the widest rows was not
-known, and has been tried since.** (This paragraph said: a 640-pixel
-row of thirty-two bits is eighty bursts in the 3 970 `clk` cycles an
-NTSC line has at 62.5 MHz, fifty cycles a burst, and it had not been
-tried.) In the console, with nothing else using RDRAM, a burst of
-sixteen words is 31 clocks, and the eighty of such a row are 2 406 of
-a line of 3 972; a 640-pixel row of sixteen bits, forty bursts each
-with its ninth bits behind it, is 2 294
-(`a_full_width_line_is_fetched_inside_its_line` in
-`tests/n64_console.rs`). **With another client taking a transaction
-between each two of the VI's it has not been tried**. By those
-figures an RDP writing sixteen words with their ninth bits each time
-would not leave room for the 16-bit row; that is arithmetic on two
-measurements, not a run.
+**Time to fetch a row.** With a 640-pixel row and no other RDRAM
+traffic, the first and last grants are 1,193 clocks apart for unfiltered
+16-bit pixels and 1,839 with the filter. A 32-bit row takes 2,404 clocks
+either way. Each fits inside a 3,972-clock NTSC line. The 16-bit row
+uses forty bursts and the 32-bit row eighty. Only the filtered 16-bit
+case needs a separate coverage read. These figures come from
+`a_full_width_line_is_fetched_inside_its_line` in `tests/n64_console.rs`.
+The test leaves the processor in a cached loop and does not measure
+contention from other clients.
 
 ## The filter
 

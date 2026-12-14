@@ -839,7 +839,7 @@ module n64_core #(
     wire [17:0] s_wr_data_sp;
     wire [1:0]  s_wr_be_sp;
 
-    wire        d_cmd_valid, d_cmd_we, d_wr_valid;
+    wire        d_cmd_valid, d_cmd_nine, d_cmd_we, d_wr_valid;
     wire [21:0] d_cmd_addr;
     wire [3:0]  d_cmd_len;
     wire [17:0] d_wr_data;
@@ -885,8 +885,8 @@ module n64_core #(
         .ss_o(rdram_ss_o), .ss_i(rdram_ss_i), .ss_we(core_we),
         .cmd_valid(r_cmd_valid), .cmd_ready(r_cmd_ready), .cmd_we(r_cmd_we),
         .cmd_addr(r_cmd_addr), .cmd_len(r_cmd_len),
-        // The RDP always has the ninth bits; the VI says when.
-        .cmd_nine({{(NP-1){1'b1}}, v_cmd_nine}),
+        // Each extra read of the ninth bits costs a second SDRAM burst.
+        .cmd_nine({4'b0000, d_cmd_nine, 1'b0, v_cmd_nine}),
         .wr_valid(r_wr_valid), .wr_ready(r_wr_ready),
         .wr_data(r_wr_data), .wr_be(r_wr_be),
         .rd_valid(r_rd_valid), .rd_data(r_rd_data), .rd_last(r_rd_last),
@@ -1023,6 +1023,7 @@ module n64_core #(
                 .xbus_req(xbus_req), .xbus_addr(xbus_addr),
                 .xbus_ready(xbus_ready), .xbus_data(xbus_data),
                 .cmd_valid(d_cmd_valid), .cmd_ready(r_cmd_ready[P_DP]),
+                .cmd_nine(d_cmd_nine),
                 .cmd_we(d_cmd_we), .cmd_addr(d_cmd_addr), .cmd_len(d_cmd_len),
                 .wr_valid(d_wr_valid), .wr_ready(r_wr_ready[P_DP]),
                 .wr_data(d_wr_data), .wr_be(d_wr_be),
@@ -1050,6 +1051,7 @@ module n64_core #(
             assign dp_rdata     = 32'd0;
             assign dp_irq       = 1'b0;
             assign d_cmd_valid  = 1'b0;
+            assign d_cmd_nine   = 1'b0;
             assign d_cmd_we     = 1'b0;
             assign d_cmd_addr   = 22'd0;
             assign d_cmd_len    = 4'd0;
@@ -1457,15 +1459,20 @@ module n64_core #(
     // Track obligations to the controller across a core reset. The
     // controller itself resets on rst_n and then owes no responses.
     reg [4:0] write_left;
-    reg       read_pending, rom_pending;
+    // A read with hidden bits can have two SDRAM responses in flight.
+    // Both must drain before the next boot can consume a word.
+    reg [1:0] reads_pending;
+    reg       rom_pending;
+    wire      read_start = m_cmd_valid && m_cmd_ready && !m_cmd_we;
+    wire      read_end = m_rd_valid && m_rd_last;
     wire      write_pending = (write_left != 5'd0);
     wire      pad_write = !core_rst_n && write_pending;
-    assign draining = !core_rst_n && (read_pending || rom_pending || write_pending);
+    assign draining = !core_rst_n && (reads_pending != 0 || rom_pending || write_pending);
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             write_left   <= 5'd0;
-            read_pending <= 1'b0;
+            reads_pending <= 2'd0;
             rom_pending  <= 1'b0;
         end else begin
             if (m_cmd_valid && m_cmd_ready && m_cmd_we)
@@ -1473,10 +1480,10 @@ module n64_core #(
             else if (m_wr_ready && (m_wr_valid || pad_write))
                 write_left <= write_left - 5'd1;
 
-            if (m_cmd_valid && m_cmd_ready && !m_cmd_we)
-                read_pending <= 1'b1;
-            else if (m_rd_valid && m_rd_last)
-                read_pending <= 1'b0;
+            if (read_start && !read_end)
+                reads_pending <= reads_pending + 2'd1;
+            else if (read_end && !read_start)
+                reads_pending <= reads_pending - 2'd1;
 
             if (ROM_SOURCE == 0 && k_cmd_valid && k_cmd_ready)
                 rom_pending <= 1'b1;

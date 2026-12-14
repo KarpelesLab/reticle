@@ -315,9 +315,9 @@ module n64_vi #(
     wire [4:0]  blen_m1  = blen - 5'd1;
 
     assign cmd_valid = (fs == F_CMD);
-    // The ninth bits are part of a sixteen-bit pixel only: a 32-bit one
-    // has its coverage in its own low byte.
-    assign cmd_nine  = !type32;
+    // Only the post-filter consumes coverage. A 32-bit pixel already
+    // has it in its low byte. Avoid a second SDRAM burst otherwise.
+    assign cmd_nine  = (FILTER != 0) && !type32;
     assign cmd_addr  = wa;
     assign cmd_len   = blen_m1[3:0];
     assign late      = late_q;

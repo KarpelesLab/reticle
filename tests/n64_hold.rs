@@ -147,3 +147,59 @@ fn a_short_hold_waits_for_old_sdram_traffic_before_restarting() {
         c.check_sdram();
     }
 }
+
+/// A 16-bit framebuffer read queues its colour burst while the coverage
+/// burst is still in flight. A one-cycle hold must drain both responses.
+#[test]
+fn a_hold_between_coverage_and_colour_drains_both_bursts() {
+    if !example() {
+        return;
+    }
+    let design = core_design(true);
+    let sdram = sdram_design();
+    let list = [
+        0x3f10_000f_0000_6000u64, // RGBA16, sixteen pixels
+        0x2d00_0000_0004_0004,    // scissor
+        0x2f00_0000_0000_0040,    // image read
+        0x3604_0004_0000_0000,    // rectangle
+        0x2900_0000_0000_0000,    // sync full
+    ];
+    let stub = n64_asm::assemble(
+        "li t0, 0xA4100000
+         li t1, 0x2000
+         sw t1, 0(t0)
+         li t1, 0x2028
+         sw t1, 4(t0)
+  done:  b done
+         nop",
+        0xBFC0_0000,
+        &[],
+    )
+    .unwrap();
+    let mut c = Console::new(&design, &sdram, &stub, &[], Setup::default());
+    c.load(
+        0x1000,
+        &list
+            .into_iter()
+            .flat_map(u64::to_be_bytes)
+            .collect::<Vec<_>>(),
+    );
+    let valid = c.core_net("s_cmd_valid");
+    let addr = c.core_net("m_cmd_addr");
+    c.run_until(2000, "the RDP's colour burst", |c| {
+        c.get(valid) & controller(c, "cmd_ready") & 1 != 0 && c.get(addr) == 0x3000
+    });
+    c.input("hold", 1);
+    c.clock();
+    c.input("hold", 0);
+    let reset = c.core_net("core_rst_n");
+    for name in ["coverage", "colour"] {
+        c.run_until(128, name, |c| {
+            assert_eq!(c.get(reset), 0, "restarted before {name} drained");
+            controller(c, "rd_valid") & controller(c, "rd_last") & 1 != 0
+        });
+        c.clock();
+    }
+    c.run_until(4, "restart after both bursts", |c| c.get(reset) != 0);
+    c.check_sdram();
+}

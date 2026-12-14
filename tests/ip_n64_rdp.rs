@@ -164,8 +164,16 @@ fn rdp_design() -> &'static Design {
 enum RamState {
     Idle,
     Granted,
-    Write { addr: u32, left: u32 },
-    Read { addr: u32, left: u32, wait: u32 },
+    Write {
+        addr: u32,
+        left: u32,
+    },
+    Read {
+        addr: u32,
+        left: u32,
+        wait: u32,
+        nine: bool,
+    },
 }
 
 /// The RDP in simulation with RDRAM behind its port as `n64_rdram`
@@ -348,6 +356,7 @@ impl<'d> Rdp<'d> {
                     "a burst from {addr:x} of {left} words crosses a row"
                 );
                 if self.get("cmd_we") == 1 {
+                    assert_eq!(self.get("cmd_nine"), 1, "a write must store the ninth bits");
                     self.bursts[left as usize] += 1;
                     RamState::Write { addr, left }
                 } else {
@@ -355,6 +364,7 @@ impl<'d> Rdp<'d> {
                         addr,
                         left,
                         wait: 2,
+                        nine: self.get("cmd_nine") != 0,
                     }
                 }
             }
@@ -386,16 +396,22 @@ impl<'d> Rdp<'d> {
                     RamState::Write { addr, left }
                 }
             }
-            RamState::Read { addr, left, wait } => {
+            RamState::Read {
+                addr,
+                left,
+                wait,
+                nine,
+            } => {
                 if wait > 0 {
                     RamState::Read {
                         addr,
                         left,
                         wait: wait - 1,
+                        nine,
                     }
                 } else {
                     let word = self.mem.get(&addr).copied().unwrap_or(0);
-                    drive.2 = Some((word, left == 1));
+                    drive.2 = Some((if nine { word } else { word & 0xffff }, left == 1));
                     if left == 1 {
                         RamState::Idle
                     } else {
@@ -403,6 +419,7 @@ impl<'d> Rdp<'d> {
                             addr: addr + 1,
                             left: left - 1,
                             wait: 0,
+                            nine,
                         }
                     }
                 }
@@ -2172,6 +2189,7 @@ module n64_rdp_mapped (
     input  wire        xbus_ready,
     input  wire [63:0] xbus_data,
     output wire        cmd_valid,
+    output wire        cmd_nine,
     input  wire        cmd_ready,
     output wire        cmd_we,
     output wire [21:0] cmd_addr,
@@ -2191,7 +2209,7 @@ module n64_rdp_mapped (
         .dp_clear(dp_clear), .dp_req(dp_req), .dp_we(dp_we), .dp_addr(dp_addr),
         .dp_wdata(dp_wdata), .dp_ready(dp_ready), .dp_rdata(dp_rdata),
         .xbus_req(xbus_req), .xbus_addr(xbus_addr), .xbus_ready(xbus_ready), .xbus_data(xbus_data),
-        .cmd_valid(cmd_valid), .cmd_ready(cmd_ready), .cmd_we(cmd_we), .cmd_addr(cmd_addr),
+        .cmd_valid(cmd_valid), .cmd_nine(cmd_nine), .cmd_ready(cmd_ready), .cmd_we(cmd_we), .cmd_addr(cmd_addr),
         .cmd_len(cmd_len), .wr_valid(wr_valid), .wr_ready(wr_ready), .wr_data(wr_data),
         .wr_be(wr_be), .rd_valid(rd_valid), .rd_data(rd_data), .rd_last(rd_last), .busy(busy)
     );
@@ -2460,6 +2478,57 @@ fn clocks_a_pixel() {
             r.clocks as f64 / f64::from(pixels),
             62.5 * f64::from(pixels) / r.clocks as f64
         );
+    }
+}
+
+/// Run a texture load and an image-reading, depth-tested rectangle.
+/// Check each command on the port, including reads of zero-filled memory
+/// where an unnecessary second burst is invisible in the picture.
+#[test]
+fn only_depth_and_16_bit_image_reads_ask_for_the_ninth_bits() {
+    for size in [2u64, 3] {
+        let mut r = Rdp::new(rdp_design());
+        let op = |n: u64| n << 56;
+        let list = [
+            op(0x3d) | 2 << 51 | 7 << 32 | 0x4000, // texture
+            op(0x35) | 2 << 51 | 2 << 41,
+            op(0x34) | 28 << 12,                      // load eight texels
+            op(0x3f) | size << 51 | 7 << 32 | 0x6000, // colour
+            op(0x3e) | 0x8000,                        // depth
+            op(0x2d) | 32 << 12 | 4,
+            op(0x2f) | 1 << 6 | 1 << 4 | 1 << 2,
+            op(0x36) | 32 << 44 | 4 << 32,
+            op(0x29),
+        ];
+        for (i, word) in list.into_iter().enumerate() {
+            for k in 0..4 {
+                r.mem.insert(
+                    0x1000 + 4 * i as u32 + k,
+                    (word >> (48 - 16 * k)) as u32 & 0xffff,
+                );
+            }
+        }
+        r.port(false, 0, Some(0x2000));
+        r.port(false, 1, Some(0x2000 + 8 * list.len() as u32));
+        let mut read = [false; 4];
+        for _ in 0..2000 {
+            if matches!(r.state, RamState::Granted) && r.get("cmd_we") == 0 {
+                let region = (r.get("cmd_addr") >> 12) as usize;
+                assert!((1..=4).contains(&region));
+                read[region - 1] = true;
+                assert_eq!(
+                    r.get("cmd_nine"),
+                    u64::from(region == 4 || (region == 3 && size == 2)),
+                    "region {region}, image size {size}"
+                );
+            }
+            r.clock();
+            if r.get("irq") != 0 {
+                break;
+            }
+        }
+        assert_eq!(r.get("irq"), 1);
+        assert_eq!(read, [true; 4]);
     }
 }
 

@@ -14,9 +14,9 @@
 //   (the `m_*` side), by fixed priority: port 0 first. The console
 //   gives port 0 to the VI, which has a deadline, and the last port to
 //   the processor, which is the one client that can simply wait. One
-//   transaction is in flight at a time: a command is granted, passed
-//   down, its write beats or read words passed through, and only then
-//   is the next one looked at. That is what keeps the clients' accesses
+//   client transaction is in flight at a time. Its ninth bits and
+//   ordinary data may be two outstanding reads on that same SDRAM
+//   port. The next client waits for both. This keeps the clients' accesses
 //   in one order, which `sdram_burst` promises within a port and not
 //   between ports.
 //
@@ -214,7 +214,8 @@ module n64_rdram #(
                      S_ZERO  = 4'd6,   // read words nobody holds
                      S_NCMD  = 4'd7,   // the ninth region's command
                      S_NWR   = 4'd8,   // the ninth bits, written
-                     S_NRD   = 4'd9;   // the ninth bits, read
+                     S_NRD   = 4'd9,   // reading ninth bits, offering data read
+                     S_NWAIT = 4'd10;  // data read accepted, finish ninth bits
 
     reg  [3:0]        state;
     reg  [PW-1:0]     who;        // the granted port
@@ -277,7 +278,7 @@ module n64_rdram #(
     assign cmd_ready   = grant;
 
     wire        ninth      = (state == S_NCMD) || (state == S_NWR);
-    assign m_cmd_valid = (state == S_CMD) || (state == S_NCMD);
+    assign m_cmd_valid = (state == S_CMD) || (state == S_NCMD) || (state == S_NRD);
     assign m_cmd_we    = c_we;
     assign m_cmd_addr  = ninth ? NINTH_BASE + {3'b000, c_addr[21:1]}
                                : SDRAM_BASE + {2'b00, c_addr};
@@ -444,7 +445,11 @@ module n64_rdram #(
                             state <= S_IDLE;
                     end
                 end
-                S_NRD: begin
+                S_NRD, S_NWAIT: begin
+                    // Both bursts return in order. Hide the second command's
+                    // latency under the first, even if the bursts abut.
+                    if (state == S_NRD && m_cmd_ready)
+                        state <= S_NWAIT;
                     if (m_rd_valid) begin
                         for (k = 0; k < 18; k = k + 2) begin
                             if (n_wp == k) begin
@@ -456,7 +461,7 @@ module n64_rdram #(
                         end
                         n_wp <= n_wp + 5'd2;
                         if (m_rd_last)
-                            state <= S_CMD;
+                            state <= (state == S_NWAIT || m_cmd_ready) ? S_RD : S_CMD;
                     end
                 end
                 S_SINK: begin

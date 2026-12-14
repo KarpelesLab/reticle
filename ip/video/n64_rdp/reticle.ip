@@ -34,6 +34,7 @@ port xbus_addr out 9
 port xbus_ready in
 port xbus_data in 64
 port cmd_valid out
+port cmd_nine out
 port cmd_ready in
 port cmd_we out
 port cmd_addr out 22
