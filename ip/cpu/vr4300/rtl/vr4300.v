@@ -1384,7 +1384,11 @@ module vr4300 #(
     // what is checked, translated or reported, and never the line.
     wire [2:0] re_x = ~m_re ? 3'd0 : m_full ? 3'd0 : m_word ? 3'd4
                     : m_half ? 3'd6 : 3'd7;
-    wire [2:0] ea   = maddr[2:0] ^ re_x;
+    // Resolve lane selection alongside the effective address. The
+    // instruction and Status stay put through translation and both
+    // memory beats. A restored operation derives it from the saved pair.
+    reg [2:0] lanes;
+    wire [2:0] ea = SS_ENABLE != 0 ? (maddr[2:0] ^ re_x) : lanes;
     wire [1:0] bo  = ea[1:0];
     wire [2:0] bo8 = ea[2:0];
 
@@ -1443,8 +1447,10 @@ module vr4300 #(
     wire [31:0] wd_first  = m_dword ? st_dw[63:32] : st_w1;
 
     wire m_sc_fail = m_sc & ~llbit;
-    wire m_skip1   = m_dword & m_store & (st_be8[7:4] == 4'd0);
-    wire m_skip2   = m_dword & m_store & (st_be8[3:0] == 4'd0);
+    // Only SDL starting in the second word and SDR ending in the
+    // first can leave a beat empty. Keep the mask shifter off ready.
+    wire m_skip1   = (op == 6'd44) & ea[2];
+    wire m_skip2   = (op == 6'd45) & ~ea[2];
     wire m_bus1    = m_ready & ~m_cop & ~m_sc_fail & ~m_skip1;
 
     // What a load makes of what came back.
@@ -1651,6 +1657,13 @@ module vr4300 #(
     // e_any == e_early and this is identical to commit_exec.
     wire commit_exec_ne = in_exec & ~e_early_pf & ~cf_squash
                         & ~d_mem & ~d_md & ~d_tlbp & ~d_fp;
+    // COP0 decodes these functions only when usable. None can
+    // also be a memory access, an arithmetic fault or a reserved
+    // instruction. Only DMTC0 still needs the 64-bit mode check.
+    // Avoid taking the general trap decoder to every TLB entry.
+    wire cp0_go = in_exec & ~cf_squash & ~exec_intr;
+    wire eret_go = cp0_go & d_eret;
+    wire c0_we = cp0_go & d_c0wr & (~rs[0] | wide_ok);
     wire commit_fp    = in_fp & fp_done & ~fp_fault;
     wire commit_md    = (state == S_MD) & md_done;
     wire commit_probe = (state == S_TLB) & (tlb_for == T_PROBE);
@@ -1672,8 +1685,8 @@ module vr4300 #(
     // `e_nmi` are constant 0); the prefetch reads it now, to use the word
     // it fetched only when that word is the one the next EXEC wants.
     wire fs_redirect = take_exc | f_nmi | e_nmi
-                     | (commit_exec_ne & (d_eret | nullify
-                                       | (d_c0wr & ((rd == 5'd12) | (rd == 5'd16)))));
+                     | eret_go | (commit_exec_ne & nullify)
+                     | (c0_we & ((rd == 5'd12) | (rd == 5'd16)));
 
     // Fetch-during-execute. While a simple EXEC-class instruction runs,
     // read the word at `npc` — its own successor, delay slot or branch
@@ -2149,7 +2162,7 @@ module vr4300 #(
                      : m_dword ? 2'd3 : m_half ? 2'd1 : m_byte ? 2'd0 : 2'd2;
     assign bus_lo    = a_small ? ea[1:0] : 2'd0;
 
-    assign tlb_we   = commit_exec_ne & (d_tlbwi | d_tlbwr);
+    assign tlb_we   = cp0_go & (d_tlbwi | d_tlbwr);
     assign tlb_widx = d_tlbwr ? random[4:0] : index_i[4:0];
 
     assign dbg_step = step;
@@ -2194,7 +2207,6 @@ module vr4300 #(
     endgenerate
 
     // CP0 writes: MTC0 gives the low word sign-extended, DMTC0 all 64.
-    wire        c0_we = commit_exec_ne & d_c0wr;
     wire [63:0] c0_wd = rs[0] ? b : {{32{b[31]}}, b[31:0]};
     wire        wr_count   = c0_we & (rd == 5'd9);
     wire        wr_compare = c0_we & (rd == 5'd11);
@@ -2224,6 +2236,7 @@ module vr4300 #(
             ir         <= 32'd0;
             ir_ops     <= 4'b0100;
             maddr      <= 64'd0;
+            lanes      <= 3'd0;
             mem_hi     <= 32'd0;
             xl_pfn     <= 20'd0;
             fetch_busy <= 1'b0;
@@ -2425,6 +2438,7 @@ module vr4300 #(
                             xl_ok <= e_tr || e_ov;
                         end else if (d_mem) begin
                             maddr <= sum;
+                            lanes <= sum[2:0] ^ re_x;
                             state <= S_MEM;
                         end else if (d_md) begin
                             state <= S_MD;
@@ -2620,6 +2634,11 @@ module vr4300 #(
             if (commit_exec_ne && d_branch && !nullify)
                 bpc <= pc;
             // ---- an instruction completes ----
+            if (eret_go) begin
+                if (st_erl) st_lo[2] <= 1'b0;
+                else        st_lo[1] <= 1'b0;
+            end
+
             if (retire) begin
                 // When the next instruction's word was prefetched during
                 // this EXEC and the fetch is not redirected, enter EXEC on
@@ -2634,13 +2653,11 @@ module vr4300 #(
                 // the other CACHE != 0). The `else` branch below sets `pc`
                 // to `npc` for both, the address each read from.
                 state <= cf_enter ? S_EXEC_FWD : pf_use ? S_EXEC : S_FETCH;
-                if (commit_exec_ne & d_eret) begin
+                if (eret_go) begin
                     pc    <= eret_tgt;
                     npc   <= eret_tgt + 64'd4;
                     bd    <= 1'b0;
                     llbit <= 1'b0;
-                    if (st_erl) st_lo[2] <= 1'b0;
-                    else        st_lo[1] <= 1'b0;
                 end else if (commit_exec_ne & nullify) begin
                     pc  <= npc4;
                     npc <= npc8;
@@ -2659,7 +2676,7 @@ module vr4300 #(
 
             if (commit_exec_ne & d_c2wr) cp2 <= b;
 
-            if (commit_exec_ne & d_tlbr) begin
+            if (cp0_go & d_tlbr) begin
                 pagemask <= pm_spread;
                 ehi_r    <= tr_r;
                 ehi_vpn2 <= tr_vpn2;
