@@ -338,3 +338,39 @@ fn a_dirty_line_crosses_before_the_conflicting_refill() {
     );
     assert_eq!(reported, Some(0x1208_1209));
 }
+
+/// The RCP must be able to wake an idle processor. Configure a short VI
+/// line, unmask VI in the MI and Int0 in the processor, then spin until
+/// the first interrupt. A pulse or level lost at the crossing hangs here.
+#[test]
+fn a_video_interrupt_reaches_an_idle_processor() {
+    let design = console();
+    let mut link = boot(
+        &design,
+        concat!(
+            "240a0401\n408a6000\n",           // Status = IE | IM2
+            "3c08a430\n240a0080\nad0a000c\n", // MI_INTR_MASK set VI
+            "3c08a440\n240a003f\nad0a001c\n", // VI_H_SYNC
+            "240a0009\nad0a0018\n",           // VI_V_SYNC
+            "240a0002\nad0a000c\n",           // VI_INTR
+            "ad0a0000\n",                     // VI_CONTROL
+            "1000ffff\n00000000\n",           // idle loop
+        ),
+    );
+    let mut raised = None;
+    for t in 0..2000 {
+        if link.get("cpu_irq") != 0 && raised.is_none() {
+            raised = Some(t);
+        }
+        if t % 2 == 0 && link.get("dbg_trap") == 1 {
+            let start = raised.expect("VI should interrupt before any exception");
+            assert!(t >= start + 2);
+            assert_eq!(link.get("proc_irq"), 1);
+            link.edge(true, t % 3 == 0);
+            assert_eq!(link.get("cpu.cause_code"), 0);
+            return;
+        }
+        link.edge(t % 2 == 0, t % 3 == 0);
+    }
+    panic!("no interrupt, MI raised at {raised:?}");
+}
