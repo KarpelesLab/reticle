@@ -21,6 +21,12 @@
 //   and this is the adapter it was before: a line still works, a word
 //   at a time.
 //
+//   With BUFFER_LINES, once a line write owns the port, accept one
+//   processor word per clock into a buffer. The port drains that line
+//   in parallel and remains busy until the last beat. A DMA started by
+//   the processor after the write therefore cannot pass it. Single
+//   words and MI repeat writes still wait for the last beat.
+//
 //   `addr` is the word's index in the RDRAM range 0000_0000-03EF_FFFF.
 //   The port reaches 8 MiB. Above that, up to the RDRAM registers, the
 //   console has an address range no module answers: a read returns
@@ -53,7 +59,9 @@
 //   console returning from a few unmapped addresses are not imitated.
 //   It does not check that a run is what `len` promised: the addresses
 //   after the first are the processor's word for it.
-module n64_rdram_cpu (
+module n64_rdram_cpu #(
+    parameter BUFFER_LINES = 0
+) (
     input  wire        clk,
     input  wire        rst_n,
 
@@ -94,7 +102,8 @@ module n64_rdram_cpu (
                      S_DATA = 3'd2,   // the beats, either way
                      S_DONE = 3'd3,   // `ready` is up for the last word
                      S_REP  = 3'd4,   // a repeated write: a word's command
-                     S_REPW = 3'd5;   // ... and its one beat
+                     S_REPW = 3'd5,   // ... and its one beat
+                     S_POST = 3'd6;   // drain a granted writeback
 
     reg [2:0]  state;
     reg        second;     // the beat in progress is a word's second
@@ -126,22 +135,38 @@ module n64_rdram_cpu (
 
     wire beyond = (addr[25:23] != 3'd0);
 
+    // `left` stays at the line length less one here. A word is visible
+    // to the drain only on the clock after it has been captured.
+    reg [35:0] line [0:7];
+    reg [3:0] captured;
+    reg [3:0] beat;
+    wire posting = (BUFFER_LINES != 0) && (state == S_POST);
+    wire capture = posting && (captured <= {1'b0, left});
+    wire [35:0] buffered = line[beat[3:1]];
+    always @(posedge clk) begin
+        if (capture && req)
+            line[captured[2:0]] <= {be, wdata};
+    end
+
     // `addr` and `len` are the first word's while the command is
     // offered: the processor holds them until that word is answered.
     assign cmd_valid = (state == S_CMD) || ((state == S_REP) && !rep_skip);
-    assign cmd_we    = we;
+    assign cmd_we    = posting || we;
     assign cmd_addr  = in_rep ? {addr[22:11], rep_wa} : {addr[22:2], 1'b0};
     assign cmd_len   = in_rep ? 4'd0 : {len, 1'b1};
     // Not while `mid`: the processor is taking the answer and the next
     // word's data is not on the bus until the cycle after.
-    assign wr_valid  = (state == S_REPW) || ((state == S_DATA) && we && !mid);
+    assign wr_valid  = posting ? ({1'b0, beat[3:1]} < captured)
+                     : (state == S_REPW) || ((state == S_DATA) && we && !mid);
     // A repeated word is the bus's half for its place in a doubleword,
     // whole but where the run begins or ends inside it.
-    assign wr_data   = {2'b00, (in_rep ? rw[0] : second) ? wdata[15:0] : wdata[31:16]};
-    assign wr_be     = in_rep ? {!((rw == {4'd0, rep_s[2:1]}) && rep_s[0]),
+    assign wr_data   = posting ? {2'b00, beat[0] ? buffered[15:0] : buffered[31:16]}
+                     : {2'b00, (in_rep ? rw[0] : second) ? wdata[15:0] : wdata[31:16]};
+    assign wr_be     = posting ? (beat[0] ? buffered[33:32] : buffered[35:34])
+                     : in_rep ? {!((rw == {4'd0, rep_s[2:1]}) && rep_s[0]),
                                  !(rep_end && !rep_c[0])}
                      : second ? be[1:0] : be[3:2];
-    assign ready     = (state == S_DONE) || mid;
+    assign ready     = (state == S_DONE) || mid || capture;
     assign rdata     = word;
     assign over      = over_q;
     assign rep_used  = used_q;
@@ -149,6 +174,8 @@ module n64_rdram_cpu (
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             state  <= S_IDLE;
+            captured <= 4'd0;
+            beat     <= 4'd0;
             second <= 1'b0;
             mid    <= 1'b0;
             left   <= 3'd0;
@@ -213,8 +240,20 @@ module n64_rdram_cpu (
                     end
                 end
                 S_CMD: begin
-                    if (cmd_ready)
-                        state <= S_DATA;
+                    if (cmd_ready) begin
+                        captured <= 4'd0;
+                        beat <= 4'd0;
+                        state <= (BUFFER_LINES != 0 && we && left != 0) ? S_POST : S_DATA;
+                    end
+                end
+                S_POST: begin
+                    if (capture && req)
+                        captured <= captured + 4'd1;
+                    if (wr_valid && wr_ready) begin
+                        beat <= beat + 4'd1;
+                        if (beat == {left, 1'b1})
+                            state <= S_IDLE;
+                    end
                 end
                 S_DATA: begin
                     if (we) begin

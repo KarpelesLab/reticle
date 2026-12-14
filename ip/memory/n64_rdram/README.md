@@ -152,6 +152,22 @@ non-zero words from unmapped memory, every 0x80 bytes in an 8 KiB window
 repeating every 512 KiB, and calls it probably an RI bug. Here unmapped
 memory reads zero everywhere.
 
+## Buffered line writes
+
+Set `BUFFER_LINES = 1` on `n64_rdram_cpu` to let the processor
+hand off a cache line at one 32-bit word per clock after the arbiter
+grants the write. The eight-word buffer saves each word with its byte
+enables. The arbiter keeps the port while the buffer drains in address
+order, high half first. A following read or DMA request must therefore
+wait behind the write even if the processor has already moved on.
+
+Single-word stores, MI repeats and reads keep their original handshakes.
+With the default `BUFFER_LINES = 0` the processor waits for the second
+beat of each word even on a line write.
+[`tests/n64_write_buffer.rs`](../../../tests/n64_write_buffer.rs) stalls
+the grant and the data path separately, checking each halfword and byte
+enable while a read waits behind the line.
+
 ## MI's repeat mode
 
 `n64_mi` holds MI_MODE's repeat bit and its count; `n64_rdram_cpu`
