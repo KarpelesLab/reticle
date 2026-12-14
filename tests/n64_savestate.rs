@@ -544,7 +544,7 @@ again:  sw    t1, 0(t0)
     for i in 0..1391 {
         let current = source.sim.get(p.ss_o);
         let byte = current.slice(7, 0);
-        assert_eq!(byte, vector.slice(i * 8 + 7, i * 8));
+        assert_eq!(byte, vector.slice(i * 8 + 7, i * 8), "shifted byte {i}");
         let rotated = glue.concat(&byte).concat(&current.slice(11127, 8));
         source.sim.set(p.ss_i, rotated);
         source.sim.step();

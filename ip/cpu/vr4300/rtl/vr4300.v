@@ -976,8 +976,27 @@ module vr4300 #(
     // muldiv and the TLB lookup fill their own regions from their `ss_o`s.
     assign ss_o[SS_MD  +: SS_MD_W]  = md_ss_o;
     assign ss_o[SS_TLB +: SS_TLB_W] = tlb_ss_o;
+    // The console can rotate the vector a byte per ss_we clock. The
+    // intermediate state bits sometimes look like a legacy forwarded
+    // instruction. Keep the raw word in the chain while EXEC gets the
+    // corrected one. Once the host drops ss_we, expose the restored ir.
+    localparam SS_IR = SS_MAIN + SS_MAIN_W - 3 - 2 - 64 - 64 - 1 - 64 - 32;
+    wire [31:0] scan_ir;
+    generate if (DO_PIPE && SS_ENABLE != 0) begin : g_scan_ir
+        reg [31:0] raw_ir;
+        reg shifting;
+        always @(posedge clk or negedge rst_n) begin
+            if (!rst_n) shifting <= 1'b0;
+            else        shifting <= ss_load;
+        end
+        always @(posedge clk)
+            if (ss_load) raw_ir <= ss_i[SS_IR +: 32];
+        assign scan_ir = shifting && ss_load ? raw_ir : ir;
+    end else begin : g_plain_ir
+        assign scan_ir = ir;
+    end endgenerate
     assign ss_o[SS_MAIN +: SS_MAIN_W] = {
-        state, tlb_for, pc, npc, bd, bpc, ir, maddr, mem_hi, xl_pfn,
+        state, tlb_for, pc, npc, bd, bpc, scan_ir, maddr, mem_hi, xl_pfn,
         fetch_busy, nmi_q, nmi_pend, llbit, peek,
         fs_bad, fs_direct, fs_c, fs_k, fs_good,
         ms_bad, ms_direct, ms_c, ms_k,

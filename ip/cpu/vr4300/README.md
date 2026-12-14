@@ -924,6 +924,9 @@ A multi-cycle instruction keeps its own word in `ir` until retirement,
 then copies the waiting successor from `id_word`. This moves the choice
 of instruction ahead of both operand reads. Restoring an older snapshot
 with a valid forwarded slot reconstructs that copy from `id_word`.
+While the host holds `ss_we` high, the serial chain returns the exact
+bits shifted into `ir`. A partial shift can look like a forwarded slot
+even when the saved state was in a different instruction.
 
 A small direct-mapped
 branch target buffer (16 entries), keyed on the fetched address and holding
