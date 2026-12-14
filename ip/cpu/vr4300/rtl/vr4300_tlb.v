@@ -157,15 +157,14 @@ module vr4300_tlb #(
         end
     endgenerate
 
-    // The lowest-numbered match.
-    reg [4:0] first;
-    integer i;
-    always @(*) begin
-        first = 5'd0;
-        for (i = 31; i >= 0; i = i - 1) begin
-            if (match[i]) first = i[4:0];
-        end
-    end
+    // Isolate the least significant matching entry, then encode its
+    // index. With no match, both the isolated bit and index are zero.
+    wire [31:0] lowest = match & (~match + 32'd1);
+    wire [4:0] first = { |(lowest & 32'hffff0000),
+                         |(lowest & 32'hff00ff00),
+                         |(lowest & 32'hf0f0f0f0),
+                         |(lowest & 32'hcccccccc),
+                         |(lowest & 32'haaaaaaaa) };
 
     reg       hit_q;
     reg [4:0] first_q;

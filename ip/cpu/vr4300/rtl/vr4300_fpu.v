@@ -345,15 +345,20 @@ module vr4300_fpu #(
     wire        rd_odd  = t_s ? mag[40] : mag[11];
     wire        rd_up   = round_up(c_rm, r_s, rd_odd, rd_half, rd_st);
     wire [53:0] rd_sum  = {1'b0, rd_mant} + (rd_up ? (t_s ? 54'd536870912 : 54'd1) : 54'd0);
-    wire [12:0] rd_x    = r_x + {12'd0, rd_sum[53]};
-    wire [51:0] rd_frac = rd_sum[53] ? 52'd0 : rd_sum[51:0];
+    // Rounding carries only when every retained bit is set.
+    // The low bits of the sum are already zero in that case.
+    wire        rd_carry = rd_up && (&mag[63:40]) && (t_s || (&mag[39:11]));
+    wire [12:0] rd_x     = r_x + {12'd0, rd_carry};
+    wire [51:0] rd_frac  = rd_sum[51:0];
     wire [12:0] e_min   = t_s ? 13'h1F82 : 13'h1C02;       // -126, -1022
     wire [12:0] e_max   = t_s ? 13'd127  : 13'd1023;
     wire        rd_tiny = slt13(r_x, e_min);
     wire        rd_over = slt13(e_max, rd_x);
     wire        rd_toinf = (c_rm == 2'd0) | ((c_rm == 2'd2) & ~r_s)
                          | ((c_rm == 2'd3) & r_s);
-    wire [12:0] rd_bias = rd_x + (t_s ? 13'd127 : 13'd1023);
+    wire [12:0] bias0 = r_x + (t_s ? 13'd127 : 13'd1023);
+    wire [12:0] bias1 = r_x + (t_s ? 13'd128 : 13'd1024);
+    wire [12:0] rd_bias = rd_carry ? bias1 : bias0;
     wire [63:0] rd_pack = t_s ? {32'd0, r_s, rd_bias[7:0], rd_frac[51:29]}
                               : {r_s, rd_bias[10:0], rd_frac};
     wire [63:0] rd_big  = t_s ? {32'd0, r_s, 8'hFE, 23'h7FFFFF}
@@ -367,7 +372,10 @@ module vr4300_fpu #(
     wire        iv_over = i_word ? ((iv_mag[63:32] != 32'd0)
                                     | (iv_mag[31] & ((iv_mag[30:0] != 31'd0) | ~r_s)))
                                  : (iv_mag[63:53] != 11'd0);
-    wire [63:0] iv_val  = r_s ? (~iv_mag + 64'd1) : iv_mag;
+    // -(m + up) = ~m + (1 - up). Fold the sign into the rounding
+    // adder while checking the unsigned magnitude in parallel.
+    wire [63:0] iv_bits = {1'b0, mag[63:1]} ^ {64{r_s}};
+    wire [63:0] iv_val  = iv_bits + {63'd0, iv_up ^ r_s};
 
     // A word or a long as a magnitude, for the conversions from them.
     wire [63:0] in_int  = (rs == 5'd20) ? {{32{ra[31]}}, ra[31:0]} : ra;

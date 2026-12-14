@@ -2807,3 +2807,36 @@ fn checked_operations_retire_once_and_keep_the_delay_slot() {
         }
     }
 }
+
+/// Probe an empty set, then a single match at index 31, then every
+/// successively lower index with all higher entries still matching.
+#[test]
+fn tlb_probe_returns_the_lowest_matching_index() {
+    let mut code = vec![
+        0x2408_2000, // ADDIU r8,r0,0x2000
+        0x4088_5000, // MTC0 r8,EntryHi
+        0x4200_0008, // TLBP
+        0x4009_0000, // MFC0 r9,Index
+    ];
+    for index in (0..32).rev() {
+        code.extend([
+            0x2408_0000 | index, // ADDIU r8,r0,index
+            0x4088_0000,         // MTC0 r8,Index
+            0x4200_0002,         // TLBWI
+            0x4200_0008,         // TLBP
+            0x4009_0000,         // MFC0 r9,Index
+        ]);
+    }
+    let image = (0x1fc0_0000..).step_by(4).zip(code).collect();
+    let mut core = Core::new(cache_pipe_design(), &image, Bus::Prompt);
+    for _ in 0..4 {
+        assert!(!core.step().trap);
+    }
+    assert_ne!(core.reg(9) & (1 << 31), 0);
+    for index in (0..32).rev() {
+        for _ in 0..5 {
+            assert!(!core.step().trap);
+        }
+        assert_eq!(core.reg(9), index);
+    }
+}
