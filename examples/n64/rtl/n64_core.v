@@ -439,7 +439,19 @@ module n64_core #(
     input  wire [127:0]  ss_mem_wd,
     output wire [127:0]  ss_mem_rd,
     // A row missed its display deadline.
-    output wire          vi_late
+    output wire          vi_late,
+    // Sample ss_idle before freezing. While paused the snapshot port
+    // borrows SDRAM client 2. Hold request, address, direction and data
+    // through ss_ram_ready. Addresses count 16-bit words, RDRAM first,
+    // then the packed ninth bits. Addresses outside that range fail.
+    output wire          ss_idle,
+    input  wire          ss_ram_req,
+    input  wire          ss_ram_we,
+    input  wire [22:0]   ss_ram_addr,
+    input  wire [15:0]   ss_ram_wd,
+    output wire          ss_ram_ready,
+    output wire          ss_ram_error,
+    output wire [15:0]   ss_ram_rd
 );
     // -----------------------------------------------------------------
     // The SDRAM's layout
@@ -1253,6 +1265,7 @@ module n64_core #(
     );
 
     wire        k_cmd_valid, k_cmd_ready, k_rd_valid;
+    wire        cart_idle;
     wire        k_cmd_we, k_wr_valid, k_wr_ready, k_rd_last;
     wire [23:0] k_cmd_addr;
     wire [3:0]  k_cmd_len;
@@ -1420,8 +1433,9 @@ module n64_core #(
     generate
     if (ROM_SOURCE == 0) begin : g_rom_sdram
         n64_cart cart (
+            .ss_idle(cart_idle),
             .clk(clk), .rst_n(core_rst_n),
-            .cart_req(cs_req), .cart_we(cs_we), .cart_addr(cs_addr),
+            .cart_req(cs_req && !ss_frozen), .cart_we(cs_we), .cart_addr(cs_addr),
             .cart_wdata(cs_wdata), .cart_ready(cs_ready),
             .cart_none(cs_none), .cart_rdata(cs_rdata),
             .s_cmd_valid(k_cmd_valid), .s_cmd_ready(k_cmd_ready),
@@ -1449,6 +1463,7 @@ module n64_core #(
         wire [3:0]          hh_err;
 
         n64_cart_sd #(
+            .SS_ENABLE(SS_ENABLE),
             .ROM_BYTES(SD_ROM_BYTES), .LIMIT_BLOCKS(SD_LIMIT_BLOCKS),
             .CNT_W(SD_CNT_W),
             .CACHE_BITS(SD_CACHE_BITS),
@@ -1457,8 +1472,9 @@ module n64_core #(
             .SDRAM_RUN(SD_RUN), .SDRAM_PREFETCH(SD_PREFETCH)
         ) cart (
             .clk(clk), .rst_n(core_rst_n), .s_rst_n(rst_n),
+            .ss_idle(cart_idle), .ss_pause(ss_frozen),
             .rom_base_lba(rom_base_lba), .rom_blocks(rom_blocks),
-            .cart_req(cs_req), .cart_we(cs_we), .cart_addr(cs_addr),
+            .cart_req(cs_req && !ss_frozen), .cart_we(cs_we), .cart_addr(cs_addr),
             .cart_wdata(cs_wdata), .cart_ready(cs_ready),
             .cart_none(cs_none), .cart_rdata(cs_rdata),
             .h_cmd_valid(hc_valid), .h_cmd_ready(hc_ready),
@@ -1586,11 +1602,52 @@ module n64_core #(
     // burst. Send masked beats so the controller can collect the next
     // write (including a new cartridge image), preserving all earlier
     // beats and the untouched bytes of the abandoned tail.
-    assign s_cmd_valid = {ld_state == 2'd1, k_cmd_valid, m_cmd_valid};
-    assign s_cmd_we    = {1'b1, k_cmd_we, m_cmd_we};
-    assign s_cmd_addr  = {ld_addr, k_cmd_addr, m_cmd_addr};
+    // A host freezes only between transactions. The SDRAM controller
+    // continues refreshing the part and can serve the snapshot port.
+    // The card cache finishes background work before the boundary and
+    // cannot start a prefetch while paused. Its contents are disposable.
+    wire quiet_ram = reads_pending == 0 && !write_pending && !rom_pending &&
+                     !m_cmd_valid && !m_wr_valid && !k_cmd_valid && !k_wr_valid;
+    assign ss_idle = ss_on && core_rst_n && !hold && quiet_ram && cart_idle &&
+                     !cart_req && !bus_req && ld_state == 0 && !ld_valid;
+
+    localparam [22:0] MAIN_WORDS = EXPANSION != 0 ? 23'h400000 : 23'h200000;
+    localparam [22:0] SAVE_WORDS = EXPANSION != 0 ? 23'h600000 : 23'h300000;
+    wire [23:0] snap_addr = ss_ram_addr < MAIN_WORDS ? {1'b0, ss_ram_addr}
+                          : NINTH_AT + {1'b0, ss_ram_addr - MAIN_WORDS};
+    localparam [1:0] M_IDLE = 2'd0, M_READ = 2'd1, M_WRITE = 2'd2, M_ACK = 2'd3;
+    reg [1:0] snap_state;
+    reg [15:0] snap_data;
+    wire snap_req = ss_frozen && ss_ram_req && snap_state == M_IDLE;
+    wire snap_cmd = snap_req && ss_ram_addr < SAVE_WORDS;
+    assign ss_ram_error = snap_req && ss_ram_addr >= SAVE_WORDS;
+    assign ss_ram_ready = ss_ram_error || (ss_frozen && snap_state == M_ACK);
+    assign ss_ram_rd = (ss_frozen && snap_state == M_ACK) ? snap_data : 16'd0;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            snap_state <= M_IDLE;
+            snap_data <= 16'd0;
+        end else if (ss_on) begin
+            case (snap_state)
+                M_IDLE: if (snap_cmd && l_cmd_ready)
+                    snap_state <= ss_ram_we ? M_WRITE : M_READ;
+                M_READ: if (s_rd_valid[2]) begin
+                    snap_data <= s_rd_data[47:32];
+                    snap_state <= M_ACK;
+                end
+                M_WRITE: if (l_wr_ready) snap_state <= M_ACK;
+                default: snap_state <= M_IDLE;
+            endcase
+        end
+    end
+
+    assign s_cmd_valid = {ss_frozen ? snap_cmd : ld_state == 2'd1,
+                          k_cmd_valid, m_cmd_valid && !ss_frozen};
+    assign s_cmd_we    = {ss_frozen ? ss_ram_we : 1'b1, k_cmd_we, m_cmd_we};
+    assign s_cmd_addr  = {ss_frozen ? snap_addr : ld_addr, k_cmd_addr, m_cmd_addr};
     assign s_cmd_len   = {4'd0, k_cmd_len, m_cmd_len};
-    assign s_wr_valid  = {ld_state == 2'd2, k_wr_valid, m_wr_valid || pad_write};
-    assign s_wr_data   = {ld_data, k_wr_data, m_wr_data};
+    assign s_wr_valid  = {ss_frozen ? snap_state == M_WRITE : ld_state == 2'd2,
+                          k_wr_valid, (m_wr_valid && !ss_frozen) || pad_write};
+    assign s_wr_data   = {ss_frozen ? ss_ram_wd : ld_data, k_wr_data, m_wr_data};
     assign s_wr_be     = {2'b11, 2'b11, pad_write ? 2'b00 : m_wr_be};
 endmodule

@@ -272,7 +272,19 @@ module n64_console #(
     input  wire [127:0]  ss_mem_wd,
     output wire [127:0]  ss_mem_rd,
     // A row missed its display deadline.
-    output wire          vi_late
+    output wire          vi_late,
+    // Sample ss_idle before freezing. While paused the snapshot port
+    // borrows SDRAM client 2. Hold request, address, direction and data
+    // through ss_ram_ready. Addresses count 16-bit words, RDRAM first,
+    // then the packed ninth bits. Addresses outside that range fail.
+    output wire          ss_idle,
+    input  wire          ss_ram_req,
+    input  wire          ss_ram_we,
+    input  wire [22:0]   ss_ram_addr,
+    input  wire [15:0]   ss_ram_wd,
+    output wire          ss_ram_ready,
+    output wire          ss_ram_error,
+    output wire [15:0]   ss_ram_rd
 );
     wire [2:0]  s_cmd_valid, s_cmd_ready, s_cmd_we;
     wire [71:0] s_cmd_addr;
@@ -311,6 +323,9 @@ module n64_console #(
         .blk_rdata(blk_rdata), .blk_rvalid(blk_rvalid), .blk_rready(blk_rready),
         .blk_done(blk_done), .blk_err(blk_err),
         .ss_we(ss_we), .ss_i(ss_i), .ss_o(ss_o),
+        .ss_idle(ss_idle), .ss_ram_req(ss_ram_req), .ss_ram_we(ss_ram_we),
+        .ss_ram_addr(ss_ram_addr), .ss_ram_wd(ss_ram_wd),
+        .ss_ram_ready(ss_ram_ready), .ss_ram_error(ss_ram_error), .ss_ram_rd(ss_ram_rd),
         .ss_mem_sel(ss_mem_sel), .ss_mem_addr(ss_mem_addr),
         .ss_mem_we(ss_mem_we), .ss_mem_wd(ss_mem_wd), .ss_mem_rd(ss_mem_rd), .vi_late(vi_late),
         .tv_type(tv_type), .cic_seed(cic_seed), .boot_ipl3(boot_ipl3),

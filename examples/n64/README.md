@@ -195,6 +195,44 @@ all three options enabled. A program drops its L1 copy to force an L2
 hit, then checks the next refill after a dirty writeback, an uncached
 store and a PI transfer to the same address.
 
+### Snapshot port
+
+`SS_ENABLE=1` exposes the console state. A snapshot belongs to the same
+cartridge and core configuration, including the memory size and optional
+devices. A host must store three parts together.
+
+| Part | Transfer |
+|---|---|
+| Scalar registers | Copy `ss_o` at the pause boundary and restore with `ss_i` and `ss_we`. Use the exact generated port width. |
+| On-chip memories | Select regions 0–15 with `ss_mem_sel` and words with `ss_mem_addr`. The [core header](rtl/n64_core.v) lists widths and lengths. The three [CPU regions](../../ip/cpu/vr4300/README.md#snapshot-of-cp1-and-the-primary-caches) include CP1 operations, both primary caches and their read latches. |
+| External memory | Transfer `0x300000` 16-bit words without expansion or `0x600000` with it. The first two thirds are RDRAM, the rest the packed ninth bits. The port translates the address for each cartridge layout. |
+
+1. With the loader idle, assert `pause` on an edge where `ss_idle` is high.
+   Keep it asserted through the transfer. This avoids outstanding controller
+   responses. A cached SD cartridge must finish its current transfer and
+   waits to prefetch again until the console runs.
+2. Hold each on-chip address and selector through one rising edge before
+   sampling `ss_mem_rd`. Set `SS_SYNC=1` to reuse the registered read ports
+   for RSP IMEM and DMEM, texture memory and the VI line buffer. The cache
+   arrays always use clocked reads. During restore, hold `ss_we` and the
+   saved scalar vector while pulsing `ss_mem_we` with each word.
+3. For each external word hold `ss_ram_req`, `ss_ram_addr`, `ss_ram_we`
+   and write data `ss_ram_wd` through the edge with `ss_ram_ready` high.
+   Read data is on `ss_ram_rd`. An out-of-range address raises
+   `ss_ram_error` with the acknowledgement and issues no SDRAM command.
+   Read back the last word after a restore to drain prior writes on the
+   same port before releasing the CPU.
+4. Release `pause` with both write strobes and the request low.
+
+[Simulation tests](../../tests/n64_savestate.rs) cover a fresh console
+resuming an in-flight divide, a dirty cache line, an uncached load from
+restored external memory, and a pause with background SD reads. They do
+not establish replay of an arbitrary graphics workload. The controller's
+refresh phase and the cartridge cache are outside the image, so external
+accesses can have different latency. Cartridge save chips, optional
+peripherals and the debug text buffer need separate handling. A board
+still needs a transport and persistent storage for the image.
+
 ### The SDRAM, and loading a ROM into it
 
 One W9825G6KH, 32 MiB, holds all of the console's large memory. In

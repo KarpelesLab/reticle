@@ -82,7 +82,8 @@ module n64_cart_sd #(
     parameter        SDRAM_PREFETCH = 1,
     // With LIMIT_BLOCKS, rom_blocks can shorten the extent at run time.
     // Otherwise ROM_BYTES alone determines where the open bus begins.
-    parameter        LIMIT_BLOCKS = 0
+    parameter        LIMIT_BLOCKS = 0,
+    parameter        SS_ENABLE = 0
 ) (
     input  wire        clk,
     // The console's reset. With SDRAM_CACHE it is also read as a level,
@@ -137,7 +138,9 @@ module n64_cart_sd #(
 
     output wire        text_valid,
     output wire [7:0]  text_data,
-    input  wire        text_ready
+    input  wire        text_ready,
+    output wire        ss_idle,
+    input  wire        ss_pause
 );
     localparam ISV_WORDS = ISV_BYTES / 2;
     localparam IW        = $clog2(ISV_WORDS);
@@ -192,9 +195,12 @@ module n64_cart_sd #(
     wire        rd_ready = (state == S_HI) || (state == S_LO);
     wire        c_done, c_err;
     wire [15:0] c_data;
+    wire cache_idle;
+    assign ss_idle = state == S_IDLE && !done && cache_idle;
 
     generate
     if (SDRAM_CACHE == 0) begin : g_stream
+        assign cache_idle = 1'b1;
         sd_extent_reader #(
             .CNT_W(CNT_W), .CACHE_BITS(CACHE_BITS), .SMALL(16)
         ) reader (
@@ -219,10 +225,12 @@ module n64_cart_sd #(
         assign s_wr_data   = 16'd0;
     end else begin : g_cache
         n64_sd_cache #(
+            .SS_ENABLE(SS_ENABLE),
             .ROM_BYTES(ROM_BYTES), .BASE(SDRAM_BASE), .WORDS(SDRAM_WORDS),
             .CNT_W(CNT_W), .RUN(SDRAM_RUN), .PREFETCH(SDRAM_PREFETCH)
         ) cache (
             .clk(clk), .rst_n(s_rst_n), .clr(!rst_n),
+            .ss_pause(ss_pause), .ss_idle(cache_idle),
             .rom_base_lba(rom_base_lba), .blocks(blocks),
             .rd_req(state == S_CACHE), .rd_addr(cart_addr[27:1]),
             .rd_done(c_done), .rd_err(c_err), .rd_data(c_data),

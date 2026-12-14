@@ -110,7 +110,8 @@ module n64_sd_cache #(
     parameter        IDLE_BITS = 12,
     // The FIFO between the card and the SDRAM holds 2**FIFO_BITS words;
     // at least 9.
-    parameter        FIFO_BITS = 9
+    parameter        FIFO_BITS = 9,
+    parameter        SS_ENABLE = 0
 ) (
     input  wire             clk,
     // The SDRAM controller's reset.
@@ -150,7 +151,9 @@ module n64_sd_cache #(
     output wire [15:0]      s_wr_data,
     input  wire             s_rd_valid,
     input  wire [15:0]      s_rd_data,
-    input  wire             s_rd_last
+    input  wire             s_rd_last,
+    input  wire             ss_pause,
+    output wire             ss_idle
 );
     localparam SLOTS  = WORDS / 256;
     localparam BLOCKS = (ROM_BYTES + 511) / 512;
@@ -279,6 +282,7 @@ module n64_sd_cache #(
     wire            w_go   = ((state == S_RECV) || (state == S_DRAIN)) &&
                              (level[FB:4] != {(FB-3){1'b0}});
     wire            w_idle = (ws == 2'd0);
+    assign ss_idle = (state == S_IDLE) && !stale && w_idle && !rd_pend && level == 0;
     wire            beat   = (ws == 2'd2) && (bv || junk) && s_wr_ready;
     wire [15:0]     slot_at = BASE[23:8] + {{(16-SW){1'b0}}, r_slot};
 
@@ -440,7 +444,7 @@ module n64_sd_cache #(
                         else
                             state <= S_MAP1;
                     end else if (pf_left != 20'd0 && quiet[IDLE_BITS] &&
-                                 !h_failed)
+                                 !h_failed && (SS_ENABLE == 0 || !ss_pause))
                         state <= S_PTAG;
                 end
 

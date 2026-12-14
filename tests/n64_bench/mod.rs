@@ -258,6 +258,11 @@ pub const SD_LBA: u32 = 64;
 /// (`ROM_SOURCE = 2`), every other parameter [`core_design`]'s, with
 /// [`SD_HOST_STAND_IN`] for its host.
 pub fn sd_cached_design(expansion: bool) -> Design {
+    sd_cached_with_snapshot(expansion, false)
+}
+
+/// The same card model with optional clocked snapshot access.
+pub fn sd_cached_with_snapshot(expansion: bool, snapshot: bool) -> Design {
     let mut sources = core_sources();
     sources.push(file("examples/n64/rtl/n64_cart_sd.v"));
     sources.push(file("examples/n64/rtl/n64_sd_cache.v"));
@@ -269,6 +274,8 @@ pub fn sd_cached_design(expansion: bool) -> Design {
         &[
             ("EXPANSION", u32::from(expansion).to_string()),
             ("ROM_SOURCE", "2".to_owned()),
+            ("SS_ENABLE", u32::from(snapshot).to_string()),
+            ("SS_SYNC", u32::from(snapshot).to_string()),
             ("VCLK_NUM", "2".to_owned()),
             ("VCLK_DEN", "2".to_owned()),
         ],

@@ -54,7 +54,8 @@ module n64_cart #(
 
     output wire        text_valid,
     output wire [7:0]  text_data,
-    input  wire        text_ready
+    input  wire        text_ready,
+    output wire        ss_idle
 );
     localparam ISV_WORDS = ISV_BYTES / 2;
     localparam IW        = $clog2(ISV_WORDS);
@@ -94,6 +95,7 @@ module n64_cart #(
 
     wire [IW-1:0] isv_at = (state == S_IDLE) ? buf_off[IW-1:0] : pos[IW:1];
 
+    assign ss_idle     = state == S_IDLE && !done;
     assign cart_ready  = done;
     assign cart_none   = none;
     assign cart_rdata  = q;

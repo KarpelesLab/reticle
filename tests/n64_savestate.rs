@@ -43,6 +43,9 @@
 //!
 //! | Test | What it proves |
 //! |------|----------------|
+//! | `the_first_uncached_load_after_restore_reads_the_streamed_word` | The program and a data word travel between consoles through the snapshot port. |
+//! | `the_paused_console_streams_main_memory_and_coverage_without_touching_the_rom` | The snapshot port reads and writes both ends of each physical region through the SDRAM controller. |
+//! | `a_snapshot_keeps_the_card_quiet_and_preserves_its_cache` | The packed layout with a card, including blocking read-ahead until the host releases the console. |
 //! | `a_cached_loop_resumes_mid_divide_on_a_fresh_console` | A cold second console restores the FPU and caches and retires a loop with no backing RAM available. |
 //! | `the_whole_console_saves_runs_restores_and_replays` | a rich mid-flight state saved through the port, run on, then restored from the saved image and run the same clocks, is bit-for-bit identical on every watched output each clock; and restoring a corrupted IMEM image makes the replay differ |
 //!
@@ -151,6 +154,7 @@ const IMEM_MEM: usize = 2;
 /// The processor's uncached view of the RSP's two memories (KSEG1).
 const SP_DMEM: u32 = 0xA400_0000;
 const SP_IMEM: u32 = 0xA400_1000;
+const LOOP_PC: u64 = 0xFFFF_FFFF_A400_1000;
 
 /// The spin loop the mid-flight program runs, assembled for SP IMEM: it
 /// counts in two registers and jumps to itself. Its fetches are answered by
@@ -552,4 +556,186 @@ again:  sw    t1, 0(t0)
     for (cycle, (a, b)) in actual.iter().zip(&expected).enumerate() {
         assert_eq!(a, b, "clock {cycle} after restore");
     }
+}
+
+/// One host transfer through the paused console, its real arbiter and
+/// sdram_burst. Keep the request stable until the acknowledge edge.
+fn ram_word(c: &mut Console<'_>, word: u32, write: Option<u16>) -> Option<u16> {
+    c.input("ss_ram_addr", u64::from(word));
+    c.input("ss_ram_req", 1);
+    c.input("ss_ram_we", u64::from(write.is_some()));
+    c.input("ss_ram_wd", u64::from(write.unwrap_or_default()));
+    let ready = c.core_net("ss_ram_ready");
+    let error = c.core_net("ss_ram_error");
+    let data = c.core_net("ss_ram_rd");
+    for _ in 0..512 {
+        if c.get(ready) != 0 {
+            let ok = c.get(error) == 0;
+            let value = u16::try_from(c.get(data)).expect("one word");
+            c.clock();
+            c.input("ss_ram_req", 0);
+            return ok.then_some(value);
+        }
+        c.clock();
+    }
+    panic!("snapshot word {word:#x} not acknowledged");
+}
+
+#[test]
+fn the_paused_console_streams_main_memory_and_coverage_without_touching_the_rom() {
+    if !example() {
+        return;
+    }
+    let sdram = n64_bench::sdram_design();
+    let program = program();
+    let rom = rom_image(ENTRY, &program);
+    let stub = boot_stub(u32::try_from(program.words.len() * 4).expect("small"));
+    for expansion in [false, true] {
+        let design = elaborate_top(
+            &core_sources(),
+            "n64_core",
+            &[
+                ("SS_ENABLE", "1".to_owned()),
+                ("SS_SYNC", "1".to_owned()),
+                ("EXPANSION", u32::from(expansion).to_string()),
+            ],
+        );
+        let mut c = Console::new(&design, &sdram, &stub, &rom, Setup::default());
+        let idle = c.core_net("ss_idle");
+        c.run_until(200_000, "idle boundary in the SP loop", |c| {
+            c.last.is_some_and(|s| s.pc == LOOP_PC) && c.get(idle) == 1
+        });
+        c.input("pause", 1);
+        let scalar = c.core_net("ss_o");
+        let state = c.sim.get(scalar);
+        let size = if expansion { 0x40_0000 } else { 0x20_0000 };
+        let end = size + size / 2;
+        let rom_head = c.sdram.mem.get(&0x60_0000).copied();
+        assert!(rom_head.is_some());
+        for (index, physical, value) in [
+            (0, 0, 0x1122),
+            (size - 1, size - 1, 0x3344),
+            (size, 0x40_0000, 0x0102),
+            (end - 1, 0x40_0000 + size / 2 - 1, 0x0301),
+        ] {
+            assert!(ram_word(&mut c, index, Some(value)).is_some());
+            assert_eq!(ram_word(&mut c, index, None), Some(value));
+            assert_eq!(c.sdram.mem.get(&physical), Some(&value));
+        }
+        assert_eq!(ram_word(&mut c, end, Some(0xdead)), None);
+        assert_eq!(ram_word(&mut c, 0x7f_ffff, None), None);
+        assert_eq!(c.sdram.mem.get(&0x60_0000).copied(), rom_head);
+        assert_eq!(c.sim.get(scalar), state, "the console advanced");
+        c.input("pause", 0);
+        c.check_sdram();
+    }
+}
+
+#[test]
+fn a_snapshot_keeps_the_card_quiet_and_preserves_its_cache() {
+    if !example() {
+        return;
+    }
+    let design = n64_bench::sd_cached_with_snapshot(false, true);
+    let sdram = n64_bench::sdram_design();
+    let program = program();
+    let rom = rom_image(ENTRY, &program);
+    let stub = boot_stub(u32::try_from(program.words.len() * 4).expect("small"));
+    let mut c = Console::with_card(&design, &sdram, &stub, &[], Setup::default(), Some(&rom));
+    c.input("rom_base_lba", u64::from(n64_bench::SD_LBA));
+    let idle = c.core_net("ss_idle");
+    let asked = c
+        .sim
+        .nets()
+        .into_iter()
+        .find(|(name, _)| name.ends_with(".sdhost.blocks"))
+        .expect("host count")
+        .1;
+    c.run_until(
+        250_000,
+        "a clean boundary after the first card reads",
+        |c| {
+            c.last
+                .is_some_and(|s| (LOOP_PC..LOOP_PC + 16).contains(&s.pc))
+                && c.get(idle) != 0
+        },
+    );
+    let blocks = c.get(asked);
+    assert!(blocks > 0);
+    let cart = c.sdram.mem.get(&0x30_0000).copied();
+    assert!(cart.is_some());
+    c.input("pause", 1);
+    // With the SD cache the 4 MiB layout packs the ninth bits directly
+    // after the data, leaving the rest of SDRAM to the cartridge.
+    assert!(ram_word(&mut c, 0x2f_ffff, Some(0x0302)).is_some());
+    assert_eq!(ram_word(&mut c, 0x2f_ffff, None), Some(0x0302));
+    assert_eq!(c.sdram.mem.get(&0x2f_ffff), Some(&0x0302));
+    assert_eq!(ram_word(&mut c, 0x30_0000, Some(42)), None);
+    for _ in 0..12_000 {
+        c.clock();
+    }
+    assert_eq!(c.get(asked), blocks, "a prefetch began while paused");
+    assert_eq!(c.sdram.mem.get(&0x30_0000).copied(), cart);
+    c.input("pause", 0);
+    c.run_until(40_000, "background card reads resume", |c| {
+        c.get(asked) > blocks
+    });
+    c.check_sdram();
+}
+
+/// Unlike the cached replay, the guest has to read the restored word
+/// from external RDRAM. This runs the controller and checks retirements,
+/// since refresh phase can differ between the two consoles.
+#[test]
+fn the_first_uncached_load_after_restore_reads_the_streamed_word() {
+    if !example() {
+        return;
+    }
+    let design = design_ss();
+    let body = "
+main:   li    t0, 0xA0100000
+        li    t1, 0x19C42AF0
+        sw    t1, 0(t0)
+        li    t2, 100
+wait:   addiu t2, t2, -1
+        bnez  t2, wait
+        nop
+read:   lw    t3, 0(t0)
+done:   b     done
+        nop
+";
+    let prog = assemble(&format!("{PRELUDE}\n{body}"), ENTRY, &[]).expect("load program");
+    let rom = rom_image(ENTRY, &prog);
+    let stub = boot_stub(u32::try_from(prog.words.len() * 4).expect("small"));
+    let sdram = n64_bench::sdram_design();
+    let mut src = Console::new(&design, &sdram, &stub, &rom, Setup::default());
+    let spin = u64::from(prog.symbol("wait")) | 0xFFFF_FFFF_0000_0000;
+    let load = u64::from(prog.symbol("read")) | 0xFFFF_FFFF_0000_0000;
+    let idle = src.core_net("ss_idle");
+    src.run_until(200_000, "gap between uncached instructions", |c| {
+        c.last.is_some_and(|s| (spin..spin + 12).contains(&s.pc)) && c.get(idle) == 1
+    });
+    let p = Ports::of(&src);
+    src.input("pause", 1);
+    let (vector, images) = save(&mut src, &p);
+    // Copy just the guest footprint. A board walks the complete image.
+    let start = (ENTRY & 0x00ff_ffff) / 2;
+    let count = u32::try_from(prog.words.len()).expect("small") * 2;
+    let mut dst = Console::new(&design, &sdram, &stub, &[], Setup::default());
+    let q = Ports::of(&dst);
+    dst.input("pause", 1);
+    for addr in (start..start + count).chain([0x8_0000, 0x8_0001]) {
+        let word = ram_word(&mut src, addr, None).expect("source read");
+        assert!(ram_word(&mut dst, addr, Some(word)).is_some());
+    }
+    // A read on the same port fences prior writes before the CPU runs.
+    assert_eq!(ram_word(&mut dst, 0x8_0001, None), Some(0x2af0));
+    restore(&mut dst, &q, &vector, &images);
+    dst.run_until(60_000, "first load in restored program", |c| {
+        c.last.is_some_and(|s| s.pc == load)
+    });
+    assert_eq!(dst.last.expect("retired load").value, 0x19c4_2af0);
+    assert_eq!(dst.traps, 0);
+    dst.check_sdram();
+    src.check_sdram();
 }
