@@ -1832,7 +1832,12 @@ impl Reader<'_> {
 
     /// The cells (with `-hierarchical`, at any depth) whose names a pattern
     /// matches. Without it, `*` and `?` stop at `/`, as Vivado's do.
-    fn cells_matching(&self, pattern: &str, hierarchical: bool) -> Vec<String> {
+    fn cells_matching(
+        &self,
+        pattern: &str,
+        hierarchical: bool,
+        filter: Option<(&str, &str)>,
+    ) -> Vec<&str> {
         let scope = self.scope.as_str();
         let names = self
             .design
@@ -1845,8 +1850,10 @@ impl Reader<'_> {
             let Some(relative) = name.strip_prefix(scope) else {
                 continue;
             };
-            if name_matches(pattern, relative, hierarchical) {
-                out.push(name.to_owned());
+            if filter.is_none_or(|(op, value)| compare_property(name, op, value))
+                && name_matches(pattern, relative, hierarchical)
+            {
+                out.push(name);
             }
         }
         out.sort();
@@ -1910,22 +1917,28 @@ impl Reader<'_> {
             patterns.push("*".to_owned());
         }
         let mut found: Vec<Object> = Vec::new();
-        // What is found already, by name: looked for in `found` itself, a
-        // query that answers with every cell (`get_cells -hier -filter ...`,
-        // which is filtered afterwards) compared each of a hundred thousand
-        // names with all those before it.
-        let mut seen: HashSet<String> = HashSet::new();
-        let filtering = parsed.option("filter").is_some();
+        // A single NAME comparison can be made on the full borrowed
+        // name before sorting or allocating any objects. Leave compound
+        // expressions to the normal evaluator, including its error order.
+        let expression = parsed.option("filter").map(Value::as_text);
+        let by_name = expression
+            .as_deref()
+            .filter(|s| !s.contains("&&") && !s.contains("||"))
+            .and_then(split_filter_term)
+            .and_then(|(key, op, value)| (key == "NAME").then_some((op, value)));
+        let mut seen = HashSet::new();
         for pattern in &patterns {
-            for name in self.cells_matching(pattern, hierarchical || filtering) {
-                if seen.insert(name.clone()) {
-                    found.push(Object::new(ObjectClass::Cell, name));
+            for name in self.cells_matching(pattern, hierarchical || expression.is_some(), by_name)
+            {
+                // Each pattern's matches are already unique.
+                if patterns.len() == 1 || seen.insert(name) {
+                    found.push(Object::new(ObjectClass::Cell, name.to_owned()));
                 }
             }
         }
-        match parsed.option("filter") {
-            Some(filter) => filter_objects(found, &filter.as_text(), self.design),
-            None => Value::Objects(found),
+        match expression.as_deref() {
+            Some(filter) if by_name.is_none() => filter_objects(found, filter, self.design),
+            _ => Value::Objects(found),
         }
     }
 
@@ -1965,13 +1978,13 @@ impl Reader<'_> {
             let Some((cell_pattern, pin_pattern)) = pattern.rsplit_once('/') else {
                 continue;
             };
-            for cell in self.cells_matching(cell_pattern, hierarchical) {
-                let pins: Vec<String> = if registers.contains(cell.as_str()) {
+            for cell in self.cells_matching(cell_pattern, hierarchical, None) {
+                let pins: Vec<String> = if registers.contains(cell) {
                     ["C", "CE", "D", "Q", "R", "S", "CLR", "PRE"]
                         .iter()
                         .map(|p| (*p).to_owned())
                         .collect()
-                } else if let Some(instance) = self.design.instance(&cell) {
+                } else if let Some(instance) = self.design.instance(cell) {
                     let mut names: Vec<String> =
                         instance.pins.iter().map(|(p, _)| p.clone()).collect();
                     // A library cell's unconnected pins are not listed; one
@@ -3672,19 +3685,13 @@ fn manager_clock(instance: &XdcInstance, pin: &str, input: f64) -> Option<(f64, 
 }
 
 fn name_matches(pattern: &str, name: &str, hierarchical: bool) -> bool {
-    let pattern: Vec<&str> = pattern.split('/').collect();
-    let levels: Vec<&str> = name.split('/').collect();
-    if levels.len() < pattern.len() {
-        return false;
+    let mut levels = name.rsplit('/');
+    for glob in pattern.rsplit('/') {
+        if !levels.next().is_some_and(|level| matches_glob(glob, level)) {
+            return false;
+        }
     }
-    if !hierarchical && levels.len() != pattern.len() {
-        return false;
-    }
-    let tail = &levels[levels.len() - pattern.len()..];
-    pattern
-        .iter()
-        .zip(tail)
-        .all(|(glob, level)| matches_glob(glob, level))
+    hierarchical || levels.next().is_none()
 }
 
 fn list_value(args: &[Value]) -> Value {
@@ -3788,24 +3795,35 @@ fn filter_any(expression: &str, object: &Object, design: &XdcDesign) -> Result<b
     Ok(false)
 }
 
+fn split_filter_term(term: &str) -> Option<(&str, &str, &str)> {
+    ["=~", "!~", "==", "!="].iter().find_map(|op| {
+        term.split_once(op)
+            .map(|(k, v)| (k.trim(), *op, v.trim().trim_matches('"')))
+    })
+}
+
+fn compare_property(actual: &str, operator: &str, value: &str) -> bool {
+    match operator {
+        "==" => actual == value,
+        "!=" => actual != value,
+        "=~" => matches_glob(value, actual),
+        _ => !matches_glob(value, actual),
+    }
+}
+
 fn filter_term(term: &str, object: &Object, design: &XdcDesign) -> Result<bool, String> {
-    let (key, operator, value) = ["=~", "!~", "==", "!="]
-        .iter()
-        .find_map(|op| {
-            term.split_once(op)
-                .map(|(k, v)| (k.trim(), *op, v.trim().trim_matches('"')))
-        })
-        .ok_or_else(|| format!("the filter `{term}` is not read here"))?;
+    let (key, operator, value) =
+        split_filter_term(term).ok_or_else(|| format!("the filter `{term}` is not read here"))?;
     let actual = match key {
-        "NAME" => object.name.clone(),
+        "NAME" => object.name.as_str(),
         "DIRECTION" => {
             let Some((port, _)) = design.port_of_bit(&object.name) else {
                 return Err(format!("the filter `{term}` is read only for a port"));
             };
             match port.dir {
-                PortDir::In => "IN".to_owned(),
-                PortDir::Out => "OUT".to_owned(),
-                PortDir::InOut => "INOUT".to_owned(),
+                PortDir::In => "IN",
+                PortDir::Out => "OUT",
+                PortDir::InOut => "INOUT",
             }
         }
         "REF_NAME" => {
@@ -3815,16 +3833,11 @@ fn filter_term(term: &str, object: &Object, design: &XdcDesign) -> Result<bool, 
                      register's cell is"
                 ));
             };
-            instance.module.clone()
+            instance.module.as_str()
         }
         _ => return Err(format!("the filter `{term}` is not read here")),
     };
-    Ok(match operator {
-        "==" => actual == value,
-        "!=" => actual != value,
-        "=~" => matches_glob(value, &actual),
-        _ => !matches_glob(value, &actual),
-    })
+    Ok(compare_property(actual, operator, value))
 }
 
 /// A value of `expr`.
@@ -5108,10 +5121,40 @@ mod tests {
         }
     }
 
+    #[test]
+    fn cell_filters_use_full_names_and_keep_pattern_order_within_a_scope() {
+        let design = large(2, 1);
+        for (term, expected) in [
+            ("NAME =~ b1/u_*", vec!["b1/u_xing", "b1/u_core"]),
+            ("NAME !~ */u_core", vec!["b1/u_xing"]),
+            ("NAME == \"b1/u_core\"", vec!["b1/u_core"]),
+            ("NAME != b1/u_xing", vec!["b1/u_core"]),
+            ("NAME == b0/u_xing", vec![]),
+        ] {
+            for suffix in ["", " && NAME =~ *"] {
+                let text = format!(
+                    "current_instance b1\n\
+                     set_property KEEP_HIERARCHY true [get_cells -filter {{{term}{suffix}}} u_xing u_*]\n"
+                );
+                let mut map = SourceMap::new();
+                let file = map.add("t.xdc", text.as_str()).unwrap();
+                let mut diags = Diagnostics::new();
+                let reading = read_xdc(&text, file, &design, &mut diags);
+                assert!(!diags.has_errors(), "{}", diags.render(&map));
+                let names: Vec<_> = reading
+                    .keep_hierarchy
+                    .iter()
+                    .map(|(n, _)| n.as_str())
+                    .collect();
+                assert_eq!(names, expected, "{term}{suffix}");
+            }
+        }
+    }
+
     /// **A query over every cell of a large design is read in time linear
-    /// in the design.** `get_cells -hier -filter {NAME =~ ...}` answers with
-    /// every cell and then filters, and each cell found was looked for among
-    /// those found before it: four times the registers took seventeen times
+    /// in the design.** `get_cells -hier -filter {NAME =~ ...}` used to find
+    /// every cell and then filter, looking for each cell among those found
+    /// before it. Four times the registers took seventeen times
     /// as long (0.29 s at 19,328 and 4.9 s at 76,928, measured on this test
     /// before the fix), and a full design with such lines did not get past
     /// its constraints in minutes.
