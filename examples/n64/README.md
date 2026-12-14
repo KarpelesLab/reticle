@@ -12,8 +12,7 @@ remains open. Scan-out is unfiltered by default.
 Set `VI_FILTER` on `n64_console` or `n64_core` for the optional horizontal filter.
 Set `VI_READ_AHEAD=1` to overlap two ordered video reads. On a missed
 deadline `vi_late` pulses, the previous complete row repeats and outstanding
-replies drain before the next fetch. Save-state builds keep the single-burst
-fetcher. See [`docs/n64.md`](../../docs/n64.md) for the design plan.
+replies drain before the next fetch. See [`docs/n64.md`](../../docs/n64.md) for the design plan.
 
 **There is no game here and there will not be one.** Every commercial
 N64 cartridge is copyrighted. So is the boot ROM in the console's PIF
@@ -184,8 +183,7 @@ They can be enabled independently.
 | `L2 = 1` | Serve repeated instruction and data refills from [64 KiB and 32 KiB of block RAM](L2.md). Writes from any client invalidate overlapping lines. |
 | `BUFFER_LINES = 1` | After a writeback wins arbitration, accept one CPU word per clock into a [line buffer](../../ip/memory/n64_rdram/README.md#buffered-line-writes) while the port sends its halfwords. |
 
-The last two options require `CACHE = 1` and are omitted with
-`SS_ENABLE = 1`. Bounded arbitration adds two bits to the save vector.
+The last two options require `CACHE = 1`. Bounded arbitration adds two bits to the save vector.
 The processor's own cache sizes and the software rules for DMA are
 unchanged. The cartridge cache described below is independent.
 
@@ -209,7 +207,9 @@ devices. A host must store three parts together.
 
 1. With the loader idle, assert `pause` on an edge where `ss_idle` is high.
    Keep it asserted through the transfer. This avoids outstanding controller
-   responses. A cached SD cartridge must finish its current transfer and
+   responses. The CPU writeback buffer and VI read-ahead must drain.
+   The L2 contains only clean data and starts cold after resume.
+   A cached SD cartridge must finish its current transfer and
    waits to prefetch again until the console runs.
 2. Hold each on-chip address and selector through one rising edge before
    sampling `ss_mem_rd`. Set `SS_SYNC=1` to reuse the registered read ports
@@ -223,6 +223,13 @@ devices. A host must store three parts together.
    Read back the last word after a restore to drain prior writes on the
    same port before releasing the CPU.
 4. Release `pause` with both write strobes and the request low.
+
+A serial host can use the registers themselves as a shift register when
+all the cores are present. Shift only the fields below `SS_GLUE`, hold
+`ss_we` high under `pause` and keep the 46 glue bits separate. Those
+bits include reset, loader state and padded clocks. Suppress external
+audio, video and debug output during the shift. Reload all registers
+before releasing the machine. A partial restore requires a cold boot.
 
 [Simulation tests](../../tests/n64_savestate.rs) cover a fresh console
 resuming an in-flight divide, a dirty cache line, an uncached load from

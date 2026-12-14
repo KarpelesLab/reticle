@@ -124,8 +124,8 @@ module n64_vi #(
     // The coverage-reading post-filter. Zero (the default) leaves the
     // block byte-identical to the unfiltered one; see the header.
     parameter FILTER = 0,
-    // Overlap two ordered read bursts. The save vector describes the
-    // single-burst fetcher, so save-state builds keep that fetcher.
+    // Overlap two ordered read bursts. Take a snapshot only after
+    // both replies finish, when ss_idle is high.
     parameter READ_AHEAD = 0,
     // Use clocked snapshot reads for the large on-chip RAMs.
     parameter SS_SYNC = 0
@@ -191,7 +191,8 @@ module n64_vi #(
     input  wire [10:0]  ss_lbuf_addr,
     input  wire         ss_lbuf_we,
     input  wire [23:0]  ss_lbuf_wd,
-    output wire [23:0]  ss_lbuf_rd
+    output wire [23:0]  ss_lbuf_rd,
+    output wire        ss_idle
 );
     // ------------------------------------------------------------------
     // Save-state. `ss_load` is the one gate: set only when SS_ENABLE is
@@ -322,12 +323,15 @@ module n64_vi #(
     // In read-ahead mode wa and left advance on command acceptance.
     // Count accepted bursts even on a line boundary. A late reply
     // must drain before F_DATA can write a subsequent row.
-    localparam STREAM = (READ_AHEAD != 0) && (SS_ENABLE == 0);
+    localparam STREAM = READ_AHEAD != 0;
     reg [1:0] pending;
+    assign ss_idle = !STREAM || pending == 0;
     assign cmd_valid = STREAM ? (fs == F_DATA && left != 0 && pending < 2'd2)
                               : (fs == F_CMD);
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n)
+            pending <= 2'd0;
+        else if (ss_load)
             pending <= 2'd0;
         else if (STREAM) begin
             case ({cmd_valid && cmd_ready, rd_valid && rd_last})

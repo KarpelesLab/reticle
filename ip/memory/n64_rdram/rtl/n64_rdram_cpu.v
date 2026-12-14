@@ -102,7 +102,9 @@ module n64_rdram_cpu #(
     // of that response rd_data holds the high half and rd_lo the low
     // half. Ordinary RDRAM ports leave PAIR_READS off.
     input  wire        rd_pair,
-    input  wire [15:0] rd_lo
+    input  wire [15:0] rd_lo,
+    // No response, posted data or repeat between halves to preserve.
+    output wire        ss_idle
 );
     localparam [2:0] S_IDLE = 3'd0,   // waiting for a request
                      S_CMD  = 3'd1,   // the command is offered
@@ -147,6 +149,7 @@ module n64_rdram_cpu #(
     reg [35:0] line [0:7];
     reg [3:0] captured;
     reg [3:0] beat;
+    assign ss_idle = state == S_IDLE && !rep_pair && !used_q && !over_q;
     wire posting = (BUFFER_LINES != 0) && (state == S_POST);
     wire capture = posting && (captured <= {1'b0, left});
     wire [35:0] buffered = line[beat[3:1]];

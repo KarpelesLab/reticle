@@ -115,10 +115,10 @@ module n64_console #(
     // Limit non-urgent grants ahead of the CPU (1..3), or use fixed priority.
     parameter CPU_BYPASS       = 0,
     // A second level for cache refills and a line writeback buffer.
-    // Both are omitted with CACHE off or save states enabled.
+    // Both are omitted with CACHE off.
     parameter L2               = 0,
     parameter BUFFER_LINES     = 0,
-    // Enable two outstanding reads for the VI (without save states).
+    // Enable two outstanding reads for the VI.
     parameter VI_READ_AHEAD    = 0,
     // Use clocked snapshot reads for the large on-chip RAMs.
     parameter SS_SYNC = 0

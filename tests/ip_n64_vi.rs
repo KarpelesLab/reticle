@@ -1206,7 +1206,10 @@ fn read_ahead_drains_late_bursts_before_the_next_row() {
     let design = n64_bench::elaborate_top(
         &n64_bench::package("ip/video/n64_vi"),
         "n64_vi",
-        &[("READ_AHEAD", "1".to_owned())],
+        &[
+            ("READ_AHEAD", "1".to_owned()),
+            ("SS_ENABLE", "1".to_owned()),
+        ],
     );
     let mode = FMode {
         origin: 0x20006,
@@ -1251,6 +1254,7 @@ fn read_ahead_drains_late_bursts_before_the_next_row() {
             assert!(reads.len() <= 2);
         }
         vi.sim.step();
+        assert_eq!(vi.get("ss_idle"), u64::from(reads.is_empty()));
         missed += vi.get("late");
         if vi.get("vid_valid") == 1 {
             pixels

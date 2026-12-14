@@ -60,8 +60,9 @@ outstanding replies before writing the next row, so a late tail cannot appear
 at the left edge of that row. Before the first complete row, buffer contents
 are unspecified.
 
-With `SS_ENABLE=1` the fetcher always uses the original one-burst protocol
-to keep the snapshot format unchanged.
+With `READ_AHEAD=1` and `SS_ENABLE=1`, wait for `ss_idle` before freezing
+the fetcher. Both replies must have returned. The pending count is then
+zero and the snapshot has the same width in either mode.
 
 ## The registers
 

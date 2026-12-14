@@ -231,10 +231,10 @@ module n64_core #(
     // Limit non-urgent grants ahead of the CPU (1..3), or use fixed priority.
     parameter CPU_BYPASS       = 0,
     // A second level for cache refills and a line writeback buffer.
-    // Both are omitted with CACHE off or save states enabled.
+    // Both are omitted with CACHE off.
     parameter L2               = 0,
     parameter BUFFER_LINES     = 0,
-    // Enable two outstanding reads for the VI (without save states).
+    // Enable two outstanding reads for the VI.
     parameter VI_READ_AHEAD    = 0,
     // Use clocked snapshot reads for the large on-chip RAMs.
     parameter SS_SYNC = 0
@@ -950,14 +950,15 @@ module n64_core #(
     wire        u_rd_pair;
     wire [15:0] u_rd_lo;
     wire        l2_hit, l2_miss;
-    localparam FAST_RAM = (CACHE != 0) && (SS_ENABLE == 0);
+    localparam FAST_RAM = CACHE != 0;
+    wire ram_idle, vi_idle;
 
     n64_rdram_cpu #(
         .BUFFER_LINES(FAST_RAM ? BUFFER_LINES : 0),
         .PAIR_READS(FAST_RAM && L2 != 0)
     ) ram (
         .clk(clk), .rst_n(core_rst_n),
-        .req(bus_req && sel_ram), .we(bus_we), .addr(bus_addr[25:2]),
+        .ss_idle(ram_idle), .req(bus_req && sel_ram && !ss_frozen), .we(bus_we), .addr(bus_addr[25:2]),
         .len(bus_len),
         .be(bus_be), .wdata(bus_wdata), .ready(ram_ready), .rdata(ram_rdata),
         .over(over_range),
@@ -988,8 +989,13 @@ module n64_core #(
                              | ({4{writes[P_PI]}}  & p_cmd_len)
                              | ({4{writes[P_SP]}}  & s_cmd_len_sp)
                              | ({4{writes[P_DP]}}  & d_cmd_len);
+        // L2 has only clean copies. Discard them on every snapshot
+        // before a restored main memory can be read. Register the
+        // request so a combinational pause cannot glitch reset.
+        reg flush;
+        always @(posedge clk) flush <= ss_frozen;
         n64_l2 #(.EXPANSION(EXPANSION)) l2 (
-            .clk(clk), .rst_n(core_rst_n),
+            .clk(clk), .rst_n(core_rst_n && (!ss_on || !flush)),
             .cmd_valid(u_cmd_valid), .cmd_ready(u_cmd_ready), .cmd_we(u_cmd_we),
             .cmd_addr(u_cmd_addr), .cmd_len(u_cmd_len),
             .rd_valid(u_rd_valid), .rd_data(u_rd_data), .rd_last(u_rd_last),
@@ -1170,7 +1176,7 @@ module n64_core #(
 
     n64_vi #(.SS_SYNC(SS_SYNC), .SS_ENABLE(SS_ENABLE), .FILTER(VI_FILTER), .READ_AHEAD(VI_READ_AHEAD)) vi (
         .clk(clk), .rst_n(core_rst_n), .vclk_en(vclk_en),
-        .ss_o(vi_ss_o), .ss_i(vi_ss_i), .ss_we(core_we),
+        .ss_idle(vi_idle), .ss_o(vi_ss_o), .ss_i(vi_ss_i), .ss_we(core_we),
         .ss_lbuf_addr(ss_mem_addr[10:0]), .ss_lbuf_we(ss_we_lbuf),
         .ss_lbuf_wd(ss_wd_g[23:0]), .ss_lbuf_rd(vi_lbuf_rd),
         .reg_req(bus_req && sel_vi), .reg_we(bus_we), .reg_addr(bus_addr[19:2]),
@@ -1515,7 +1521,7 @@ module n64_core #(
     // ------------------------------------------------------------------
     n64_boot #(.BOOT_FILE(BOOT_FILE)) boot (
         .clk(clk), .rst_n(core_rst_n),
-        .req(bus_req && sel_boot), .we(bus_we), .addr(bus_addr[10:2]),
+        .req(bus_req && sel_boot && !ss_frozen), .we(bus_we), .addr(bus_addr[10:2]),
         .wdata(bus_wdata), .ready(boot_ready), .rdata(boot_rdata),
         .tv_type(tv_type), .cic_seed(cic_seed), .boot_ipl3(boot_ipl3),
         .rom_lock(rom_lock)
@@ -1546,8 +1552,10 @@ module n64_core #(
     // ------------------------------------------------------------------
     // The SDRAM's three ports.
     // ------------------------------------------------------------------
-    assign m_cmd_ready = s_cmd_ready[0];
-    assign m_wr_ready  = s_wr_ready[0];
+    // A serial restore can drive intermediate values through the
+    // arbiter. Count only handshakes that reach the external controller.
+    assign m_cmd_ready = s_cmd_ready[0] && !ss_frozen;
+    assign m_wr_ready  = s_wr_ready[0] && !ss_frozen;
     assign m_rd_valid  = s_rd_valid[0];
     assign m_rd_data   = s_rd_data[15:0];
     assign m_rd_last   = s_rd_last[0];
@@ -1609,7 +1617,7 @@ module n64_core #(
     wire quiet_ram = reads_pending == 0 && !write_pending && !rom_pending &&
                      !m_cmd_valid && !m_wr_valid && !k_cmd_valid && !k_wr_valid;
     assign ss_idle = ss_on && core_rst_n && !hold && quiet_ram && cart_idle &&
-                     !cart_req && !bus_req && ld_state == 0 && !ld_valid;
+                     !cart_req && !bus_req && ram_idle && vi_idle && ld_state == 0 && !ld_valid;
 
     localparam [22:0] MAIN_WORDS = EXPANSION != 0 ? 23'h400000 : 23'h200000;
     localparam [22:0] SAVE_WORDS = EXPANSION != 0 ? 23'h600000 : 23'h300000;

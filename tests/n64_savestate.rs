@@ -477,6 +477,9 @@ fn a_cached_loop_resumes_mid_divide_on_a_fresh_console() {
             ("CACHE", "1".to_owned()),
             ("FPU", "1".to_owned()),
             ("CPU_BYPASS", "2".to_owned()),
+            ("L2", "1".to_owned()),
+            ("BUFFER_LINES", "1".to_owned()),
+            ("VI_READ_AHEAD", "1".to_owned()),
         ],
     );
     let body = "
@@ -518,6 +521,8 @@ again:  sw    t1, 0(t0)
     }
     assert_eq!(source.traps, 0);
     assert_ne!(source.rdram_word(0x1ffc), 0x1234_567a);
+    let idle = source.core_net("ss_idle");
+    assert_eq!(source.get(idle), 1);
     source.input("pause", 1);
     let (vector, images) = save(&mut source, &p);
     assert_eq!(vector.width(), 11174);
@@ -529,6 +534,31 @@ again:  sw    t1, 0(t0)
     );
     assert_eq!(images[14][2047].slice(63, 32).to_u64(), Some(0x1234_567a));
     assert_eq!(images[13][2].to_u64(), Some(0x3f80_0000));
+    // A narrow host shifts a byte at a time through the real registers
+    // while keeping the reset and loader fields out of the chain. The
+    // intermediate values must never start memory traffic or mutate RAM.
+    let glue = vector.slice(11173, 11128);
+    source.input("ss_we", 1);
+    let commands = source.core_net("s_cmd_valid");
+    let writes = source.core_net("s_wr_valid");
+    for i in 0..1391 {
+        let current = source.sim.get(p.ss_o);
+        let byte = current.slice(7, 0);
+        assert_eq!(byte, vector.slice(i * 8 + 7, i * 8));
+        let rotated = glue.concat(&byte).concat(&current.slice(11127, 8));
+        source.sim.set(p.ss_i, rotated);
+        source.sim.step();
+        assert_eq!(source.get(commands), 0);
+        assert_eq!(source.get(writes), 0);
+    }
+    source.input("ss_we", 0);
+    let (after, ram) = save(&mut source, &p);
+    assert_eq!(after, vector);
+    for (sel, (a, b)) in ram.iter().zip(&images).enumerate() {
+        for (addr, (actual, want)) in a.iter().zip(b).enumerate() {
+            assert_eq!(actual, want, "shift changed bank {sel} word {addr}");
+        }
+    }
     source.input("pause", 0);
     let expected = record(&mut source, &p, 600, true);
     let wrote = |reg: u64, data: u64| {
