@@ -38,6 +38,7 @@ XBUS failures in that run. The new connection has simulation coverage.
 ```text
 examples/n64/
   reticle.proj          console sources and IP dependencies, including the optional SD host
+  rtl/n64_l2.v          optional second level for CPU cache refills (see L2.md)
   rtl/n64_core.v        the console without its SDRAM controller: the map, the clock, the reset
   rtl/n64_cart.v        the cartridge bus's devices: a ROM image in SDRAM, and IS-Viewer
   rtl/n64_cart_sd.v     the same cartridge bus with the ROM streamed off an SD card (ROM_SOURCE = 1 or 2)
@@ -168,6 +169,28 @@ real part's clock, which is the rate the VR4300 manual gives for it.
 Software that times itself by `Count` sees real time and a slow
 processor, not a slow clock. `COUNT_NUM` and `COUNT_DEN` are the ratio,
 for a board whose clock is something else.
+
+### CPU memory options
+
+These parameters on `n64_console` and `n64_core` default to zero.
+They can be enabled independently.
+
+| Parameter | Effect |
+| --- | --- |
+| `CPU_BYPASS = 1..3` | Bound how many RDP, RSP, PI or SI requests can go ahead of a waiting CPU. VI and AI retain priority. Select the next owner while the current request finishes. |
+| `L2 = 1` | Serve repeated instruction and data refills from [64 KiB and 32 KiB of block RAM](L2.md). Writes from any client invalidate overlapping lines. |
+| `BUFFER_LINES = 1` | After a writeback wins arbitration, accept one CPU word per clock into a [line buffer](../../ip/memory/n64_rdram/README.md#buffered-line-writes) while the port sends its halfwords. |
+
+The last two options require `CACHE = 1` and are omitted with
+`SS_ENABLE = 1`. Bounded arbitration adds two bits to the save vector.
+The processor's own cache sizes and the software rules for DMA are
+unchanged. The cartridge cache described below is independent.
+
+In [the console test](../../tests/n64_console.rs),
+`refills_observe_writebacks_uncached_aliases_and_pi_dma` runs with
+all three options enabled. A program drops its L1 copy to force an L2
+hit, then checks the next refill after a dirty writeback, an uncached
+store and a PI transfer to the same address.
 
 ### The SDRAM, and loading a ROM into it
 
@@ -1314,7 +1337,7 @@ registered and folded into one pin, so that no pinout decides the
 answer. From this directory:
 
 ```sh
-reticle fpga rtl/n64_timing.v rtl/n64_console.v rtl/n64_core.v \
+reticle fpga rtl/n64_timing.v rtl/n64_console.v rtl/n64_core.v rtl/n64_l2.v \
     rtl/n64_cart.v rtl/n64_boot.v ../../ip/cpu/vr4300/rtl/*.v \
     ../../ip/cpu/n64_rsp/rtl/*.v \
     ../../ip/memory/n64_rdram/rtl/*.v ../../ip/bus/n64_mi/rtl/n64_mi.v \

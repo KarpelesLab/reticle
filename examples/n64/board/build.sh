@@ -19,7 +19,7 @@ case "$reticle" in
     */*) reticle=$PWD/$reticle ;;
 esac
 cd "$(dirname "$0")/.."
-sources=(rtl/n64_bringup_xc7.v rtl/n64_bringup.v rtl/n64_console.v rtl/n64_core.v
+sources=(rtl/n64_bringup_xc7.v rtl/n64_bringup.v rtl/n64_console.v rtl/n64_core.v rtl/n64_l2.v
          rtl/n64_boot.v rtl/n64_cart.v)
 for pkg in cpu/vr4300 cpu/n64_rsp video/n64_rdp video/n64_vi memory/n64_rdram \
            audio/n64_ai bus/n64_mi bus/n64_pi bus/n64_si; do

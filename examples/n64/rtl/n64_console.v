@@ -113,7 +113,11 @@ module n64_console #(
     // Pass the optional horizontal coverage filter through to the VI.
     parameter VI_FILTER        = 0,
     // Limit non-urgent grants ahead of the CPU (1..3), or use fixed priority.
-    parameter CPU_BYPASS      = 0
+    parameter CPU_BYPASS       = 0,
+    // A second level for cache refills and a line writeback buffer.
+    // Both are omitted with CACHE off or save states enabled.
+    parameter L2               = 0,
+    parameter BUFFER_LINES     = 0
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -276,6 +280,7 @@ module n64_console #(
     n64_core #(
         .BOOT_FILE(BOOT_FILE), .EXPANSION(EXPANSION),
         .CPU_BYPASS(CPU_BYPASS),
+        .L2(L2), .BUFFER_LINES(BUFFER_LINES),
         .COUNT_NUM(COUNT_NUM), .COUNT_DEN(COUNT_DEN),
         .VCLK_NUM(VCLK_NUM), .VCLK_DEN(VCLK_DEN), .RSP_STUB(RSP_STUB),
         .FPU(FPU), .RSP(RSP), .CACHE(CACHE), .RDP(RDP), .SS_ENABLE(SS_ENABLE),

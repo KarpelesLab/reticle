@@ -229,7 +229,11 @@ module n64_core #(
     parameter SAVE_KIB         = 0,
     parameter FLASH_KIB        = 0,
     // Limit non-urgent grants ahead of the CPU (1..3), or use fixed priority.
-    parameter CPU_BYPASS      = 0
+    parameter CPU_BYPASS       = 0,
+    // A second level for cache refills and a line writeback buffer.
+    // Both are omitted with CACHE off or save states enabled.
+    parameter L2               = 0,
+    parameter BUFFER_LINES     = 0
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -908,7 +912,15 @@ module n64_core #(
         .over_range(over_range)
     );
 
-    n64_rdram_cpu ram (
+    wire        u_cmd_valid, u_cmd_ready, u_cmd_we;
+    wire [21:0] u_cmd_addr;
+    wire [3:0]  u_cmd_len;
+    wire        u_rd_valid, u_rd_last;
+    wire [17:0] u_rd_data;
+    wire        l2_hit, l2_miss;
+    localparam FAST_RAM = (CACHE != 0) && (SS_ENABLE == 0);
+
+    n64_rdram_cpu #(.BUFFER_LINES(FAST_RAM ? BUFFER_LINES : 0)) ram (
         .clk(clk), .rst_n(core_rst_n),
         .req(bus_req && sel_ram), .we(bus_we), .addr(bus_addr[25:2]),
         .len(bus_len),
@@ -917,13 +929,55 @@ module n64_core #(
         // MI's repeat mode is armed in `n64_mi` and done here.
         .dword(bus_size == 2'd3), .rep(mi_rep), .rep_count(mi_rep_count),
         .rep_used(mi_rep_used),
-        .cmd_valid(c_cmd_valid), .cmd_ready(r_cmd_ready[P_CPU]), .cmd_we(c_cmd_we),
-        .cmd_addr(c_cmd_addr), .cmd_len(c_cmd_len),
+        .cmd_valid(u_cmd_valid), .cmd_ready(u_cmd_ready), .cmd_we(u_cmd_we),
+        .cmd_addr(u_cmd_addr), .cmd_len(u_cmd_len),
         .wr_valid(c_wr_valid), .wr_ready(r_wr_ready[P_CPU]),
         .wr_data(c_wr_data), .wr_be(c_wr_be),
-        .rd_valid(r_rd_valid[P_CPU]), .rd_data(r_rd_data[P_CPU * 18 +: 18]),
-        .rd_last(r_rd_last[P_CPU])
+        .rd_valid(u_rd_valid), .rd_data(u_rd_data),
+        .rd_last(u_rd_last)
     );
+
+    // The grant is one-hot. Invalidate at this ordering point, before
+    // any write data is transferred. Include the CPU itself so uncached
+    // aliases, explicit writebacks and MI repeats invalidate both banks.
+    generate
+    if (FAST_RAM && L2 != 0) begin : g_l2
+        wire [NP-1:0] writes = r_cmd_valid & r_cmd_ready & r_cmd_we;
+        wire [21:0] snoop_addr = ({22{writes[P_CPU]}} & c_cmd_addr)
+                               | ({22{writes[P_SI]}}  & q_cmd_addr)
+                               | ({22{writes[P_PI]}}  & p_cmd_addr)
+                               | ({22{writes[P_SP]}}  & s_cmd_addr_sp)
+                               | ({22{writes[P_DP]}}  & d_cmd_addr);
+        wire [3:0] snoop_len = ({4{writes[P_CPU]}} & c_cmd_len)
+                             | ({4{writes[P_SI]}}  & q_cmd_len)
+                             | ({4{writes[P_PI]}}  & p_cmd_len)
+                             | ({4{writes[P_SP]}}  & s_cmd_len_sp)
+                             | ({4{writes[P_DP]}}  & d_cmd_len);
+        n64_l2 #(.EXPANSION(EXPANSION)) l2 (
+            .clk(clk), .rst_n(core_rst_n),
+            .cmd_valid(u_cmd_valid), .cmd_ready(u_cmd_ready), .cmd_we(u_cmd_we),
+            .cmd_addr(u_cmd_addr), .cmd_len(u_cmd_len),
+            .rd_valid(u_rd_valid), .rd_data(u_rd_data), .rd_last(u_rd_last),
+            .m_cmd_valid(c_cmd_valid), .m_cmd_ready(r_cmd_ready[P_CPU]), .m_cmd_we(c_cmd_we),
+            .m_cmd_addr(c_cmd_addr), .m_cmd_len(c_cmd_len),
+            .m_rd_valid(r_rd_valid[P_CPU]), .m_rd_data(r_rd_data[P_CPU * 18 +: 18]),
+            .m_rd_last(r_rd_last[P_CPU]),
+            .snoop_valid(|writes), .snoop_addr(snoop_addr), .snoop_len(snoop_len),
+            .hit(l2_hit), .miss(l2_miss)
+        );
+    end else begin : g_direct
+        assign c_cmd_valid = u_cmd_valid;
+        assign c_cmd_we    = u_cmd_we;
+        assign c_cmd_addr  = u_cmd_addr;
+        assign c_cmd_len   = u_cmd_len;
+        assign u_cmd_ready = r_cmd_ready[P_CPU];
+        assign u_rd_valid  = r_rd_valid[P_CPU];
+        assign u_rd_data   = r_rd_data[P_CPU * 18 +: 18];
+        assign u_rd_last   = r_rd_last[P_CPU];
+        assign l2_hit      = 1'b0;
+        assign l2_miss     = 1'b0;
+    end
+    endgenerate
 
     // ------------------------------------------------------------------
     // MI

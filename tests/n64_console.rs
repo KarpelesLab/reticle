@@ -122,11 +122,7 @@ fn design_filter() -> &'static Design {
     })
 }
 
-/// A console built with one or more of `n64_si`'s optional joybus
-/// devices turned on (`PAD2`, `EEPROM`, `RTC`, `CPAK`), every other
-/// parameter [`core_design`]`(true)`'s. The default console leaves all
-/// four off, so these are the only designs here whose SI answers on a
-/// channel other than controller 0, or with an accessory.
+/// A cached console with additional parameters for the feature under test.
 fn feature_console(extra: &[(&str, &str)]) -> Design {
     let mut params: Vec<(&str, String)> = vec![
         ("EXPANSION", "1".to_owned()),
@@ -760,6 +756,83 @@ fn the_caches_hold_a_store_until_it_is_written_back() {
     );
 }
 
+/// Warm the second level, then change its backing data by three paths.
+/// The program explicitly drops L1 lines so stale copies below L1 show.
+#[test]
+fn refills_observe_writebacks_uncached_aliases_and_pi_dma() {
+    if !example() {
+        return;
+    }
+    let design = feature_console(&[("CPU_BYPASS", "2"), ("L2", "1"), ("BUFFER_LINES", "1")]);
+    let program = program(
+        r#"
+main:   li    s0, 0x80100000
+        li    s1, 0xA0100000
+        lw    t1, 0(s0)
+        cache 0x11, 0(s0)
+        lw    t2, 0(s0)            # a second refill should hit
+        bne   t1, t2, bad
+        nop
+
+        li    s2, 0x01234567
+        sw    s2, 0(s0)
+        cache 0x15, 0(s0)          # write back and invalidate
+        lw    t1, 0(s0)
+        bne   t1, s2, bad
+        nop
+        cache 0x11, 0(s0)
+        li    s2, 0x76543210
+        sw    s2, 0(s1)            # uncached alias
+        lw    t1, 0(s0)
+        bne   t1, s2, bad
+        nop
+        cache 0x11, 0(s0)
+
+        li    t0, PI_BASE          # copy the first 16 bytes of code
+        li    t1, 0x00100000
+        sw    t1, 0(t0)
+        li    t1, 0x10001000
+        sw    t1, 4(t0)
+        li    t1, 15
+        sw    t1, 12(t0)
+wait:   lw    t1, 16(t0)
+        andi  t1, t1, 1
+        bnez  t1, wait
+        nop
+        li    t0, 0xB0001000
+        lw    t2, 0(t0)
+        lw    t1, 0(s0)
+        bne   t1, t2, bad
+        nop
+        la    a0, yes
+        b     report
+        nop
+bad:    la    a0, no
+report: li    a1, 4
+        jal   print
+        nop
+done:   b     done
+        nop
+yes:    .ascii "PASS"
+no:     .ascii "FAIL"
+"#,
+        &[],
+    );
+    let rom = rom_image(ENTRY, &program);
+    let stub = boot_stub(u32::try_from(program.words.len() * 4).expect("small"));
+    let mut console = Console::new(&design, sdram(), &stub, &rom, Setup::default());
+    let hit = console.sim.net("n64_core.l2_hit").expect("L2 hit pulse");
+    let mut hits = 0;
+    console.run_until(90_000, "refill checks", |c| {
+        hits += c.get(hit);
+        c.text.len() >= 4
+    });
+    assert_eq!(console.text(), "PASS");
+    assert!(hits > 0, "the second refill never hit");
+    assert_eq!(console.traps, 0);
+    console.check_sdram();
+}
+
 #[test]
 fn a_console_without_the_expansion_pak_says_four_megabytes() {
     if !example() {
@@ -1213,6 +1286,8 @@ fn the_console_top_carries_the_joybus_devices_out() {
     let core = instance(&text, "n64_core #(");
     for forward in [
         ".CPU_BYPASS(CPU_BYPASS)",
+        ".L2(L2)",
+        ".BUFFER_LINES(BUFFER_LINES)",
         ".PAD2(PAD2)",
         ".EEPROM(EEPROM)",
         ".RTC(RTC)",
@@ -1448,6 +1523,7 @@ fn the_project_resolves_and_elaborates() {
             "rtl/n64_cartsave.v",
             "rtl/n64_cartflash.v",
             "rtl/n64_boot.v",
+            "rtl/n64_l2.v",
             "rtl/n64_core.v",
             "rtl/n64_console.v",
             "rtl/n64_timing.v"
@@ -1518,9 +1594,10 @@ fn the_console_top_can_select_the_optional_backends() {
 /// The files `reticle fpga` is given to build the console, relative to
 /// `examples/n64`: `fpga` takes a list of files, not a project.
 #[cfg(feature = "cli")]
-const FPGA_SOURCES: [&str; 22] = [
+const FPGA_SOURCES: [&str; 23] = [
     "rtl/n64_console.v",
     "rtl/n64_core.v",
+    "rtl/n64_l2.v",
     "rtl/n64_cart.v",
     "rtl/n64_boot.v",
     "../../ip/cpu/vr4300/rtl/vr4300_seg.v",

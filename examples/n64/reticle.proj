@@ -25,6 +25,7 @@ source rtl/n64_blkdev.v
 source rtl/n64_cartsave.v
 source rtl/n64_cartflash.v
 source rtl/n64_boot.v
+source rtl/n64_l2.v
 source rtl/n64_core.v
 source rtl/n64_console.v
 source rtl/n64_timing.v

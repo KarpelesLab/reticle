@@ -135,7 +135,7 @@ pub fn core_sources() -> Vec<(String, String)> {
     sources.extend(package("ip/video/n64_vi"));
     sources.extend(package("ip/audio/n64_ai"));
     sources.extend(package("ip/bus/n64_si"));
-    for name in ["n64_cart", "n64_boot", "n64_core"] {
+    for name in ["n64_cart", "n64_boot", "n64_l2", "n64_core"] {
         sources.push(file(&format!("examples/n64/rtl/{name}.v")));
     }
     sources
