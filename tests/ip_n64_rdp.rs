@@ -433,10 +433,14 @@ impl<'d> Rdp<'d> {
             }
         };
         self.state = next;
-        self.set("cmd_ready", u64::from(drive.0), 1);
-        self.set("wr_ready", u64::from(drive.1), 1);
-        self.set("rd_valid", u64::from(drive.2.is_some()), 1);
-        let (word, last) = drive.2.unwrap_or((0, false));
+        self.beats(drive.0, drive.1, drive.2);
+    }
+
+    fn beats(&mut self, grant: bool, take: bool, read: Option<(u32, bool)>) {
+        self.set("cmd_ready", u64::from(grant), 1);
+        self.set("wr_ready", u64::from(take), 1);
+        self.set("rd_valid", u64::from(read.is_some()), 1);
+        let (word, last) = read.unwrap_or((0, false));
         self.set("rd_data", u64::from(word), 18);
         self.set("rd_last", u64::from(last), 1);
         self.sim.step();
@@ -2753,6 +2757,39 @@ fn rgba32_uses_the_full_tile_pitch_in_both_halves() {
     }
 }
 
+fn row_pixel(i: u32) -> u32 {
+    ((i & 3) << 16) | ((i * 0x18d2) & 0xfffe) | ((i >> 2) & 1)
+}
+
+fn flat_row(base: u32, width: u32) -> Rdp<'static> {
+    let edge = u64::from(width) * 4;
+    let mut r = Rdp::new(rdp_design());
+    let op = |n: u64| n << 56;
+    let list = [
+        op(0x3f) | 2 << 51 | (u64::from(width) - 1) << 32 | u64::from(base) << 1,
+        op(0x2d) | edge << 12 | 4,
+        op(0x3c) | 15 << 37 | 31 << 32 | 15 << 24 | 7 << 21 | 7 << 18 | 3 << 6 | 3,
+        op(0x3a) | 0x80,
+        op(0x2f) | 3 << 38 | 1 << 22 | 1 << 14 | 3 << 8 | 1 << 6,
+        op(0x36) | edge << 44 | 4 << 32,
+        op(0x29),
+    ];
+    for (i, word) in list.into_iter().enumerate() {
+        for k in 0..4 {
+            r.mem.insert(
+                0x1000 + 4 * i as u32 + k,
+                (word >> (48 - 16 * k)) as u32 & 0xffff,
+            );
+        }
+    }
+    for i in 0..=width {
+        r.mem.insert(base + i, row_pixel(i));
+    }
+    r.port(false, 0, Some(0x2000));
+    r.port(false, 1, Some(0x2000 + 8 * list.len() as u32));
+    r
+}
+
 /// Blend half black over a row of distinct colours with coverage SAVE.
 /// The first piece crosses a memory row. Pause on each input beat to
 /// catch a pipeline that runs on through a gap. Only the final piece
@@ -2760,32 +2797,8 @@ fn rgba32_uses_the_full_tile_pitch_in_both_halves() {
 #[test]
 fn a_flat_blend_preserves_coverage_and_launches_on_colour_beats() {
     for pause in 0..=41 {
-        let mut r = Rdp::new(rdp_design());
-        let op = |n: u64| n << 56;
-        let list = [
-            op(0x3f) | 2 << 51 | 39 << 32 | 0x63f0,
-            op(0x2d) | 160 << 12 | 4,
-            op(0x3c) | 15 << 37 | 31 << 32 | 15 << 24 | 7 << 21 | 7 << 18 | 3 << 6 | 3,
-            op(0x3a) | 0x80,
-            op(0x2f) | 3 << 38 | 1 << 22 | 1 << 14 | 3 << 8 | 1 << 6,
-            op(0x36) | 160 << 44 | 4 << 32,
-            op(0x29),
-        ];
-        for (i, word) in list.into_iter().enumerate() {
-            for k in 0..4 {
-                r.mem.insert(
-                    0x1000 + 4 * i as u32 + k,
-                    (word >> (48 - 16 * k)) as u32 & 0xffff,
-                );
-            }
-        }
         let base = 0x31f8;
-        let pixel = |i: u32| ((i & 3) << 16) | ((i * 0x18d2) & 0xfffe) | ((i >> 2) & 1);
-        for i in 0..=40 {
-            r.mem.insert(base + i, pixel(i));
-        }
-        r.port(false, 0, Some(0x2000));
-        r.port(false, 1, Some(0x2000 + 8 * list.len() as u32));
+        let mut r = flat_row(base, 40);
         let mut paused = false;
         let mut reads = 0;
         let mut writes = 0;
@@ -2827,15 +2840,106 @@ fn a_flat_blend_preserves_coverage_and_launches_on_colour_beats() {
         // The last read is outside the covered span. Its write
         // must stay masked off.
         assert_eq!(paused, pause < 41);
-        assert_eq!(r.mem[&(base + 40)], pixel(40));
+        assert_eq!(r.mem[&(base + 40)], row_pixel(40));
         // At most 218 clocks plus one six-clock stall. Waiting
         // for the whole piece before launch costs 41 more clocks.
         assert!(r.clocks <= 224, "{} clocks", r.clocks);
         for i in 0..40 {
-            let old = pixel(i);
+            let old = row_pixel(i);
             let expected = (old & 0x3_0001) | ((old & 0xf7bc) >> 1);
             assert_eq!(r.mem[&(base + i)], expected, "pixel {i} pause {pause}");
         }
+    }
+}
+
+/// Return each new piece before, during or after the preceding write.
+/// The ordinary responder serialises bursts and cannot catch overwriting
+/// an output held under backpressure, or using a colour before it arrives.
+#[test]
+fn a_flat_blend_can_read_and_write_at_independent_rates() {
+    let base = 0x3200;
+    for (grant, start, input, output) in [
+        (1, 0, 1, 1),
+        (24, 0, 1, 1),
+        (1, 25, 1, 1),
+        (3, 4, 2, 3),
+        (2, 1, 4, 1),
+        (2, 2, 1, 4),
+    ] {
+        let mut r = flat_row(base, 64);
+        // Let the ordinary responder fetch the list and first piece.
+        for _ in 0..200 {
+            if matches!(r.state, RamState::Granted) && r.get("cmd_addr") >= u64::from(base) {
+                break;
+            }
+            r.clock();
+        }
+        assert_eq!(r.get("cmd_addr"), u64::from(base));
+        r.clock();
+        // Each subsequent full piece is requested before its predecessor's write.
+        for piece in 1..4 {
+            for _ in 0..100 {
+                if matches!(r.state, RamState::Granted) {
+                    break;
+                }
+                r.clock();
+            }
+            let next = base + piece * 16;
+            assert!(matches!(r.state, RamState::Granted));
+            assert_eq!(r.get("cmd_we"), 0);
+            assert_eq!(r.get("cmd_addr"), u64::from(next));
+            assert_eq!(r.get("cmd_len"), 15);
+            assert_eq!(r.get("cmd_nine"), 0);
+            r.clock();
+            r.state = RamState::Idle;
+            let mut sent = 0;
+            let mut taken = 0;
+            for t in 0..128 {
+                if t <= grant {
+                    assert_eq!(r.get("cmd_valid"), 1);
+                    assert_eq!(r.get("cmd_we"), 1);
+                    assert_eq!(r.get("cmd_addr"), u64::from(next - 16));
+                    assert_eq!(r.get("cmd_len"), 15);
+                    assert_eq!(r.get("cmd_nine"), 0);
+                }
+                let data = if sent < 16 && t >= start && (t - start) % input == 0 {
+                    let colour = r.mem[&(next + sent)] & 0xffff;
+                    sent += 1;
+                    Some((colour, sent == 16))
+                } else {
+                    None
+                };
+                let take = t > grant && taken < 16 && (t - grant - 1) % output == 0;
+                if t > grant && taken < 16 {
+                    assert_eq!(r.get("wr_valid"), 1);
+                    assert_eq!(r.get("wr_be"), 3);
+                    let addr = next - 16 + taken;
+                    let old = r.mem[&addr];
+                    let word = r.get("wr_data") as u32 & 0xffff;
+                    assert_eq!(
+                        word,
+                        (old & 1) | ((old & 0xf7bc) >> 1),
+                        "output {addr:x} at {t}"
+                    );
+                    if take {
+                        r.mem.insert(addr, (old & 0x3_0000) | word);
+                        taken += 1;
+                    }
+                }
+                r.beats(t == grant, take, data);
+                if sent == 16 && taken == 16 {
+                    break;
+                }
+            }
+            assert_eq!((sent, taken), (16, 16));
+        }
+        assert!(r.settle(200));
+        assert_eq!(r.get("irq"), 1);
+        for i in 0..64 {
+            let old = row_pixel(i);
+            assert_eq!(r.mem[&(base + i)], (old & 0x3_0001) | ((old & 0xf7bc) >> 1));
+        }
+        assert_eq!(r.mem[&(base + 64)], row_pixel(64));
     }
 }
 

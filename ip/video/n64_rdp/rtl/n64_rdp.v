@@ -746,6 +746,9 @@ module n64_rdp #(
     localparam [4:0] S_MORE  = 5'd25;
     localparam [4:0] S_FDROP = 5'd26;
     localparam [4:0] S_CANCEL = 5'd27;
+    localparam [4:0] S_AHEAD = 5'd28;
+    localparam [4:0] S_SEND  = 5'd29;
+    localparam [4:0] S_PAIR  = 5'd30;
 
     reg [4:0] state;
 
@@ -1553,7 +1556,13 @@ module n64_rdp #(
     // texture taps, ghost pixels or second passes can slow the launch.
     wire        stream = p_rect && om_cyc == 2'd0 && img_size == 2'd2
                        && !tex_path && !zph;
-    wire        go       = (state == S_PIX || (state == S_RDAT && rd_valid && stream))
+    // During a paired transfer each launch consumes one new colour
+    // and one freed output slot. Both counts refer to completed beats.
+    wire        paired = state == S_SEND || state == S_PAIR;
+    wire        ready_pixel = state == S_PAIR && {1'b0, gi} < rwords[4:0]
+                            && {1'b0, gi} < j[4:0];
+    wire        go       = (state == S_PIX || (state == S_RDAT && rd_valid && stream)
+                         || ready_pixel)
                          && gcnt != 5'd0 && hold == 2'd0;
     wire        offer    = go && !tex_path;
     wire        t_v      = go && tex_path;
@@ -2536,9 +2545,10 @@ module n64_rdp #(
     // borrows its one write port, muxed so the default build is unchanged.
     // `mb` is only eight deep: its save write is ignored at and above
     // eight, and its save read aliases the low three bits.
-    wire         ma_we = ss_buf_wr | ((state == S_RDAT && rd_valid && !zph
+    wire         ma_we = ss_buf_wr | (paired && rd_valid && !ss_load)
+                       | ((state == S_RDAT && rd_valid && !zph
                          && !(img_size == 2'd3 && j[0])) & ~ss_load);
-    wire [3:0]   ma_aw = ss_buf_wr ? ss_buf_addr
+    wire [3:0]   ma_aw = ss_buf_wr ? ss_buf_addr : paired ? rwords[3:0]
                        : (img_size == 2'd3 ? {1'b0, j[3:1]} : j[3:0]);
     wire [17:0]  ma_wd = ss_buf_wr ? ss_buf_wd[116:99] : (wa[22] ? 18'd0 : rd_data);
     always @(posedge clk) begin
@@ -2643,9 +2653,10 @@ module n64_rdp #(
     assign wr_data  = fill_mode ? {f_n1, f_lo[0], f_hi, f_lo} : one_data;
     // Nothing is written beyond the eight megabytes the port addresses.
     assign wr_be    = wa[22] ? 2'b00 : fill_mode ? f_be : {2{b_put}};
-    assign wr_valid = state == S_BDAT;
-    assign cmd_valid = state == S_FREQ || state == S_CANCEL || state == S_BREQ || state == S_LRQ || state == S_RREQ;
-    assign cmd_we   = state == S_BREQ;
+    assign wr_valid = state == S_BDAT || (state == S_PAIR && !j[4]);
+    assign cmd_valid = state == S_FREQ || state == S_CANCEL || state == S_BREQ || state == S_LRQ
+                    || state == S_RREQ || state == S_AHEAD || state == S_SEND;
+    assign cmd_we   = state == S_BREQ || state == S_SEND;
     // An image read with coverage destination SAVE preserves both
     // hidden bits of each 16-bit colour. Only this port writes them.
     // The top coverage bit stays in the ordinary colour word.
@@ -2657,10 +2668,15 @@ module n64_rdp #(
                      && !om_zcmp && om_bl[3:2] != 2'd1;
     assign cmd_nine = (state == S_BREQ && !preserve)
                    || (state == S_RREQ && (zph || img_size != 2'd3) && !skip_read);
-    wire        img_rw   = state == S_BREQ || state == S_RREQ;
-    assign cmd_addr = img_rw ? wa[21:0] : state == S_LRQ ? sw[21:0]
+    // Only pair complete, disjoint pieces in one memory row. The
+    // last piece still needs its coverage, and depth can alias colour.
+    wire chain = skip_read && !z_wr && pleft > 11'd16 && !wa[22] && wa[8:0] <= 9'd480;
+    wire        img_rw   = state == S_BREQ || state == S_RREQ || state == S_SEND;
+    assign cmd_addr = state == S_AHEAD ? wa[21:0] + 22'd16
+                    : img_rw ? wa[21:0] : state == S_LRQ ? sw[21:0]
                     : state == S_CANCEL ? {word[22:3], 2'b00} : {r_cur[22:3], 2'b00};
-    assign cmd_len  = img_rw ? blen_m[3:0] : state == S_LRQ ? l_len_m[3:0] : {rcnt, 2'b11};
+    assign cmd_len  = state == S_AHEAD ? 4'd15
+                    : img_rw ? blen_m[3:0] : state == S_LRQ ? l_len_m[3:0] : {rcnt, 2'b11};
 
     // Only the DMEM address wraps at 4 KiB. Until the word arrives its
     // register holds the requested offset, stable even if a new START
@@ -3171,8 +3187,44 @@ module n64_rdp #(
                             end
                         end
                     end
-                    if (gcnt == 5'd0 && idle_pipe) begin
+                    if (gcnt == 5'd0 && chain) begin
+                        state <= S_AHEAD;
+                    end else if (gcnt == 5'd0 && idle_pipe) begin
                         state <= S_BREQ;
+                    end
+                end
+                S_AHEAD: begin
+                    // All sixteen pixels have launched. The blender
+                    // reads each input and deposits its result in less
+                    // than sixteen clocks, so neither cursor can catch
+                    // its previous lap, even with no stalls.
+                    if (cmd_ready) begin
+                        rwords <= 6'd0;
+                        gcnt   <= 5'd16;
+                        gk     <= 5'd0;
+                        line0  <= 1'b0;
+                        pleft  <= pleft - 11'd16;
+                        state  <= S_SEND;
+                    end
+                end
+                S_SEND, S_PAIR: begin
+                    // Request the previous piece's write immediately.
+                    // The new read can finish before the grant, during
+                    // the write or after the last output beat.
+                    if (rd_valid)
+                        rwords <= rwords + 6'd1;
+                    if (state == S_SEND && cmd_ready)
+                        state <= S_PAIR;
+                    if (wr_valid && wr_ready) begin
+                        j  <= j + 12'd1;
+                        wa <= wa + 23'd1;
+                    end
+                    if (offer) begin
+                        gcnt <= gcnt - 5'd1;
+                        if (gcnt == 5'd1) begin
+                            j     <= 12'd0;
+                            state <= S_PIX;
+                        end
                     end
                 end
                 S_BREQ: begin

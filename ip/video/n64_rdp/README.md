@@ -72,6 +72,14 @@ are all off. The last piece still supplies the carry to a later
 two-cycle primitive. `a_flat_blend_preserves_coverage_and_launches_on_colour_beats`
 checks a row split, a stall on each beat, and the uncovered last pixel.
 
+For two full pieces in the same row that both skip hidden reads
+and have depth writes off, the next colour read precedes the current
+write. A pixel can launch once its colour has arrived and the write
+has freed its output slot. The two streams can finish in either order.
+The read and write positions reuse the saved word counters. The test
+`a_flat_blend_can_read_and_write_at_independent_rates` holds each
+stream back in turn and checks the output during stalls.
+
 **The registers** `[W: Reality Display Processor/Interface]`: START, END,
 CURRENT and STATUS, as `docs/n64.md` 3.4 lists them — START taken once
 and held while pending, END starting a transfer or extending the last
