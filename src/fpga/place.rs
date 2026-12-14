@@ -6072,7 +6072,8 @@ fn control_set(netlist: &Netlist, ff: usize) -> Vec<(String, Option<usize>)> {
 /// that connection, 0.51 ns of route where Vivado's is none. A flip-flop
 /// joins only on the RAM's write clock and with its write enable or none,
 /// since a `SLICEM`'s flip-flops share both with it
-/// ([`shares_a_slice_with_ram`]).
+/// ([`shares_a_slice_with_ram`]). Bit zero of each `RAM32M` port uses
+/// the same O5 exit as the lower half of a dual lookup table.
 #[allow(
     clippy::too_many_arguments,
     reason = "the cluster search's whole state"
@@ -6103,6 +6104,9 @@ fn registered_tables(
         let dpin = &netlist.pins[driver];
         let x = dpin.instance;
         let ram = memories && is_lut_ram(&netlist.instances[x].kind);
+        let lower = dpin.role == "o5"
+            || (netlist.instances[x].kind == "lutram_m32"
+                && matches!(dpin.role.as_str(), "doa0" | "dob0" | "doc0" | "dod0"));
         if !(ram
             || matches!(
                 netlist.instances[x].kind.as_str(),
@@ -6110,7 +6114,7 @@ fn registered_tables(
             ))
             || (netlist.instances[x].kind != lut && !ram && dpin.role != "q")
             || !free(x)
-            || (dpin.role == "o5" && signal.sinks.len() != 1)
+            || (lower && signal.sinks.len() != 1)
         {
             continue;
         }
@@ -18309,6 +18313,42 @@ mod tests {
         assert_eq!(build(2, false), Vec::<Vec<usize>>::new());
         assert_eq!(build(2, true), vec![vec![0, 2], vec![1, 3]]);
         assert_eq!(build(4, true), vec![vec![1, 3]]);
+    }
+
+    /// Bit zero of each RAM32M port reaches the five-input flip-flop.
+    /// If another reader needs that bit, the flip-flop's Q would need
+    /// the same exit. The upper bit can still take a local flip-flop.
+    #[test]
+    fn a_shared_ram32m_lower_output_keeps_its_exit() {
+        for (lower, upper) in [
+            ("doa0", "doa1"),
+            ("dob0", "dob1"),
+            ("doc0", "doc1"),
+            ("dod0", "dod1"),
+        ] {
+            let (mut arch, _) = ram_lane();
+            let bels = &mut arch.tile_types[0].bels;
+            bels.remove(1);
+            let ram = &mut bels[0];
+            ram.kind = "lutram_m32".to_owned();
+            ram.pins[0].0 = upper.to_owned();
+            ram.pins.push((lower.to_owned(), WireRef::local("o5")));
+            let graph = arch.build_graph();
+            let build = |port, shared| {
+                let pins = [(port, 0, true), ("wclk", 1, false)];
+                let ff = [("d", 0, false), ("clk", 1, false)];
+                let other = [("d", 0, false), ("clk", 2, false)];
+                let mut cells: Vec<Spec<'_>> =
+                    vec![("lutram_m32", "RAM32M", &pins), ("ff", "FDRE", &ff)];
+                if shared {
+                    cells.push(("ff", "FDRE", &other));
+                }
+                clusters_of(&netlist_of(3, &cells), &graph, true)
+            };
+            assert!(build(lower, true).is_empty(), "{lower}");
+            assert_eq!(build(lower, false), vec![vec![0, 1]], "{lower}");
+            assert_eq!(build(upper, true), vec![vec![0, 1]], "{upper}");
+        }
     }
 
     /// Two tiles with a delay feeding a serialiser's `ddly`: the first tile's
