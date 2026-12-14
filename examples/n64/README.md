@@ -148,7 +148,11 @@ for a 93.75 MHz processor so Count still advances at 46.875 MHz.
 The bridge queues one request for an entire cache line read. It queues
 each write beat separately, waiting for the console to accept the last
 beat before reporting completion. This also orders single-word I/O.
-The crossing adds latency to a miss. `tests/n64_cpu_link.rs` checks
+Each receiver clocks the FIFO head into its own registers before exposing
+the request or response. A stalled receiver holds its word. On acceptance
+it can load the next word on the same edge, sustaining a beat per clock.
+This adds one console clock and one CPU clock per round trip.
+`tests/n64_cpu_link.rs` checks
 ordering, stalls, reset in flight, dirty evictions and a VI interrupt
 waking the processor through MI at a 3:2 clock ratio in simulation.
 Check both clocks in the routed design before using it on a board.

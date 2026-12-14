@@ -124,9 +124,8 @@ impl Link<'_> {
     }
 }
 
-#[test]
-fn lines_and_io_cross_in_order() {
-    let design = elaborate_top(
+fn bridge() -> Design {
+    elaborate_top(
         &[
             file("ip/util/cdc_sync/rtl/cdc_sync.v"),
             file("ip/memory/fifo_async/rtl/fifo_async.v"),
@@ -134,7 +133,56 @@ fn lines_and_io_cross_in_order() {
         ],
         "n64_cpu_link",
         &[],
-    );
+    )
+}
+
+/// Once each port has seen a word, a FIFO write on the other clock
+/// must not change the word it presents, even while the port is idle.
+#[test]
+fn each_port_changes_only_on_its_receiving_clock() {
+    let design = bridge();
+    let mut link = Link(Simulator::new(&design, SimOptions::default()).unwrap());
+    link.reset();
+    link.transfer(1, 1, false);
+    let old_data = !0xa1b2_0100_u32;
+    assert_eq!(link.get("cpu_rdata"), old_data);
+    assert_eq!(link.get("bus_addr"), 0x1_0204);
+
+    // Leave the console stopped while the next request enters the FIFO.
+    link.set("cpu_addr", 0x2_1000);
+    link.set("cpu_req", 1);
+    link.set("bus_ready", 1);
+    link.set("bus_rdata", 0x1234_5678);
+    link.0.run_for(20);
+    link.edge(true, false);
+    assert_eq!(link.get("bus_req"), 0);
+    assert_eq!(link.get("bus_addr"), 0x1_0204);
+
+    // Stop the CPU long enough for the console to return the answer.
+    let mut reads = 0;
+    for _ in 0..10 {
+        if link.get("bus_req") != 0 {
+            assert_eq!(link.get("bus_addr"), 0x2_1000);
+            reads += 1;
+        }
+        link.edge(false, true);
+        assert_eq!(link.get("cpu_ready"), 0);
+        assert_eq!(link.get("cpu_rdata"), old_data);
+    }
+    assert_eq!(reads, 1);
+    for _ in 0..10 {
+        link.edge(true, false);
+        if link.get("cpu_ready") != 0 {
+            assert_eq!(link.get("cpu_rdata"), 0x1234_5678);
+            return;
+        }
+    }
+    panic!("queued response was lost");
+}
+
+#[test]
+fn lines_and_io_cross_in_order() {
+    let design = bridge();
     let mut link = Link(Simulator::new(&design, SimOptions::default()).unwrap());
     link.reset();
     for tag in 0..48 {
