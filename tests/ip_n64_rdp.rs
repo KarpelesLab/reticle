@@ -2757,6 +2757,86 @@ fn rgba32_uses_the_full_tile_pitch_in_both_halves() {
     }
 }
 
+/// Grant up to three reads before the first beat comes back. A short
+/// burst at either end and back-to-back returns test both counters.
+/// Repeat from a save with a grant pending and one word returned.
+#[test]
+fn texture_loads_accept_ordered_bursts_without_a_gap() {
+    let mut r = Rdp::new(rdp_design());
+    let op = |n: u64| n << 56;
+    let list = [
+        op(0x3d) | 3 << 51 | 7 << 32 | 0x43fc,
+        op(0x35) | 3 << 51 | 5 << 32,
+        op(0x33) | 31 << 12 | 512,
+        op(0x29),
+    ];
+    for (i, word) in list.into_iter().enumerate() {
+        for k in 0..4 {
+            r.mem.insert(
+                0x1000 + 4 * i as u32 + k,
+                (word >> (48 - 16 * k)) as u32 & 0xffff,
+            );
+        }
+    }
+    r.port(false, 0, Some(0x2000));
+    r.port(false, 1, Some(0x2020));
+    for _ in 0..100 {
+        if r.get("cmd_valid") != 0 && r.get("cmd_addr") == 0x21fe {
+            break;
+        }
+        r.clock();
+    }
+    assert!(matches!(r.state, RamState::Idle));
+    let command = |r: &mut Rdp, addr, len| {
+        assert_eq!(r.get("cmd_valid"), 1);
+        assert_eq!(r.get("cmd_we"), 0);
+        assert_eq!(r.get("cmd_nine"), 0);
+        assert_eq!(r.get("cmd_addr"), addr);
+        assert_eq!(r.get("cmd_len") + 1, len);
+    };
+    for (addr, len) in [(0x21fe, 2), (0x2200, 16), (0x2210, 16)] {
+        command(&mut r, addr, len);
+        r.beats(false, false, None);
+        command(&mut r, addr, len);
+        r.beats(true, false, None);
+    }
+    let data = |i: u32| {
+        Some((
+            ((i * 2) << 8) | (i * 2 + 1),
+            matches!(i, 1 | 17 | 33 | 49 | 63),
+        ))
+    };
+    r.beats(false, false, data(0));
+    let ss = SaveState::of(&r);
+    let saved = ss.save(&mut r);
+    for replay in [false, true] {
+        if replay {
+            ss.restore(&mut r, &saved);
+        }
+        for i in 1..64 {
+            match i {
+                1..=4 => command(&mut r, 0x2220, 16),
+                5..=23 => command(&mut r, 0x2230, 14),
+                _ => assert_eq!(r.get("cmd_valid"), 0),
+            }
+            r.beats(i == 4 || i == 23, false, data(i));
+        }
+        assert!(r.settle(120));
+        for y in 0..4 {
+            for x in 0..8 {
+                let index = 5 * 4 + y * 8 + (x ^ ((y & 1) * 2));
+                r.set("ss_tmem_addr", index, 10);
+                r.clock();
+                let b = (y * 8 + x) * 4;
+                let pixel = b << 24 | (b + 1) << 16 | (b + 2) << 8 | (b + 3);
+                let got = r.get("ss_tmem_rd");
+                assert_eq!(got >> 16, pixel, "row {y} x {x}, replay {replay}");
+                assert_eq!(got & 0xffff, pixel & 0xffff, "palette copy");
+            }
+        }
+    }
+}
+
 fn row_pixel(i: u32) -> u32 {
     ((i & 3) << 16) | ((i * 0x18d2) & 0xfffe) | ((i >> 2) & 1)
 }

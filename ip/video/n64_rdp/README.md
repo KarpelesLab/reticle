@@ -366,11 +366,17 @@ pixel.
   clock after. Each has one address, a load's or a draw's: the two
   never happen at once.
 - **Texture loads** write both bytes of an aligned RDRAM beat directly
-  to the even and odd banks. Odd source addresses and palette loads use
-  the sixteen-word buffer and the byte path. In the stalled 128-byte
+  to the even and odd banks. The next read can start as soon as the
+  arbiter grants it. Separate counters track words still to request and
+  words still to return. Each request ends at or before a row boundary.
+  `texture_loads_accept_ordered_bursts_without_a_gap` grants three reads
+  before returning the first word, then checks both halves of TMEM and
+  the palette copy before and after restoring in the middle of a burst.
+  Odd source addresses and palette loads use the sixteen-word buffer
+  and the byte path. In the stalled 128-byte
   RGBA32 test, with four commands and an SDRAM row boundary, an aligned
-  LOAD_TILE takes 148 clocks including setup and sync, down from 292.
-  LOAD_BLOCK takes 142, down from 286. The odd-address cases still take
+  LOAD_TILE takes 147 clocks including setup and sync, down from 292.
+  LOAD_BLOCK takes 138, down from 286. The odd-address cases still take
   319 and 289 clocks respectively.
 - **The texture has a pipeline of its own**, in front of the pixel's,
   eight stages and four more with perspective: DsDx and DtDy times the
@@ -1053,6 +1059,15 @@ blender and before the Z-buffer: 11.38 ns, with the flow at
 16 996 signals. Before the blender: 11.04 ns, with the flow at
 `fd8ceef4`, 500 826 bits into 316 106 features over 3 392 tiles,
 14 744 signals.) **It routes without `--region` now.** (This said the flow did not route this design unless the whole die was loaded: its router gave up with two nodes oversubscribed. That was the flow as it was on this branch's base; the region and routing fixes since are why the command above has lost `--region 0,0,147,208 --max-pips 90000000`, and the 10.02 ns before textures was measured the old way, so the two figures are not one flow's.) The latest paths are still the reciprocal's: its table's two halves through the nine-by-eight and the subtraction into the operand register of S's and T's multipliers, at 10.8 to 11.4. The blender's are next: its blue product's register, `mm_b`, at 10.5 to 10.7, through the selects of M and of B and memory's coverage from the read buffer; then SHADE into the combiner's input register, at 10.5. (Before the blender the next were a coordinate's shift, corner and clamp, at 9.5, and shade's correction to a covered sample, at 9.2.)
+
+**Drawing cost with the texture queue.** On 2026-12-14 the same
+`clocks_a_pixel` simulation drew 38,320 pixels with perspective,
+filtering, blending, depth comparison and depth writes in 256,013
+clocks (6.68 per pixel). With two cycles, two filtered textures and
+shading it took 380,257 clocks (9.92 per pixel). The simulated memory
+serves one burst at a time. This measures the overlap of texture work
+with reads, and excludes any gain from multiple outstanding requests.
+The earlier figures below give the baseline.
 
 **How fast it draws: from 23 million pixels a second at 62.5 MHz, flat,
 to 5.2 million in 2-cycle mode with two filtered textures, shaded and

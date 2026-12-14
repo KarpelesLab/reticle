@@ -817,14 +817,14 @@ The [standalone diagnostic](BRINGUP.md) includes a PHY and a cartridge ROM.
 
 | | used | of the XC7A100T |
 |---|---|---|
-| LUT6 | 38 587 | 63 400 (61%) |
-| flip-flops | 12 069 | 126 800 |
-| CARRY4 | 1 790 | |
+| LUT6 | 41 255 | 63 400 (65%) |
+| flip-flops | 12 214 | 126 800 |
+| CARRY4 | 1 936 | |
 | DSP48E1 | 40 | 240 |
 | block RAM | 7 RAMB36E1 and 31 RAMB18E1 | 135 RAMB36 |
 
-This includes the CPU caches, XBUS and support for a warm reset during
-an SDRAM burst. Both the RTL and the mapper have changed since the
+This includes the CPU caches, XBUS, all eight RSP lanes, the texture
+queue and support for a warm reset during an SDRAM burst. Both the RTL and the mapper have changed since the
 following measurements.
 
 | | LUT6 | flip-flops |

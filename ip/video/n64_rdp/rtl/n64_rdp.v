@@ -662,10 +662,10 @@ module n64_rdp #(
     // constants, and a consumer that leaves these ports unconnected pays
     // nothing — every array keeps its original ports and still infers as
     // memory.
-    // Width is `SS_W` (5177); the ANSI header cannot see a body localparam,
+    // Width is `SS_W` (5212); the ANSI header cannot see a body localparam,
     // so the literal is written here and checked against `SS_W` below.
-    output wire [5176:0]   ss_o,
-    input  wire [5176:0]   ss_i,
+    output wire [5211:0]   ss_o,
+    input  wire [5211:0]   ss_i,
     input  wire            ss_we,
 
     // TMEM and the palette copy, six byte banks on one 1024-word address:
@@ -717,7 +717,8 @@ module n64_rdp #(
     localparam SS_MAIN = SS_TQ   + 48;         // 2047     the main block
     localparam SS_FIFO = SS_MAIN + 2047;        // 12       texture cursors
     localparam SS_PAIR = SS_FIFO + 12;          // 2        image read and output flags
-    localparam SS_W    = SS_PAIR + 2;
+    localparam SS_NEXT = SS_PAIR + 2;          // 35       texture load request
+    localparam SS_W    = SS_NEXT + 35;
 
     // `ss_load` gates every scalar restore and freezes the stage: nonzero
     // `SS_ENABLE` and `ss_we` high. A memory save write is gated by that
@@ -1176,6 +1177,31 @@ module n64_rdp #(
     // burst and leaves an odd number of bytes for all later bursts.
     // Keep the byte path for those loads and for palette replication.
     wire        direct = !skip && !bleft[0] && ld_kind != L_TLUT;
+    // An aligned load takes every returned beat directly into TMEM.
+    // Issue the remaining reads independently, up to the arbiter's
+    // grant limit. sw and swords still count the data in return order.
+    reg [21:0] next_sw;
+    reg [12:0] unissued;
+    wire next_load = state == S_LRD && direct && unissued != 13'd0;
+    wire [9:0] next_row = 10'd512 - {1'b0, next_sw[8:0]};
+    wire [4:0] next_max = unissued > 13'd16 ? 5'd16 : unissued[4:0];
+    wire [4:0] next_len = next_row < {5'd0, next_max} ? next_row[4:0] : next_max;
+    assign ss_o[SS_NEXT +: 35] = {next_sw, unissued};
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            next_sw  <= 22'd0;
+            unissued <= 13'd0;
+        end else if (ss_load) begin
+            {next_sw, unissued} <= ss_i[SS_NEXT +: 35];
+        end else if (state == S_LRQ && cmd_ready) begin
+            next_sw  <= sw[21:0] + {17'd0, l_len};
+            unissued <= swords - {8'd0, l_len};
+        end else if (next_load && cmd_ready) begin
+            next_sw  <= next_sw + {17'd0, next_len};
+            unissued <= unissued - {8'd0, next_len};
+        end
+    end
+
     wire        pair_in = state == S_LRD && rd_valid && direct;
     wire        w_plain = f_take && ld_kind != L_TLUT;
     wire        w_four  = state == S_LTL;
@@ -2733,7 +2759,7 @@ module n64_rdp #(
 
     assign wr_valid = state == S_BDAT || (state == S_PAIR && !j[4]);
     assign cmd_valid = state == S_FREQ || state == S_CANCEL || state == S_BREQ || state == S_LRQ
-                    || state == S_RREQ || state == S_AHEAD || state == S_SEND || read_ahead;
+                    || state == S_RREQ || state == S_AHEAD || state == S_SEND || read_ahead || next_load;
     assign cmd_we   = state == S_BREQ || state == S_SEND;
     // An image read with coverage destination SAVE preserves both
     // hidden bits of each 16-bit colour. Only this port writes them.
@@ -2751,11 +2777,13 @@ module n64_rdp #(
     // last piece still needs its coverage, and depth can alias colour.
     wire chain = skip_read && !z_wr && pleft > 11'd16 && !wa[22] && wa[8:0] <= 9'd480;
     wire        img_rw   = state == S_BREQ || state == S_RREQ || state == S_SEND;
-    assign cmd_addr = read_ahead ? wsave[21:0]
+    assign cmd_addr = next_load ? next_sw
+                    : read_ahead ? wsave[21:0]
                     : state == S_AHEAD ? wa[21:0] + 22'd16
                     : img_rw ? wa[21:0] : state == S_LRQ ? sw[21:0]
                     : state == S_CANCEL ? {word[22:3], 2'b00} : {r_cur[22:3], 2'b00};
-    assign cmd_len  = read_ahead ? rwords[3:0] - 4'd1
+    assign cmd_len  = next_load ? next_len[3:0] - 4'd1
+                    : read_ahead ? rwords[3:0] - 4'd1
                     : state == S_AHEAD ? 4'd15
                     : img_rw ? blen_m[3:0] : state == S_LRQ ? l_len_m[3:0] : {rcnt, 2'b11};
 
@@ -3394,7 +3422,7 @@ module n64_rdp #(
                                 wodd <= ld_line[0];
                             end
                         end
-                        if (fcnt + 5'd1 == lbn) begin
+                        if (direct ? swords == 13'd1 : fcnt + 5'd1 == lbn) begin
                             fidx  <= direct ? lbn : 5'd0;
                             fph   <= 1'b0;
                             state <= S_LWR;

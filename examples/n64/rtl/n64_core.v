@@ -400,8 +400,8 @@ module n64_core #(
     // external RDRAM is streamed over the SDRAM bus by the board, not
     // through this port. The outstanding transfer counters below belong
     // to the SDRAM interface and are zero at a save or restore boundary.
-    // Width is the body localparam `SS_W` (10037 without the caches,
-    // 11106 with them — the processor's pipelined front end
+    // Width is the body localparam `SS_W` (10072 without the caches,
+    // 11141 with them — the processor's pipelined front end
     // adds 1069 to its region, see `SS_CPU_W`); a port cannot see a body
     // localparam, so it is spelled out here as the same expression over the
     // parameters it depends on. Besides `CACHE`, the SI's save vector
@@ -410,9 +410,9 @@ module n64_core #(
     // none for the all-off default, so this adds the same term. At the
     // defaults every term is zero and the width is the one it always was.
     input  wire          ss_we,
-    input  wire [10036 + ((CACHE != 0) ? 1069 : 0)
+    input  wire [10071 + ((CACHE != 0) ? 1069 : 0)
                       + ((CPAK != 0) ? 3 : ((EEPROM != 0) || (RTC != 0)) ? 1 : 0):0] ss_i,
-    output wire [10036 + ((CACHE != 0) ? 1069 : 0)
+    output wire [10071 + ((CACHE != 0) ? 1069 : 0)
                       + ((CPAK != 0) ? 3 : ((EEPROM != 0) || (RTC != 0)) ? 1 : 0):0] ss_o,
     input  wire [3:0]    ss_mem_sel,
     input  wire [10:0]   ss_mem_addr,
@@ -446,10 +446,10 @@ module n64_core #(
     // carries no extra flip-flop). So the width tracks CACHE, matching
     // vr4300's own `SS_W`: 2581 with the caches, 1512 without. The
     // save-state test (`tests/n64_savestate.rs`) builds CACHE = 0, so it
-    // sees 1512 and the console's total `SS_W` stays 10037 there.
+    // sees 1512 and the console's total `SS_W` stays 10072 there.
     localparam SS_CPU_W   = (CACHE != 0) ? 2581 : 1512;
     localparam SS_RSP_W   = 1702;  // n64_rsp.ss_o
-    localparam SS_RDP_W   = 5177;  // n64_rdp.ss_o
+    localparam SS_RDP_W   = 5212;  // n64_rdp.ss_o
     localparam SS_RDRAM_W = 254;   // n64_rdram.ss_o (NPORTS = 7)
     localparam SS_MI_W    = 50;    // n64_mi.ss_o
     localparam SS_PI_W    = 357;   // n64_pi.ss_o
