@@ -133,28 +133,30 @@ blocks and the SDRAM.
 
 A console has three rates — the processor's 93.75 MHz, the RCP's 62.5
 and a video clock. `docs/n64.md` §4 planned the first two from one PLL.
-As built, the processor is on the RCP's clock, because the multi-cycle
-[`vr4300`](../../ip/cpu/vr4300) closes ~82.6 MHz on this part and not
-93.75: giving it a clock of its own that it cannot use would buy two
-clock domains and a crossing on every bus access, for nothing.
+The default build shares the RCP clock with the processor. A 93.75 MHz
+processor would have 10.667 ns per cycle, less than the longest path
+in the CPU timing harness.
 
-That ~82.6 MHz is CHECKED (the `vr4300_timing` harness, FPU=1,
-xc7a100t-fgg484 grade 2, one placement seed — ~0.35 ns spread) and is
-the honest ceiling; an earlier reading of 68 MHz was stale. The binding
-path is the EXEC adder/exception cone: the 64-bit adder's overflow/trap
-verdict must reach the commit decision in the same cycle, and it feeds
-CP0 `Status`'s (`st_lo`'s) shared write-enable through `take_exc`, so
-`st_lo.en` reads as the worst endpoint (~12.1 ns) though the delay is
-the adder cone, not — as a first reading had it — routing or `st_lo`'s
-fan-out. Behind that cone the multiplier (~10.67 ns) and the FPU
-shifter/round (~10.6 ns) already sit at the 93.75 MHz floor, so even a
-perfect split of EXEC into two cycles would only tie the target within
-the placement spread while adding a clock to every instruction — a net
-throughput loss. 82.6 MHz is where it rests.
+**Checked on the CPU alone.** On 15 December 2026 the
+[`vr4300_timing`](../../testdata/ip/vr4300_timing.v) harness with FPU
+and caches enabled and `PREFETCH=2` routed at 13.10 ns with the held
+fetch stream. Selecting the instruction before EXEC and keeping the
+overflow check off branch control reduced that estimate to 11.65 ns
+(85.8 MHz). The longest path ended at a floating-point register file
+data input. Both runs used Reticle `d308aaad`, XC7A100T-FGG484 grade 2,
+a 10.667 ns constraint, placement effort 1 and seed 3. All 21,399 and
+21,390 signals with readers routed respectively. Every set bit decoded,
+the selected arcs matched the route and block RAM ties, and all frame
+ECCs checked. This measures one placement of the processor. The full
+console needs a separate timing check.
 
-The
-SDRAM runs at the same 62.5 MHz with CAS latency 2 (`CLK_PS` 16000), so
-there is no crossing there either.
+The earlier estimates of 68 and 82.6 MHz were for previous versions.
+At 82.6 MHz the longest path ran from the adder's overflow and trap
+decision through exception entry to the Status write enable. Splitting
+every instruction across two cycles would cost more throughput than
+that change in frequency could recover.
+
+The SDRAM runs at 62.5 MHz with CAS latency 2 (`CLK_PS` 16000).
 
 **The video clock is an enable, not a clock.** The VI counts quarter
 pixels and the AI sample periods by `vclk_en`, a pulse `VCLK_NUM` times

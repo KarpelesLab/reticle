@@ -2512,6 +2512,20 @@ fn the_pipelined_core_restores_clock_exact() {
     }
     assert_eq!(core.save_gprs(), ground_gprs, "the registers end elsewhere");
     assert_eq!(core.mem, ground_mem, "memory ends elsewhere");
+
+    // Before EXEC read ir directly, a valid forwarded slot kept the
+    // instruction in id_word alone. Simulate such a save by corrupting
+    // the unused old ir. Its location follows state, tlb_for, pc, npc,
+    // bd and bpc in the 1241-bit main block. A restore must rebuild ir
+    // from the slot, or it will execute a different instruction.
+    const IR: u32 = 1241 - 3 - 2 - 64 - 64 - 1 - 64 - 32;
+    assert_eq!(saved_ss.slice(1240, 1238).to_u64(), Some(7));
+    assert_eq!(saved_ss.slice(1514, 1514).to_u64(), Some(1));
+    let mut older = saved_ss.clone();
+    older.set_bit(IR, !saved_ss.bit(IR));
+    assert_ne!(older, saved_ss);
+    core.restore(&older, &saved_gprs, &saved_tlb);
+    assert_eq!(core.ss(), saved_ss, "legacy forwarded slot lost its word");
 }
 
 /// A round-trip that cannot fail would prove nothing, so each restore path

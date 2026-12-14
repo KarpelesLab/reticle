@@ -380,7 +380,7 @@ module vr4300 #(
     //   DO_PIPE the pipelined cached core (PREFETCH = 2): a fetch/decode
     //           register and a next-address predictor. The instruction word
     //           is latched out of the cache block RAM into a fabric
-    //           flip-flop (`id_word`) a cycle before EXEC reads it, which
+    //           flip-flop (`ir`) a cycle before EXEC reads it, which
     //           takes the block RAM's clock-to-out off EXEC's commit cone
     //           (the cached core's critical path) — the 12-13 ns the escape
     //           hatch PREFETCH = 0 reaches, not the overlap's 15-17 ns. The
@@ -389,7 +389,7 @@ module vr4300 #(
     //           flip-flop), which a single delay slot cannot bridge, so a
     //           small predictor supplies the two-ahead fetch address: a
     //           correctly predicted transfer pays no bubble, a mispredict
-    //           one. Speculation touches only which word sits in `id_word`
+    //           one. Speculation touches only the fetch registers
     //           and which line the cache reads; a PC-match guard
     //           (`cf_squash`, below) lets EXEC commit only the instruction
     //           whose fetched address is the architectural `pc`, so a wrong
@@ -549,9 +549,9 @@ module vr4300 #(
     // A free-running fetch stream presents an address to the instruction
     // cache every instruction the core retires, one cycle latches the word
     // out of the block RAM into a fabric flip-flop `id_word` with its
-    // address `id_pc` and whether it hit, and EXEC reads `id_word` — a
-    // flip-flop, not the block RAM. The stream leads the committed program
-    // counter by two instructions so the flip-flop is loaded the cycle
+    // address `id_pc` and whether it hit, and EXEC reads a copy in `ir`.
+    // The stream leads the committed program counter by two instructions
+    // so the flip-flop is loaded the cycle
     // before EXEC wants it; a predictor (`btb_*`) supplies that two-ahead
     // address. `id_v`/`id_pc`/`id_ok` are the register's valid, address and
     // hit; `ff_pc` the address presented this cycle, `ff_pc_q` the one
@@ -588,19 +588,11 @@ module vr4300 #(
     // -----------------------------------------------------------------
     // Decode.
     // -----------------------------------------------------------------
-    // In the overlapped EXEC (`S_EXEC_FWD`, the cached core's folded fetch)
-    // the instruction word has not been latched into `ir`; it is the cache
-    // lookahead output `ic_q`, stable this cycle. `ir_use` selects it there
-    // and `ir` everywhere else, so every state but the one overlapped cycle
-    // is unchanged. Constant `ir` when the cached overlap is off.
+    // Only mode 1 selects between the lookahead and the instruction
+    // register in EXEC. Mode 2 makes the choice at the input of ir,
+    // before the clock edge, keeping that mux off both operand reads.
     wire        cfwd   = (DO_CPF || DO_PIPE) && (state == S_EXEC_FWD);
-    // Mode 1 (`DO_CPF`) decodes the overlapped word straight from the cache
-    // block RAM `ic_q`; mode 2 (`DO_PIPE`) from the fabric register
-    // `id_word` the stream loaded the cycle before. Constant `ir` when
-    // neither overlap is on.
-    wire [31:0] ir_use = (DO_PIPE && (state == S_EXEC_FWD)) ? id_word
-                       : cfwd                               ? ic_q
-                       :                                      ir;
+    wire [31:0] ir_use = (DO_CPF && cfwd) ? ic_q : ir;
     // EXEC is both the plain S_EXEC and the overlapped S_EXEC_FWD; every
     // signal that keyed off S_EXEC keys off `in_exec` instead, so the one
     // extra encoding runs the same decode and commit. `cf_squash` is high
@@ -1605,10 +1597,9 @@ module vr4300 #(
     // so its write-enables do not wait for the 64-bit adder, the
     // comparison and the e_ov/e_tr/e_any cone behind it (which was the
     // core's latest path: the TLB entries' and CP0 registers' write
-    // enables, EXEC's commit). For every instruction it is used on —
-    // the COP0 and COP2 writes below, none of which is ADD/SUB/DADD/DSUB
-    // or a trap — `d_ovf`, `d_ovf64` and `d_trap` are all zero, so
-    // `e_any == e_early` and this is bit-identical to `commit_exec`.
+    // enables, EXEC's commit). Branches, ERET and writes to COP0 and
+    // COP2 all clear d_ovf, d_ovf64 and d_trap. For those instructions
+    // e_any == e_early and this is identical to commit_exec.
     wire commit_exec_ne = in_exec & ~e_early_pf & ~cf_squash
                         & ~d_mem & ~d_md & ~d_tlbp & ~d_fp;
     wire commit_fp    = in_fp & fp_done & ~fp_fault;
@@ -1632,7 +1623,7 @@ module vr4300 #(
     // `e_nmi` are constant 0); the prefetch reads it now, to use the word
     // it fetched only when that word is the one the next EXEC wants.
     wire fs_redirect = take_exc | f_nmi | e_nmi
-                     | (commit_exec & (d_eret | nullify
+                     | (commit_exec_ne & (d_eret | nullify
                                        | (d_c0wr & ((rd == 5'd12) | (rd == 5'd16)))));
 
     // Fetch-during-execute. While a simple EXEC-class instruction runs,
@@ -1800,7 +1791,7 @@ module vr4300 #(
     // The pipelined front end's guard and predictor (`DO_PIPE`).
     //
     // In `S_EXEC_FWD` the word being decoded is the fabric register
-    // `id_word`, loaded two cycles ago from the stream fetch of `id_pc`.
+    // `ir`, loaded from the same fetch as `id_word` for `id_pc`.
     // EXEC may commit it only when it is the instruction the program
     // counter wants and it hit the cache: `pipe_ready`. When it is the
     // wanted address but missed (`pipe_miss`) the line must be filled, which
@@ -2273,6 +2264,13 @@ module vr4300 #(
                 {ff_pc, ff_pc_q, rp_tgt, rp_pend,
                  id_word, id_pc, id_ok, id_v, pipe_refill, str_q}
                     <= ss_i[SS_PIPE +: SS_PIPE_SCW];
+                // Older snapshots used id_word directly in S_EXEC_FWD
+                // and could have the previous instruction in ir. Only
+                // a valid forwarded slot needs the copy. In MEM and
+                // other later states ir is still the current word.
+                if (ss_i[SS_MAIN + SS_MAIN_W - 3 +: 3] == S_EXEC_FWD &&
+                    ss_i[SS_PIPE + 2])
+                    ir <= ss_i[SS_PIPE + 34 +: 32];
                 btb_v <= ss_i[SS_PIPE_BTBV +: SS_PIPE_BTBVW];
                 for (ssi = 0; ssi < 16; ssi = ssi + 1) begin
                     btb_tag[ssi]    <=
@@ -2350,15 +2348,14 @@ module vr4300 #(
                             state <= S_FP;
                         end
                     end
-                    // Latch the overlapped word so the states after EXEC —
-                    // MEM, MD, FP, TLB — read it from `ir` as usual. Harmless
-                    // when the instruction retires in EXEC: the next one
-                    // either overlaps again or FETCH overwrites `ir` first.
-                    // Mode 1 takes it from the cache block RAM `ic_q`; mode 2
-                    // from the fetch/decode register `id_word`, whenever the
-                    // guard let the cycle through (`pipe_ready`).
+                    // Mode 1 keeps the instruction for the later states.
+                    // Mode 2 already has it in ir. Load the next word
+                    // on a bubble or a single-cycle instruction. A
+                    // redirect discards it through the normal PC guard
+                    // or overwrites it in FETCH.
                     if (DO_CPF & cfwd & cf_hit)  ir <= ic_q;
-                    if (DO_PIPE & cfwd & pipe_ready) ir <= id_word;
+                    if (DO_PIPE && (cf_squash || !(d_mem || d_md || d_tlbp || d_fp)))
+                        ir <= ic_q;
                 end
                 S_FP: begin
                     if (fp_done & fp_fault) begin
@@ -2512,7 +2509,7 @@ module vr4300 #(
                 // Learn a branch or jump: a taken one sets its target, a
                 // not-taken one clears the entry (so a stale target stops
                 // mispredicting). Pure hint — the guard checks every use.
-                if (commit_exec & d_branch) begin
+                if (commit_exec_ne & d_branch) begin
                     btb_v     [pc[2+BTB_IDX-1:2]] <= taken;
                     btb_tag   [pc[2+BTB_IDX-1:2]] <= pc[31:2+BTB_IDX];
                     btb_target[pc[2+BTB_IDX-1:2]] <= br_tgt[31:2];
@@ -2526,6 +2523,9 @@ module vr4300 #(
             // exception cone that `pf_use` carries — `ir`'s enable stays
             // off the critical path.
             if (pf_issue & bus_ready) ir <= bus_rdata;
+            // On a held stream the next word is already in id_word,
+            // one instruction ahead of the one still completing in ir.
+            if (pipe_hold && retire) ir <= id_word;
 
             // ---- an instruction completes ----
             if (retire) begin
@@ -2536,28 +2536,29 @@ module vr4300 #(
                 // nullify redirects and so clears `pf_use`), setting `pc`
                 // to `npc` — the address the prefetched word was read from.
                 // The cached overlap (`cf_enter`) goes to `S_EXEC_FWD`,
-                // which decodes the cache lookahead directly; the bus
-                // overlap (`pf_use`) to the plain `S_EXEC`, its word already
+                // which checks the cache lookahead. The bus overlap
+                // (`pf_use`) enters the plain `S_EXEC`, its word already
                 // in `ir`. The two never both hold (one needs CACHE == 0,
                 // the other CACHE != 0). The `else` branch below sets `pc`
                 // to `npc` for both, the address each read from.
                 state <= cf_enter ? S_EXEC_FWD : pf_use ? S_EXEC : S_FETCH;
-                if (commit_exec & d_eret) begin
+                if (commit_exec_ne & d_eret) begin
                     pc    <= eret_tgt;
                     npc   <= eret_tgt + 64'd4;
                     bd    <= 1'b0;
                     llbit <= 1'b0;
                     if (st_erl) st_lo[2] <= 1'b0;
                     else        st_lo[1] <= 1'b0;
-                end else if (commit_exec & nullify) begin
+                end else if (commit_exec_ne & nullify) begin
                     pc  <= npc4;
                     npc <= npc8;
                     bd  <= 1'b0;
                 end else begin
                     pc  <= npc;
-                    npc <= (commit_exec & taken) ? br_tgt : npc4;
-                    bd  <= commit_exec & d_branch;
-                    bpc <= pc;
+                    npc <= (commit_exec_ne & taken) ? br_tgt : npc4;
+                    bd  <= commit_exec_ne & d_branch;
+                    // The exception path reads bpc only when bd is set.
+                    if (d_branch) bpc <= pc;
                 end
             end
 

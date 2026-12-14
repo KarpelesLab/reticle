@@ -916,9 +916,16 @@ measured at 17.10 ns and took out — so the two-ahead address has to come
 from a register, which means it has to be *predicted*.
 
 **So the front end predicts it.** A free-running fetch stream presents an
-address to the instruction cache every instruction the core retires; one
-cycle latches the word into a fabric register `id_word` with its address
-`id_pc` and whether it hit; EXEC reads `id_word`. A small direct-mapped
+address to the instruction cache every instruction the core retires.
+The stream captures the word in `id_word` with its address `id_pc` and hit
+flag. EXEC always decodes `ir` in this mode. A single-cycle instruction
+can load the same cache word into both registers on the same edge.
+A multi-cycle instruction keeps its own word in `ir` until retirement,
+then copies the waiting successor from `id_word`. This moves the choice
+of instruction ahead of both operand reads. Restoring an older snapshot
+with a valid forwarded slot reconstructs that copy from `id_word`.
+
+A small direct-mapped
 branch target buffer (16 entries), keyed on the fetched address and holding
 the target of a branch last seen taken there, supplies the two-ahead
 address: it redirects the stream one fetch *after* the branch — past the
@@ -928,7 +935,7 @@ or missed line, costs a two-cycle refill: the stream is re-pointed at the
 wanted `pc` and EXEC bubbles until the register holds it.
 
 **Speculation is architecturally invisible, by one guard.** EXEC commits
-`id_word` only when its carried address `id_pc` is the architectural `pc`
+a forwarded word only when its carried address `id_pc` is the architectural `pc`
 and it hit — `pipe_ready`. Anything else (a misprediction, a refill, a
 flush) fails the guard and is squashed exactly as a missed overlap already
 is (`cf_squash`): no commit, no unit start, no exception, no interrupt
