@@ -401,6 +401,11 @@ pub struct RouteOptions {
     /// The overuse below which [`RouteOptions::uncritical_present_cap`]
     /// starts to grow; zero leaves it to the stall alone.
     pub uncritical_cap_until: usize,
+    /// After this many queue pops on a data connection kept off the
+    /// clock network, try joining the forward search from the sink.
+    /// The reverse search is bounded and leaves the forward queue intact
+    /// if no join is found. Zero disables it.
+    pub reverse_after: u64,
     /// Called with each iteration as it finishes, or `None`. The router
     /// writes nothing itself; this is how a caller that does — the
     /// command line's `--timing` — shows a route of many minutes moving
@@ -722,6 +727,7 @@ impl Default for RouteOptions {
             start: None,
             uncritical_present_cap: f64::INFINITY,
             uncritical_cap_until: 0,
+            reverse_after: 0,
             on_iteration: None,
         }
     }
@@ -1160,6 +1166,9 @@ struct State {
     /// And whose sink each is, by signal, or [`CONTESTED`] when two
     /// signals' sinks have the same only way in.
     owner: FastMap<NodeId, usize>,
+    /// The nodes of each input class in node order, for searches
+    /// starting at the pins and for the final timing refinement.
+    class_nodes: FastMap<u32, Vec<NodeId>>,
     /// Each interchangeable input ([`RouteOptions::equivalent`]) a sink
     /// ends on, with every signal that ends there and the criticality its
     /// connection was routed at: what a claim ([`Timing::claim_inputs`]) has
@@ -1223,6 +1232,7 @@ impl State {
             group,
             reserved: vec![0; nodes.div_ceil(64)],
             owner: FastMap::default(),
+            class_nodes: FastMap::default(),
             claimed: FastMap::default(),
             claims_of: Vec::new(),
             lookahead: None,
@@ -1365,6 +1375,22 @@ pub fn route(
     }
 
     let mut state = State::new(physical_nodes(graph));
+    if options.reverse_after != 0 || options.timing.as_ref().is_some_and(|t| t.refine_rounds > 0) {
+        for (node, &class) in options
+            .equivalent
+            .iter()
+            .take(graph.nodes.len())
+            .enumerate()
+        {
+            if class != u32::MAX {
+                state
+                    .class_nodes
+                    .entry(class)
+                    .or_default()
+                    .push(NodeId::try_from(node).unwrap_or(NodeId::MAX));
+            }
+        }
+    }
     reserve_sink_entries(graph, &terminals, &options.equivalent, &mut state);
     let mut geometry = Geometry::of(
         graph,
@@ -4001,6 +4027,99 @@ fn heuristic_base(base: f32) -> f32 {
     if base == 0.0 { 1.0 } else { base }
 }
 
+/// A short search backwards over incoming pips. A costly last hop
+/// (a held mux, for example) can make the forward search visit nearly
+/// the whole die before taking that hop. From the pins that price is
+/// paid first. Join the two searches where the sum of the prefix and
+/// suffix costs is lowest among the nodes examined.
+///
+/// Only data searches barred from the clock network use this. Traversing
+/// a pip backwards still charges and tests its forward destination. The
+/// suffix is stored separately so a miss cannot disturb the forward path.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the forward expansion's state and goals"
+)]
+fn reverse_join(
+    graph: &RoutingGraph,
+    geometry: &[Geometry],
+    state: &State,
+    scratch: &Scratch,
+    bounds: Option<Bounds>,
+    targets: impl Iterator<Item = NodeId>,
+    price: impl Fn(&Geometry, Usage) -> f64,
+    limit: u64,
+) -> (u64, u64, Option<(NodeId, Vec<PipId>)>) {
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+    let mut queue = BinaryHeap::new();
+    let mut tail = FastMap::default();
+    let (mut popped, mut pushed) = (0, 0);
+    for node in targets {
+        tail.insert(node, (0.0, PipId::MAX));
+        queue.push(Reverse((score(0.0), node)));
+        pushed += 1;
+    }
+    let mut best = f64::INFINITY;
+    let mut meeting = None;
+    while popped < limit.min(2048) {
+        let Some(Reverse((key, node))) = queue.pop() else {
+            break;
+        };
+        popped += 1;
+        let cost = tail[&node].0;
+        if key != score(cost) {
+            continue;
+        }
+        if cost >= best {
+            break;
+        }
+        let total = cost + scratch.cost_of(node);
+        if total < best {
+            best = total;
+            meeting = Some(node);
+        }
+        // Joining a tree node is legal. Following another incoming
+        // pip past it could give a slow branch a second driver.
+        if scratch.in_tree[node as usize] == scratch.tree_mark {
+            continue;
+        }
+        let at = &geometry[node as usize];
+        if at.reserved || at.closed || bounds.is_some_and(|b| !b.touches(at)) {
+            continue;
+        }
+        let candidate = cost + price(at, state.usage[at.root as usize]);
+        if candidate >= best {
+            continue;
+        }
+        for &pip in graph.incoming(node) {
+            let from = graph.pip(pip).from;
+            if scratch.holds(geometry[from as usize].root, node, at.root) {
+                continue;
+            }
+            let entry = tail.entry(from).or_insert((f64::INFINITY, PipId::MAX));
+            if candidate < entry.0 {
+                *entry = (candidate, pip);
+                queue.push(Reverse((score(candidate), from)));
+                pushed += 1;
+            }
+        }
+    }
+    let joined = meeting.map(|start| {
+        let mut path = Vec::new();
+        let mut node = start;
+        while let Some(&(_, pip)) = tail.get(&node) {
+            if pip == PipId::MAX {
+                break;
+            }
+            path.push(pip);
+            node = graph.pip(pip).to;
+        }
+        (start, path)
+    });
+    (popped, pushed, joined)
+}
+
 /// A\* from every node of `tree` to `sink`, returning the pips of the
 /// path from the tree to the sink, nearest the tree first.
 #[allow(clippy::too_many_arguments, reason = "the expansion's whole state")]
@@ -4101,6 +4220,28 @@ fn maze(
                 })
             && !tree.contains_key(&node)
     };
+    let present_cap = scratch.present_cap;
+    let present_cap_run = scratch.present_cap_run;
+    let uncritical_cap = scratch.uncritical_cap;
+    let price = |at: &Geometry, usage: Usage| {
+        let step = if critical > 0.0 {
+            let cap = if usage.overused_for >= present_cap_run {
+                f64::INFINITY
+            } else {
+                present_cap
+            };
+            slack * usage.cost(at.base, present.min(cap)) + critical * f64::from(at.delay)
+        } else {
+            usage.cost(at.base, present.min(uncritical_cap))
+        };
+        if state.reserved_against(at.root, signal) {
+            step * RESERVED_PENALTY
+        } else {
+            step
+        }
+    };
+    let target_pin = |node| (node == sink && own_sink) || interchangeable(node);
+    let mut suffix = Vec::new();
     let mut end = sink;
     let first = scratch.visited;
     while let Some((estimate, node)) = heap.pop() {
@@ -4110,10 +4251,39 @@ fn maze(
             scratch.queue = heap;
             return None;
         }
+        if barred && scratch.visited - first == options.reverse_after {
+            let pins = state
+                .class_nodes
+                .get(&class)
+                .map_or(std::slice::from_ref(&sink), Vec::as_slice);
+            let limit = if critical > 0.0 {
+                scratch.budget.saturating_sub(scratch.visited - first)
+            } else {
+                u64::MAX
+            };
+            let (popped, pushed, join) = reverse_join(
+                graph,
+                geometry,
+                state,
+                scratch,
+                bounds,
+                pins.iter().copied().filter(|n| target_pin(*n)),
+                price,
+                limit,
+            );
+            scratch.visited += popped;
+            scratch.queued += pushed;
+            if let Some((meeting, tail)) = join {
+                end = meeting;
+                suffix = tail;
+                reached = true;
+                break;
+            }
+        }
         if estimate > score(scratch.estimate_of(node)) {
             continue;
         }
-        if (node == sink && own_sink) || interchangeable(node) {
+        if target_pin(node) {
             reached = true;
             end = node;
             break;
@@ -4164,21 +4334,7 @@ fn maze(
                 if scratch.holds(from.root, *next, root) {
                     continue;
                 }
-                let step = if critical > 0.0 {
-                    let cap = if usage.overused_for >= scratch.present_cap_run {
-                        f64::INFINITY
-                    } else {
-                        scratch.present_cap
-                    };
-                    slack * usage.cost(at.base, present.min(cap)) + critical * f64::from(at.delay)
-                } else {
-                    usage.cost(at.base, present.min(scratch.uncritical_cap))
-                };
-                let step = if state.reserved_against(root, scratch.signal) {
-                    step * RESERVED_PENALTY
-                } else {
-                    step
-                };
+                let step = price(at, *usage);
                 let candidate = here + step;
                 if candidate < scratch.cost_of(*next) {
                     let estimate = candidate + heuristic(*next);
@@ -4204,6 +4360,7 @@ fn maze(
         node = graph.pip(pip).from;
     }
     path.reverse();
+    path.extend(suffix);
     Some(path)
 }
 
@@ -4454,11 +4611,13 @@ mod tests {
         let mut delays = vec![0u32; graph.nodes.len()];
         delays[b as usize] = 10;
         delays[far as usize] = 100;
-        let ends = |claim: f64| {
+        let ends = |claim: f64, reverse_after| {
             let mut timing = Timing::for_netlist(&netlist, delays.clone(), 0);
             timing.claim_inputs = claim;
             let options = RouteOptions {
                 equivalent: equivalent.clone(),
+                network_signals: vec![false; 2],
+                reverse_after,
                 timing: Some(timing),
                 ..RouteOptions::default()
             };
@@ -4469,8 +4628,11 @@ mod tests {
             };
             (end(0), end(1))
         };
-        assert_eq!(ends(f64::INFINITY), (Some(a), Some(b)));
-        assert_eq!(ends(0.5), (Some(b), Some(a)));
+        // The same holders are eligible from either end of the search.
+        for after in [0, 1] {
+            assert_eq!(ends(f64::INFINITY, after), (Some(a), Some(b)));
+            assert_eq!(ends(0.5, after), (Some(b), Some(a)));
+        }
     }
 
     /// **An input two sinks end on stays held by the one that is left when
@@ -5409,6 +5571,149 @@ mod tests {
             placement.place(index, site);
         }
         placement
+    }
+
+    /// A short connection with an expensive last hop. Forward A* floods
+    /// the row before it pays for that hop. Joining backwards has to find
+    /// the same directed pips and count the work in both queues. The cost
+    /// here is fixed rather than raised by a previous congestion pass.
+    #[test]
+    fn reverse_search_pays_for_a_bottleneck_before_crossing_the_row() {
+        let (_, graph) = line(512, 1);
+        let netlist = pairs(1);
+        let placement = place_in_order(&netlist, &graph, &[0, 3]);
+        let mut base = vec![1.0; graph.nodes.len()];
+        let pin = graph.sites[placement.site_of(1).unwrap()].pin("d").unwrap();
+        base[pin as usize] = 1_000.0;
+        let run = |reverse_after| {
+            route(
+                &netlist,
+                &graph,
+                &placement,
+                &RouteOptions {
+                    node_base: base.clone(),
+                    network_signals: vec![false],
+                    reverse_after,
+                    ..RouteOptions::default()
+                },
+            )
+            .unwrap()
+        };
+        let (forward, before) = run(0);
+        let (joined, after) = run(4);
+        assert_eq!(joined, forward);
+        assert!(joined.verify(&netlist, &graph, &placement).is_empty());
+        assert!(after.visited > 4 && after.visited * 10 < before.visited);
+        assert_eq!(after.visited, after.iterations[0].visited);
+    }
+
+    /// A critical branch already reaches a track after a long delay.
+    /// A reverse walk sees a cheaper route to that same track. Joining
+    /// there must still use the tree's driver.
+    #[test]
+    fn reverse_search_does_not_drive_an_existing_branch_again() {
+        let (_, graph) = line(1, 1);
+        let state = State::new(physical_nodes(&graph));
+        let mut geometry = Geometry::of(&graph, &[], &[], &[], None);
+        Geometry::join(&mut geometry, &state.group, &[]);
+        let mut scratch = Scratch::new(graph.nodes.len());
+        scratch.new_tree();
+        scratch.start();
+        let node = |name: &str| {
+            let index = graph
+                .nodes
+                .iter()
+                .position(|wire| wire.full_name() == name)
+                .unwrap();
+            NodeId::try_from(index).unwrap()
+        };
+        let source = node("X0Y0/out0");
+        let track = node("X0Y0/track0");
+        let pin = node("X0Y0/in0");
+        for (n, cost) in [(source, 0.0), (track, 50.0)] {
+            scratch.hold(&state.group, n);
+            scratch.set(n, cost, cost, PipId::MAX);
+        }
+        let (_, _, join) = reverse_join(
+            &graph,
+            &geometry,
+            &state,
+            &scratch,
+            None,
+            [pin].into_iter(),
+            |_, _| 1.0,
+            32,
+        );
+        let (meeting, pips) = join.unwrap();
+        assert_eq!(meeting, track);
+        assert_eq!(pips.len(), 1);
+        assert_eq!(graph.pip(pips[0]).to, pin);
+    }
+
+    /// The reverse walk has a cheap but closed track and a reserved
+    /// clock track. It must take the third one and finish on the free
+    /// equivalent pin, without crossing the closed original pin.
+    #[test]
+    fn reverse_search_respects_wire_restrictions_and_pin_classes() {
+        let (mut arch, _) = line(8, 3);
+        arch.tile_types[0].bels[1]
+            .pins
+            .push(("alt".to_owned(), WireRef::local("in1")));
+        let graph = arch.build_graph();
+        let mut netlist = pairs(1);
+        let placement = place_in_order(&netlist, &graph, &[0, 7]);
+        let node = |name: &str| {
+            let index = graph
+                .nodes
+                .iter()
+                .position(|wire| wire.full_name() == name)
+                .unwrap();
+            NodeId::try_from(index).unwrap()
+        };
+        let mut closed = vec![false; graph.nodes.len()];
+        let mut network = closed.clone();
+        let mut equivalent = vec![u32::MAX; graph.nodes.len()];
+        let a = node("X7Y0/in0");
+        let b = node("X7Y0/in1");
+        equivalent[a as usize] = 7;
+        equivalent[b as usize] = 7;
+        closed[a as usize] = true;
+        closed[node("X5Y0/track0") as usize] = true;
+        network[node("X5Y0/track1") as usize] = true;
+        let options = RouteOptions {
+            equivalent,
+            closed,
+            network,
+            network_signals: vec![false],
+            reverse_after: 2,
+            ..RouteOptions::default()
+        };
+        let (joined, _) = route(&netlist, &graph, &placement, &options).unwrap();
+        let selected = joined.route(0).unwrap();
+        assert_eq!(selected.moved, [(1, b)]);
+        assert!(selected.nodes.contains(&node("X5Y0/track2")));
+        // As with a LUT permutation, verify after assigning the new pin.
+        netlist.pins[1].role = "alt".to_owned();
+        assert!(joined.verify(&netlist, &graph, &placement).is_empty());
+    }
+
+    /// A long one-track row outlasts the reverse search. A miss
+    /// must leave both the queued nodes and their predecessors intact.
+    #[test]
+    fn a_reverse_miss_continues_the_forward_search() {
+        let (_, graph) = line(1500, 1);
+        let netlist = pairs(1);
+        let placement = place_in_order(&netlist, &graph, &[0, 1499]);
+        let mut options = RouteOptions {
+            network_signals: vec![false],
+            ..RouteOptions::default()
+        };
+        let (forward, before) = route(&netlist, &graph, &placement, &options).unwrap();
+        options.reverse_after = 4;
+        let (continued, after) = route(&netlist, &graph, &placement, &options).unwrap();
+        assert_eq!(forward, continued);
+        assert!(after.visited > before.visited);
+        assert!(continued.verify(&netlist, &graph, &placement).is_empty());
     }
 
     #[test]
