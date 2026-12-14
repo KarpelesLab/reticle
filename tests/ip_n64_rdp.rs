@@ -1194,10 +1194,12 @@ fn a_broken_rdp_does_not_pass() {
             "mid_c  <= om_mid && sf_b == 5'd16 && tf_b == 5'd16;",
             "mid_c  <= 1'b0;",
         ),
+        // The mode also starts the fourth fetch. Changing just mid_c
+        // leaves the normal three-tap path with no mean to select.
         (
             "the middle is averaged without mid_texel",
-            "mid_c  <= om_mid && sf_b == 5'd16 && tf_b == 5'd16;",
-            "mid_c  <= sf_b == 5'd16 && tf_b == 5'd16;",
+            "om_mid  <= c[44];",
+            "om_mid  <= 1'b1;",
         ),
         (
             "the mean of four does not round",
