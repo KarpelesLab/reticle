@@ -168,12 +168,12 @@ module n64_rsp #(
     // frozen at `ss_i` (its normal updates and its own writes of the four
     // memories are suppressed) so the four addressed memory ports can be
     // streamed back under it; the last `ss_we` edge leaves every scalar at
-    // `ss_i`. Width is `SS_W` (1702). Everything here is parameter-gated:
+    // `ss_i`. Width is `SS_W` (1733). Everything here is parameter-gated:
     // with `SS_ENABLE` zero `ss_we` does nothing and the memory save
     // ports are compile-time dead, so the block RAMs keep inferring and a
     // consumer that leaves it off pays nothing.
-    output wire [1701:0] ss_o,
-    input  wire [1701:0] ss_i,
+    output wire [1732:0] ss_o,
+    input  wire [1732:0] ss_i,
     input  wire          ss_we,
 
     // The four memories are block RAM and cannot ride `ss_o`; each has an
@@ -216,7 +216,8 @@ module n64_rsp #(
     localparam SS_IM       = SS_P + SS_P_W;     // IMEM read latch
     localparam SS_DM       = SS_IM + 32;        // sixteen DMEM read latches
     localparam SS_ROM      = SS_DM + 128;       // reciprocal table read address
-    localparam SS_W        = SS_ROM + 10;       // 1702
+    localparam SS_REQ      = SS_ROM + 10;      // next DMA address and units to issue
+    localparam SS_W        = SS_REQ + 31;       // 1733
     wire ss_load = (SS_ENABLE != 0) & ss_we;
     localparam [3:0] S_IDLE = 4'd0;
     localparam [3:0] S_EXEC = 4'd1;
@@ -1143,16 +1144,45 @@ module n64_rsp #(
                           : dma_beat[0] ? dma_buf[47:16] : dma_buf[31:0];
 
 
-    assign cmd_valid = dma_act & (dma_st == D_CMD);
+    // All reads within one DMA row can be in flight. The memory port
+    // grants only as many as it can return in order. The address and
+    // length visible to software still advance as data reaches SP RAM.
+    reg [23:3] next_ram;
+    reg [9:0] to_issue;
+    wire more_in = (dma_st == D_RDATA || dma_st == D_MORE)
+                 && !next_ram[23] && to_issue != 10'd0;
+    assign cmd_valid = dma_act && (dma_st == D_CMD || more_in);
     assign cmd_we    = dma_out;
-    assign cmd_addr  = {dma_ram[22:3], 2'b00};
+    assign cmd_addr  = {more_in ? next_ram[22:3] : dma_ram[22:3], 2'b00};
     // Transfer up to four eight-byte units in one RDRAM burst. Stop
     // at a 32-byte boundary (so also at a 512-word row), or at the
     // DMA row's end, before the skip is applied. The address tells
     // the write side when to close the burst without another counter.
     wire [2:0] room = 3'd4 - {1'b0, dma_ram[4:3]};
     wire [2:0] burst = dma_left < {7'd0, room} ? dma_left[2:0] : room;
-    assign cmd_len   = {burst[1:0] - 2'd1, 2'b11};
+    // Every subsequent burst starts on a 32-byte boundary.
+    wire [2:0] following = to_issue < 10'd4 ? to_issue[2:0] : 3'd4;
+    wire [2:0] units = more_in ? following : burst;
+    assign cmd_len   = {units[1:0] - 2'd1, 2'b11};
+
+    assign ss_o[SS_REQ +: 31] = {next_ram, to_issue};
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            next_ram <= 21'd0;
+            to_issue <= 10'd0;
+        end else if (ss_load) begin
+            {next_ram, to_issue} <= ss_i[SS_REQ +: 31];
+        end else if (cmd_valid && cmd_ready && !dma_out) begin
+            if (more_in) begin
+                next_ram <= next_ram + {18'd0, following};
+                to_issue <= to_issue - {7'd0, following};
+            end else begin
+                next_ram <= dma_ram + {18'd0, burst};
+                to_issue <= dma_left - {7'd0, burst};
+            end
+        end
+    end
+
     assign wr_valid  = dma_act & (dma_st == D_WDATA);
     assign wr_data   = {2'b00, dma_buf[63:48]};
     assign wr_be     = 2'b11;
@@ -1512,7 +1542,10 @@ module n64_rsp #(
                     D_RDATA: if (rd_valid) begin
                         dma_buf  <= {dma_buf[47:0], rd_data[15:0]};
                         dma_beat <= dma_beat + 2'd1;
-                        if (dma_beat == 2'd3) dma_st <= rd_last ? D_PUT : D_MORE;
+                        // A burst boundary can also be a continuous stream.
+                        // Stop for the row skip or the edge of installed RAM.
+                        if (dma_beat == 2'd3)
+                            dma_st <= rd_last && (dma_last || &dma_ram[22:3]) ? D_PUT : D_MORE;
                     end
                     // The port has no backpressure on reads. Store both
                     // words of this unit in the next two clocks while

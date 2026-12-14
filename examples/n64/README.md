@@ -817,9 +817,9 @@ The [standalone diagnostic](BRINGUP.md) includes a PHY and a cartridge ROM.
 
 | | used | of the XC7A100T |
 |---|---|---|
-| LUT6 | 41 255 | 63 400 (65%) |
-| flip-flops | 12 214 | 126 800 |
-| CARRY4 | 1 936 | |
+| LUT6 | 41 343 | 63 400 (65%) |
+| flip-flops | 12 245 | 126 800 |
+| CARRY4 | 1 947 | |
 | DSP48E1 | 40 | 240 |
 | block RAM | 7 RAMB36E1 and 31 RAMB18E1 | 135 RAMB36 |
 

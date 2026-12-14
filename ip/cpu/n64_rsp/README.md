@@ -146,7 +146,16 @@ on the executor every time the ROM boots.
 The port groups consecutive eight-byte units into one burst up to
 the next 32-byte boundary or the end of the DMA row, whichever comes
 first. The skip applies only between rows. On a read the two SP memory
-writes for one unit can overlap the first two beats of the next unit.
+writes for one unit can overlap the first two beats of the next unit,
+even across bursts. The next request can be granted before any data
+comes back. Its address and remaining length are separate from the
+registers visible to software, which advance as the data arrives.
+Requests stop at the end of the row and at the 8 MiB boundary.
+`sp_dma_can_accept_consecutive_read_bursts` checks three pending reads,
+a save and restore during a transfer, continuous returns and stalls.
+`sp_dma_never_prefetches_past_installed_ram` checks that an overrun
+returns zero without issuing a wrapped request.
+
 On a write the DMA used to pause between units to fetch two more words
 from SP memory. It now reads them while the previous four beats go out.
 Each burst runs at one beat per ready clock. If the third beat stalls,

@@ -325,7 +325,7 @@ impl<'d> Rsp<'d> {
             // and every save port is idle: the functional tests never touch
             // them.
             ("ss_we", 1, 0),
-            ("ss_i", 1702, 0),
+            ("ss_i", 1733, 0),
             ("ss_imem_we", 1, 0),
             ("ss_imem_addr", 10, 0),
             ("ss_imem_wd", 32, 0),
@@ -1375,6 +1375,108 @@ fn sp_dma_groups_units_without_crossing_a_row_or_a_skip() {
             let want = (i % 32 < 28).then_some(0x4000 + i);
             assert_eq!(r.ram.mem.get(&(0x3fc + u32::from(i))).copied(), want);
         }
+    }
+}
+
+/// Credit three reads before supplying data. Stop for a save at the
+/// first burst boundary with the last short read still awaiting a grant.
+/// Check the SP memory wrap with and without gaps in the return stream.
+#[test]
+fn sp_dma_can_accept_consecutive_read_bursts() {
+    let mut r = Rsp::new(rsp_design());
+    let busy = r.net_named("dma_busy");
+    r.port(R_REGS, Some(0xff8));
+    r.port(R_REGS + 1, Some(0x3f8));
+    r.port(R_REGS + 2, Some(87));
+    // Take over the first grant from the serial responder.
+    assert!(matches!(r.ram.state, RamState::Granted));
+    r.ram.state = RamState::Idle;
+    let drive = |r: &mut Rsp, grant: bool, word: Option<u64>| {
+        let bit = |v: bool| Logic::from_u64(u64::from(v), 1);
+        r.sim.set(r.ram.cmd_ready, bit(grant));
+        r.sim.set(r.ram.rd_valid, bit(word.is_some()));
+        r.sim.set(
+            r.ram.rd_data,
+            Logic::from_u64(0x4000 + word.unwrap_or(0), 18),
+        );
+        r.sim
+            .set(r.ram.rd_last, bit(matches!(word, Some(3 | 19 | 35 | 43))));
+        r.sim.step();
+    };
+    let check = |r: &mut Rsp, addr, len| {
+        assert_eq!(r.get(r.ram.cmd_valid), 1);
+        assert_eq!(r.get(r.ram.cmd_addr), addr);
+        assert_eq!(r.get(r.ram.cmd_we), 0);
+        assert_eq!(r.get(r.ram.cmd_len) + 1, len);
+    };
+    for (addr, len) in [(0x1fc, 4), (0x200, 16), (0x210, 16)] {
+        check(&mut r, addr, len);
+        drive(&mut r, false, None);
+        check(&mut r, addr, len);
+        drive(&mut r, true, None);
+    }
+    for i in 0..4 {
+        check(&mut r, 0x220, 8);
+        drive(&mut r, false, Some(i));
+    }
+    let ss = SaveState::of(&r);
+    let saved = ss.save(&mut r);
+    for pause in [false, true] {
+        if pause {
+            ss.restore(&mut r, &saved);
+        }
+        for i in 4..44 {
+            if pause && matches!(i, 4 | 21 | 36) {
+                drive(&mut r, false, None);
+            }
+            if i <= 7 {
+                check(&mut r, 0x220, 8);
+            } else {
+                assert_eq!(r.get(r.ram.cmd_valid), 0);
+            }
+            drive(&mut r, i == 7, Some(i));
+        }
+        for _ in 0..4 {
+            r.clock();
+        }
+        assert_eq!(r.get(busy), 0);
+        for i in 0..22 {
+            let addr = R_DMEM + u64::from((1022 + i) % 1024);
+            assert_eq!(
+                r.port(addr, None),
+                ((0x4000 + 2 * i) << 16) | (0x4001 + 2 * i)
+            );
+        }
+    }
+}
+
+/// The first unit ends at 8 MiB. None of the later units may issue a
+/// wrapped request even if the arbiter has room before the first reply.
+#[test]
+fn sp_dma_never_prefetches_past_installed_ram() {
+    let mut r = Rsp::new(rsp_design());
+    let busy = r.net_named("dma_busy");
+    for i in 0u16..4 {
+        r.ram.mem.insert(0x3f_fffc + u32::from(i), 0x1000 + i);
+    }
+    r.port(R_REGS, Some(0));
+    r.port(R_REGS + 1, Some(0x7f_fff8));
+    r.port(R_REGS + 2, Some(39));
+    assert_eq!(r.get(r.ram.cmd_addr), 0x3f_fffc);
+    assert_eq!(r.get(r.ram.cmd_len), 3);
+    r.clock();
+    for _ in 0..100 {
+        assert_eq!(r.get(r.ram.cmd_valid), 0);
+        if r.get(busy) == 0 {
+            break;
+        }
+        r.clock();
+    }
+    assert_eq!(r.get(busy), 0);
+    assert_eq!(r.port(R_DMEM, None), 0x1000_1001);
+    assert_eq!(r.port(R_DMEM + 1, None), 0x1002_1003);
+    for i in 2..10 {
+        assert_eq!(r.port(R_DMEM + i, None), 0);
     }
 }
 
