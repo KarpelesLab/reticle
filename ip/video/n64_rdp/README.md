@@ -51,7 +51,7 @@ testdata/ip/n64_rdp_timing.v     the RDP behind four pins, to time it
 | `dp_clear` | a pulse that lowers it: `n64_mi`'s, for MI_MODE bit 11 |
 | `dp_req`, `dp_we`, `dp_addr[2:0]`, `dp_wdata`, `dp_ready`, `dp_rdata` | the same eight registers for the RSP, whose COP0 8 to 15 they are: `n64_rsp`'s `dp_*` port plugs in here. When both ports ask in one cycle the processor is answered first |
 | `xbus_req`, `xbus_addr[11:3]`, `xbus_ready`, `xbus_data[63:0]` | Connect to the matching `n64_rsp` ports. The RDP holds the request and address until the cycle with `xbus_ready` high, when the RSP supplies one command word with the lowest-addressed byte in bits 63:56. |
-| `cmd_*`, `wr_*`, `rd_*` | the console's RDRAM port (`docs/n64.md` 3.3) as `n64_rdram` builds it. The RDP requests ninth bits with `cmd_nine` on writes, depth reads and 16-bit image reads. Commands, texture loads and 32-bit image reads need only the ordinary data. The RDP holds `cmd_valid` until the one cycle of `cmd_ready`. A command read takes four 16-bit words. A write is a burst of one to sixteen words that does not cross a 512-word row. `wr_data[17]` is the ninth bit of the byte at the lower address and `[16]` the other's, each written with its byte's enable |
+| `cmd_*`, `wr_*`, `rd_*` | the console's RDRAM port (`docs/n64.md` 3.3) as `n64_rdram` builds it. The RDP requests ninth bits with `cmd_nine` on writes, depth reads and 16-bit image reads. Commands, texture loads and 32-bit image reads need only the ordinary data. The RDP holds `cmd_valid` until the one cycle of `cmd_ready`. A command read takes four to sixteen 16-bit words in groups of four. A write is a burst of one to sixteen words that does not cross a 512-word row. `wr_data[17]` is the ninth bit of the byte at the lower address and `[16]` the other's, each written with its byte's enable |
 | `busy` | high while a list is being fetched or drawn, for a testbench |
 
 ## What is implemented
@@ -69,10 +69,15 @@ bytes per 64-bit word and is compared with END at its full 24-bit
 width. Only the DMEM address wraps at 4 KiB. Texture loads, colour
 and depth traffic always use RDRAM.
 
-The RDP checks XBUS, FREEZE and FLUSH between words. A request already
-sent to the RSP stays on XBUS until acknowledged. If a new START and
-END replace the list during this wait, the RDP discards the old reply.
-An END write alone extends the list. A command split across two writes
+The first word determines the command length. In RDRAM, a fetch of
+the remaining words stops at the earliest of the end of that command,
+END and the next 32-byte boundary. Decoding one word can overlap the
+first beat of the next. XBUS still fetches one word per request.
+
+The RDP checks XBUS, FREEZE and FLUSH between requests. Once offered,
+a request stays on its original port until acknowledged. If a new START
+and END replace the list during this wait or during the read, the RDP
+drains and discards the old reply. An END write alone extends the list. A command split across two writes
 of END runs when it is whole — 4, 6, 12, 14, 20 or 22 words for a
 triangle, 2 for a texture rectangle and 1 for everything else.
 

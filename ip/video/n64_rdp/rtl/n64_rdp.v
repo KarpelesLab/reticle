@@ -743,6 +743,9 @@ module n64_rdp #(
     localparam [4:0] S_RDAT  = 5'd22;
     localparam [4:0] S_XREQ  = 5'd23;
     localparam [4:0] S_XDROP = 5'd24;
+    localparam [4:0] S_MORE  = 5'd25;
+    localparam [4:0] S_FDROP = 5'd26;
+    localparam [4:0] S_CANCEL = 5'd27;
 
     reg [4:0] state;
 
@@ -794,6 +797,17 @@ module n64_rdp #(
     wire       whole   = (have + 5'd1) == need(op_now);
     wire [61:0] c      = w0;
     wire [5:0]  op     = w0[61:56];
+
+    // The first doubleword says how long the instruction is. Fetch
+    // the rest up to four at a time, never past that instruction, END
+    // or a 32-byte boundary. Latch length minus one in rcnt while the
+    // command waits for its grant, even if the list grows meanwhile.
+    wire [4:0] remaining = need(op) - have;
+    wire [2:0] room = (r_cur[23:5] == r_end[23:5])
+                    ? {1'b0, r_end[4:3]} - {1'b0, r_cur[4:3]}
+                    : 3'd4 - {1'b0, r_cur[4:3]};
+    wire [2:0] take = have == 5'd0 ? 3'd1
+                    : remaining < {2'd0, room} ? remaining[2:0] : room;
 
     // ---- attributes ------------------------------------------------------------
     reg [1:0]  om_cyc, om_cvg;
@@ -1250,7 +1264,7 @@ module n64_rdp #(
     // The coefficient words go to their channels sixteen bits each as
     // they are fetched: shade's are words 4 to 11 of a triangle that has
     // them, and the texture's the eight after, or those eight.
-    wire        tri_w = state == S_DEC && w0[61:59] == 3'b001;
+    wire        tri_w = (state == S_DEC || state == S_MORE) && w0[61:59] == 3'b001;
     wire        sh_ld = tri_w && w0[58] && have >= 5'd4 && have < 5'd12;
     wire        tx_ld = tri_w && w0[57]
                       && (w0[58] ? have >= 5'd12 && have < 5'd20 : have >= 5'd4 && have < 5'd12);
@@ -2601,7 +2615,7 @@ module n64_rdp #(
     // Nothing is written beyond the eight megabytes the port addresses.
     assign wr_be    = wa[22] ? 2'b00 : fill_mode ? f_be : {2{b_put}};
     assign wr_valid = state == S_BDAT;
-    assign cmd_valid = state == S_FREQ || state == S_BREQ || state == S_LRQ || state == S_RREQ;
+    assign cmd_valid = state == S_FREQ || state == S_CANCEL || state == S_BREQ || state == S_LRQ || state == S_RREQ;
     assign cmd_we   = state == S_BREQ;
     // Keep the hidden bits on every write. Only depth and 16-bit
     // image reads consume them. Commands and TMEM loads use 16 data
@@ -2609,8 +2623,8 @@ module n64_rdp #(
     assign cmd_nine = state == S_BREQ || (state == S_RREQ && (zph || img_size != 2'd3));
     wire        img_rw   = state == S_BREQ || state == S_RREQ;
     assign cmd_addr = img_rw ? wa[21:0] : state == S_LRQ ? sw[21:0]
-                    : {r_cur[22:3], 2'b00};
-    assign cmd_len  = img_rw ? blen_m[3:0] : state == S_LRQ ? l_len_m[3:0] : 4'd3;
+                    : state == S_CANCEL ? {word[22:3], 2'b00} : {r_cur[22:3], 2'b00};
+    assign cmd_len  = img_rw ? blen_m[3:0] : state == S_LRQ ? l_len_m[3:0] : {rcnt, 2'b11};
 
     // Only the DMEM address wraps at 4 KiB. Until the word arrives its
     // register holds the requested offset, stable even if a new START
@@ -2716,8 +2730,10 @@ module n64_rdp #(
                         if (xbus) begin
                             word[11:3] <= r_cur[11:3];
                             state <= S_XREQ;
-                        end else
+                        end else begin
+                            rcnt <= take[1:0] - 2'd1;
                             state <= S_FREQ;
+                        end
                     end
                 end
                 S_XREQ, S_XDROP: begin
@@ -2736,22 +2752,29 @@ module n64_rdp #(
                         state <= S_XDROP;
                     end
                 end
-                S_FREQ: begin
-                    rcnt <= 2'd0;
-                    if (cmd_ready)
-                        state <= S_FDAT;
+                S_FREQ, S_CANCEL: begin
+                    if (cmd_ready) begin
+                        rcnt <= 2'd0;
+                        state <= (restart || state == S_CANCEL) ? S_FDROP : S_FDAT;
+                    end else if (restart && state == S_FREQ) begin
+                        word[22:3] <= r_cur[22:3];
+                        state <= S_CANCEL;
+                    end
                 end
+                S_FDROP: if (rd_valid && rd_last) state <= S_IDLE;
                 S_FDAT: begin
-                    if (rd_valid) begin
+                    if (restart)
+                        state <= (rd_valid && rd_last) ? S_IDLE : S_FDROP;
+                    else if (rd_valid) begin
                         word <= {word[47:0], rd_data[15:0]};
                         rcnt <= rcnt + 2'd1;
                         if (rcnt == 2'd3) begin
                             r_cur <= r_cur + 21'd1;
-                            state <= S_DEC;
+                            state <= rd_last ? S_DEC : S_MORE;
                         end
                     end
                 end
-                S_DEC: begin
+                S_DEC, S_MORE: begin
                     if (have == 5'd0)
                         w0 <= word[61:0];
                     // A triangle's three edges, in the order they come.
@@ -2774,6 +2797,15 @@ module n64_rdp #(
                     end else begin
                         have  <= have + 5'd1;
                         state <= S_IDLE;
+                    end
+                    // Decode the complete doubleword while accepting the
+                    // first beat of the next one. There may be a gap.
+                    if (state == S_MORE) begin
+                        state <= restart ? S_FDROP : S_FDAT;
+                        if (rd_valid) begin
+                            word <= {word[47:0], rd_data[15:0]};
+                            rcnt <= 2'd1;
+                        end
                     end
                 end
                 S_EXEC: begin

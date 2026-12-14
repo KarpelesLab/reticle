@@ -2481,6 +2481,94 @@ fn clocks_a_pixel() {
     }
 }
 
+/// A fourteen-word triangle followed by SYNC_FULL. Put END inside it
+/// first, and make both a row boundary and the last coefficient cut
+/// bursts short. Pause at the first beat after a decoded word.
+#[test]
+fn triangle_reads_stop_at_end_and_before_the_next_command() {
+    let mut r = Rdp::new(rdp_design());
+    r.mem.insert(0x3e8 / 2, 0x0d00);
+    r.mem.insert(0x458 / 2, 0x2900);
+    r.port(false, 0, Some(0x3e8));
+    let mut grants = Vec::new();
+    let mut paused = false;
+    for end in [0x410, 0x460] {
+        r.port(false, 1, Some(end));
+        for _ in 0..400 {
+            if matches!(r.state, RamState::Granted) {
+                grants.push((2 * r.get("cmd_addr"), r.get("cmd_len") + 1));
+                assert_eq!(r.get("cmd_we"), 0);
+                assert_eq!(r.get("cmd_nine"), 0);
+            }
+            if let RamState::Read {
+                addr,
+                left: 12,
+                wait: 0,
+                nine,
+            } = r.state
+                && !paused
+            {
+                r.state = RamState::Read {
+                    addr,
+                    left: 12,
+                    wait: 3,
+                    nine,
+                };
+                paused = true;
+            }
+            r.clock();
+            if r.get("busy") == 0 {
+                break;
+            }
+        }
+        assert_eq!(r.get("busy"), 0);
+        assert_eq!(r.port(false, 2, None), end);
+        assert_eq!(r.get("irq"), u64::from(end == 0x460));
+    }
+    assert!(paused);
+    assert_eq!(
+        grants,
+        [
+            (0x3e8, 4),
+            (0x3f0, 8),
+            (0x400, 8),
+            (0x410, 8),
+            (0x420, 16),
+            (0x440, 12),
+            (0x458, 4)
+        ]
+    );
+}
+
+/// Replacing a partially read instruction must drain the original
+/// response, even if START/END land during its request or decode.
+#[test]
+fn replacing_a_list_during_a_triangle_fetch_discards_old_beats() {
+    for delay in 0..21 {
+        let mut r = Rdp::new(rdp_design());
+        r.mem.insert(0x1f8 / 2, 0x0f00);
+        r.mem.insert(0x1800 / 2, 0x2900);
+        r.port(false, 0, Some(0x1f8));
+        r.port(false, 1, Some(0x2a8));
+        r.port(false, 0, Some(0x1800));
+        for _ in 0..50 {
+            if r.get("cmd_valid") == 1 && r.get("cmd_len") == 15 {
+                break;
+            }
+            r.clock();
+        }
+        assert_eq!(r.get("cmd_valid"), 1);
+        assert_eq!(r.get("cmd_len"), 15);
+        for _ in 0..delay {
+            r.clock();
+        }
+        r.port(false, 1, Some(0x1808));
+        assert!(r.settle(100));
+        assert_eq!(r.port(false, 2, None), 0x1808, "delay {delay}");
+        assert_eq!(r.get("irq"), 1, "delay {delay}");
+    }
+}
+
 /// Run a texture load and an image-reading, depth-tested rectangle.
 /// Check each command on the port, including reads of zero-filled memory
 /// where an unnecessary second burst is invisible in the picture.
