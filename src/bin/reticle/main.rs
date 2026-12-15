@@ -296,17 +296,15 @@ Options:
                      Vivado has it; Vivado's -1L of these dies is an
                      industrial part of another name, which times as 1. The
                      temperature range is not a grade: a -2I is a 2.
-  --pair-tables <related|all|needed>
+  --pair-tables <related|shared|all|needed>
                      7 series: which lookup tables share a site as a
                      `LUT6_2`, beyond a carry lane's own two. `related`
-                     (the default) pairs two that share two inputs or more,
-                     and under the fitted delay model only while the tables
-                     would fill more than three quarters of the sites;
-                     `all` every two that fit, which a design short of sites
-                     may need; `needed` only until the tables fill three
-                     quarters of the region's sites. A pair is one site for
-                     two functions, and one whose halves share little is
-                     placed between them.
+                     (the default) requires at least two common inputs.
+                     `shared` requires one. Under the fitted delay model
+                     both spare the longest chains and stop once the tables
+                     fit in three quarters of the sites. `all` pairs any
+                     two that fit. `needed` does the same until the tables
+                     fit in three quarters of the region's sites.
   --place-effort <n> How hard the annealer works: it tries n * cells^(4/3)
                      moves per temperature. The default is 10, which is
                      the high-quality setting of the schedule this uses
@@ -3730,8 +3728,8 @@ fn route_passes(args: &Args) -> Result<u32, String> {
 
 /// `--pair-tables`: which lookup tables a 7-series build pairs, given the
 /// lookup-table sites of the region it loaded and the delay model it times
-/// with: under the fitted one, `related` leaves the tables of the longest
-/// chains alone (`xray::SPARE_DEEP_PERCENT`) and pairs only while the tables
+/// with. Under the fitted model both `related` and `shared` leave the longest
+/// chains alone (`xray::SPARE_DEEP_PERCENT`) and pair only while the tables
 /// would fill more than three quarters of the sites.
 ///
 /// That last is what Vivado does with the same netlist. Given a pair's two
@@ -3752,8 +3750,8 @@ fn pair_options(
     let all = reticle::fpga::xray::PairOptions::default();
     match args.option("pair-tables") {
         Some("all") => Ok(all),
-        None | Some("related") => Ok(reticle::fpga::xray::PairOptions {
-            min_shared: 2,
+        mode @ (None | Some("related" | "shared")) => Ok(reticle::fpga::xray::PairOptions {
+            min_shared: if mode == Some("shared") { 1 } else { 2 },
             spare_deep: (model == reticle::fpga::xray::DelayModel::Vivado)
                 .then_some(reticle::fpga::xray::SPARE_DEEP_PERCENT),
             // Under the fitted model, only while the tables would fill more
@@ -3765,8 +3763,33 @@ fn pair_options(
             ..all
         }),
         Some(text) => Err(format!(
-            "`--pair-tables` is `related`, `all` or `needed`, not `{text}`"
+            "expected `related`, `shared`, `all` or `needed` for `--pair-tables`, got `{text}`"
         )),
+    }
+}
+
+/// Check the CLI threshold and both timing policies. The packer's own
+/// tests check the resulting truth tables. This test needs no database.
+#[cfg(all(feature = "fpga", test))]
+#[test]
+fn shared_pairs_require_one_common_input_and_keep_the_depth_limit() {
+    use reticle::fpga::xray::{DelayModel, PairOptions, SPARE_DEEP_PERCENT};
+    let spec = spec_for(FPGA_USAGE);
+    let args = Args::parse(&["--pair-tables".into(), "shared".into()], &spec).unwrap();
+    let default = Args::parse(&[], &spec).unwrap();
+    for model in [DelayModel::Vivado, DelayModel::Legacy] {
+        let fitted = model == DelayModel::Vivado;
+        let shared = pair_options(&args, 100, model).unwrap();
+        assert_eq!(shared.min_shared, 1);
+        assert_eq!(shared.budget, fitted.then_some(75));
+        assert_eq!(shared.spare_deep, fitted.then_some(SPARE_DEEP_PERCENT));
+        assert_eq!(
+            pair_options(&default, 100, model).unwrap(),
+            PairOptions {
+                min_shared: 2,
+                ..shared
+            }
+        );
     }
 }
 
