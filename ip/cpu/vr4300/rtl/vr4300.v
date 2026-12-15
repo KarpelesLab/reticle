@@ -202,7 +202,11 @@ module vr4300 #(
     // bus core (`CACHE = 0`) at any mode, are byte-for-byte unchanged. Not
     // meant to be overridden; the body localparam `SS_W_BODY` cross-checks
     // it against the capture list.
-    parameter SS_W = 1512 + (((PREFETCH >= 2) && (CACHE != 0)) ? 1069 : 0)
+    parameter SS_W = 1512 + (((PREFETCH >= 2) && (CACHE != 0)) ? 1069 : 0),
+    // In the cached, pipelined serial format, bits 0..1676 include
+    // the registered decode hints. Drop branch predictions on load.
+    // The standard parallel vector retains its existing layout.
+    parameter SS_SERIAL = 0
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -401,6 +405,7 @@ module vr4300 #(
     //           point is the block RAM); on the bus core PREFETCH = 2 is the
     //           bus overlap, as PREFETCH = 1 (the register is already there).
     localparam DO_PIPE = (PREFETCH >= 2) && (CACHE != 0);
+    localparam SERIAL = SS_SERIAL != 0 && SS_ENABLE != 0 && DO_PIPE;
     // The interrupt/NMI gate on entry to EXEC is shared by all three:
     // whenever a fetch is overlapped, EXEC is the instruction boundary the
     // FETCH clock used to be.
@@ -977,7 +982,9 @@ module vr4300 #(
         end
     endfunction
     reg [3:0] ir_ops;
-    wire [3:0] ops = (DO_PIPE && SS_ENABLE == 0) ? ir_ops : operands(ir_use);
+    reg [2:0] lanes;
+    reg       id_match;
+    wire [3:0] ops = (DO_PIPE && (SS_ENABLE == 0 || SERIAL)) ? ir_ops : operands(ir_use);
     wire [63:0] a = ops[1] ? regs[rs] : 64'd0;
     wire [63:0] b = ops[0] ? regs[rt] : 64'd0;
 
@@ -995,7 +1002,7 @@ module vr4300 #(
     // corrected one. Once the host drops ss_we, expose the restored ir.
     localparam SS_IR = SS_MAIN + SS_MAIN_W - 3 - 2 - 64 - 64 - 1 - 64 - 32;
     wire [31:0] scan_ir;
-    generate if (DO_PIPE && SS_ENABLE != 0) begin : g_scan_ir
+    generate if (DO_PIPE && SS_ENABLE != 0 && !SERIAL) begin : g_scan_ir
         reg [31:0] raw_ir;
         reg shifting;
         always @(posedge clk or negedge rst_n) begin
@@ -1042,12 +1049,12 @@ module vr4300 #(
             ff_pc, ff_pc_q, rp_tgt, rp_pend,
             id_word, id_pc, id_ok, id_v, pipe_refill, str_q
         };
-        assign ss_o[SS_PIPE_BTBV +: SS_PIPE_BTBVW] = btb_v;
+        assign ss_o[SS_PIPE_BTBV +: SS_PIPE_BTBVW] = SERIAL ? {8'd0, id_match, lanes, ir_ops} : btb_v;
         // The buffer array reads must be *structurally* absent at
         // SS_ENABLE = 0 — gating the value is not enough, because the
         // RAM-inference pass sees the sixteen reads before the gate folds —
         // so they are a generate, and the region reads zero otherwise.
-        if (SS_ENABLE != 0) begin : g_btb_cap
+        if (SS_ENABLE != 0 && !SERIAL) begin : g_btb_cap
             genvar gi;
             for (gi = 0; gi < 16; gi = gi + 1) begin : g_btb
                 assign ss_o[SS_PIPE_BTBT + gi*BTB_TAGW +: BTB_TAGW] = btb_tag[gi];
@@ -1184,7 +1191,7 @@ module vr4300 #(
     // Both execute states are odd. Of the other two lookup
     // owners, only MEM sets bit 1. Avoid sending a state decoder
     // across the TLB. Keep the inactive lookup word in scan mode.
-    wire q_entry = SS_ENABLE != 0 ? (state != S_FETCH && state != S_MEM) : state[0];
+    wire q_entry = SS_ENABLE != 0 && !SERIAL ? (state != S_FETCH && state != S_MEM) : state[0];
     wire [28:0] lookup = q_entry ? {ehi_r, ehi_vpn2}
                        : state[1] ? {maddr[63:62], maddr[39:13]}
                        :            {fpc[63:62], fpc[39:13]};
@@ -1387,8 +1394,7 @@ module vr4300 #(
     // Resolve lane selection alongside the effective address. The
     // instruction and Status stay put through translation and both
     // memory beats. A restored operation derives it from the saved pair.
-    reg [2:0] lanes;
-    wire [2:0] ea = SS_ENABLE != 0 ? (maddr[2:0] ^ re_x) : lanes;
+    wire [2:0] ea = SS_ENABLE != 0 && !SERIAL ? (maddr[2:0] ^ re_x) : lanes;
     wire [1:0] bo  = ea[1:0];
     wire [2:0] bo8 = ea[2:0];
 
@@ -1884,8 +1890,7 @@ module vr4300 #(
     // uses the original comparison to clear the refill flag below.
     // A scan restore can supply an arbitrary ID pair, so that build
     // keeps the comparison on the captured addresses.
-    reg         id_match;
-    wire        guard_match = (SS_ENABLE != 0) ? pipe_pc_ok : id_match;
+    wire        guard_match = (SS_ENABLE != 0 && !SERIAL) ? pipe_pc_ok : id_match;
     wire        pipe_ready = DO_PIPE & id_v & id_ok & guard_match;
     wire        pipe_miss  = DO_PIPE & id_v & guard_match & ~id_ok;
     assign      cf_squash  = cfwd & (DO_PIPE ? ~pipe_ready : ~cf_hit);
@@ -2360,19 +2365,24 @@ module vr4300 #(
                 {ff_pc, ff_pc_q, rp_tgt, rp_pend,
                  id_word, id_pc, id_ok, id_v, pipe_refill, str_q}
                     <= ss_i[SS_PIPE +: SS_PIPE_SCW];
-                // Older snapshots used id_word directly in S_EXEC_FWD
-                // and could have the previous instruction in ir. Only
-                // a valid forwarded slot needs the copy. In MEM and
-                // other later states ir is still the current word.
-                if (ss_i[SS_MAIN + SS_MAIN_W - 3 +: 3] == S_EXEC_FWD &&
-                    ss_i[SS_PIPE + 2])
-                    ir <= ss_i[SS_PIPE + 34 +: 32];
-                btb_v <= ss_i[SS_PIPE_BTBV +: SS_PIPE_BTBVW];
-                for (ssi = 0; ssi < 16; ssi = ssi + 1) begin
-                    btb_tag[ssi]    <=
-                        ss_i[SS_PIPE_BTBT + ssi*BTB_TAGW +: BTB_TAGW];
-                    btb_target[ssi] <=
-                        ss_i[SS_PIPE_BTBG + ssi*30       +: 30];
+                if (SERIAL) begin
+                    {id_match, lanes, ir_ops} <= ss_i[SS_PIPE_BTBV +: 8];
+                    btb_v <= 16'd0;
+                end else begin
+                    // Older snapshots used id_word directly in S_EXEC_FWD
+                    // and could have the previous instruction in ir. Only
+                    // a valid forwarded slot needs the copy. In MEM and
+                    // other later states ir is still the current word.
+                    if (ss_i[SS_MAIN + SS_MAIN_W - 3 +: 3] == S_EXEC_FWD &&
+                        ss_i[SS_PIPE + 2])
+                        ir <= ss_i[SS_PIPE + 34 +: 32];
+                    btb_v <= ss_i[SS_PIPE_BTBV +: SS_PIPE_BTBVW];
+                    for (ssi = 0; ssi < 16; ssi = ssi + 1) begin
+                        btb_tag[ssi]    <=
+                            ss_i[SS_PIPE_BTBT + ssi*BTB_TAGW +: BTB_TAGW];
+                        btb_target[ssi] <=
+                            ss_i[SS_PIPE_BTBG + ssi*30       +: 30];
+                    end
                 end
             end else begin
                 id_v        <= 1'b0;

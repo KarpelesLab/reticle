@@ -16,7 +16,7 @@
 //   SDRAM at with CAS latency 2. The processor's Count is kept honest
 //   at either processor rate. `count_tick` pulses COUNT_NUM times in
 //   COUNT_DEN processor cycles. Use 3 in 4 at 62.5 MHz or 1 in 2 at
-//   93.75 MHz. With CPU_ASYNC, CACHE and no snapshots, supply the
+//   93.75 MHz. With CPU_ASYNC and CACHE, supply the
 //   processor clock on cpu_clk. The RCP, video enable and memory
 //   controller stay on clk.
 //
@@ -241,10 +241,14 @@ module n64_core #(
     parameter SS_SYNC = 0,
     // Permit a registered pause one clock after the idle sample.
     parameter SS_PREPARE = 0,
-    // With caches and no snapshots, use the faster processor clock.
+    // Use the separate processor clock with caches. Snapshots also
+    // need SS_PREPARE and SS_CPU_STREAM for this clock.
     parameter CPU_ASYNC = 0,
     // Replicate TMEM to sample a filtered texture every cycle.
-    parameter PARALLEL_TAPS = 0
+    parameter PARALLEL_TAPS = 0,
+    // With CPU_ASYNC, SS_ENABLE and SS_PREPARE, stop at a completed
+    // transaction and transfer the processor through the memory port.
+    parameter SS_CPU_STREAM = 0
 ) (
     input  wire        clk,
     input  wire        cpu_clk,
@@ -463,7 +467,14 @@ module n64_core #(
     input  wire [15:0]   ss_ram_wd,
     output wire          ss_ram_ready,
     output wire          ss_ram_error,
-    output wire [15:0]   ss_ram_rd
+    output wire [15:0]   ss_ram_rd,
+    // SS_CPU_STREAM only. In banks 0, 1 and 13..15 hold the address,
+    // direction, data and request through ready, then drop request
+    // until ready falls. Bank 0 words 32..242 each shift one byte,
+    // low byte first. Transfer all 211 in order, once per image. The
+    // scalar CPU and Count phase slots in ss_o/ss_i are unused.
+    input  wire          ss_mem_req,
+    output wire          ss_mem_ready
 );
     // -----------------------------------------------------------------
     // The SDRAM's layout
@@ -548,13 +559,21 @@ module n64_core #(
 
     // The processor pauses through its own clock enable; every other core
     // freezes by having `ss_we` held so it reloads its state into itself.
-    wire cpu_ce  = ss_on ? ~pause : 1'b1;
+    localparam STREAM = CPU_ASYNC != 0 && CACHE != 0 && SS_ENABLE != 0 &&
+                        SS_PREPARE != 0 && SS_CPU_STREAM != 0;
+    wire cpu_stopped, cpu_quiet;
+    wire cpu_ce = STREAM ? !cpu_stopped : !(ss_on && pause);
+    wire [3:0] proc_bank;
+    wire [10:0] proc_addr_ss;
+    wire [127:0] proc_wd, proc_rd;
+    wire proc_write, proc_shift;
+    wire [SS_CPU_W-1:0] proc_vector;
     wire core_we = ss_frozen;
 
     // The addressed memory stream, decoded to one write-enable a region.
     wire mem_we = ss_on & ss_mem_we;
-    wire ss_we_gpr   = mem_we & (ss_mem_sel == 4'd0);
-    wire ss_we_tlb   = mem_we & (ss_mem_sel == 4'd1);
+    wire ss_we_gpr   = proc_write & (proc_bank == 4'd0);
+    wire ss_we_tlb   = proc_write & (proc_bank == 4'd1);
     wire ss_we_imem  = mem_we & (ss_mem_sel == 4'd2);
     wire ss_we_dmem  = mem_we & (ss_mem_sel == 4'd3);
     wire ss_we_regs  = mem_we & (ss_mem_sel == 4'd4);
@@ -605,7 +624,7 @@ module n64_core #(
     // The save vector: every core's `ss_o` in order, then the glue flops.
     // Each core already drives its own `ss_o` to zero at SS_ENABLE = 0, so
     // only the glue needs the gate here to fold the port away.
-    assign ss_o[SS_CPU   +: SS_CPU_W]   = cpu_ss_o;
+    assign ss_o[SS_CPU   +: SS_CPU_W]   = STREAM ? {SS_CPU_W{1'b0}} : cpu_ss_o;
     assign ss_o[SS_RSP   +: SS_RSP_W]   = rsp_ss_o;
     assign ss_o[SS_RDP   +: SS_RDP_W]   = rdp_ss_o;
     assign ss_o[SS_RDRAM +: SS_RDRAM_W] = rdram_ss_o;
@@ -620,8 +639,8 @@ module n64_core #(
     // One bank drives each read. Decode all enables together so the
     // word from the first bank need not cross every later bank's mux.
     assign ss_mem_rd =
-          ({128{ss_mem_sel == 4'd0}} & {64'd0,  gpr_save_dout})
-        | ({128{ss_mem_sel == 4'd1}} & {34'd0,  tlb_save_dout})
+          ({128{ss_mem_sel == 4'd0}} & (STREAM ? proc_rd : {64'd0, gpr_save_dout}))
+        | ({128{ss_mem_sel == 4'd1}} & (STREAM ? proc_rd : {34'd0, tlb_save_dout}))
         | ({128{ss_mem_sel == 4'd2}} & {96'd0,  rsp_imem_rd})
         | ({128{ss_mem_sel == 4'd3}} & {96'd0,  rsp_dmem_rd})
         | ({128{ss_mem_sel == 4'd4}} & {96'd0,  rsp_regs_dout})
@@ -633,7 +652,7 @@ module n64_core #(
         | ({128{ss_mem_sel == 4'd10}} & {112'd0, pi_buf_rd})
         | ({128{ss_mem_sel == 4'd11}} & {120'd0, si_pif_rd})
         | ({128{ss_mem_sel == 4'd12}} & {94'd0,  rdp_tex_rd})
-        | ({128{ss_mem_sel >= 4'd13}} & cpu_aux_rd);
+        | ({128{ss_mem_sel >= 4'd13}} & (STREAM ? proc_rd : cpu_aux_rd));
     // ------------------------------------------------------------------
     // Reset and time
     // ------------------------------------------------------------------
@@ -648,7 +667,7 @@ module n64_core #(
         else if (!ss_frozen)   core_rst_n <= !hold && !draining;
     end
 
-    localparam DUAL = CPU_ASYNC != 0 && CACHE != 0 && SS_ENABLE == 0;
+    localparam DUAL = CPU_ASYNC != 0 && CACHE != 0 && (SS_ENABLE == 0 || STREAM);
     wire proc_clk, proc_rst_n, count_rst_n;
 
     // The accumulator holds less than COUNT_DEN; the sum may reach
@@ -656,13 +675,14 @@ module n64_core #(
     localparam AW = $clog2(COUNT_DEN);
     localparam CW = $clog2(COUNT_DEN + COUNT_NUM);
     reg  [AW-1:0] count_acc;
+    wire [AW-1:0] count_in;
     wire [CW-1:0] count_sum  = {{(CW-AW){1'b0}}, count_acc} + COUNT_NUM[CW-1:0];
     wire          count_tick = (count_sum >= COUNT_DEN[CW-1:0]);
     wire [CW-1:0] count_wrap = count_sum - COUNT_DEN[CW-1:0];
     always @(posedge proc_clk or negedge count_rst_n) begin
         if (!count_rst_n)    count_acc <= {AW{1'b0}};
-        else if (ss_restore) count_acc <= ss_i_g[SS_CACC +: AW];
-        else if (!ss_frozen) count_acc <= count_tick ? count_wrap[AW-1:0] : count_sum[AW-1:0];
+        else if (proc_shift) count_acc <= count_in;
+        else if (cpu_ce) count_acc <= count_tick ? count_wrap[AW-1:0] : count_sum[AW-1:0];
     end
 
     // The video clock, as an enable: the VI counts quarter pixels by
@@ -681,7 +701,7 @@ module n64_core #(
 
     // The glue flops on the save vector, padded to their fixed-width slots
     // and gated so the port folds to zero at SS_ENABLE = 0.
-    assign ss_o[SS_CACC +: 8]  = ss_on ? {{(8-AW){1'b0}},   count_acc} : 8'd0;
+    assign ss_o[SS_CACC +: 8]  = ss_on && !STREAM ? {{(8-AW){1'b0}},   count_acc} : 8'd0;
     assign ss_o[SS_VACC +: 32] = ss_on ? {{(32-VAW){1'b0}}, vclk_acc}  : 32'd0;
     assign ss_o[SS_CRST]       = ss_on ? core_rst_n  : 1'b0;
 
@@ -757,7 +777,7 @@ module n64_core #(
                 .cpu_clk(cpu_clk), .cpu_rst_n(proc_rst_n),
                 .clk(clk), .rst_n(core_rst_n),
                 .cpu_addr(proc_addr), .bus_addr(bus_addr),
-                .cpu_req(proc_req), .bus_req(bus_req),
+                .cpu_req(proc_req && !cpu_stopped), .bus_req(bus_req),
                 .cpu_we(proc_we), .bus_we(bus_we),
                 .cpu_fetch(proc_fetch), .bus_fetch(bus_fetch),
                 .cpu_be(proc_be), .bus_be(bus_be),
@@ -768,7 +788,7 @@ module n64_core #(
                 .cpu_size(proc_size), .bus_size(bus_size),
                 .cpu_lo(proc_lo), .bus_lo(bus_lo)
             );
-        end else begin : g_direct
+        end else begin : g_direct_cpu
             assign proc_clk = clk;
             assign proc_rst_n = core_rst_n;
             assign count_rst_n = rst_n;
@@ -788,6 +808,118 @@ module n64_core #(
         end
     endgenerate
 
+    // A single registered stop request bridges prepare and pause. Stop
+    // after a final response or between requests. No posted write may
+    // be abandoned in the request FIFO. A new request presented by
+    // the stopped processor stays local until the clock enable returns.
+    generate if (STREAM) begin : g_cpu_stream
+        reg stop_req, stopped;
+        (* ASYNC_REG = "TRUE" *) reg [1:0] stop_sync, quiet_sync;
+        always @(posedge clk or negedge core_rst_n) begin
+            if (!core_rst_n) begin
+                stop_req <= 0;
+                quiet_sync <= 0;
+            end else begin
+                stop_req <= ss_prepare || pause;
+                quiet_sync <= {quiet_sync[0], stopped};
+            end
+        end
+        always @(posedge proc_clk or negedge proc_rst_n) begin
+            if (!proc_rst_n) begin
+                stop_sync <= 0;
+                stopped <= 0;
+            end else begin
+                stop_sync <= {stop_sync[0], stop_req};
+                if (!stop_sync[1]) stopped <= 0;
+                else if (!proc_req || (proc_ready && proc_len == 0)) stopped <= 1;
+            end
+        end
+        assign cpu_stopped = stopped;
+        assign cpu_quiet = quiet_sync[1];
+
+        // Four-phase bundled-data handshake. Register the whole request
+        // before crossing. Sample its fields only after synchronisation.
+        // Leave a full CPU cycle for the synchronous cache read. Hold
+        // the registered reply until the next transaction.
+        reg request, write_q, write_cpu;
+        reg [3:0] bank_q, bank_cpu;
+        reg [10:0] addr_q, addr_cpu;
+        reg [127:0] data_q, data_cpu, reply;
+        (* ASYNC_REG = "TRUE" *) reg [1:0] req_sync, ack_sync;
+        reg latch, scan, ack;
+        always @(posedge clk or negedge core_rst_n) begin
+            if (!core_rst_n) begin
+                request <= 0;
+                ack_sync <= 0;
+            end else begin
+                request <= ss_mem_req && ss_frozen;
+                ack_sync <= {ack_sync[0], ack};
+            end
+        end
+        always @(posedge clk) if (!request && ss_mem_req) begin
+            bank_q <= ss_mem_sel;
+            addr_q <= ss_mem_addr;
+            data_q <= ss_mem_wd;
+            write_q <= ss_mem_we;
+        end
+        always @(posedge proc_clk or negedge proc_rst_n) begin
+            if (!proc_rst_n) begin
+                req_sync <= 0;
+                latch <= 0;
+                scan <= 0;
+                ack <= 0;
+            end else begin
+                req_sync <= {req_sync[0], request};
+                latch <= req_sync[1];
+                scan <= latch;
+                ack <= scan;
+            end
+        end
+        always @(posedge proc_clk) if (req_sync[1] && !latch) begin
+            bank_cpu <= bank_q;
+            addr_cpu <= addr_q;
+            data_cpu <= data_q;
+            write_cpu <= write_q;
+        end
+        wire step = stopped && scan && !ack;
+        wire scalar = bank_cpu == 0 && addr_cpu >= 32;
+        always @(posedge proc_clk) if (step)
+            reply <= scalar ? {120'd0, cpu_ss_o[7:0]} :
+                     bank_cpu == 0 ? {64'd0, gpr_save_dout} :
+                     bank_cpu == 1 ? {34'd0, tlb_save_dout} : cpu_aux_rd;
+        assign ss_mem_ready = ack_sync[1];
+        assign proc_bank = bank_cpu;
+        assign proc_addr_ss = addr_cpu;
+        assign proc_wd = data_cpu;
+        assign proc_rd = reply;
+        assign proc_write = step && write_cpu && !scalar;
+        assign proc_shift = step && scalar;
+
+        // 1677 CPU bits followed by the Count phase in an 11-bit
+        // slot. Reading rotates the whole chain back into place.
+        reg [10-AW:0] pad;
+        wire [7:0] incoming = write_cpu ? data_cpu[7:0] : cpu_ss_o[7:0];
+        wire [1687:0] rotated = {incoming, pad, count_acc, cpu_ss_o[1676:8]};
+        always @(posedge proc_clk) begin
+            if (!stopped) pad <= 0;
+            else if (proc_shift) pad <= rotated[1687:1677+AW];
+        end
+        assign count_in = rotated[1677 +: AW];
+        assign proc_vector = {904'd0, rotated[1676:0]};
+    end else begin : g_cpu_parallel
+        assign cpu_stopped = 0;
+        assign cpu_quiet = 1;
+        assign ss_mem_ready = 0;
+        assign proc_bank = ss_mem_sel;
+        assign proc_addr_ss = ss_mem_addr;
+        assign proc_wd = ss_wd_g;
+        assign proc_rd = 0;
+        assign proc_write = mem_we;
+        assign proc_shift = ss_restore;
+        assign count_in = ss_i_g[SS_CACC +: AW];
+        assign proc_vector = ss_i_g[SS_CPU +: SS_CPU_W];
+    end endgenerate
+
     // PREFETCH = 2 is the pipelined front end: at the console's 62.5 MHz
     // (16 ns) it closes timing on every placement seed, where the plain
     // overlap (1) has a seed over 16 ns — see vr4300's README, "The
@@ -795,7 +927,7 @@ module n64_core #(
     // and branch-target buffer ride the save vector (SS_CPU_W), so a
     // restore stays clock-exact.
     vr4300 #(.COUNT_ON_STEP(0), .FPU(FPU), .CACHE(CACHE), .PREFETCH(2),
-             .SS_ENABLE(SS_ENABLE)) cpu (
+             .SS_ENABLE(SS_ENABLE), .SS_SERIAL(STREAM)) cpu (
         .clk(proc_clk), .rst_n(proc_rst_n),
         .bus_addr(proc_addr), .bus_req(proc_req), .bus_we(proc_we),
         .bus_fetch(proc_fetch), .bus_be(proc_be), .bus_wdata(proc_wdata),
@@ -815,14 +947,14 @@ module n64_core #(
         // it used to be tied to and the restore ports are compile-time
         // dead.
         .ce(cpu_ce),
-        .ss_o(cpu_ss_o), .ss_i(ss_i_g[SS_CPU +: SS_CPU_W]), .ss_we(ss_restore),
-        .gpr_save_addr(ss_mem_addr[4:0]), .gpr_save_we(ss_we_gpr),
-        .gpr_save_din(ss_wd_g[63:0]), .gpr_save_dout(gpr_save_dout),
-        .tlb_save_addr(ss_mem_addr[4:0]), .tlb_save_we(ss_we_tlb),
-        .tlb_save_din(ss_wd_g[93:0]), .tlb_save_dout(tlb_save_dout),
-        .aux_save_bank(ss_frozen && ss_mem_sel >= 4'd13 ? ss_mem_sel[1:0] : 2'd0),
-        .aux_save_addr(ss_mem_addr), .aux_save_we(mem_we),
-        .aux_save_din(ss_wd_g), .aux_save_dout(cpu_aux_rd)
+        .ss_o(cpu_ss_o), .ss_i(proc_vector), .ss_we(proc_shift),
+        .gpr_save_addr(proc_addr_ss[4:0]), .gpr_save_we(ss_we_gpr),
+        .gpr_save_din(proc_wd[63:0]), .gpr_save_dout(gpr_save_dout),
+        .tlb_save_addr(proc_addr_ss[4:0]), .tlb_save_we(ss_we_tlb),
+        .tlb_save_din(proc_wd[93:0]), .tlb_save_dout(tlb_save_dout),
+        .aux_save_bank(!cpu_ce && proc_bank >= 4'd13 ? proc_bank[1:0] : 2'd0),
+        .aux_save_addr(proc_addr_ss), .aux_save_we(proc_write),
+        .aux_save_din(proc_wd), .aux_save_dout(cpu_aux_rd)
     );
 
     // ------------------------------------------------------------------
@@ -1706,7 +1838,7 @@ module n64_core #(
     // A registered pause leaves one running edge before the freeze.
     // No transfer may launch there. The arbiter itself is captured,
     // but the VI pending count lives outside the snapshot.
-    assign ss_idle = ss_on && core_rst_n && !hold && quiet_ram && cart_idle &&
+    assign ss_idle = ss_on && cpu_quiet && core_rst_n && !hold && quiet_ram && cart_idle &&
                      !cart_req && !bus_req && ram_idle && vi_idle &&
                      (SS_PREPARE == 0 || !v_cmd_valid) && ld_state == 0 && !ld_valid;
 

@@ -137,9 +137,10 @@ A processor clock of 93.75 MHz leaves 10.667 ns per cycle. The processor
 and the console each need to meet their own clock period.
 
 A board can supply a separate, faster `cpu_clk` to `n64_core` with
-`CPU_ASYNC=1`, `CACHE=1` and `SS_ENABLE=0`. All other combinations use
-`clk` for both domains. The uncached processor can withdraw a speculative
-read, and the snapshot interface assumes a common pause edge. Include
+`CPU_ASYNC=1` and `CACHE=1`. Enabling snapshots also requires
+`SS_CPU_STREAM=1` and `SS_PREPARE=1` to use the second clock. Other
+configurations run both domains on `clk`. The uncached processor can
+withdraw a speculative read. Include
 `rtl/n64_cpu_link.v`, `ip/memory/fifo_async/rtl/fifo_async.v` and
 `ip/util/cdc_sync/rtl/cdc_sync.v` in a split-clock build. Keep reset
 asserted until both clocks are stable. Set `COUNT_NUM=1`, `COUNT_DEN=2`
@@ -266,6 +267,35 @@ all the cores are present. Shift only the fields below `SS_GLUE`, hold
 bits include reset, loader state and padded clocks. Suppress external
 audio, video and debug output during the shift. Reload all registers
 before releasing the machine. A partial restore requires a cold boot.
+
+#### Separate processor clock
+
+With the split-clock options above, preparation stops the processor
+between transactions. Keep both clocks running. Wait for `ss_idle`,
+assert `pause` and then drop `ss_prepare` as in step 1. Keep `pause`
+high while transferring all three parts of the image.
+
+For banks 0, 1 and 13 through 15, replace step 2 with a handshake.
+Present `ss_mem_sel`, `ss_mem_addr`, `ss_mem_we` and `ss_mem_wd`
+together with `ss_mem_req`. Keep them stable until `ss_mem_ready` is
+high. Take read data then. Lower the request and wait for ready to
+fall before the next request. The other banks keep their existing
+protocol with `ss_mem_req` low.
+
+Bank 0 now has 211 extra addresses, 32 through 242. Each access shifts
+one byte on the processor clock. Read all 211 in order to save, or
+write all 211 to restore. The low byte of each word carries the data.
+The first 1,677 bits hold the processor state including the registered
+decode results. The last 11 bits hold the Count accumulator, padded
+with high zeros. Skip the 2,581 processor bits and ignore the Count
+slot in the console vector. A serial host starts the console chain at
+bit 2,581. A partial transfer requires a reset.
+
+The processor starts with an empty branch predictor after either
+operation. Execution can take a different number of clocks. The
+[clock crossing tests](../../tests/n64_cpu_link.rs) check a stop
+during a read, the complete byte chain, held requests, writes to
+every processor bank and continuation of the interrupted program.
 
 [Simulation tests](../../tests/n64_savestate.rs) cover a fresh console
 resuming an in-flight divide, a dirty cache line, an uncached load from

@@ -215,6 +215,11 @@ fn lines_and_io_cross_in_order() {
 }
 
 fn console() -> Design {
+    console_with_stream(false)
+}
+
+fn console_with_stream(stream: bool) -> Design {
+    let enable = u8::from(stream).to_string();
     let mut sources = n64_bench::core_sources();
     sources.extend([
         file("ip/util/cdc_sync/rtl/cdc_sync.v"),
@@ -230,6 +235,10 @@ fn console() -> Design {
             ("FPU", "1".to_owned()),
             ("CACHE", "1".to_owned()),
             ("CPU_ASYNC", "1".to_owned()),
+            ("SS_ENABLE", enable.clone()),
+            ("SS_SYNC", enable.clone()),
+            ("SS_PREPARE", enable.clone()),
+            ("SS_CPU_STREAM", enable),
             ("BUFFER_LINES", "1".to_owned()),
             ("L2", "1".to_owned()),
             ("COUNT_NUM", "1".to_owned()),
@@ -422,4 +431,106 @@ fn a_video_interrupt_reaches_an_idle_processor() {
         link.edge(t % 2 == 0, t % 3 == 0);
     }
     panic!("no interrupt, MI raised at {raised:?}");
+}
+
+impl Link<'_> {
+    fn snapshot_word(&mut self, bank: u32, addr: u32, write: Option<&Logic>) -> Logic {
+        self.set("ss_mem_sel", bank);
+        self.set("ss_mem_addr", addr);
+        self.set("ss_mem_we", u32::from(write.is_some()));
+        let data = self.0.net("n64_core.ss_mem_wd").unwrap();
+        let reply = self.0.net("n64_core.ss_mem_rd").unwrap();
+        if let Some(word) = write {
+            self.0.set(data, word.clone());
+        }
+        self.set("ss_mem_req", 1);
+        for t in 0..40 {
+            self.edge(t % 2 == 0, t % 3 == 0);
+            if self.get("ss_mem_ready") == 1 {
+                let word = self.0.get(reply);
+                // Stall the host. The request must shift just once.
+                for _ in 0..3 {
+                    self.edge(true, false);
+                    assert_eq!(self.0.get(reply), word);
+                }
+                self.set("ss_mem_req", 0);
+                for u in 0..40 {
+                    self.edge(u % 2 == 0, u % 3 == 0);
+                    if self.get("ss_mem_ready") == 0 {
+                        return word;
+                    }
+                }
+                panic!("acknowledgement stuck");
+            }
+        }
+        panic!("snapshot request lost");
+    }
+}
+
+/// Stop during a boot read, circulate the actual processor state and
+/// overwrite it with a pattern before putting it back. This catches a
+/// doubled shift and a stale read port. It does not test the RCP image,
+/// analogue clock crossings or the latency of a physical memory.
+#[test]
+fn a_stopped_processor_streams_its_registers_on_independent_clocks() {
+    let design = console_with_stream(true);
+    let mut c = boot(&design, "24010000\n24210001\n1000fffe\n00000000\n");
+    for pin in [
+        "ss_mem_req",
+        "ss_mem_we",
+        "ss_we",
+        "ss_prepare",
+        "ss_ram_req",
+    ] {
+        c.set(pin, 0);
+    }
+    let mut requested = false;
+    for t in 0..2000 {
+        if t > 600 && c.get("bus_req") == 1 {
+            c.set("ss_prepare", 1);
+            requested = true;
+        }
+        c.edge(t % 2 == 0, t % 3 == 0);
+        if requested && c.get("ss_idle") == 1 {
+            break;
+        }
+    }
+    assert!(requested);
+    assert_eq!(c.get("ss_idle"), 1);
+    c.set("pause", 1);
+    c.edge(true, true);
+    c.set("ss_prepare", 0);
+    let r1 = c.snapshot_word(0, 1, None);
+    let count = r1.slice(31, 0).to_u64().unwrap();
+    assert!(count > 1);
+    let saved: Vec<_> = (32..243).map(|i| c.snapshot_word(0, i, None)).collect();
+    let pattern = |i: u32| Logic::from_u64(u64::from((i * 73 + 17) & 255), 128);
+    for addr in 32..243 {
+        c.snapshot_word(0, addr, Some(&pattern(addr)));
+    }
+    for addr in 32..243 {
+        assert_eq!(c.snapshot_word(0, addr, None), pattern(addr), "byte {addr}");
+    }
+    for (addr, byte) in (32..243).zip(&saved) {
+        c.snapshot_word(0, addr, Some(byte));
+    }
+    assert_eq!(c.snapshot_word(0, 1, None), r1);
+    for (bank, addr) in [(0, 1), (1, 12), (13, 7), (14, 1200), (15, 800)] {
+        let old = c.snapshot_word(bank, addr, None);
+        let word = pattern(addr);
+        c.snapshot_word(bank, addr, Some(&word));
+        assert_eq!(c.snapshot_word(bank, addr, None), word, "bank {bank}");
+        c.snapshot_word(bank, addr, Some(&old));
+    }
+    assert_eq!(c.get("bus_req"), 0);
+    c.set("ss_mem_we", 0);
+    c.set("pause", 0);
+    for t in 0..400 {
+        c.edge(t % 2 == 0, t % 3 == 0);
+        if c.get("dbg_step") == 1 && c.get("dbg_reg") == 1 {
+            assert_eq!(u64::from(c.get("dbg_data")), count + 1);
+            return;
+        }
+    }
+    panic!("restored loop made no progress");
 }
