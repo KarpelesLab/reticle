@@ -210,29 +210,26 @@ documents list (a DMA ending as an HDMA begins; `BBAD` of zero).
 ## Footprint and timing
 
 Measured by `reticle fpga`, the chip with its core, no constraints
-(*run*, 2 December 2026):
+on 16 December 2026.
 
 | Target | Command | Cells | LUT depth |
 |--------|---------|-------|-----------|
-| XC7A100T | `--device xc7a100t-fgg484 --speed-grade 2` | 3879 LUT6, 160 CARRY4, 514 flip-flops (441 FDCE, 73 FDPE), 96 RAM32X1S | 9 |
+| XC7A100T | `--device xc7a100t-fgg484 --speed-grade 2` | 3915 LUT6, 189 CARRY4, 605 flip-flops (530 FDCE, 75 FDPE), 80 RAM32X1S, 8 RAM32X1D, 4 RAM32M | 9 |
 
 ```sh
 reticle fpga ip/cpu/cpu5a22/rtl/cpu5a22.v ip/cpu/w65c816/rtl/w65c816.v \
     --top cpu5a22 --device xc7a100t-fgg484 --speed-grade 2 --report
 ```
 
-`w65c816` alone is 2970 LUT6 and 215 flip-flops on the same part, so
-what this package adds is about 900 LUT6 and 300 flip-flops. The 96
-RAM32X1S are the eight channels' twelve bytes of DMA registers, as
-distributed RAM. No block RAM, no multiplier block: the 8 × 8 multiply
-is eight additions over eight cycles, as the part's is.
+The eight channels each keep twelve bytes of DMA registers in distributed
+RAM. The B address adder has its own read ports for DMAP and BBAD. DMA
+and HDMA select that channel directly, keeping processor register reads
+off the path to the B bus. The last-byte and descriptor reload tests use
+the counts before the decrement, in parallel with the subtractors.
 
-**This package is not in the footprint table of `docs/ip-library.md`
-and not in `every_block_maps_to_the_logic_it_was_mapped_from`.** Both
-come from the `VARIANTS` list of `tests/ip_library.rs`, and adding to
-it means regenerating the table with the whole library's mappings,
-which was not run here. Until it is, the mapped netlist of this block
-has not been proved equivalent to its logic.
+`tests/ip_library.rs` measures the other targets listed in
+[`docs/ip-library.md`](../../../docs/ip-library.md) and checks the
+mapping against the logic.
 
 ### Timing: 10.85 ns routed on the XC7A100T, by the flow's own model
 

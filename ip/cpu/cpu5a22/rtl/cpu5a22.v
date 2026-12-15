@@ -647,7 +647,9 @@ module cpu5a22 #(
     wire [7:0]  ch_ntrl  = ntrl[ch];
     wire        h_ind    = ch_dmap[6];
     wire [7:0]  ntrl_dec = ch_ntrl - 8'd1;
-    wire        h_reload = (ntrl_dec[6:0] == 7'd0);
+    // Test the old count in parallel with the decrement. HDMA ignores
+    // the repeat bit, so both 01 and 81 fetch the next line descriptor.
+    wire        h_reload = (ch_ntrl[6:0] == 7'd1);
     wire        h_x_ind  = (hst == H_XFER) & h_ind;
     wire [23:0] h_a_addr = h_x_ind ? {dasb[ch], ch_das}
                          : {ch_a1b, (hst == H_INIT) ? ch_a1t : ch_a2a};
@@ -671,7 +673,7 @@ module cpu5a22 #(
     wire d_src    = d_byte & tick & (slot == 3'd6);
     wire d_dst    = d_byte & tick & (slot == 3'd7);
     wire [15:0] das_next = ch_das - 16'd1;
-    wire        d_last   = (das_next == 16'd0);
+    wire        d_last   = (ch_das == 16'd1);
 
     // -----------------------------------------------------------------
     // The buses
