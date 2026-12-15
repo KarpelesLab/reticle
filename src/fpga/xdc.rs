@@ -491,7 +491,11 @@ impl XdcDesign {
     }
 
     fn register(&self, name: &str) -> Option<&XdcRegister> {
-        self.registers.iter().find(|r| r.vivado == name)
+        // Translating a filtered set of endpoints looks up each name
+        // again. Use the order established by of() instead of scanning
+        // the design once per match. Keep the first of equal names.
+        let i = self.registers.partition_point(|r| r.vivado.as_str() < name);
+        self.registers.get(i).filter(|r| r.vivado == name)
     }
 
     fn instance(&self, path: &str) -> Option<&XdcInstance> {
@@ -5118,6 +5122,30 @@ mod tests {
             instances,
             nets: Vec::new(),
             unwritten: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn register_lookup_keeps_the_first_match_in_vivado_order() {
+        let mut design = design();
+        let first = design.registers[0].clone();
+        for name in ["a_reg", "m_reg", "z_reg"] {
+            design.registers.push(XdcRegister {
+                vivado: name.into(),
+                netlist: format!("other.{name}"),
+                ..first.clone()
+            });
+        }
+        design.registers.sort_by(|a, b| a.vivado.cmp(&b.vivado));
+        assert_eq!(design.register("m_reg"), Some(&first));
+        for name in ["a_reg", "z_reg"] {
+            assert_eq!(
+                design.register(name).unwrap().netlist,
+                format!("other.{name}")
+            );
+        }
+        for missing in ["a", "b_reg", "zz_reg"] {
+            assert_eq!(design.register(missing), None);
         }
     }
 
