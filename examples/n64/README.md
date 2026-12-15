@@ -704,6 +704,13 @@ after IPL3 ran. Changing either word in a direct boot prevented one program
 from reaching its first drawn frame. The synthetic test
 `a_cic_6103_entry_point_is_adjusted` reads both through the processor.
 
+For seed `78`, prefer `boot_ipl3=1` when the cartridge has its original
+boot code. Direct boot skips the initialisation of RDRAM below
+`8000_0300`. In an executor comparison, one program reached video
+output on both paths but lost parts of the scene on direct boot.
+Transferring just the first 768 bytes of RDRAM from the IPL3 handoff
+to the direct handoff restored the missing background.
+
 **Cartridge base in low memory.** The historical path also stores the uncached
 cartridge address `B000_0000` at `8000_0308`. This is a compatibility requirement
 observed in the executor. A program read the word, converted it to a physical

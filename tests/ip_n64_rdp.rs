@@ -19,6 +19,7 @@
 //! | `the_rdp_runs_lists_the_executor_generates_now` | more cases from another seed |
 //! | `a_broken_rdp_does_not_pass` | deliberate faults in the RTL are each caught by the committed corpus |
 //! | `the_flag_is_cleared_by_mi_and_the_rsp_reaches_the_registers` | `dp_clear` lowers the interrupt; both register ports asking at once are both answered |
+//! | `sync_full_waits_for_the_last_depth_write` | the pipe stays busy and IRQ stays low until memory accepts the last colour and depth beats, with either texture path |
 //! | `xbus_lists_run_from_dmem_and_wrap` | stalled DMEM fetches, unwrapped CURRENT, the executor's framebuffer, SYNC_FULL and status 0x81 |
 //! | `xbus_can_be_cleared_between_lists` | a two-clock DMEM read, then a return to RDRAM at the next END |
 //! | `xbus_stalled_fetch_survives_restore_and_list_replacement` | a pending read is held until answered, even if its result must be discarded |
@@ -3078,10 +3079,10 @@ fn a_flat_blend_can_read_and_write_at_independent_rates() {
 /// alpha-compare ghost and a depth and colour read. Stop on the first
 /// request for depth, before the port has granted it.
 fn textured_piece(mid: bool) -> Rdp<'static> {
-    filtered_row(mid, true, false)
+    filtered_row(rdp_design(), mid, true, false)
 }
 
-fn filtered_row(mid: bool, ghost: bool, rgba32: bool) -> Rdp<'static> {
+fn filtered_row(design: &Design, mid: bool, ghost: bool, rgba32: bool) -> Rdp<'_> {
     let op = |n: u64| n << 56;
     let width = if rgba32 { 8_u64 } else { 16 };
     let list = [
@@ -3112,7 +3113,7 @@ fn filtered_row(mid: bool, ghost: bool, rgba32: bool) -> Rdp<'static> {
         0x0010_0010_0400_0000,
         op(0x29),
     ];
-    let mut r = Rdp::new(rdp_design());
+    let mut r = Rdp::new(design);
     for (i, w) in list.into_iter().enumerate() {
         for k in 0..4 {
             r.mem.insert(
@@ -3138,13 +3139,46 @@ fn filtered_row(mid: bool, ghost: bool, rgba32: bool) -> Rdp<'static> {
     panic!("missing depth read");
 }
 
+/// A texture pipeline can go idle well before memory accepts the
+/// last result. Hold that beat on each buffer across many clocks.
+#[test]
+fn sync_full_waits_for_the_last_depth_write() {
+    const PIPE_BUSY: u64 = 1 << 5;
+    for design in [rdp_design(), parallel_rdp()] {
+        let mut r = filtered_row(design, true, false, false);
+        for last in [0x300f, 0x400f] {
+            for _ in 0..500 {
+                assert_eq!(r.get("irq"), 0);
+                if matches!(r.state, RamState::Write { addr, left: 1, .. } if addr == last)
+                    && r.get("wr_valid") != 0
+                {
+                    break;
+                }
+                r.clock();
+            }
+            assert!(matches!(r.state, RamState::Write { addr, left: 1, .. } if addr == last));
+            for _ in 0..64 {
+                r.beats(false, false, None);
+                assert_eq!(r.get("wr_valid"), 1);
+                assert_eq!(r.get("status") & PIPE_BUSY, PIPE_BUSY);
+                assert_eq!(r.get("irq"), 0);
+            }
+            r.clock();
+            assert!(matches!(r.state, RamState::Idle));
+        }
+        assert!(r.settle(100));
+        assert_eq!(r.get("irq"), 1);
+        assert_eq!(r.get("status") & PIPE_BUSY, 0);
+    }
+}
+
 /// Let memory catch up with a slow filter, then stall it until every
 /// result has arrived. The early burst must write exactly the same
 /// pixels, including both halves of each RGBA32 value.
 #[test]
 fn colour_writes_follow_the_blender_without_overtaking_it() {
     for rgba32 in [false, true] {
-        let mut r = filtered_row(true, false, rgba32);
+        let mut r = filtered_row(rdp_design(), true, false, rgba32);
         for _ in 0..400 {
             if r.get("cmd_valid") == 1 && r.get("cmd_we") == 1 {
                 break;

@@ -145,6 +145,12 @@ one, XBUS, FREEZE and FLUSH through their set and clear bits, PIPE_BUSY
 and GCLK from a transfer's start to SYNC_FULL. The four counters read
 zero.
 
+SYNC_FULL raises the interrupt and clears PIPE_BUSY after the preceding
+primitive's last write has been accepted at the RDRAM port.
+`sync_full_waits_for_the_last_depth_write` stalls the final colour and
+depth beats for 64 clocks each and checks both signals throughout,
+with serial and parallel texture reads.
+
 **The list** comes from RDRAM by default. Setting XBUS in DPC_STATUS
 selects the RSP's DMEM for command reads. CURRENT advances by eight
 bytes per 64-bit word and is compared with END at its full 24-bit
