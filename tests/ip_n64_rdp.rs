@@ -1321,6 +1321,11 @@ fn a_broken_rdp_does_not_pass() {
             ".comb     (10'd0),",
         ),
         (
+            "COMBINED takes the multiplier's sign at the subtractor",
+            "wire [9:0] comb_ab = {&comb[8:7], comb[8:0]};",
+            "wire [9:0] comb_ab = comb;",
+        ),
+        (
             "COMBINED is not sign extended",
             ".comb     (v2b ? {nines[35 - 9 * g], nines[35 - 9 * g -: 9]} : 10'd0),",
             ".comb     (v2b ? {1'b0, nines[35 - 9 * g -: 9]} : 10'd0),",

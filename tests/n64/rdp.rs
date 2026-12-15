@@ -1804,6 +1804,10 @@ impl Rdp {
     ) -> [i32; 3] {
         let c = |v: Rgba| [i32::from(v[0]), i32::from(v[1]), i32::from(v[2])];
         let a = |v: i32| [v; 3];
+        // The multiplier C sees signed nine bits. A and B take
+        // COMBINED in the clamp's range -128..383. D's extension
+        // drops out of the nine-bit result.
+        let combined = combined.map(|v| if which != 2 && v < -128 { v + 512 } else { v });
         if alpha {
             return a(match sel {
                 0 if which == 2 => self.lod_fraction(),
@@ -1867,9 +1871,10 @@ impl Rdp {
     /// The product is rounded by a half and loses eight bits, and the
     /// result is nine bits; of those 256 to 383 are 255 and 384 to 511
     /// are 0 `[W: ibid., Hazards]`. Checked: snapper64, "RDP
-    /// Color-Combiner 1C". The nine bits carried between two cycles are
-    /// `[R]`: every console picture compared is 1-cycle, or 2-cycle with
-    /// nothing to carry. COMBINED in a first cycle is the previous
+    /// Color-Combiner 1C". The RGB inputs' treatment of the nine bits
+    /// between cycles was measured against angrylion-rdp-plus. Every
+    /// console picture compared is 1-cycle, or 2-cycle with nothing to
+    /// carry. COMBINED in a first cycle is the previous
     /// pixel's `[W: Hazards, RH#003]` and zero here.
     fn combiner(&mut self) -> Rgba {
         self.combine_cycles(false).map(|v| Rdp::clamp9(v) as u8)

@@ -2801,6 +2801,7 @@ fn registers() -> Case {
 /// on a pixel's corner whose slope is all in the bit that is dropped, so
 /// that the edge stays where it is and the corner stays covered.
 fn small_print() -> Case {
+    let sum = [6, 15, 5, 3, 7, 7, 7, 3];
     let list = vec![
         op(0x3F) | 3 << 51 | 7 << 32 | u64::from(IMAGE),
         op(0x2D) | 32 << 12 | 64,
@@ -2826,6 +2827,22 @@ fn small_print() -> Case {
         op(0x3A) | 0x8040_20FF,
         op(0x3C) | 3 << 32 | 7 << 24 | 6 << 21 | 3 << 18,
         op(0x36) | 28 << 44 | 48 << 32 | 16 << 12 | 40,
+        // Cycle one adds ENVIRONMENT to PRIMITIVE, giving 255, 256
+        // and 383. Cycle two takes COMBINED as A, B and C in turn.
+        op(0x2F) | 1 << 52 | 3 << 38 | 3 << 36,
+        op(0x3A) | 0x7F80_FFFF,
+        op(0x3B) | 0x8080_80FF,
+        combine_word(sum, [0, 15, 5, 7, 7, 7, 7, 3]),
+        op(0x36) | 32 << 44 | 52 << 32 | 48,
+        combine_word(sum, [15, 0, 5, 7, 7, 7, 7, 3]),
+        op(0x36) | 32 << 44 | 56 << 32 | 52,
+        combine_word(sum, [3, 15, 0, 7, 7, 7, 7, 3]),
+        op(0x36) | 32 << 44 | 60 << 32 | 56,
+        // Green now reaches 384, or -128 for both ports.
+        op(0x3A) | 0xFEFF_00FF,
+        op(0x3B) | 0x8181_81FF,
+        combine_word(sum, [0, 15, 5, 7, 7, 7, 7, 3]),
+        op(0x36) | 32 << 44 | 64 << 32 | 60,
         op(0x29),
     ];
     let end = LIST + 8 * list.len() as u32;

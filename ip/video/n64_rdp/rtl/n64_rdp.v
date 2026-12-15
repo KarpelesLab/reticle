@@ -163,7 +163,10 @@ module n64_rdp_comb #(
     input  wire [8:0] k5,
     output wire [8:0] nine
 );
-    // Inputs as ten-bit two's complement: 0 to 256, or a signed K.
+    // COMBINED has two extensions. A and B have the clamp's range
+    // (-128 to 383). Only the multiplier C takes signed nine bits.
+    // D is shifted left eight, so its extension falls above p[16].
+    wire [9:0] comb_ab = {&comb[8:7], comb[8:0]};
     reg [9:0] in_a, in_b, in_c, in_d;
     wire [9:0] k4_s = {k4[8], k4};
     wire [9:0] k5_s = {k5[8], k5};
@@ -174,7 +177,7 @@ module n64_rdp_comb #(
         in_d = 10'd0;
         if (ALPHA != 0) begin
             case (sel_a[2:0])
-                3'd0: in_a = comb;
+                3'd0: in_a = comb_ab;
                 3'd1: in_a = {2'd0, tex_a};
                 3'd2: in_a = {2'd0, tex1_a};
                 3'd3: in_a = {2'd0, prim};
@@ -184,7 +187,7 @@ module n64_rdp_comb #(
                 default: in_a = 10'd0;
             endcase
             case (sel_b[2:0])
-                3'd0: in_b = comb;
+                3'd0: in_b = comb_ab;
                 3'd1: in_b = {2'd0, tex_a};
                 3'd2: in_b = {2'd0, tex1_a};
                 3'd3: in_b = {2'd0, prim};
@@ -214,7 +217,7 @@ module n64_rdp_comb #(
             endcase
         end else begin
             case (sel_a)
-                4'd0: in_a = comb;
+                4'd0: in_a = comb_ab;
                 4'd1: in_a = {2'd0, tex};
                 4'd2: in_a = {2'd0, tex1};
                 4'd3: in_a = {2'd0, prim};
@@ -224,7 +227,7 @@ module n64_rdp_comb #(
                 default: in_a = 10'd0;
             endcase
             case (sel_b)
-                4'd0: in_b = comb;
+                4'd0: in_b = comb_ab;
                 4'd1: in_b = {2'd0, tex};
                 4'd2: in_b = {2'd0, tex1};
                 4'd3: in_b = {2'd0, prim};

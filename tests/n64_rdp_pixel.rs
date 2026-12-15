@@ -8,7 +8,7 @@
 //! console holds of these rules is in `tests/n64_rdp_snapper.rs` (shade's
 //! interpolation, 216 pictures) and nowhere else: no console picture
 //! found has a texture, a depth or a blend of two different colours in
-//! it. The tests here are of three kinds, said of each:
+//! it. The tests here identify their evidence.
 //!
 //! * **against arithmetic** done another way in the test — a plane
 //!   evaluated in floating point, a division done exactly;
@@ -16,12 +16,15 @@
 //!   triangle and a textured rectangle of the same picture;
 //! * **against a value libdragon's own tests assert** on a console, for
 //!   a list rebuilt here from reading how libdragon builds it;
+//! * **against a second renderer**, angrylion-rdp-plus, for the
+//!   combiner's inputs in the second cycle;
 //! * **pins**: values worked out by hand from the rule as the model
 //!   states it, so that an RTL can be held to them and a change is seen.
 //!   A pin shows nothing about the part.
 //!
 //! | Test | What it asserts | What it would not catch |
 //! |------|-----------------|-------------------------|
+//! | `combined_has_a_different_sign_at_the_multiplier` | how each RGB input reads the first cycle's result at 255, 256, 383 and 384 | alpha and any mistake shared with the second renderer |
 //! | `shade_is_the_plane_the_coefficients_describe` | four triangles — major edge left and right, leaning each way, YH off the line: every pixel's red and green are within 1.5 of the plane through the coefficients, evaluated in floating point at the pixel | the masks of low bits, which move a value by less than one and which only the console's pictures hold; that the part walks a right-major span this way |
 //! | `a_partly_covered_pixel_takes_shade_at_its_first_covered_sample` | with anti-aliasing, an edge at 2.5: pixel 2 has the value at 2.5, not at 2.0 | that the part's correction is this one: `[R]` |
 //! | `a_textured_triangle_is_the_textured_rectangle` | two triangles tiling a square draw the picture a texture rectangle draws, texel for texel; and again with perspective on and W of one, and of a half with S and T halved | a fault in what both share — the tile, TMEM, the texel's decode; anything about an edge off the pixel grid |
@@ -237,6 +240,39 @@ fn start_sized(size: u64, modes: u64, c0: [u64; 8], c1: [u64; 8]) -> (Rdp, Mem) 
 
 fn pixel(mem: &Mem, x: u32, y: u32) -> u32 {
     mem.word32(FB + 4 * (W * y + x))
+}
+
+/// Cycle one adds ENVIRONMENT to PRIMITIVE. Feed the resulting
+/// 255, 256, 383 and 384 to each input of the second cycle. The
+/// multiplier takes 256 as -256, the subtractor as +256. At 384
+/// both see -128. Checked against the second renderer.
+#[test]
+fn combined_has_a_different_sign_at_the_multiplier() {
+    let first = [6, 15, 5, 3, 7, 7, 7, 3];
+    let cases = [
+        ([0, 15, 5, 7], [128, 128, 192, 0]),
+        ([15, 0, 5, 7], [0, 0, 255, 65]),
+        ([3, 15, 0, 7], [127, 0, 0, 0]),
+        ([15, 15, 5, 0], [255, 255, 255, 0]),
+    ];
+    for ([a, b, c, d], expected) in cases {
+        let (mut rdp, mut mem) = start(TWO_CYCLE | NO_DITHER, first, [a, b, c, d, 7, 7, 7, 3]);
+        for ((p, e), want) in [(127, 128), (128, 128), (255, 128), (255, 129)]
+            .into_iter()
+            .zip(expected)
+        {
+            run(
+                &mut rdp,
+                &mut mem,
+                &[
+                    op(0x3A) | p << 24 | 255,
+                    op(0x3B) | e << 24 | 255,
+                    fill_rect(0, 0, 8, 1),
+                ],
+            );
+            assert_eq!(pixel(&mem, 2, 0) >> 24, want, "{a} {b} {c} {d}, {}", p + e);
+        }
+    }
 }
 
 const ONE: i32 = 1 << 16;

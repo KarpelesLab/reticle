@@ -1270,21 +1270,13 @@ fn the_combiner_computes_and_clamps() {
     // (0 − PRIM) · PRIM_LOD_FRAC + 0, the fraction being 0x40: negative,
     // which is 384 to 511 of nine bits and so 0.
     assert_eq!(combined(none, [8, 3, 14, 7, 7, 7, 7, 7], false).0, 0);
-    // 2-cycle: the first cycle makes PRIM − ENV unclamped — blue is
-    // negative — and the second adds ENV back through COMBINED.
-    let diff = [3, 5, 6, 7, 7, 7, 7, 7];
+    // The first cycle makes (PRIM − ENV) · PRIM_ALPHA. Blue rounds
+    // to −238, whose nine bits at A in the second cycle mean +274.
+    // Multiplying by 255/256 again gives 273. Adding ENV blue gives
+    // 528, or 16 in nine bits. Checked against angrylion-rdp-plus.
     let (v, lacks) = combined([3, 5, 10, 7, 7, 7, 7, 7], [0, 8, 10, 5, 7, 7, 7, 7], true);
-    // PRIM alpha is FF: (d · 255 + 128) >> 8 twice, then + ENV.
-    let step = |d: i32| (d * 255 + 128) >> 8;
-    let want = [0xC8 - 0x0A, 0x64 - 0x32, 0x10 - 0xFF]
-        .iter()
-        .zip([0x0A, 0x32, 0xFF])
-        .fold(0u32, |acc, (&d, env)| {
-            acc << 8 | (step(step(d)) + env) as u32
-        });
-    assert_eq!(v, want);
+    assert_eq!(v, 0xC6_6410);
     assert!(lacks.is_empty(), "{lacks:?}");
-    let _ = diff;
 }
 
 #[test]

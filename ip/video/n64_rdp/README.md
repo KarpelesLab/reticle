@@ -218,10 +218,12 @@ rectangles.
   the blender, below; coverage in the pixel as `cvg_dest` says — clamp,
   wrap, zap or save, against memory's coverage.
 - **2-cycle mode**: the combiner twice a pixel, the first cycle's
-  selects and then the second's, the first cycle's nine bits signed as
-  COMBINED and its alpha in the second (in a first cycle they are
-  nothing, as in the model; the part's are the pixel before's, `[W:
-  Hazards]`); and the blender twice, its first pass's colour the second
+  selects and then the second's. A and B read the first cycle's nine
+  bits of COMBINED as −128 to 383, C as −256 to 255. D's extension
+  falls above the result. The same applies to COMBINED alpha where
+  selected. In a first cycle the model and RTL use zero for COMBINED
+  and its alpha. The part uses the previous pixel's values
+  `[W: Hazards]`. The blender runs twice, its first pass's colour the second
   pass's input, and its first pass's memory the pixel's before in the
   walker's order — to the left with the major edge on the left, to the
   right with it on the right, where a piece is twelve pixels (four at 32
