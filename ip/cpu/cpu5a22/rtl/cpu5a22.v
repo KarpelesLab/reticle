@@ -608,11 +608,16 @@ module cpu5a22 #(
     wire [7:0]  ch_a1b  = a1b[ch];
     wire [15:0] ch_das  = {dash[ch], dasl[ch]};
 
-    // The B address of this byte.
+    // The B address is used only while a DMA engine owns the bus.
+    // Give these two register reads their own channel selector so
+    // the processor address need not feed the B adder or WRAM decode.
+    wire [2:0] b_ch = hrun ? hch : dch;
+    wire [7:0] b_mode = dmap[b_ch];
+    wire [7:0] b_base = bbad[b_ch];
     wire [1:0] bstep = hrun ? hbyte : dstep;
     reg  [1:0] b_off;
     always @(*) begin
-        case (ch_dmap[2:0])
+        case (b_mode[2:0])
             3'd0:       b_off = 2'd0;
             3'd1:       b_off = {1'b0, bstep[0]};
             3'd2, 3'd6: b_off = 2'd0;
@@ -630,7 +635,7 @@ module cpu5a22 #(
             default:          h_last = 2'd3;
         endcase
     end
-    wire [7:0]  d_b_addr = ch_bbad + {6'd0, b_off};
+    wire [7:0]  d_b_addr = b_base + {6'd0, b_off};
     wire [23:0] d_a_addr = {ch_a1b, ch_a1t};
     wire        d_to_a   = ch_dmap[7];
     // What a transfer cannot reach on the A side.
