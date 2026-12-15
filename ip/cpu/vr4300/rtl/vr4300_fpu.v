@@ -73,7 +73,8 @@
 //   are not the part's. FCR0 reads A00 and the other control registers
 //   read zero.
 module vr4300_fpu #(
-    parameter SS_ENABLE = 0
+    parameter SS_ENABLE = 0,
+    parameter SS_SERIAL = 0
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -101,7 +102,8 @@ module vr4300_fpu #(
     output wire        cond,
 
     // With ce low, words 0..31 hold the physical registers (independent
-    // of Status.FR), 32..35 the control and work registers.
+    // of Status.FR), 32..35 the control and work registers. The serial
+    // format uses the upper halves of words 0 and 1 for the multiplier.
     input  wire [5:0]   ss_addr,
     input  wire         ss_we,
     input  wire [127:0] ss_wd,
@@ -304,13 +306,16 @@ module vr4300_fpu #(
     wire [63:0] add_res = (x_s == y_s) ? (add_big + mag)
                                        : (add_big - mag - {63'd0, sticky});
 
-    // Seven clocks. In a scan build keep the eight-bit recurrence
+    // Seven clocks. In the parallel format keep the eight-bit recurrence
     // so existing snapshots can resume between any two digits. In
     // the fast build use six nine-bit digits, with the products a
     // clock ahead of the accumulation. The first clock fills the
     // product registers. No register-to-register path then crosses
     // both a DSP multiplier and the accumulator carry chain.
-    localparam STAGE_MUL = SS_ENABLE == 0;
+    // The serial format also snapshots the product registers. Words
+    // zero and one have spare high halves above their FPRs.
+    localparam SAVE_MUL = SS_ENABLE != 0 && SS_SERIAL != 0;
+    localparam STAGE_MUL = SS_ENABLE == 0 || SAVE_MUL;
     localparam DIGIT = STAGE_MUL ? 9 : 8;
     wire [DIGIT-1:0] mul_b = sh[DIGIT-1:0];
     wire [23+DIGIT:0] mul_p0 = x_m[23:0] * mul_b;
@@ -320,11 +325,16 @@ module vr4300_fpu #(
     wire [52+DIGIT:0] mul_p02 = {mul_p2, {(24-DIGIT){1'b0}}, mul_p0};
     reg [52+DIGIT:0] p02_q;
     reg [23+DIGIT:0] p1_q;
+    wire save_wr = (SS_ENABLE != 0) && !ce && ss_we;
     always @(posedge clk) begin
-        if (STAGE_MUL && ce && state == F_MUL) begin
+        if (SAVE_MUL && save_wr && ss_addr == 0)
+            p02_q <= ss_wd[125:64];
+        else if (STAGE_MUL && ce && state == F_MUL)
             p02_q <= mul_p02;
+        if (SAVE_MUL && save_wr && ss_addr == 1)
+            p1_q <= ss_wd[96:64];
+        else if (STAGE_MUL && ce && state == F_MUL)
             p1_q <= mul_p1;
-        end
     end
     wire [52+DIGIT:0] outer_p = STAGE_MUL ? p02_q : mul_p02;
     wire [23+DIGIT:0] inner_p = STAGE_MUL ? p1_q : mul_p1;
@@ -424,7 +434,6 @@ module vr4300_fpu #(
     wire        fgr_we = mv_we | res_we;
     wire [4:0]  fgr_wa = in_done ? fd : a_idx;
     wire [63:0] fgr_wd = in_done ? k_res : mv_data;
-    wire save_wr = (SS_ENABLE != 0) && !ce && ss_we;
     wire save_fgr = save_wr && !ss_addr[5];
     wire [4:0] write_addr = save_fgr ? ss_addr[4:0] : fgr_wa;
     always @(posedge clk) begin
@@ -440,8 +449,11 @@ module vr4300_fpu #(
     wire [122:0] operand = {y_s, y_x, y_m, sh};
     wire [121:0] partial = {mag, rem};
     wire [74:0] result = {k_res, k_flags, k_apply, k_wr, k_cw, k_c, k_ctc};
+    wire [63:0] product = !SAVE_MUL ? 64'd0 :
+                          ss_addr == 0 ? {2'd0, p02_q} :
+                          ss_addr == 1 ? {31'd0, p1_q} : 64'd0;
     assign ss_rd = (SS_ENABLE == 0) ? 128'd0
-                 : !ss_addr[5] ? {64'd0, fgr[ss_addr[4:0]]}
+                 : !ss_addr[5] ? {product, fgr[ss_addr[4:0]]}
                  : ss_addr == 6'd32 ? {4'd0, control}
                  : ss_addr == 6'd33 ? {5'd0, operand}
                  : ss_addr == 6'd34 ? {6'd0, partial}

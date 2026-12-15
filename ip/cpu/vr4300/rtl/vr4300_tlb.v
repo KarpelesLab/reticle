@@ -116,6 +116,12 @@ module vr4300_tlb #(
     // -----------------------------------------------------------------
     // The match fields, one set of flip-flops per entry.
     // -----------------------------------------------------------------
+    // Drive the parallel match fields and the TLBR array with the same
+    // write port. Mux the two possible data sources once for all rows.
+    wire        ram_we = save_ld ? 1'b1      : (ce & we);
+    wire [4:0]  ram_wa = save_ld ? save_addr : widx;
+    wire [93:0] ram_wd = save_ld ? save_din
+                                 : {wmask, wr, wvpn2_kept, wasid, wg, wlo0, wlo1};
     wire [31:0] match;
 
     genvar gi;
@@ -134,20 +140,8 @@ module vr4300_tlb #(
                     vpn2 <= 27'd0;
                     asid <= 8'd0;
                     g    <= 1'b0;
-                end else if (save_ld && (save_addr == gi)) begin
-                    // The same {mask, r, vpn2, asid, g} fields the RAM
-                    // write below stores in save_din[93:50].
-                    mask <= save_din[93:88];
-                    r    <= save_din[87:86];
-                    vpn2 <= save_din[85:59];
-                    asid <= save_din[58:51];
-                    g    <= save_din[50];
-                end else if (ce && we && widx == gi) begin
-                    mask <= wmask;
-                    r    <= wr;
-                    vpn2 <= wvpn2_kept;
-                    asid <= wasid;
-                    g    <= wg;
+                end else if (ram_we && ram_wa == gi) begin
+                    {mask, r, vpn2, asid, g} <= ram_wd[93:50];
                 end
             end
 
@@ -196,10 +190,6 @@ module vr4300_tlb #(
     // this into two `if`/`else if` write statements de-RAMs it even when
     // the save path is dead. At SS_ENABLE = 0 `save_ld` is constant zero,
     // so the mux folds to `if (ce && we) ram[widx] <= {...}`.
-    wire        ram_we = save_ld ? 1'b1      : (ce & we);
-    wire [4:0]  ram_wa = save_ld ? save_addr : widx;
-    wire [93:0] ram_wd = save_ld ? save_din
-                                 : {wmask, wr, wvpn2_kept, wasid, wg, wlo0, wlo1};
     always @(posedge clk) begin
         if (ram_we) ram[ram_wa] <= ram_wd;
     end

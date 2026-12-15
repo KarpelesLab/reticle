@@ -553,15 +553,15 @@ of it measured 8 250: the 32 registers had two write ports and became
 the product was written at its full width.
 
 The FPU now spends seven clocks on the product in both configurations.
-With `SS_ENABLE = 0`, it multiplies the 53-bit significand by six
+With `SS_ENABLE = 0` or the serial CPU port, it multiplies the 53-bit significand by six
 nine-bit digits. Each digit's three partial products enter registers
 before the accumulator adds them. This separates the DSP delay from
 the carry chain. The first clock fills the registers, the next five
 each accumulate and shift by nine, and the seventh adds the last digit.
 The resulting sum starts at product bit 45. Its bottom three bits
 contribute to sticky along with the 45 already shifted out. Bits
-105 through 48 go to normalisation as before. With save states enabled,
-seven eight-bit steps preserve the meaning of every in-flight snapshot.
+105 through 48 go to normalisation as before. The original parallel save format uses
+seven eight-bit steps to preserve the meaning of every in-flight snapshot.
 
 Half the flip-flops are the TLB's match fields — 32 entries of 44 bits,
 all compared at once — and the three DSP blocks are the multiplier's
@@ -1328,6 +1328,14 @@ sampling. Raise `aux_save_we` for one edge to write `aux_save_din`.
 | 1 | 36 | registered I-cache and D-cache outputs |
 | 2 | 0–2047 | I-cache word in bits 31–0, D-cache word in 63–32, I tag in 84–64 and D tag in 106–85 for the first 512 words |
 | 3 | 0–2047 | I-cache words 2048–4095 in bits 31–0 |
+
+With the pipelined cached processor and `SS_SERIAL=1`, CP1 uses the
+spare high bits of words 0 and 1 in bank 1 to save the two registered
+partial products. Preserve bits 125–64 of word 0 and bits 96–64 of
+word 1 along with their physical registers. This keeps the fast
+multiplier pipeline live even across a stop between digits. The
+[serial port test](../../../tests/n64_cpu_link.rs) overwrites both
+partial products and checks the result after restoring them.
 
 The controller borrows the cache read ports during banks 2 and 3. It keeps
 the live read outputs separately until the first enabled CPU edge. This

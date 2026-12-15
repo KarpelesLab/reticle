@@ -534,3 +534,84 @@ fn a_stopped_processor_streams_its_registers_on_independent_clocks() {
     }
     panic!("restored loop made no progress");
 }
+
+/// The fast multiplier has one digit in flight between its DSPs and
+/// accumulator. Destroy the work registers, including both saved partial
+/// products, before restoring. This exercises a nontrivial digit of a
+/// normal double, not the exceptional or subnormal paths.
+#[test]
+fn a_serial_snapshot_keeps_the_pending_multiply_digit() {
+    let design = elaborate_top(
+        &[file("ip/cpu/vr4300/rtl/vr4300_fpu.v")],
+        "vr4300_fpu",
+        &[("SS_ENABLE", "1".to_owned()), ("SS_SERIAL", "1".to_owned())],
+    );
+    let mut unit = Link(Simulator::new(&design, SimOptions::default()).unwrap());
+    let data = unit.0.net("vr4300_fpu.ss_wd").unwrap();
+    let reply = unit.0.net("vr4300_fpu.ss_rd").unwrap();
+    let tick = |unit: &mut Link<'_>| {
+        unit.0.run_for(20);
+        unit.set("clk", 1);
+        unit.0.run_for(20);
+        unit.set("clk", 0);
+        unit.0.run_for(20);
+    };
+    let put = |unit: &mut Link<'_>, slot: u32, value: Logic| {
+        unit.set("ss_addr", slot);
+        unit.set("ss_we", 1);
+        unit.0.set(data, value);
+        tick(unit);
+        unit.set("ss_we", 0);
+    };
+    for pin in ["clk", "rst_n", "ce", "ss_we", "ld_we", "start"] {
+        unit.set(pin, 0);
+    }
+    tick(&mut unit);
+    unit.set("rst_n", 1);
+    unit.set("fr", 1);
+    unit.set("ir", 0x4622_0102); // MUL.D f4, f0, f2
+    let a = 1.234_567_890_123_f64;
+    let b = 1.987_654_321_098_f64;
+    put(&mut unit, 0, Logic::from_u64(a.to_bits(), 128));
+    put(&mut unit, 2, Logic::from_u64(b.to_bits(), 128));
+    unit.set("ce", 1);
+    unit.set("start", 1);
+    tick(&mut unit);
+    unit.set("start", 0);
+    for _ in 0..5 {
+        tick(&mut unit);
+    }
+    unit.set("ce", 0);
+    assert_eq!(unit.get("state"), 3);
+    let mut image = Vec::new();
+    for slot in [0, 1, 2, 32, 33, 34, 35] {
+        unit.set("ss_addr", slot);
+        unit.0.run_for(20);
+        let word = unit.0.get(reply);
+        if slot < 2 {
+            assert_ne!(word.slice(127, 64).to_u64().unwrap(), 0);
+        }
+        image.push((slot, word));
+    }
+    for &(slot, _) in &image {
+        put(&mut unit, slot, Logic::zero(128));
+    }
+    for (slot, word) in image {
+        put(&mut unit, slot, word);
+    }
+    unit.set("ce", 1);
+    for _ in 0..16 {
+        let finished = unit.get("done") == 1;
+        tick(&mut unit);
+        if finished {
+            unit.set("ss_addr", 4);
+            unit.0.run_for(20);
+            assert_eq!(
+                unit.0.get(reply).slice(63, 0).to_u64(),
+                Some((a * b).to_bits())
+            );
+            return;
+        }
+    }
+    panic!("multiply did not finish");
+}

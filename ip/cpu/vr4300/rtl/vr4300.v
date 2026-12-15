@@ -2178,7 +2178,7 @@ module vr4300 #(
 
     generate
         if (FPU != 0) begin : g_fpu
-            vr4300_fpu #(.SS_ENABLE(SS_ENABLE)) u_fpu (
+            vr4300_fpu #(.SS_ENABLE(SS_ENABLE), .SS_SERIAL(SERIAL)) u_fpu (
                 .ss_addr  (aux_save_addr[5:0]),
                 .ss_we    (aux_fpu && aux_save_we),
                 .ss_wd    (aux_save_din),
