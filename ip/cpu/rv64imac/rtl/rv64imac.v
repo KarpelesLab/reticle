@@ -1211,8 +1211,20 @@ module rv64imac #(
     reg  [63:0] w_result;
     wire        rf_we = (w_rd != 5'd0);
 
-    wire byp_d1 = rf_we & (w_rd == d_rs1);
-    wire byp_d2 = rf_we & (w_rd == d_rs2);
+    // D's side compares the instruction's register fields as they stand,
+    // not `d_rs1` / `d_rs2`: those are gated by `d_legal`, which has about
+    // 180 readers in X's registers and the file's read addresses, and the
+    // placer put it by them, so the bypass's enable went from the queue
+    // through D's decode, across to X for the legality and back (the
+    // triggers build's one late endpoint). Ungated, the bypass also loads
+    // for an instruction whose `d_rs1` is 0 (illegal, or one that reads no
+    // rs1), but X then takes x0 for that operand: `x_z1_r` is
+    // `x_rs1 == 0` on every edge and comes before the bypass in `x_o1` and
+    // `x_rf1`, and `x_rs1` stays 0 until D moves again, when both the flag
+    // and the bypass are loaded afresh. `byp1` is read only with `byp1_v`,
+    // and the two are loaded together, so nothing read differs.
+    wire byp_d1 = rf_we & (w_rd == d_ir[19:15]);
+    wire byp_d2 = rf_we & (w_rd == d_ir[24:20]);
     wire byp_x1 = rf_we & (w_rd == x_rs1);
     wire byp_x2 = rf_we & (w_rd == x_rs2);
 

@@ -661,6 +661,26 @@ const FAULTS: &[Fault] = &[
         find: "wire        x_rf1 = ~x_z1_r & ~x_fw1_m & ~x_fw1_w & ~byp1_v;",
         replace: "wire        x_rf1 = ~x_z1_r & ~x_fw1_m & ~x_fw1_w;",
     },
+    // D's bypass compares the register fields ungated by legality
+    // (2026-12-19), which rests on x0 being chosen before the bypass.
+    Fault {
+        name: "D's bypass for rs1 never loads",
+        file: CORE,
+        find: "wire byp_d1 = rf_we & (w_rd == d_ir[19:15]);",
+        replace: "wire byp_d1 = 1'b0;",
+    },
+    Fault {
+        name: "D's bypass for rs2 never loads",
+        file: CORE,
+        find: "wire byp_d2 = rf_we & (w_rd == d_ir[24:20]);",
+        replace: "wire byp_d2 = 1'b0;",
+    },
+    Fault {
+        name: "an x0 operand is taken from the bypass",
+        file: CORE,
+        find: "wire [63:0] x_o1 = x_z1_r  ? 64'd0",
+        replace: "wire [63:0] x_o1 = 1'b0    ? 64'd0",
+    },
     Fault {
         name: "WFI never sleeps",
         file: CORE,
