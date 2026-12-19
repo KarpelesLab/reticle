@@ -2735,6 +2735,70 @@ not kept.
   serialiser placed there by its pad is as before.
 - None of it has been on a part.
 
+### A `RAM32X1D`'s half (2026-12-19)
+
+`tests/fpga_xray_lutram_vivado.rs::each_ram_slice_holds_what_vivados_does` went
+red at 57697a14 (`Refine::Wander` annealing first) and stayed red under
+`Refine::Sweep`, unseen, since CI has no fabric database. Two designs had each
+table's 32-bit halves exchanged against Vivado's: `mem32x2init`
+(`C=5efcc0141403245e` to Vivado's `1403245e5efcc014`) and `ram32x1d_dpo`
+(`00000000fdad55d4` to `fdad55d400000000`).
+
+**Benign, and checked so, not assumed.** `xray::lutram` declares a `RAM32X1D` two
+places in a slice: the upper halves (`O6`, `INIT[63:32]`, written from `CX` and
+`DX`) and `_LO`, the lower (`O5`, `INIT[31:0]`, from `DI`). The anneal sees both
+as one tile, and the new placements drew the lower. Read from the builds:
+
+- `mem32x2init`: Reticle's placement has bit 0 (`p0`) on `C5LUT`/`D5LUT` and its
+  register on `C5FF`, bit 1 on `C6LUT`/`D6LUT` and its register on `CFF`. The
+  bitstream has `C5FFMUX.IN_A` (`C5FF` reads `O5`) and the bit-0 word `1403245e`
+  in `INIT[31:0]`, so each bit's register reads the half holding that bit. Vivado
+  has bit 0 (`mem_reg_0_31_0_0`) on `C6LUT`, so the two cells are the other way
+  round.
+- `ram32x1d_dpo`: the cell is on the lower halves, `DPO` into `C5FF`
+  (`C5FFMUX.IN_A`), `CFF` taking `CX` (`CFFMUX.CX`), `CMUX` out from `C5FF`
+  (`COUTMUX.C5Q`), and `INT_R` has no pip from `LOGIC_OUTS14`, which is
+  `CLBLM_M_C`, the table's `O6` (`tile_type_CLBLM_R.json`). Nothing reads the
+  upper half. Each of those features has a bit of its own in
+  `segbits_clblm_r.db`, so a missing one says something.
+
+**What changed.** After the anneal, `place::seat_usual_places` moves a cell on
+a `_LO` place to the usual place if that is free, and swaps two in one slice
+when the later cell is on the usual place. Each cell takes its registered
+flip-flops with it, and a single flip-flop in their way swaps with them.
+Every site is in one tile, so wirelength does not change. That makes
+`mem32x2init` Vivado's line for line.
+
+It was measured on the timing-driven default build of all twelve `qor` designs
+and the 48 `memarr` designs of 256 words or fewer. The pass moved cells in
+four of them. In every other design it moved nothing, so their placement is
+unchanged. Routed estimates for the four, with the pass and without, in ns:
+`regfile_alu` 5.49 against 5.47, `bw_sdp_16x32_b8` 2.09 against 2.11,
+`bw_sdp_32x16_b8` 1.89 against 1.95, `bw_sdp_32x24_b8` 2.10 against 2.06.
+Each figure is one run of the seedless default, and the differences go both
+ways, within what any move of a route gives.
+
+It cannot do the same for `ram32x1d_dpo`. Its fourteen flip-flops (the
+twelve-stage shift register and the two registers after the RAM) all sit in
+the RAM's tile, and their data takes the tile's bypass inputs, `CX` among
+them. The upper place is written from `CX` and `DX`, so the site rules refuse
+the move ("the tile has no wire left for its `d`"). Making room
+would move a flip-flop to another tile and cost wire, so it is not done.
+Instead the test now accepts a slice whose halves are exchanged against
+Vivado's only when its own bits prove the lower halves are read and the
+upper halves are read by nothing (`reads_its_lower_halves`). To show this
+proof is not a rubber stamp, every slice that matches Vivado with a lone
+cell's contents in its upper halves must fail it.
+
+**Mutation.** The lower place was made to write its contents into `INIT[63:32]`.
+That built `ram32x1d_dpo` to Vivado's exact line while reading zeros at
+`O5`. The old comparison would have passed it, and so would the simulation,
+which reads the netlist. The new check fails it.
+
+`ram32x1d_dpo` was Vivado's line for line up to 57697a14 only because of
+the anneal. Which place a lone cell can take depends on what else is in
+its tile.
+
 ## Memories as Vivado arranges them
 
 **Asked: how does Vivado lay an inferred memory out over the 7 series' block and
