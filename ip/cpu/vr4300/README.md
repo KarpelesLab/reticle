@@ -1324,22 +1324,38 @@ sampling. Raise `aux_save_we` for one edge to write `aux_save_din`.
 |---|---|---|
 | 0 | all | idle |
 | 1 | 0–31 | physical CP1 registers in bits 63–0 |
-| 1 | 32–35 | FCSR, operands and pending operation, including partial results |
+| 1 | 32–35 | FCSR, operands and pending operation, including partial results; with `SS_SERIAL` the FCSR alone |
 | 1 | 36 | registered I-cache and D-cache outputs |
 | 2 | 0–2047 | I-cache word in bits 31–0, D-cache word in 63–32, I tag in 84–64 and D tag in 106–85 for the first 512 words |
 | 3 | 0–2047 | I-cache words 2048–4095 in bits 31–0 |
 
-With the pipelined cached processor and `SS_SERIAL=1`, CP1 uses the
-spare high bits of words 0 and 1 in bank 1 to save the two registered
-partial products. Preserve bits 125–64 of word 0 and bits 96–64 of
-word 1 along with their physical registers. This keeps the fast
-multiplier pipeline live even across a stop between digits. The
-[serial port test](../../../tests/n64_cpu_link.rs) overwrites both
-partial products and checks the result after restoring them.
+With the pipelined cached processor and `SS_SERIAL=1`, a snapshot is
+taken between floating-point operations. Lower `ce` and read `ss_quiet`
+on the next clock. An operation can start on the clock `ce` falls, so if
+`ss_quiet` is low raise `ce` again and stop later. Words 33 to 35 and the
+work fields of word 32 then read zero, as do the high halves of words 0
+to 31, and a load takes only the control register from bits 119–100 of
+word 32. Every operation writes the work registers it later reads, so
+none of them crosses a stop. The
+[serial port tests](../../../tests/n64_cpu_link.rs) run each pair of
+seven operations with a save between them, reach the same point through
+another operation on other operands, load the image and compare every
+output on every clock. A console test stops a cached loop during a
+divide and checks that the stop waits.
 
-The controller borrows the cache read ports during banks 2 and 3. It keeps
-the live read outputs separately until the first enabled CPU edge. This
-also preserves the old value when the last running clock read and wrote the
-same address. Capturing dirty lines preserves data that has yet to reach
-main memory. The console maps these banks to selectors 13–15. The snapshot
-format requires matching processor parameters at both ends.
+Each cache memory has a write port and the processor's read port. The
+snapshot reads and writes banks 2 and 3 through the write port alone, so
+the read ports keep their addresses and registered outputs through a
+stop. Nothing of the snapshot is on the path from the next address to
+the memories or from their outputs to a hit.
+
+Word 36 is the read registers themselves, for the case where the last
+running clock read and wrote one address and the register holds the
+older word. They can only be loaded by a read. Writing word 36 puts it
+into the arrays where the stopped read ports point and clocks those
+ports once, which takes one more clock with `ce` low. Write word 36
+after the processor's scalar state and before banks 2 and 3, which then
+restore the words it borrowed. Capturing dirty lines preserves data that
+has yet to reach main memory. The console maps these banks to selectors
+13–15. The snapshot format requires matching processor parameters at
+both ends.

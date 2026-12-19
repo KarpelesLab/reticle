@@ -103,11 +103,16 @@ module vr4300_fpu #(
 
     // With ce low, words 0..31 hold the physical registers (independent
     // of Status.FR), 32..35 the control and work registers. The serial
-    // format uses the upper halves of words 0 and 1 for the multiplier.
+    // format stops the core only between operations (`idle`), where the
+    // work registers hold nothing the next operation reads: it keeps
+    // their places in the words, reads them as zero and loads only the
+    // control register's fields of word 32.
     input  wire [5:0]   ss_addr,
     input  wire         ss_we,
     input  wire [127:0] ss_wd,
-    output wire [127:0] ss_rd
+    output wire [127:0] ss_rd,
+    // No operation is in flight.
+    output wire         idle
 );
     localparam [3:0] F_IDLE  = 4'd0;
     localparam [3:0] F_ALIGN = 4'd1;
@@ -312,10 +317,10 @@ module vr4300_fpu #(
     // clock ahead of the accumulation. The first clock fills the
     // product registers. No register-to-register path then crosses
     // both a DSP multiplier and the accumulator carry chain.
-    // The serial format also snapshots the product registers. Words
-    // zero and one have spare high halves above their FPRs.
-    localparam SAVE_MUL = SS_ENABLE != 0 && SS_SERIAL != 0;
-    localparam STAGE_MUL = SS_ENABLE == 0 || SAVE_MUL;
+    // The serial format stops between operations, so the product
+    // registers are never part of a snapshot.
+    localparam SERIAL = SS_ENABLE != 0 && SS_SERIAL != 0;
+    localparam STAGE_MUL = SS_ENABLE == 0 || SERIAL;
     localparam DIGIT = STAGE_MUL ? 9 : 8;
     wire [DIGIT-1:0] mul_b = sh[DIGIT-1:0];
     wire [23+DIGIT:0] mul_p0 = x_m[23:0] * mul_b;
@@ -327,14 +332,10 @@ module vr4300_fpu #(
     reg [23+DIGIT:0] p1_q;
     wire save_wr = (SS_ENABLE != 0) && !ce && ss_we;
     always @(posedge clk) begin
-        if (SAVE_MUL && save_wr && ss_addr == 0)
-            p02_q <= ss_wd[125:64];
-        else if (STAGE_MUL && ce && state == F_MUL)
+        if (STAGE_MUL && ce && state == F_MUL) begin
             p02_q <= mul_p02;
-        if (SAVE_MUL && save_wr && ss_addr == 1)
-            p1_q <= ss_wd[96:64];
-        else if (STAGE_MUL && ce && state == F_MUL)
             p1_q <= mul_p1;
+        end
     end
     wire [52+DIGIT:0] outer_p = STAGE_MUL ? p02_q : mul_p02;
     wire [23+DIGIT:0] inner_p = STAGE_MUL ? p1_q : mul_p1;
@@ -443,22 +444,22 @@ module vr4300_fpu #(
 
     // Keep the operands, partial remainder and pending writeback as
     // well as FCSR. The save boundary can split a divide or square root.
-    wire [123:0] control = {state, c_fs, c_c, c_cause, c_en, c_fl, c_rm,
-                            x_s, x_x, x_m, r_s, r_x, sticky, t_s,
+    wire [19:0] csr_save = {c_fs, c_c, c_cause, c_en, c_fl, c_rm};
+    wire [123:0] control = SERIAL ? {state, csr_save, 100'd0}
+                         : {state, csr_save, x_s, x_x, x_m, r_s, r_x, sticky, t_s,
                             i_word, i_rm, cnt, low8};
-    wire [122:0] operand = {y_s, y_x, y_m, sh};
-    wire [121:0] partial = {mag, rem};
-    wire [74:0] result = {k_res, k_flags, k_apply, k_wr, k_cw, k_c, k_ctc};
-    wire [63:0] product = !SAVE_MUL ? 64'd0 :
-                          ss_addr == 0 ? {2'd0, p02_q} :
-                          ss_addr == 1 ? {31'd0, p1_q} : 64'd0;
+    wire [122:0] operand = SERIAL ? 123'd0 : {y_s, y_x, y_m, sh};
+    wire [121:0] partial = SERIAL ? 122'd0 : {mag, rem};
+    wire [74:0] result = SERIAL ? 75'd0
+                       : {k_res, k_flags, k_apply, k_wr, k_cw, k_c, k_ctc};
     assign ss_rd = (SS_ENABLE == 0) ? 128'd0
-                 : !ss_addr[5] ? {product, fgr[ss_addr[4:0]]}
+                 : !ss_addr[5] ? {64'd0, fgr[ss_addr[4:0]]}
                  : ss_addr == 6'd32 ? {4'd0, control}
                  : ss_addr == 6'd33 ? {5'd0, operand}
                  : ss_addr == 6'd34 ? {6'd0, partial}
                  : ss_addr == 6'd35 ? {53'd0, result}
                  : 128'd0;
+    assign idle = (state == F_IDLE);
 
     // An operation that is finished the moment it is classified.
     task finish;
@@ -507,6 +508,12 @@ module vr4300_fpu #(
             k_cw    <= 1'b0;
             k_c     <= 1'b0;
             k_ctc   <= 1'b0;
+        end else if (save_wr && SERIAL) begin
+            // Stopped between operations. Each one writes the work
+            // registers it goes on to read, so only the control
+            // register carries over.
+            if (ss_addr == 6'd32)
+                {c_fs, c_c, c_cause, c_en, c_fl, c_rm} <= ss_wd[119:100];
         end else if (save_wr) begin
             case (ss_addr)
                 6'd32: {state, c_fs, c_c, c_cause, c_en, c_fl, c_rm,

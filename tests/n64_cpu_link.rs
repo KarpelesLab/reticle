@@ -535,12 +535,211 @@ fn a_stopped_processor_streams_its_registers_on_independent_clocks() {
     panic!("restored loop made no progress");
 }
 
-/// The fast multiplier has one digit in flight between its DSPs and
-/// accumulator. Destroy the work registers, including both saved partial
-/// products, before restoring. This exercises a nontrivial digit of a
-/// normal double, not the exceptional or subnormal paths.
+/// The words of one stop that the tests below save, scramble and put back:
+/// the registers and the scalar chain, the TLB, CP1 with the cache read
+/// registers, the first quarter of bank 14 (both tag memories and the lines
+/// a short program uses) and a few words of bank 15.
+fn snapshot_words() -> Vec<(u32, u32)> {
+    let mut words = Vec::new();
+    for (bank, last) in [(0, 242), (1, 31), (13, 36), (14, 511), (15, 15)] {
+        words.extend((0..=last).map(|addr| (bank, addr)));
+    }
+    words
+}
+
+/// A cached loop with a dirty data line that is never written back, a
+/// single-precision divide (fifty-odd clocks in the unit), a multiply and a
+/// store followed by a load of the same word. Stop it four times at
+/// different points, save the words above, overwrite every one of them with
+/// a pattern and put the image back in stream order. Every register write
+/// after that must be the one an uninterrupted run makes.
+///
+/// It catches a cache word, tag or read register that is not carried, a
+/// stop taken with a floating-point operation in flight, and a control
+/// register or general register lost. It does not compare clocks, only the
+/// order and values of register writes, and it leaves most of the cache
+/// lines, which this program never touches, alone.
 #[test]
-fn a_serial_snapshot_keeps_the_pending_multiply_digit() {
+fn a_cached_loop_resumes_from_a_scrambled_snapshot() {
+    let source = "
+        lui   $t0, 0x2000
+        mtc0  $t0, $12
+        lui   $t1, 0x9fc0
+        cache 8, 0($t1)
+        cache 8, 32($t1)
+        cache 8, 64($t1)
+        cache 8, 96($t1)
+        cache 8, 128($t1)
+        cache 8, 160($t1)
+        cache 9, 128($t1)
+        cache 9, 144($t1)
+        cache 9, 160($t1)
+        cache 9, 176($t1)
+        la    $t0, cached
+        jr    $t0
+        nop
+cached: la    $s0, data
+        lui   $t1, 0x4040
+        mtc1  $t1, $f0
+        lui   $t1, 0x40e0
+        mtc1  $t1, $f2
+        addiu $a0, $zero, 1
+loop:   lw    $t2, 0($s0)
+        addu  $t2, $t2, $a0
+        sw    $t2, 0($s0)
+        lw    $t3, 0($s0)
+        div.s $f4, $f0, $f2
+        mfc1  $t4, $f4
+        mult  $t3, $a0
+        mflo  $t5
+        addu  $t6, $t5, $t4
+        sw    $t6, 4($s0)
+        lw    $t7, 4($s0)
+        addiu $a0, $a0, 1
+        b     loop
+        nop
+data:   .word 0x1234, 0
+";
+    // Assembled where the cached segment maps the boot ROM; the first
+    // instructions run uncached and are position independent. They
+    // invalidate the lines the loop and its two words use: Index Store
+    // Tag with the cleared TagLo, as a boot program does.
+    let image = n64_asm::assemble(source, 0x9FC0_0000, &[]).unwrap();
+    let design = console_with_stream(true);
+    // Unknown until the processor leaves reset.
+    let read = |c: &Link<'_>, name: &str| {
+        let net = c.0.net(&format!("n64_core.{name}")).unwrap();
+        c.0.get(net).to_u64()
+    };
+    let writes = |c: &mut Link<'_>, trace: &mut Vec<(u64, Option<u64>)>| {
+        if read(c, "dbg_step") == Some(1) {
+            match read(c, "dbg_reg") {
+                Some(0) | None => {}
+                Some(reg) => trace.push((reg, read(c, "dbg_data"))),
+            }
+        }
+    };
+
+    let mut reference = boot(&design, &image.hex());
+    for pin in [
+        "ss_mem_req",
+        "ss_mem_we",
+        "ss_we",
+        "ss_prepare",
+        "ss_ram_req",
+    ] {
+        reference.set(pin, 0);
+    }
+    let mut expected = Vec::new();
+    for t in 0..24_000 {
+        if t % 2 == 0 {
+            writes(&mut reference, &mut expected);
+        }
+        reference.edge(t % 2 == 0, t % 3 == 0);
+    }
+    assert!(
+        expected.len() > 300,
+        "the loop ran {} writes",
+        expected.len()
+    );
+
+    let mut c = boot(&design, &image.hex());
+    for pin in [
+        "ss_mem_req",
+        "ss_mem_we",
+        "ss_we",
+        "ss_prepare",
+        "ss_ram_req",
+    ] {
+        c.set(pin, 0);
+    }
+    let mut seen = Vec::new();
+    let mut t = 0i32;
+    let mut busy_at_request = 0;
+    let words = snapshot_words();
+    for stop in 0..4u32 {
+        let run = 4_000 + 613 * stop;
+        for _ in 0..run {
+            if t % 2 == 0 {
+                writes(&mut c, &mut seen);
+            }
+            c.edge(t % 2 == 0, t % 3 == 0);
+            t += 1;
+        }
+        busy_at_request += u32::from(c.get("cpu_ss_quiet") == 0);
+        c.set("ss_prepare", 1);
+        let mut idle = false;
+        for _ in 0..2_000 {
+            if t % 2 == 0 {
+                writes(&mut c, &mut seen);
+            }
+            c.edge(t % 2 == 0, t % 3 == 0);
+            t += 1;
+            if c.get("ss_idle") == 1 {
+                idle = true;
+                break;
+            }
+        }
+        assert!(idle, "stop {stop} was never acknowledged");
+        assert_eq!(c.get("cpu_ss_quiet"), 1, "stop {stop}");
+        c.set("pause", 1);
+        c.edge(true, true);
+        c.set("ss_prepare", 0);
+        let image: Vec<Logic> = words
+            .iter()
+            .map(|&(bank, addr)| c.snapshot_word(bank, addr, None))
+            .collect();
+        for &(bank, addr) in &words {
+            let junk = Logic::from_u64(u64::from((addr * 73 + bank * 29 + stop + 17) & 255), 128);
+            c.snapshot_word(bank, addr, Some(&junk));
+        }
+        // The cache read registers took the pattern: they are loaded by
+        // a read, and a load that did not happen would restore unnoticed.
+        let latch = c.snapshot_word(13, 36, None).slice(106, 0).to_u64();
+        assert_eq!(
+            latch,
+            Some(u64::from((36 * 73 + 13 * 29 + stop + 17) & 255))
+        );
+        for (&(bank, addr), word) in words.iter().zip(&image) {
+            c.snapshot_word(bank, addr, Some(word));
+        }
+        for (&(bank, addr), word) in words.iter().zip(&image) {
+            assert_eq!(
+                &c.snapshot_word(bank, addr, None),
+                word,
+                "bank {bank} word {addr}"
+            );
+        }
+        c.set("ss_mem_we", 0);
+        c.set("pause", 0);
+    }
+    for _ in 0..6_000 {
+        if t % 2 == 0 {
+            writes(&mut c, &mut seen);
+        }
+        c.edge(t % 2 == 0, t % 3 == 0);
+        t += 1;
+    }
+    let n = seen.len().min(expected.len());
+    assert!(n > 300, "only {n} writes to compare");
+    assert_eq!(seen[..n], expected[..n]);
+    // The divide occupies most of each pass of the loop, so some request
+    // must have found it running and waited.
+    assert!(busy_at_request > 0, "no stop was asked for during a divide");
+}
+
+/// The serial format stops the unit only between operations and carries
+/// its registers and control word, nothing of the work registers. Run one
+/// operation, save, and run a second. A second run reaches the same point
+/// through a different operation on different operands, loads the image
+/// and runs the same second operation. Every output on every clock and the
+/// final image must agree, for each pair of seven operations.
+///
+/// It would catch a work register that an operation reads before writing
+/// it, wherever the difference reaches an output or a result. It does not
+/// cover the exceptional operands or the traps.
+#[test]
+fn a_serial_snapshot_between_operations_carries_only_the_control_register() {
     let design = elaborate_top(
         &[file("ip/cpu/vr4300/rtl/vr4300_fpu.v")],
         "vr4300_fpu",
@@ -549,6 +748,7 @@ fn a_serial_snapshot_keeps_the_pending_multiply_digit() {
     let mut unit = Link(Simulator::new(&design, SimOptions::default()).unwrap());
     let data = unit.0.net("vr4300_fpu.ss_wd").unwrap();
     let reply = unit.0.net("vr4300_fpu.ss_rd").unwrap();
+    let gpr = unit.0.net("vr4300_fpu.gpr").unwrap();
     let tick = |unit: &mut Link<'_>| {
         unit.0.run_for(20);
         unit.set("clk", 1);
@@ -563,55 +763,95 @@ fn a_serial_snapshot_keeps_the_pending_multiply_digit() {
         tick(unit);
         unit.set("ss_we", 0);
     };
-    for pin in ["clk", "rst_n", "ce", "ss_we", "ld_we", "start"] {
-        unit.set(pin, 0);
-    }
-    tick(&mut unit);
-    unit.set("rst_n", 1);
-    unit.set("fr", 1);
-    unit.set("ir", 0x4622_0102); // MUL.D f4, f0, f2
-    let a = 1.234_567_890_123_f64;
-    let b = 1.987_654_321_098_f64;
-    put(&mut unit, 0, Logic::from_u64(a.to_bits(), 128));
-    put(&mut unit, 2, Logic::from_u64(b.to_bits(), 128));
-    unit.set("ce", 1);
-    unit.set("start", 1);
-    tick(&mut unit);
-    unit.set("start", 0);
-    for _ in 0..5 {
-        tick(&mut unit);
-    }
-    unit.set("ce", 0);
-    assert_eq!(unit.get("state"), 3);
-    let mut image = Vec::new();
-    for slot in [0, 1, 2, 32, 33, 34, 35] {
-        unit.set("ss_addr", slot);
-        unit.0.run_for(20);
-        let word = unit.0.get(reply);
-        if slot < 2 {
-            assert_ne!(word.slice(127, 64).to_u64().unwrap(), 0);
-        }
-        image.push((slot, word));
-    }
-    for &(slot, _) in &image {
-        put(&mut unit, slot, Logic::zero(128));
-    }
-    for (slot, word) in image {
-        put(&mut unit, slot, word);
-    }
-    unit.set("ce", 1);
-    for _ in 0..16 {
-        let finished = unit.get("done") == 1;
-        tick(&mut unit);
-        if finished {
-            unit.set("ss_addr", 4);
+    let image = |unit: &mut Link<'_>| -> Vec<Logic> {
+        (0..36)
+            .map(|slot| {
+                unit.set("ss_addr", slot);
+                unit.0.run_for(20);
+                unit.0.get(reply)
+            })
+            .collect()
+    };
+    // One operation from idle to idle, with every output on every clock.
+    let run = |unit: &mut Link<'_>, ir: u32, value: u64| -> Vec<[u32; 4]> {
+        unit.set("ir", ir);
+        unit.0.set(gpr, Logic::from_u64(value, 64));
+        unit.set("ce", 1);
+        unit.set("start", 1);
+        let mut trace = Vec::new();
+        for clock in 0..90 {
             unit.0.run_for(20);
+            trace.push([
+                unit.get("done"),
+                unit.get("fault"),
+                unit.get("cond"),
+                unit.get("idle"),
+            ]);
+            tick(unit);
+            unit.set("start", 0);
+            if clock > 0 && unit.get("idle") == 1 {
+                unit.set("ce", 0);
+                return trace;
+            }
+        }
+        panic!("operation {ir:08x} did not finish");
+    };
+    let prime = |unit: &mut Link<'_>, a: f64, b: f64, control: u64| {
+        for pin in ["clk", "rst_n", "ce", "ss_we", "ld_we", "start"] {
+            unit.set(pin, 0);
+        }
+        tick(unit);
+        unit.set("rst_n", 1);
+        unit.set("fr", 1);
+        put(unit, 0, Logic::from_u64(a.to_bits(), 128));
+        put(unit, 2, Logic::from_u64(b.to_bits(), 128));
+        put(unit, 4, Logic::zero(128));
+        run(unit, 0x44C0_F800, control); // CTC1 to the control register
+    };
+    // ADD.D, MUL.D, DIV.D, SQRT.D, CVT.S.D, CVT.W.D and C.LT.D on f0 and
+    // f2, the result in f4.
+    let ops = [
+        0x4622_0100u32,
+        0x4622_0102,
+        0x4622_0103,
+        0x4620_0104,
+        0x4620_0120,
+        0x4620_0124,
+        0x4622_003C,
+    ];
+    for (i, &first) in ops.iter().enumerate() {
+        for (j, &second) in ops.iter().enumerate() {
+            let other = ops[(i + j + 3) % ops.len()];
+            prime(&mut unit, 1.234_567_890_123, 1.987_654_321_098, 0x0100_0001);
+            run(&mut unit, first, 0);
+            assert_eq!(unit.get("idle"), 1);
+            let saved = image(&mut unit);
+            for (slot, word) in saved.iter().enumerate() {
+                let bits = |hi, lo| word.slice(hi, lo).to_u64().unwrap();
+                match slot {
+                    0..=31 => assert_eq!(bits(127, 64), 0, "word {slot}"),
+                    32 => {
+                        assert_eq!(bits(99, 64) | bits(63, 0), 0);
+                        assert_eq!(bits(123, 120), 0, "not idle");
+                    }
+                    _ => assert_eq!(bits(127, 64) | bits(63, 0), 0, "word {slot}"),
+                }
+            }
+            let expected = run(&mut unit, second, 0);
+            let end = image(&mut unit);
+
+            prime(&mut unit, 7.5, -0.031_25, 0x0000_0F82);
+            run(&mut unit, other, 0);
+            for (slot, word) in saved.iter().enumerate() {
+                put(&mut unit, cast(slot as u64), word.clone());
+            }
+            assert_eq!(image(&mut unit), saved, "{first:08x} after {other:08x}");
             assert_eq!(
-                unit.0.get(reply).slice(63, 0).to_u64(),
-                Some((a * b).to_bits())
+                run(&mut unit, second, 0),
+                expected,
+                "{second:08x} after {other:08x}"
             );
-            return;
+            assert_eq!(image(&mut unit), end, "{second:08x} after {other:08x}");
         }
     }
-    panic!("multiply did not finish");
 }

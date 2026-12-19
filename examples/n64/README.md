@@ -291,11 +291,23 @@ with high zeros. Skip the 2,581 processor bits and ignore the Count
 slot in the console vector. A serial host starts the console chain at
 bit 2,581. A partial transfer requires a reset.
 
+The processor stops between transactions and between floating-point
+operations. A stop that lands on the clock an operation starts is
+released and taken again, and `ss_idle` reports only a stop that held.
+Bank 13 then carries the floating-point registers and control register
+and nothing of an operation. Write bank 13 after bank 0 and before
+banks 14 and 15: its word 36, the cache read registers, borrows the
+cache words the stopped read ports address until those banks restore
+them.
+
 The processor starts with an empty branch predictor after either
 operation. Execution can take a different number of clocks. The
 [clock crossing tests](../../tests/n64_cpu_link.rs) check a stop
 during a read, the complete byte chain, held requests, writes to
 every processor bank and continuation of the interrupted program.
+They also stop a cached loop four times, one of them during a divide,
+overwrite the saved words with a pattern, put the image back and
+compare every later register write with an uninterrupted run.
 
 [Simulation tests](../../tests/n64_savestate.rs) cover a fresh console
 resuming an in-flight divide, a dirty cache line, an uncached load from

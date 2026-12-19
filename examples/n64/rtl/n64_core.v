@@ -561,7 +561,7 @@ module n64_core #(
     // freezes by having `ss_we` held so it reloads its state into itself.
     localparam STREAM = CPU_ASYNC != 0 && CACHE != 0 && SS_ENABLE != 0 &&
                         SS_PREPARE != 0 && SS_CPU_STREAM != 0;
-    wire cpu_stopped, cpu_quiet;
+    wire cpu_stopped, cpu_quiet, cpu_ss_quiet;
     wire cpu_ce = STREAM ? !cpu_stopped : !(ss_on && pause);
     wire [3:0] proc_bank;
     wire [10:0] proc_addr_ss;
@@ -812,8 +812,12 @@ module n64_core #(
     // after a final response or between requests. No posted write may
     // be abandoned in the request FIFO. A new request presented by
     // the stopped processor stays local until the clock enable returns.
+    // The serial format carries no floating-point operation in flight,
+    // and one can start on the clock the processor stops. A stop that
+    // lands on one is released for the operation to finish and taken
+    // again; only a stop that held is reported and scanned.
     generate if (STREAM) begin : g_cpu_stream
-        reg stop_req, stopped;
+        reg stop_req, stopped, settled;
         (* ASYNC_REG = "TRUE" *) reg [1:0] stop_sync, quiet_sync;
         always @(posedge clk or negedge core_rst_n) begin
             if (!core_rst_n) begin
@@ -821,17 +825,19 @@ module n64_core #(
                 quiet_sync <= 0;
             end else begin
                 stop_req <= ss_prepare || pause;
-                quiet_sync <= {quiet_sync[0], stopped};
+                quiet_sync <= {quiet_sync[0], settled};
             end
         end
         always @(posedge proc_clk or negedge proc_rst_n) begin
             if (!proc_rst_n) begin
                 stop_sync <= 0;
                 stopped <= 0;
+                settled <= 0;
             end else begin
                 stop_sync <= {stop_sync[0], stop_req};
-                if (!stop_sync[1]) stopped <= 0;
+                if (!stop_sync[1] || !cpu_ss_quiet) stopped <= 0;
                 else if (!proc_req || (proc_ready && proc_len == 0)) stopped <= 1;
+                settled <= stopped && stop_sync[1] && cpu_ss_quiet;
             end
         end
         assign cpu_stopped = stopped;
@@ -881,7 +887,7 @@ module n64_core #(
             data_cpu <= data_q;
             write_cpu <= write_q;
         end
-        wire step = stopped && scan && !ack;
+        wire step = settled && scan && !ack;
         wire scalar = bank_cpu == 0 && addr_cpu >= 32;
         always @(posedge proc_clk) if (step)
             reply <= scalar ? {120'd0, cpu_ss_o[7:0]} :
@@ -954,7 +960,8 @@ module n64_core #(
         .tlb_save_din(proc_wd[93:0]), .tlb_save_dout(tlb_save_dout),
         .aux_save_bank(!cpu_ce && proc_bank >= 4'd13 ? proc_bank[1:0] : 2'd0),
         .aux_save_addr(proc_addr_ss), .aux_save_we(proc_write),
-        .aux_save_din(proc_wd), .aux_save_dout(cpu_aux_rd)
+        .aux_save_din(proc_wd), .aux_save_dout(cpu_aux_rd),
+        .ss_quiet(cpu_ss_quiet)
     );
 
     // ------------------------------------------------------------------
