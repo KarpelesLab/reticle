@@ -4651,6 +4651,7 @@ pub fn place_keeping_rules(
         );
     }
     seat_buffer_chains(netlist, graph, &sites_by_kind, &info, &mut placement);
+    seat_usual_places(netlist, graph, &info, &macros, &shared, &mut placement);
     clashed(
         netlist,
         graph,
@@ -5188,6 +5189,128 @@ fn relieve_clock_regions(
                 moved += 1;
             }
         }
+    }
+    moved
+}
+
+/// Puts a cell that has two places in one tile on its usual one, as Vivado
+/// does, where that moves nothing out of the tile.
+///
+/// A bel whose name is another's of the same kind and tile with `_LO`
+/// after it is that one's second place: `xray::lutram` declares a
+/// `RAM32X1D` on a `SLICEM`'s upper halves (`O6`, `INIT[63:32]`) and a
+/// second on its lower (`O5`, `INIT[31:0]`). The anneal sees no
+/// difference between the two, since both are in one tile, so which a
+/// lone cell lands on is a draw, and since 2026-12-12 (`Refine::Wander`
+/// annealing first, then `Refine::Sweep`) two of
+/// `tests/fpga_xray_lutram_vivado.rs`'s designs drew the lower. Both
+/// read the half they were written into, so nothing was wrong but the
+/// bits against Vivado's: a lone one Vivado puts on the upper place,
+/// and of two in one slice the first of the memory's bits, which in a
+/// netlist here is the earlier cell (`mem32x2init`, the one design that
+/// has two with contents to tell them apart). So after the anneal a cell
+/// on a second place moves to the usual one when that is free, and two
+/// sharing the pair change places when the later one is on the usual.
+///
+/// Each moves with the cells dedicated wiring holds beside it (its
+/// registered output, `registered_tables`), which follow it from the
+/// lower half's five-input flip-flop to the lane's own, and a single
+/// cell in their way takes the site they leave ([`displaced`]). Every
+/// site involved is in the one tile, so the wirelength is unchanged. A
+/// move the site rules refuse, or a group not led by the cell, is left
+/// as it was. The rules do refuse some: the upper place is written from
+/// the slice's `CX` and `DX` and the lower from `DI`, so in a tile whose
+/// flip-flops take every bypass input the lower place is the only one
+/// there is room for (`ram32x1d_dpo`, whose fourteen flip-flops all sit
+/// in the RAM's tile). Making room would move a flip-flop to
+/// another tile, which costs wire, so it is not done; the lutram suite
+/// holds such a slice to Vivado's mirrored, and only where its bits show
+/// the lower half is what is read. Returns how many cells moved.
+fn seat_usual_places(
+    netlist: &Netlist,
+    graph: &RoutingGraph,
+    info: &[Placeable],
+    macros: &[Macro],
+    shared: &SiteRules,
+    placement: &mut Placement,
+) -> usize {
+    let mut usual_of: HashMap<(u32, u32, &str), usize> = HashMap::new();
+    for (index, site) in graph.sites.iter().enumerate() {
+        usual_of.insert((site.tile.0, site.tile.1, site.bel.as_str()), index);
+    }
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    for (index, site) in graph.sites.iter().enumerate() {
+        let Some(usual) = site.bel.strip_suffix("_LO") else {
+            continue;
+        };
+        if let Some(&at) = usual_of.get(&(site.tile.0, site.tile.1, usual))
+            && graph.sites[at].kind == site.kind
+        {
+            pairs.push((at, index));
+        }
+    }
+    // The cells a cell's group puts on `site` with it, or `None` when the
+    // group is not one the cell leads by dedicated wiring alone.
+    let carried = |cell: usize, site: usize| -> Option<Move> {
+        let mut out = vec![(cell, site)];
+        let Some(m) = info[cell].macro_index else {
+            return Some(out);
+        };
+        let exact = macros[m].exact.as_ref()?;
+        if macros[m].members.len() != exact.links.len() + 1 {
+            return None;
+        }
+        for (driver, sink, relation) in &exact.links {
+            if *driver != cell {
+                return None;
+            }
+            out.push((*sink, relation.sink_of.get(site)?));
+        }
+        Some(out)
+    };
+    let movable = |cell: usize| info[cell].fixed.is_none() && info[cell].region.is_none();
+    let mut moved = 0;
+    for (usual, second) in pairs {
+        let (Some(low), high) = (placement.instance_at(second), placement.instance_at(usual))
+        else {
+            continue;
+        };
+        if high.is_some_and(|high| high < low) || !movable(low) || !info[low].may_take(usual) {
+            continue;
+        }
+        let Some(mut candidate) = carried(low, usual) else {
+            continue;
+        };
+        if let Some(high) = high {
+            if !movable(high) || !info[high].may_take(second) {
+                continue;
+            }
+            let Some(other) = carried(high, second) else {
+                continue;
+            };
+            candidate.extend(other);
+        }
+        let members = candidate.len();
+        let Some(candidate) = displaced(netlist, graph, info, shared, placement, candidate) else {
+            continue;
+        };
+        let tile = graph.sites[usual].tile;
+        if candidate[members..]
+            .iter()
+            .any(|(cell, _)| !displaceable(info, *cell))
+            || candidate
+                .iter()
+                .any(|(cell, site)| graph.sites[*site].tile != tile || !info[*cell].may_take(*site))
+        {
+            continue;
+        }
+        for (cell, _) in &candidate {
+            placement.unplace(*cell);
+        }
+        for (cell, site) in &candidate {
+            placement.place(*cell, *site);
+        }
+        moved += candidate.len();
     }
     moved
 }
@@ -18397,6 +18520,100 @@ mod tests {
             assert_eq!(build(lower, false), vec![vec![0, 1]], "{lower}");
             assert_eq!(build(upper, true), vec![vec![0, 1]], "{upper}");
         }
+    }
+
+    /// **A `RAM32X1D` the anneal left on its second place is moved to its
+    /// usual one, with its flip-flop, and of two the earlier cell takes the
+    /// usual place**, as Vivado's are (`seat_usual_places`). The cells are
+    /// put where a placement might leave them, so this holds whatever the
+    /// placer's default does: `tests/fpga_xray_lutram_vivado.rs` sees the
+    /// same only through the placement it happens to get, which is how it
+    /// went red on 2026-12-12. Would catch the pass not running, moving a
+    /// cell without its registered output, refusing the single flip-flop in
+    /// that output's way, ordering a pair the other way round, and moving a
+    /// pair already in order. Would not catch the bits of either place,
+    /// which `xray::lutram` declares and the lutram suite compares.
+    #[test]
+    fn a_ram_on_its_second_place_takes_its_usual_one() {
+        let (mut arch, _) = ram_lane();
+        arch.tile_types[0].bels[1].name = "ram_LO".to_owned();
+        let graph = arch.build_graph();
+        let site = |name: &str| {
+            graph
+                .sites
+                .iter()
+                .position(|s| s.name == format!("X0Y0/{name}"))
+                .unwrap()
+        };
+        let ram = |out: usize| {
+            vec![
+                ("dout", out, true),
+                ("wclk", 2, false),
+                ("waddr0", 3, false),
+            ]
+        };
+        // `seat_usual_places` on `cells` placed as `at`, returning where
+        // each cell ends up.
+        let run = |cells: &[Spec<'_>], at: &[&str]| -> Vec<String> {
+            let netlist = netlist_of(6, cells);
+            let mut info: Vec<Placeable> = (0..netlist.instances.len())
+                .map(|_| Placeable {
+                    fixed: None,
+                    region: None,
+                    macro_index: None,
+                    allowed: None,
+                    soft: false,
+                })
+                .collect();
+            let macros = build_clusters(
+                &netlist,
+                &graph,
+                &kinds_of(&graph),
+                &mut info,
+                0,
+                true,
+                &mut Vec::new(),
+            );
+            let shared = SiteRules::find(&netlist, &graph);
+            let mut placement = Placement::new(netlist.instances.len(), graph.sites.len());
+            for (cell, name) in at.iter().enumerate() {
+                placement.place(cell, site(name));
+            }
+            seat_usual_places(&netlist, &graph, &info, &macros, &shared, &mut placement);
+            assert!(placement.clash().is_none());
+            (0..netlist.instances.len())
+                .map(|cell| graph.sites[placement.site_of(cell).unwrap()].bel.clone())
+                .collect()
+        };
+        let (r0, r1) = (ram(0), ram(1));
+        let f0 = [("d", 0, false), ("clk", 2, false)];
+        let f1 = [("d", 1, false), ("clk", 2, false)];
+        let other = [("d", 4, false), ("clk", 2, false)];
+
+        // A lone one, its flip-flop beside it and another in the way.
+        let lone: [Spec<'_>; 3] = [
+            (RAM_KIND, "RAM32X1D", &r0),
+            ("ff", "FDRE", &f0),
+            ("ff", "FDRE", &other),
+        ];
+        assert_eq!(run(&lone, &["ram_LO", "ffb", "ffa"]), ["ram", "ffa", "ffb"]);
+        assert_eq!(run(&lone, &["ram", "ffa", "ffb"]), ["ram", "ffa", "ffb"]);
+
+        // Two, each with its flip-flop: the earlier takes the usual place.
+        let two: [Spec<'_>; 4] = [
+            (RAM_KIND, "RAM32X1D", &r0),
+            (RAM_KIND, "RAM32X1D", &r1),
+            ("ff", "FDRE", &f0),
+            ("ff", "FDRE", &f1),
+        ];
+        assert_eq!(
+            run(&two, &["ram_LO", "ram", "ffb", "ffa"]),
+            ["ram", "ram_LO", "ffa", "ffb"]
+        );
+        assert_eq!(
+            run(&two, &["ram", "ram_LO", "ffa", "ffb"]),
+            ["ram", "ram_LO", "ffa", "ffb"]
+        );
     }
 
     /// Two tiles with a delay feeding a serialiser's `ddly`: the first tile's

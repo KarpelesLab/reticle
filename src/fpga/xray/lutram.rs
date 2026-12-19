@@ -144,7 +144,15 @@ enum Half {
 /// The name of a lone shape's usual place sorts before its second's, since
 /// the placer tries a tile's sites in that order, and Vivado puts a lone
 /// `RAM32X1D` on the upper halves. That is a preference and no rule: the
-/// placer may still choose the lower.
+/// anneal may still choose the lower, and has since 2026-12-12. Whichever
+/// it takes, the cell's contents are in the half its outputs read: the
+/// lower place's `INIT[31:0]` is read at `O5` and leaves by `<L>MUX` or
+/// the five-input flip-flop, the upper's `INIT[63:32]` at `O6`. After the
+/// anneal `place::seat_usual_places` puts a cell on the second place on
+/// the usual one where the tile has room, and of two, the earlier cell
+/// on the usual one, as Vivado does; the `_LO` suffix is how it knows
+/// which is which.
+///
 /// One entry of [`SHAPES`].
 type Shape = (
     &'static str,
