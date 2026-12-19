@@ -2066,7 +2066,179 @@ removing it (above). What would take it, not tried: fewer tables between
 `m_valid` and `x_go` (five, one of them a two-input OR of the trap's
 halves), for instance the interrupt's gating by `m_busy`, `m_md` and
 debug mode registered a clock ahead. On the triggers build one placement
-in four still ends at X's shifter (10.12, three endpoints).
+in four still ends at X's shifter (10.12, three endpoints). *Done in the
+fifth pass, below, as the whole decision read from flip-flops but the
+four lines; the triggers build then met 10 ns on every placement routed
+on that pass's flow, and missed by 0.04 ns on the next one's seedless
+placement.*
+
+**The feature builds, a fifth pass (2026-12-14 to 19).** The flow had
+moved again under the fourth pass's figures, so master's RTL
+(`b5ed6668`) was routed again first, on the flow as it is at that commit,
+and then this branch's, on the same flow: the same harness,
+XC7A100T-FGG484 grade 2, timing-driven, the PMP build in `--region
+43,26,147,187`, at the seedless default and `--place-refine both
+--place-seed 1`, `2` and `3` (the fourth pass's placements; master's RTL
+was not routed at seed 3, nor the default build past the seedless
+placement). Counts are from the structural netlist the flow wrote, the
+estimates and bits from its log and endpoint report.
+
+| Build | | LUT6 | Flip-flops | seedless | seed 1 | seed 2 | seed 3 | mean |
+|---|---|---|---|---|---|---|---|---|
+| `TRIGGERS=2 DEBUG=1` | before | 15 263 | 5973 | 10.78 | 10.65 | 10.79 | — | 10.74 |
+| | **after** | 14 856 | 5975 | **10.00** | **9.75** | **9.60** | **9.91** | **9.82** |
+| `PMP_REGIONS=16 EXT_SSTC=1` | before | 16 526 | 7352 | 9.90 | 9.88 | 9.98 | — | 9.92 |
+| | after | 16 497 | 7353 | **9.90** | 10.00 | **9.88** | **9.49** | **9.82** |
+| `ICACHE=1 DCACHE=1` | before | 12 225 | 5694 | 10.26 | 9.78 | 10.02 | — | 10.02 |
+| | **after** | 12 205 | 5694 | **9.65** | **9.94** | **9.91** | 10.12 | **9.91** |
+| default (every feature off) | before | 10 536 | 5001 | 9.19 | — | — | — | — |
+| | **after** | 10 408 | 5002 | **8.80** | **8.92** | **8.93** | — | **8.88** |
+
+(ns, the routed estimate against the 10 ns asked; to two places, so two
+of the 10.00 are not the same: the triggers build's seedless placement is
+9.998, with no endpoint late and no warning, and the PMP build's seed 1 is
+10.002, one endpoint late, `m_npc`.) Every one of the 48 bitstreams this
+pass routed, the table's and the intermediate ones below, decodes back
+through the database with **0 bits unexplained and 0 tiles with no
+segbits**, and the arcs its bits select are exactly the ones the router
+chose and the block RAM ties added. None stopped on the flow's own error
+the fourth pass met (a flip-flop's data tie to zero that no free ground
+wire reached): each log reports 0 flip-flop data inputs tied to zero,
+and no build stopped before its bitstream, so 27f830b8 (every constant
+pin's wires decided before routing) holds here. **Nothing was loaded
+into a part**; Vivado's timer was not run.
+
+**The triggers build meets 10 ns on every placement routed (9.60 to
+10.00, from 10.65 to 10.79). So does the PMP build but for one placement
+by 2 ps (9.49 to 10.00); on this flow master's RTL nearly met it too
+(9.88 to 9.98, where the fourth pass's flow gave 10.16 to 10.35). The
+cached build meets it on three placements of four (9.65 to 10.12, from
+9.78 to 10.26), and the default build gained about 0.3 ns.** The
+fourth pass's own figures (9.08 ns default, 9.55 cached, means) were
+measured on an older flow: on this one master's RTL routes the default
+build at 9.19 and the cached one at 9.78 to 10.26, so the comparison
+that holds is the table's, before and after on one flow.
+
+**Then the flow moved again** (master at `85877e4b`, 138 commits on,
+placement and routing among them), and the branch was rebased onto it
+and routed once more at the seedless default only, on the flow as it is
+there: the triggers build at 10.04 ns (master's RTL: 10.95), the PMP
+build at 9.91 (9.79), the cached build at 9.70, and the default build at
+8.93; each decodes as above, and none met the ground-tie error. So on
+that flow the triggers build misses by 0.04 ns on its seedless placement,
+one endpoint (`byp1`'s enable, out of `q_data` through D's decode and
+`d_rs1`, which `d_legal` gates, to the bypass register by X), where the
+table's flow gave 9.998; the several placements above were not routed
+again there.
+
+What changed, each routed and the next latest path read from the
+endpoint report:
+
+- **M's decision reads flip-flops.** Every exception but the access's
+  own faults (`x_exc`, an illegal CSR access, xRET, WFI and SFENCE.VMA
+  below their privilege, ECALL, EBREAK) is decided in X and registered
+  into M as one flag (`m_xbad`), as `m_csr_bad` was in the fourth pass
+  and for the same reason: what it reads (the decode, `priv`, debug mode,
+  dcsr's ebreak bits, TSR, TW and TVM) changes between X and M only with
+  a redirect or a serialising write, both of which flush X. A trigger's
+  breakpoint is the matcher's register `bp_q` there, without `~m_irq`
+  (an interrupt traps in that clock anyway). The software-pending bits
+  and Sstc's STIP are taken against the masks a clock ahead as one bit
+  (`irq_ss_r`), from the inputs of the registers they were read from
+  (`irq_soft_d`, `stip_d`, `irq_mask_a_d`), so that only the four lines
+  are live; it equals the old term in every clock but the one after a
+  `menvcfg` write, which refetches, so no instruction is in M then. With
+  DEBUG, debug entry's trigger term reads `dbg_q` and `irq_any` (where
+  entry can happen, that is `m_irq`), the program buffer's fault reads
+  the exception without `~m_irq` (`dexec_r` is set only in debug mode,
+  where no interrupt is taken), and `m_flush` leaves out `m_redirect`'s
+  `~dbg_defer`, which the debug redirect covers. The triggers build's
+  latest path had been six tables from `m_valid` to `x_go` (the
+  interrupt's gating, two; `trig_bp`'s `~m_irq`; the exceptions' OR; the
+  redirect; `x_go`), 10.78 ns seedless; with this alone it routed at 9.49
+  to 9.83 on three placements, X's result and `f_pc`'s enable latest.
+- **X's forward-from-M flags leave out X's exception.** `x_fm1_r` and
+  `x_fm2_r` were gated by `~x_exc`, which put the misaligned-address
+  check, out of X's adder, in front of them: the PMP build's one late
+  endpoint once M's decision was off its list (10.07 ns seedless). An
+  instruction carrying an exception into M traps in its first clock there
+  and flushes X in that clock, and the flags are read only with
+  `m_valid`, so nothing forwarded from it is used. The PMP build then
+  routed at 9.84, 9.60, 9.82 and 9.89.
+- **D's prediction takes its own legality term.** `d_pred` read
+  `d_legal`, which has about 180 readers in X's registers and the
+  register file's read addresses, and the placer put it by them: the
+  cached build's latest path went from `q_data` through D's decode,
+  across to X for that one table and back to `f_pc`'s enable (10.26 ns on
+  master's RTL seedless, and 10.89, 10.11 and 11.00 with the first two
+  changes, every late endpoint on that path). `d_legal`'s JAL and branch
+  terms are now the prediction's own (`d_pred_ok`), the same function
+  since the opcodes are exclusive: 9.16 and 9.86 on the first two
+  placements.
+- **JALR's target comes from X's address adder.** It was taken from
+  `x_sum`, the adder with rs2-or-immediate and the subtraction in front of
+  it; it is rs1 plus the immediate, which `x_addr` makes without either,
+  and for JALR the two are the same value. With the prediction's change
+  the PMP build had routed at 10.28 seedless, 37 of its 40 late endpoints
+  `m_npc` out of the register file through `x_sum`; with this, 9.90.
+
+Tried and not kept: **the four interrupt lines registered on the way
+in**, which would have made the whole interrupt decision a flip-flop
+(`irq_any` made a clock ahead from the lines themselves). The Privileged
+spec allows it (a line seen a clock later is a line raised a clock
+later), but the model's contract and the corpus take a line a program
+raises with a store on the instruction after the store, and
+`full_irq_1` then disagreed at record 269. It was not routed; the lines
+stay live, and only what is not a line is made ahead.
+
+*So a figure here still moves by 0.3 to 0.6 ns with placement alone:
+the prediction's change, which touches nothing the PMP build's paths
+pass through, took that build from 9.84 to 10.28 on the seedless
+placement before the JALR change brought it back, and the cached build
+from 9.16 to 9.65 after it.*
+
+**What it costs, in clocks.** Nothing, and no behaviour changes: each
+rewrite is the same function in every clock an instruction is in M or
+X (the one exception, `irq_ss_r` after a `menvcfg` write, is a clock in
+which M is empty), so every interrupt is taken on the same instruction
+and trap priority is untouched (the cause is still made from the
+separate terms, in the old order; only whether M traps reads the new
+flag). `clocks_per_program`, `clocks_per_program_under_sv39`,
+`clocks_per_program_with_pmp` and `cache_clocks_per_program` print what
+master's RTL prints, line for line (both run, the output compared), and
+the 300-program random run retires the same 2 753 828 records, 0
+disagreeing.
+
+Checked on the result, after rebasing onto master: every suite of the
+core (`tests/ip_rv64imac*.rs`, `rv64imac_model.rs`, `rv64imac_spike.rs`),
+`rv64_soc`, `a_long_random_run_agrees_with_the_model`, and `ip_library`
+with the footprint table refreshed (`rv64imac`'s rows only: 309
+flip-flops, `m_xbad`; generic LUT6 12 220 → 12 455). Planted faults
+whose text moved were moved onto the decision, each caught: TSR ignored,
+WFI legal in U, a CSR access's illegality kept for the accesses after it
+(now on `m_xbad`: kept on `m_csr_bad`, which makes only the cause, no
+program noticed it), a dcsr-selected EBREAK not entering debug (on
+`x_ebk_dbg`), a trigger never firing a breakpoint (on `trig_bp_q`), and
+the instruction behind a mispredicted transfer kept (on the new
+`m_flush`). New ones, each caught: MRET below M legal, TVM ignored by
+SFENCE.VMA, ECALL and EBREAK not exceptions, a software-pending
+interrupt never taken and the Sstc timer never taken (both on
+`irq_ss_r`), a trigger with action 1 never entering debug mode (on debug
+entry's own term), and JALR's target taken without rs1. Not planted,
+because no suite could see it: the prediction's legality (a prediction
+is a fetch hint; a wrong one costs clocks and changes nothing compared),
+`irq_ss_r` reading the masks a clock late (every write that changes them
+refetches, and the refetch is longer than a clock), and the
+forward-from-M flags without `~x_exc` (the argument above).
+
+**What is left**, read from the endpoint reports. No single path: the
+latest endpoints are now X's result out of the register file's block RAM
+(`m_result`, `byp1`), `m_npc`, the shared PMP matcher (`s_a_r` into
+`m_pmp_r`, through 2 to 2.5 ns nets in the PMP build's region), and on
+the cached build's worst placement X's result again, each within
+0.15 ns of 10 and none on M's decision. What would take the next margin
+is the fourth pass's untried idea, X's operands read out of the register
+file a clock earlier into the block RAM's own output register.
 
 ## What is not done
 
