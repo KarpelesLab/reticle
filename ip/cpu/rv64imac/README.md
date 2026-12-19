@@ -2129,7 +2129,8 @@ that flow the triggers build misses by 0.04 ns on its seedless placement,
 one endpoint (`byp1`'s enable, out of `q_data` through D's decode and
 `d_rs1`, which `d_legal` gates, to the bypass register by X), where the
 table's flow gave 9.998; the several placements above were not routed
-again there.
+again there. *Both taken in the sixth pass, below: that endpoint
+at 8.37 ns, and every build under 10 on four placements.*
 
 What changed, each routed and the next latest path read from the
 endpoint report:
@@ -2239,6 +2240,100 @@ the cached build's worst placement X's result again, each within
 0.15 ns of 10 and none on M's decision. What would take the next margin
 is the fourth pass's untried idea, X's operands read out of the register
 file a clock earlier into the block RAM's own output register.
+
+**The feature builds, a sixth pass (2026-12-19 to 20).** The fifth
+pass's last paragraph left the triggers build 0.04 ns late on master's
+flow, at one endpoint, and the several placements unrouted there. Both
+are taken here: master's RTL (`6e663fce`) and this branch's, each routed
+on the flow at that commit, the same harness, XC7A100T-FGG484 grade 2,
+timing-driven, the PMP build in `--region 43,26,147,187`, at the
+seedless default and `--place-refine both --place-seed 1`, `2` and `3`,
+every build at every placement. Counts are from the structural netlist
+the flow wrote, the estimates and bits from its log and endpoint report.
+
+| Build | | LUT6 | Flip-flops | seedless | seed 1 | seed 2 | seed 3 | mean |
+|---|---|---|---|---|---|---|---|---|
+| `TRIGGERS=2 DEBUG=1` | before | 14 856 | 5975 | 10.04 | 9.76 | 9.64 | 9.89 | 9.84 |
+| | **after** | 14 858 | 5975 | **9.94** | **9.61** | **9.50** | **9.56** | **9.65** |
+| `PMP_REGIONS=16 EXT_SSTC=1` | before | 16 497 | 7353 | 9.91 | 10.01 | 9.94 | 9.61 | 9.87 |
+| | after | 16 507 | 7353 | **9.88** | **9.99** | **9.70** | 9.77 | **9.84** |
+| `ICACHE=1 DCACHE=1` | before | 12 205 | 5694 | 9.70 | 9.92 | 9.93 | 10.11 | 9.91 |
+| | **after** | 12 207 | 5694 | **9.64** | 9.96 | **9.44** | **9.63** | **9.67** |
+| default (every feature off) | before | 10 408 | 5002 | 8.93 | 9.16 | 8.91 | 8.99 | 9.00 |
+| | **after** | 10 413 | 5002 | **8.65** | **8.72** | 9.15 | **8.74** | **8.82** |
+
+(ns, the routed estimate against the 10 ns asked.) Every one of the 32
+bitstreams decodes back through the database with **0 bits unexplained
+and 0 tiles with no segbits**, and the arcs its bits select are exactly
+the ones the router chose and the block RAM ties added; every build
+wrote its bitstream, none stopping on the ground-tie error. **Nothing
+was loaded into a part**; Vivado's timer was not run.
+
+**Every build meets 10 ns on every placement routed** (the triggers
+build 9.50 to 9.94, from 9.64 to 10.04; PMP 9.70 to 9.99, from 9.61 to
+10.01; cached 9.44 to 9.96, from 9.70 to 10.11; default 8.65 to 9.15),
+where master's RTL missed on three placements of sixteen, one in each
+of three builds. The seedless figures before reproduce the fifth pass's last
+paragraph exactly (10.04, 9.91, 9.70, 8.93), so the flow is the one it
+measured.
+
+What changed, one thing:
+
+- **D's bypass compares the register fields as they stand.** `byp_d1`
+  and `byp_d2`, the bypass's load condition when D moves, compared W's
+  rd with `d_rs1` and `d_rs2`, which `d_legal` gates; `d_legal` has
+  about 180 readers in X and the register file's read addresses, and the
+  placer put it by them, so the bypass's enable went from `q_data`
+  through D's decode, across to X for the legality and back. The
+  comparison now takes `d_ir[19:15]` and `d_ir[24:20]` ungated. The
+  latest endpoint on the two bypass registers, over the 16 builds, went
+  from 8.61 to 10.04 ns to 7.68 to 8.93 (the triggers build's seedless
+  10.04 to 8.37). Rather than the fifth pass's remedy for the
+  prediction (a local copy of the legality, which would have copied the
+  whole decode here, since every opcode's legality matters to a
+  register read), the legality is left out, because nothing reads the
+  bypass when it would have mattered: where the gated field is 0 and
+  the raw one is not, the bypass may load, but X takes x0 for that
+  operand. `x_z1_r` is `x_rs1 == 0` on every edge and comes first in
+  `x_o1` and `x_rf1`; `x_rs1` stays 0 until D moves again, when the flag
+  and the bypass are both loaded afresh; and `byp1` is read only with
+  `byp1_v`, which is loaded with it. The register file's read addresses
+  and X's own register numbers stay gated.
+
+*How much of the other builds' movement is this change is a reading of
+the endpoint reports, not a controlled experiment. In the PMP build the
+bypass was 0.7 ns or more behind the latest endpoint before (`m_npc`
+and the shared PMP matcher, `s_a_r` and `m_pmp_r`, before and after),
+so its movement is placement. In the cached build the bypass was close
+behind X's result (9.46 to 9.99 against 9.70 to 10.11), so some of its
+gain may be this change. The default build's seed 2 went 0.24 ns the
+other way, from `byp1` at 8.91 to `x_z2_r` at 9.15: a figure here still
+moves by a few tenths with placement alone.*
+
+**What it costs, in clocks.** Nothing. `clocks_per_program`,
+`clocks_per_program_under_sv39`, `clocks_per_program_with_pmp` and
+`cache_clocks_per_program` print what master's RTL prints, line for line
+(both run, the output compared with `diff`), and the 300-program random
+run retires the same 2 753 828 records, 0 disagreeing.
+
+Checked on the result: every suite of the core (`tests/ip_rv64imac*.rs`,
+`rv64imac_model.rs`, `rv64imac_spike.rs`), `rv64_soc`,
+`a_long_random_run_agrees_with_the_model`, and `ip_library` with the
+footprint table refreshed (`rv64imac`'s rows only, the only ones that
+moved: the same flip-flops, generic LUT6 12 455 → 12 464). New planted faults, each caught: D's bypass
+for rs1 never loading (`full_af_1`, record 15), the same for rs2
+(`full_af_1`, record 325), and an x0 operand taken from the bypass
+(`x_o1` without `x_z1_r`, `full_af_1`, record 14), which is the guard
+the change rests on. No earlier fault's text moved. Not plantable, and
+so resting on the argument above: the bypass loading for an instruction
+that reads no rs1 is invisible by construction, which is the point.
+
+**What is left**, read from the endpoint reports. The latest endpoints
+are X's result (`m_result`), X's operand choices (`x_z1_r`, `x_z2_r`,
+replicated by the flow), `m_npc`, and in the PMP build the shared
+matcher (`s_a_r`), none of them on D's decode; the worst of the 16 is
+the PMP build's seed 1 at 9.99. The fourth pass's idea stands as the next step: X's
+operands read out of the register file a clock earlier.
 
 ## What is not done
 
