@@ -27,7 +27,15 @@
 //! tables, a 32-word table in the wrong half, a mode bit missing or extra,
 //! `WEMUX.CE` clear, contents permuted in any way, the seventh and eighth
 //! address bits not enabled, and a dual-port cell with one port unread kept as
-//! two tables. [`vivados_pins_are_the_fabrics`] would catch a data input on
+//! two tables. A slice that holds a lone 32-word cell in its lower halves
+//! where Vivado's holds it in its upper is taken for Vivado's only when its
+//! own bits prove the lower halves are what is read and the upper read by
+//! nothing ([`reads_its_lower_halves`]): `xray::lutram` declares a
+//! `RAM32X1D` two places in a slice, and a tile whose flip-flops take every
+//! bypass input has room for the lower one only (`place::seat_usual_places`).
+//! So it would not catch a lone cell put on the lower place where the upper
+//! had room, and would still catch contents in a half no output reads.
+//! [`vivados_pins_are_the_fabrics`] would catch a data input on
 //! the wrong half's `DI`, an address bit on another input, and the write
 //! enable on `WE`: the pins the fabric declares for each shape against the
 //! site pins Vivado's own report has for the same pin of the same cell. It
@@ -111,12 +119,22 @@ fn chipdb() -> Option<String> {
 
 /// One line per slice holding a RAM; see the module docs.
 fn ram_slices(features: &[(String, String)]) -> Vec<String> {
+    let mut out: Vec<String> = ram_slices_at(features)
+        .into_iter()
+        .map(|(_, line)| line)
+        .collect();
+    out.sort();
+    out
+}
+
+/// [`ram_slices`]' lines with the tile of each, in tile order.
+fn ram_slices_at(features: &[(String, String)]) -> Vec<(String, String)> {
     let mut tiles: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for (tile, feature) in features {
         tiles.entry(tile).or_default().push(feature);
     }
     let mut out = Vec::new();
-    for here in tiles.values() {
+    for (tile, here) in &tiles {
         let mut rams: Vec<char> = Vec::new();
         let mut keep: Vec<&str> = Vec::new();
         let mut init: BTreeMap<char, u64> = BTreeMap::new();
@@ -149,10 +167,83 @@ fn ram_slices(features: &[(String, String)]) -> Vec<String> {
             .iter()
             .map(|l| format!("{l}={:016x}", init.get(l).copied().unwrap_or(0)))
             .collect();
-        out.push(format!("{} init {}", keep.join(" "), contents.join(" ")));
+        out.push((
+            (*tile).to_owned(),
+            format!("{} init {}", keep.join(" "), contents.join(" ")),
+        ));
     }
-    out.sort();
     out
+}
+
+/// `line` with each table's two 32-word halves exchanged: the same cell on
+/// a `RAM32X1D`'s other place, `xray::lutram`'s `_LO`.
+fn mirrored(line: &str) -> String {
+    let words: Vec<String> = line
+        .split(' ')
+        .map(|word| match word.split_once('=') {
+            Some((lut, hex)) if hex.len() == 16 => format!("{lut}={}{}", &hex[8..], &hex[..8]),
+            _ => word.to_owned(),
+        })
+        .collect();
+    words.join(" ")
+}
+
+/// Whether the bits of the slice `line` describes, in `tile`, show that no
+/// RAM table of it is read at its upper half and that one is read at its
+/// lower: every RAM table is `SMALL`, nothing reads its `O6` (neither
+/// flip-flop mux, nor the output mux, nor the interconnect's pip from the
+/// table's own output, `CLBLM_M_<L>`, which is `LOGIC_OUTS12` + the lane
+/// in `tile_type_CLBLM_[LR].json`), no carry or wide mux is set in the
+/// slice, and some table's `O5` goes into a flip-flop or out of the output
+/// mux. Each feature named has bits of its own in `segbits_clblm_[lr].db`,
+/// so its absence is a statement.
+///
+/// That is the proof that a slice holding a 32-word cell's contents in
+/// its lower halves does what Vivado's holding them in its upper does: the
+/// half with the contents is the half read, and the other half is read by
+/// nothing. See [`each_ram_slice_holds_what_vivados_does`].
+fn reads_its_lower_halves(features: &[(String, String)], tile: &str, line: &str) -> bool {
+    let int = tile.replacen("CLBLM_", "INT_", 1);
+    let slice: BTreeSet<&str> = features
+        .iter()
+        .filter(|(t, _)| t == tile)
+        .filter_map(|(_, f)| f.strip_prefix("SLICEM_X0."))
+        .collect();
+    let int_from: BTreeSet<&str> = features
+        .iter()
+        .filter(|(t, _)| *t == int)
+        .filter_map(|(_, f)| f.rsplit('.').next())
+        .collect();
+    if slice
+        .iter()
+        .any(|f| f.contains("CARRY") || f.contains("F7") || f.contains("F8"))
+    {
+        return false;
+    }
+    let mut lower_read = false;
+    for (lane, lut) in ['A', 'B', 'C', 'D'].into_iter().enumerate() {
+        if !line.split(' ').any(|w| w == format!("{lut}LUT.RAM")) {
+            continue;
+        }
+        if !line.split(' ').any(|w| w == format!("{lut}LUT.SMALL")) {
+            return false;
+        }
+        let upper = ["O6", "XOR", "CY", "F7"].iter().any(|m| {
+            slice.contains(format!("{lut}FFMUX.{m}").as_str())
+                || slice.contains(format!("{lut}OUTMUX.{m}").as_str())
+        }) || int_from.contains(format!("LOGIC_OUTS{}", 12 + lane).as_str());
+        if upper {
+            return false;
+        }
+        lower_read |= [
+            format!("{lut}5FFMUX.IN_A"),
+            format!("{lut}FFMUX.O5"),
+            format!("{lut}OUTMUX.O5"),
+        ]
+        .iter()
+        .any(|f| slice.contains(f.as_str()));
+    }
+    lower_read
 }
 
 fn decode(root: &str, bit: &Path) -> Decoded {
@@ -387,6 +478,17 @@ const PACKED: &[&str] = &[
 
 /// **The slices are Vivado's.** See the module docs for what a line says and
 /// what this would catch.
+///
+/// One allowance, and its proof: a slice whose line is Vivado's with each
+/// table's 32-word halves exchanged passes when [`reads_its_lower_halves`]
+/// holds of it. `ram32x1d_dpo` is one since 2026-12-12: its fourteen
+/// flip-flops sit in the RAM's tile and take its bypass inputs, `CX` among
+/// them, which the upper place is written from, and the cell sits on the lower
+/// place, its `DPO` read at `O5` into `C5FF` (`C5FFMUX.IN_A`), `CFF` on `CX`,
+/// `CMUX` out from `C5FF` and no pip from `CLBLM_M_C`. The proof is checked
+/// to be no rubber stamp: every slice that holds a lone cell's contents in
+/// its upper halves as Vivado's does must fail it, which a lower place
+/// writing its contents into the upper half was measured to break.
 #[test]
 fn each_ram_slice_holds_what_vivados_does() {
     let Some(root) = chipdb() else { return };
@@ -395,21 +497,61 @@ fn each_ram_slice_holds_what_vivados_does() {
     let answers = answers().unwrap();
     let mut wrong = Vec::new();
     let mut compared = 0;
+    let mut upper_refused = 0;
     for (name, answer) in &answers {
         if PACKED.contains(&name.as_str()) {
             continue;
         }
-        let ours = ram_slices(&built[name].decoded.features);
+        let features = &built[name].decoded.features;
+        let at = ram_slices_at(features);
+        let ours = ram_slices(features);
         compared += answer.slices.len();
-        if ours != answer.slices {
-            wrong.push(format!(
-                "{name}:\n  ours   {ours:?}\n  Vivado {:?}",
-                answer.slices
-            ));
+        // The proof is no proof if it holds of a slice read at its upper
+        // halves, which every slice holding a lone 32-word cell as Vivado
+        // does is.
+        for (tile, line) in &at {
+            if answer.slices.contains(line)
+                && line.contains("SMALL")
+                && mirrored(line) != *line
+                && line
+                    .split(' ')
+                    .filter_map(|w| w.split_once('=').map(|(_, hex)| hex))
+                    .all(|hex| hex.len() == 16 && hex.ends_with("00000000"))
+            {
+                assert!(
+                    !reads_its_lower_halves(features, tile, line),
+                    "{name}: {tile} holds its contents in its upper halves, as Vivado's, and its bits read the lower"
+                );
+                upper_refused += 1;
+            }
         }
+        if ours == answer.slices {
+            continue;
+        }
+        // The same cell on its other place, its lower halves read.
+        let mut proven: Vec<String> = at
+            .iter()
+            .map(|(tile, line)| {
+                if answer.slices.contains(line) || !reads_its_lower_halves(features, tile, line) {
+                    line.clone()
+                } else {
+                    mirrored(line)
+                }
+            })
+            .collect();
+        proven.sort();
+        if proven == answer.slices {
+            eprintln!("{name}: Vivado's slices with each table's halves exchanged, the lower read");
+            continue;
+        }
+        wrong.push(format!(
+            "{name}:\n  ours   {ours:?}\n  Vivado {:?}",
+            answer.slices
+        ));
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     assert!(compared >= 40, "only {compared} slices compared");
+    assert!(upper_refused >= 3, "only {upper_refused} upper-half slices");
 }
 
 /// **Where Vivado packs tighter, the slices hold no other kind of RAM.** Each
