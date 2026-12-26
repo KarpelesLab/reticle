@@ -2306,7 +2306,7 @@ impl Driver {
     fn settle(&mut self, b: &mut Bench<'_>) {
         if let Some(v) = b.vid.as_mut() {
             for (d, q) in v.pics.iter_mut().enumerate() {
-                self.st.pics[d].extend(q.drain(..));
+                self.st.pics[d].append(q);
             }
         }
         for c in std::mem::take(&mut self.pending) {

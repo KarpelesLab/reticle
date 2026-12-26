@@ -441,7 +441,7 @@ impl RamCollisions {
         };
         let mut reads = Vec::new();
         for (addr, data, enable) in RAM_PORTS.reads {
-            let enable = enable.map(&net).transpose()?;
+            let enable = enable.map(net).transpose()?;
             reads.push((addr, net(addr)?, net(data)?, enable));
         }
         let found: Collisions = Rc::default();
