@@ -29,13 +29,13 @@
 `timescale 1ns / 1ps
 module smartcard_console_tb;
     localparam integer MS_CYCLES = 20;
-    localparam integer ETU       = 32;      // 60 MHz / 1 875 000 baud
+    localparam integer ETU       = 24;      // 60 MHz / 2 500 000 baud: F/D = 4 at 10 MHz
 
     reg clk = 1'b0;
     always #8 clk = ~clk;
     reg rst_n = 1'b0;
     reg configured = 1'b0, usb_reset = 1'b0, dtr = 1'b0;
-    reg [31:0] baud = 32'd1_875_000;
+    reg [31:0] baud = 32'd2_500_000;
 
     // ---- the serial port ----
     reg  [7:0] out_data = 8'd0;
@@ -108,7 +108,7 @@ module smartcard_console_tb;
     wire [5:0] led;
 
     smartcard_console_core #(
-        .CARD_DIV(8), .VCC_SETTLE(50), .RST_HOLD(10), .DEACT_STEP(20),
+        .CARD_DIV(6), .VCC_SETTLE(50), .RST_HOLD(10), .DEACT_STEP(20), .OFF_MIN(40),
         .MS_CYCLES(MS_CYCLES)
     ) dut (
         .clk(clk), .rst_n(rst_n),
@@ -142,11 +142,18 @@ module smartcard_console_tb;
         end
         gang_was = vcc_gang;
         vcc_was  = card_vcc;
-        if (!card_vcc && (card_clk || card_rst || !io_low)) begin
-            $display("FAIL: a line is up while VCC is off (clk %b rst %b io released %b) at %0t",
-                     card_clk, card_rst, !io_low, $time);
+        if (!card_vcc && (card_clk || card_rst)) begin
+            $display("FAIL: a line is up while VCC is off (clk %b rst %b) at %0t",
+                     card_clk, card_rst, $time);
             errors = errors + 1;
         end
+        // The contact is this end's to pull low only inside a character the
+        // host sent, and the host sends none before the card runs.
+        if (io_low && !running) begin
+            $display("FAIL: the contact was pulled low with the card not running at %0t", $time);
+            errors = errors + 1;
+        end
+        if (io_low) io_lows = io_lows + 1;
         if ((press_left || press_right) && !running) begin
             $display("FAIL: a button line is driven while the card is not running at %0t", $time);
             errors = errors + 1;
@@ -174,6 +181,7 @@ module smartcard_console_tb;
     reg  [7:0] cardrx [0:63];
     integer    ncard = 0;
     integer    card_parity_errors = 0;
+    integer    io_lows = 0, io_lows_atr = -1;
     reg  [8:0] sh;
     integer    bn;
     always begin
@@ -285,8 +293,10 @@ module smartcard_console_tb;
         chk(rtype[r] !== 8'h88 || rlen[r] !== 29, "LINES is not an 0x88 of 29 bytes");
         chk(pb(r, 28) !== 8'h00 || vcc_gang !== 6'd0, "a spare pad is ganged onto VCC before anybody asked");
         chk(pb(r, 1) !== 8'h00, "LINES says something is on with the card off");
-        chk(pb(r, 2) !== 8'b0001_0000, "with the card off only CS should read high");
-        chk(pw(r, 25) !== 16'd32, "the bit time is not 32 clocks at 1 875 000 baud");
+        // The contact reads high here because nothing pulls it low: this end
+        // does not, card off or on, and the model card's line idles high.
+        chk(pb(r, 2) !== 8'b0001_0001, "with the card off only CS and the released contact should read high");
+        chk(pw(r, 25) !== 16'd24, "the bit time is not 24 clocks at 2 500 000 baud");
         chk(pb(r, 27) !== 8'd0, "the card has been powered before anybody asked");
         io_edges = 0;
         r = nrec; buttons(8'h01, 16'd0); wait_rec(r + 1, 2000);
@@ -325,6 +335,9 @@ module smartcard_console_tb;
 
         // ============ card -> host, host -> card ============
         card_char(8'h3B); card_char(8'h90); card_char(8'h98); card_char(8'h10); card_char(8'h00);
+        // From reset, through power-up and the card's first five characters,
+        // this end has not pulled the contact low for one clock.
+        chk(io_lows != 0, "the contact was pulled low before anything had been sent to the card");
         host_byte(8'hFF); host_byte(8'h10); host_byte(8'h98); host_byte(8'h77);
         wait_card(4, 20000);
         chk(cardrx[0] !== 8'hFF || cardrx[1] !== 8'h10 || cardrx[2] !== 8'h98 || cardrx[3] !== 8'h77,
@@ -469,18 +482,40 @@ module smartcard_console_tb;
         chk(pb(r, 1) !== 8'h00, "LINES says something is still on after deactivation");
         // Since the LINES before the timed press: LEFT let go, pressed, let go
         // (3); RIGHT pressed, let go, pressed, let go, then down with its
-        // supply (5); the contact taken low once.
+        // supply (5); the contact not moved at all, because this end lets go
+        // of it on the way down as at every other time.
         chk(pb(r, 9) !== 8'd3 || pb(r, 10) !== 8'd5,
             "LEFT did not move three times and RIGHT five across the presses and the power-down");
-        chk(pb(r, 4) !== 8'd1, "the contact was not taken low exactly once at deactivation");
-        chk(pb(r, 2) !== 8'b0001_1000, "with the card off again only DC and CS should read high");
+        chk(pb(r, 4) !== 8'd0, "the contact moved at deactivation: this end pulled it low");
+        chk(pb(r, 2) !== 8'b0001_1001, "with the card off again only DC, CS and the released contact should read high");
         chk(pb(r, 3) !== 8'b0010_0100 || pb(r, 11) !== 8'd1 || pb(r, 12) !== 8'd1,
             "the two ganged pads did not fall once, with VCC");
         chk(pb(r, 28) !== 8'h03, "the gang did not outlast the power cycle it was asked for");
 
+        // ============ the edge trace of that activation ============
+        // It filled long before the end: CS alone moved more than 256 times.
+        // What is held to is its start, which is the order of the activation:
+        // VCC, then the card clock, then RST, each at a later time than the
+        // one before.
+        r = nrec; rec1(8'h0C, 8'h00); wait_rec(r + 1, 4000);
+        chk(rtype[r] !== 8'h8C || rlen[r] !== 132 || pb(r, 0) !== 8'h01 || pb(r, 1) !== 8'h00,
+            "TRACE is not an 0x8C of 132 bytes carrying its version and page 0");
+        chk(pw(r, 2) !== 16'd256, "the trace of a whole session did not fill");
+        chk((pb(r, 4) & 8'b1001_1010) !== 8'b0001_0000 || {pb(r, 5), pw(r, 6)} !== 24'd0,
+            "the trace does not begin at time 0 with VCC up and the clock, RST and this end's drive all off");
+        bad = 0; c = 0;                 // c: 0 nothing yet, 1 the clock seen, 2 RST seen after it
+        for (i = 1; i < 32; i = i + 1) begin
+            if ({pb(r, 5 + 4 * i), pw(r, 6 + 4 * i)} < {pb(r, 1 + 4 * i), pw(r, 2 + 4 * i)}) bad = bad + 1;
+            if (c == 0 && pb(r, 4 + 4 * i) & 8'h08) bad = bad + 1;     // RST before the clock
+            if (c == 0 && pb(r, 4 + 4 * i) & 8'h80) c = 1;
+            if (c == 1 && pb(r, 4 + 4 * i) & 8'h08) c = 2;
+        end
+        chk(bad != 0, "the trace's times run backwards, or it shows RST released before the clock ran");
+        chk(c != 2, "the trace's first page does not show the clock starting and then RST released");
+
         chk(frame_errors != 0, "a record's commit was not on its last byte and only there");
         if (errors == 0)
-            $display("PASS: the card path, the flash answer, a drawn frame, the monitor, both buttons, the gang and the power order all hold");
+            $display("PASS: the card path, the flash answer, a drawn frame, the monitor, the trace, both buttons, the gang and the power order all hold");
         $finish;
     end
 endmodule

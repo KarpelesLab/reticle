@@ -12,6 +12,15 @@
 //   `mcu_flash_resp`, unmodified. A host written for that bridge works with
 //   this one and sees nothing new, because nothing new is sent unasked.
 //
+//   ONE THING IS NOT THE SAME: THE CARD CLOCK. It is 10 MHz here (`CARD_DIV`
+//   6) and 7.5 MHz there, so every rate is a third higher. The bit time is
+//   still 60 MHz / baud, and the card's is F/D card clocks, so the host sets
+//   10e6 / (F/D): 26882 baud for the ATR and the PPS (F/D = 372), 2500000
+//   after a PPS1 of 87 (F/D = 4), 1250000 after 97 (F/D = 8). A rate copied
+//   from the other bridge (20161, 1875000) is wrong here by a third, and a
+//   wrong rate does not fail: it sends different bytes. QUOTED, from this
+//   device's documentation by its owner: the clock may be 5 to 15 MHz.
+//
 // WHAT IS NEW
 //   * The display. `ip/bus/spi_display_rx` receives the element's four-wire
 //     SPI and `ip/video/ssd1306_slave` keeps the display memory; this end is
@@ -51,10 +60,11 @@
 //   with no parity error. No more: not a byte sent to the card, not a frame
 //   from the display bus, not a press. docs/card-bench.md has what was seen.
 module smartcard_console #(
-    parameter integer CARD_DIV   = 8,         // card clock = 60 MHz / CARD_DIV = 7.5 MHz
+    parameter integer CARD_DIV   = 6,         // card clock = 60 MHz / CARD_DIV = 10 MHz
     parameter integer VCC_SETTLE = 600_000,   // sys cycles from VCC to CLK (10 ms)
     parameter integer RST_HOLD   = 500,       // card clocks RST stays low after CLK starts
     parameter integer DEACT_STEP = 6_000,     // sys cycles between deactivation steps (100 us)
+    parameter integer OFF_MIN    = 12_000_000, // sys cycles VCC stays off at the least (200 ms)
     // The level a press drives each button line to. A line idles at the other
     // level, held there by the far side, and is released when not pressed.
     parameter         LEFT_PRESS_LEVEL  = 1'b1,
@@ -68,11 +78,12 @@ module smartcard_console #(
     output wire        card_clk,
     inout  wire        card_io,        // open drain
 
-    // The element's display bus. All four are inputs.
-    input  wire        spi_sclk,
-    input  wire        spi_mosi,
-    input  wire        spi_dc,
-    input  wire        spi_cs_n,
+    // The element's display bus. All four are listened to and never driven
+    // while the card has power; OFF_HOLD has them held low while it has none.
+    inout  wire        spi_sclk,
+    inout  wire        spi_mosi,
+    inout  wire        spi_dc,
+    inout  wire        spi_cs_n,
 
     // The element's two button lines.
     inout  wire        btn_left,
@@ -103,8 +114,13 @@ module smartcard_console #(
     output wire        led5_n          // card running (out of reset)
 );
     // ---- power-on reset ----
+    // FULL_RESET runs it again: the whole design, the USB device and its
+    // transceiver included, goes back to where configuration left it, and the
+    // host sees the device leave and come back. What it does not do, and a
+    // reconfiguration does, is let go of the pads and clear the block RAMs.
+    wire       full_reset;
     reg [15:0] por = 16'd0;
-    always @(posedge clk) por <= {por[14:0], 1'b1};
+    always @(posedge clk) por <= full_reset ? 16'd0 : {por[14:0], 1'b1};
     wire rst_n = por[15];
 
     // ---- USB: the composite CDC serial port + vendor control interface ----
@@ -138,11 +154,27 @@ module smartcard_console #(
     wire [5:0] vcc_gang;
     wire [5:0] led;
 
+    // CORE_RESET: the core's reset held for sixteen clocks, out of a flip-flop
+    // so that nothing asynchronous sees the logic that decides it. The USB
+    // device is not in it and keeps its address, its configuration and the
+    // line coding, so the host notices nothing; the core takes them up again
+    // as it does after configuration. The core only asks while VCC is off, so
+    // every pad it drives is already at the level reset puts it at.
+    wire       core_reset;
+    reg  [4:0] core_hold = 5'd0;
+    reg        core_rst_n = 1'b0;
+    always @(posedge clk) begin
+        if (!rst_n)                 core_hold <= 5'd0;
+        else if (core_reset)        core_hold <= 5'd16;
+        else if (core_hold != 5'd0) core_hold <= core_hold - 5'd1;
+        core_rst_n <= rst_n & (core_hold == 5'd0) & ~core_reset;
+    end
+
     smartcard_console_core #(
         .CARD_DIV(CARD_DIV), .VCC_SETTLE(VCC_SETTLE), .RST_HOLD(RST_HOLD),
-        .DEACT_STEP(DEACT_STEP)
+        .DEACT_STEP(DEACT_STEP), .OFF_MIN(OFF_MIN)
     ) core (
-        .clk(clk), .rst_n(rst_n),
+        .clk(clk), .rst_n(core_rst_n),
         .configured(configured), .usb_reset(usb_reset),
         .dtr(dtr), .baud(baud), .parity(parity),
         .out_data(out_data), .out_valid(out_valid), .out_ready(out_ready),
@@ -156,16 +188,29 @@ module smartcard_console #(
         .press_left(press_left), .press_right(press_right),
         .spare({spare5, spare4, spare3, spare2, spare1, spare0}),
         .vcc_gang(vcc_gang),
-        .running(running), .led(led)
+        .running(running), .core_reset(core_reset), .full_reset(full_reset),
+        .off_hold(off_hold), .led(led)
     );
+
+    // OFF_HOLD. With VCC off this end drives VCC, RST, CLK and the contact
+    // low and, until this was written, let go of the other six: pads with no
+    // pull, MEASURED to stay wherever they were left for 0.75 ms and more.
+    // A reconfiguration is the one time all ten have a pull on them. `hold`
+    // falls at the clock VCC rises, as the contact's own low does.
+    wire off_hold;
+    wire hold = off_hold & ~card_vcc;
+    assign spi_sclk = hold ? 1'b0 : 1'bz;
+    assign spi_mosi = hold ? 1'b0 : 1'bz;
+    assign spi_dc   = hold ? 1'b0 : 1'bz;
+    assign spi_cs_n = hold ? 1'b0 : 1'bz;
 
     // The pads this end ever lets go of. The contact is open drain: pulled
     // low or released, never driven high. A button line is driven to its
     // pressed level or released, never held at its idle level, which would
     // fight whoever presses the real button.
     assign card_io   = io_low      ? 1'b0              : 1'bz;
-    assign btn_left  = press_left  ? LEFT_PRESS_LEVEL  : 1'bz;
-    assign btn_right = press_right ? RIGHT_PRESS_LEVEL : 1'bz;
+    assign btn_left  = hold ? 1'b0 : press_left  ? LEFT_PRESS_LEVEL  : 1'bz;
+    assign btn_right = hold ? 1'b0 : press_right ? RIGHT_PRESS_LEVEL : 1'bz;
 
     // A spare pad is released, or it is VCC: the sequencer's own output, low
     // while the card is off and high while it is on, and never anything else.
@@ -197,10 +242,11 @@ endmodule
 // `console_ctrl`.
 // ===================================================================
 module smartcard_console_core #(
-    parameter integer CARD_DIV   = 8,
+    parameter integer CARD_DIV   = 6,
     parameter integer VCC_SETTLE = 600_000,
     parameter integer RST_HOLD   = 500,
     parameter integer DEACT_STEP = 6_000,
+    parameter integer OFF_MIN    = 12_000_000,
     parameter integer MS_CYCLES  = 60_000     // sys cycles per millisecond
 ) (
     input  wire        clk,            // 60 MHz
@@ -252,6 +298,9 @@ module smartcard_console_core #(
     output wire [5:0]  vcc_gang,
 
     output wire        running,        // powered and out of reset
+    output wire        core_reset,     // one cycle: the host asked for CORE_RESET
+    output wire        full_reset,     // one cycle: the host asked for FULL_RESET
+    output wire        off_hold,       // the host asked for OFF_HOLD
     output wire [5:0]  led
 );
     localparam integer DEFAULT_ETU = 372 * CARD_DIV;   // the ATR's rate
@@ -260,7 +309,8 @@ module smartcard_console_core #(
     wire        io_on;
     wire [15:0] etu_div;
     smartcard_seq #(
-        .CARD_DIV(CARD_DIV), .VCC_SETTLE(VCC_SETTLE), .RST_HOLD(RST_HOLD), .DEACT_STEP(DEACT_STEP)
+        .CARD_DIV(CARD_DIV), .VCC_SETTLE(VCC_SETTLE), .RST_HOLD(RST_HOLD), .DEACT_STEP(DEACT_STEP),
+        .OFF_MIN(OFF_MIN)
     ) seq (
         .clk(clk), .rst_n(rst_n), .dtr(dtr), .configured(configured), .baud(baud),
         .card_vcc(card_vcc), .card_rst(card_rst), .card_clk(card_clk),
@@ -292,7 +342,7 @@ module smartcard_console_core #(
     wire [7:0] u_tx_data  = resp_tx_active ? resp_tx_data : tx_q;
     wire       u_tx_valid = resp_tx_active ? resp_tx_valid : (~tx_empty & running);
 
-    iso7816_uart #(.ETU_DIV(DEFAULT_ETU), .PARITY_RETRY(1)) u (
+    iso7816_uart #(.ETU_DIV(DEFAULT_ETU), .PARITY_RETRY(0)) u (
         .clk(clk), .rst_n(rst_n), .active(io_on),
         .etu_div(etu_div), .guard_etu(8'd0), .convention(parity == 8'd1),
         .wt_etu(24'hFFFFFF),
@@ -304,8 +354,13 @@ module smartcard_console_core #(
         .parity_error_count(parity_errors),
         .repeat_count(), .timeout_count()
     );
-    // Open drain while the UART owns the line; pulled low while the card is off.
-    assign io_low = !io_on || (io_oe && !io_o);
+    // The contact is pulled low for a zero bit of a character the host sent,
+    // and for nothing else: not while the card is off, not on the way down,
+    // not to flag a parity error (PARITY_RETRY is 0 above). The older bridges
+    // hold it low whenever the card has no power, and this one did until its
+    // owner said what the device makes of that: it times its first character
+    // and gives up on a line that is not its own.
+    assign io_low = io_oe && !io_o;
     assign resp_tx_ready = resp_tx_active & u_tx_ready;
 
     // host -> card. Frozen while the responder owns the line, so the answer
@@ -495,11 +550,13 @@ module smartcard_console_core #(
         .in_data(b_in_data), .in_valid(b_in_valid), .in_ready(b_in_ready),
         .in_commit(b_in_commit),
         .press_left(press_left), .press_right(press_right),
-        .vcc_gang(vcc_gang),
+        .vcc_gang(vcc_gang), .core_reset(core_reset), .full_reset(full_reset),
+        .off_hold(off_hold),
         .seq_state({running, io_on, card_rst, clk_seen, card_vcc}),
         .line_level(line_level), .line_edges(line_edges), .lines_clear(lines_clear),
         .rx_chars(rx_chars), .tx_chars(tx_chars), .parity_errors(parity_errors),
         .rx_lost(rx_lost), .etu_div(etu_div), .activations(activations),
+        .io_drive(io_oe && !io_o),
         .disp_clear(disp_clear),
         .display_on(display_on), .inverse(inverse), .all_on(all_on),
         .charge_pump(charge_pump), .seg_remap(seg_remap), .com_reverse(com_reverse),

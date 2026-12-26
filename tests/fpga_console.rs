@@ -165,7 +165,7 @@ fn the_vendor_records_hold_behind_the_split() {
     };
     assert_eq!(
         out.as_str(),
-        "PASS: the old records are unchanged behind the split, and frames, buttons, the monitor, the gang and a bus reset all hold\n",
+        "PASS: the old records are unchanged behind the split, and frames, buttons, the monitor, the trace, the gang and a bus reset all hold\n",
         "`smartcard_console_ctrl_tb.v` disagrees with `smartcard_console_ctrl.v`"
     );
 }
@@ -189,7 +189,7 @@ fn the_console_core_holds_from_the_contact_to_the_records() {
     };
     assert_eq!(
         out.as_str(),
-        "PASS: the card path, the flash answer, a drawn frame, the monitor, both buttons, the gang and the power order all hold\n",
+        "PASS: the card path, the flash answer, a drawn frame, the monitor, the trace, both buttons, the gang and the power order all hold\n",
         "`smartcard_console_tb.v` disagrees with `smartcard_console.v`"
     );
 }
@@ -298,12 +298,14 @@ fn the_pin_map_gives_every_pad_one_ball() {
         );
         // What may ever drive a line to the card: the supply, the reset and
         // the clock as outputs; the contact, the two buttons and the spare
-        // pads as pads that are released; and the display bus only listens.
+        // pads as pads that are released; and the display bus, which only
+        // listens while the card has power and is held low, if the host asks
+        // (OFF_HOLD), while it has none.
         let want = match pad.as_str() {
             "card_vcc" | "card_rst" | "card_clk" => Some(PortDir::Out),
             "card_io" | "btn_left" | "btn_right" => Some(PortDir::InOut),
             p if p.starts_with("spare") => Some(PortDir::InOut),
-            p if p.starts_with("spi_") => Some(PortDir::In),
+            p if p.starts_with("spi_") => Some(PortDir::InOut),
             _ => None,
         };
         if let Some(want) = want {
@@ -316,7 +318,7 @@ fn the_pin_map_gives_every_pad_one_ball() {
 }
 
 /// **Mapped onto the part, a pad this end must be able to let go of is a
-/// buffer with an enable**, and the display bus is four inputs.
+/// buffer with an enable**, and so is each line of the display bus.
 ///
 /// This flow gives an `inout` port that nothing releases an *output-only*
 /// buffer, which drives at all times, and says so in a warning. On this
@@ -388,15 +390,13 @@ fn every_pad_to_the_card_is_the_buffer_its_wire_needs() {
         );
         assert!(!cell.contains("PULLMODE"), "`{name}` has a pull: {cell}");
     }
-    for name in ["spi_sclk", "spi_mosi", "spi_dc", "spi_cs_n"] {
-        let cell = pad(name);
-        assert!(
-            cell.contains("DIR=\"INPUT\""),
-            "`{name}` is not an input: {cell}"
-        );
-        assert!(!cell.contains("PULLMODE"), "`{name}` has a pull: {cell}");
-    }
+    // The display bus is listened to, and held low while the card is off if
+    // the host asks (OFF_HOLD): pads that can be released, like the buttons.
     for name in [
+        "spi_sclk",
+        "spi_mosi",
+        "spi_dc",
+        "spi_cs_n",
         "card_io",
         "btn_left",
         "btn_right",
@@ -439,10 +439,39 @@ fn every_pad_to_the_card_is_the_buffer_its_wire_needs() {
         "1'd0",
         "the contact is open drain: pulled low or released, never driven high"
     );
+    for name in ["spi_sclk", "spi_mosi", "spi_dc", "spi_cs_n"] {
+        assert_eq!(
+            driven(name).1,
+            "1'd0",
+            "`{name}` is held low or released, never driven high"
+        );
+    }
+    // The hold. A buffer's `T` is one to release, and the display clock's is
+    // one lookup table of VCC and OFF_HOLD: 0xBBBB is zero for OFF_HOLD
+    // without VCC and one for the other three, so the six lines are driven
+    // only while the host has asked AND the card has no supply. The other
+    // three pads of the bus share that net.
+    let hold_t = lines
+        .iter()
+        .find(|line| line.ends_with("-> (Z=%spi_sclk$oe)"))
+        .expect("the display clock's release is one lookup table");
+    assert!(
+        hold_t.contains("INIT=16'd48059")
+            && hold_t.contains(r#"(A={%"core.console.off_hold", %"core.seq.vcc_r"}[0:0]"#),
+        "the hold is not `OFF_HOLD and not VCC`: {hold_t}"
+    );
+    for name in ["spi_mosi", "spi_dc", "spi_cs_n"] {
+        assert!(
+            lines.contains(&format!("assign %{name}$oe = %spi_sclk$oe").as_str()),
+            "`{name}` is not released with the display clock"
+        );
+    }
+    // LEFT is driven low by the hold and high by a press, so what it drives
+    // is the hold's release itself: zero while held, one otherwise.
     assert_eq!(
         driven("btn_left").1,
-        "1'd1",
-        "a LEFT press drives the line high"
+        "%spi_sclk$oe",
+        "LEFT is low while held and high for a press"
     );
     assert_eq!(
         driven("btn_right").1,

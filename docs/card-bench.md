@@ -599,7 +599,7 @@ of that file and a rebuild.
 | A1 | `C9` | display SCLK | input |
 | A2 | `B9` | display CS | input |
 | A3 | `D11` | card I/O (the device's UART line) | open drain, the ball's pull-up |
-| A4 | `C12` | card clock, 7.5 MHz | **output** |
+| A4 | `C12` | card clock, 10 MHz (60 MHz / 6, `CARD_DIV`) | **output** |
 | A10 | `C10` | card VCC | **output, and the card's whole supply** |
 | B1 | `B4` | display D/C | input |
 | B2 | `B5` | RIGHT button: idles high, a press drives it low | released, driven only during a press |
@@ -688,8 +688,13 @@ The byte layouts of `LINES` and `DISPLAY_STATUS` are in
 | `09` | `DISPLAY_STATUS_REQ` | the display model's state and its counters, the receiver's errors |
 | `0A` | `DISPLAY_RESET` | zero the receiver, the model and the counters; the memory is kept |
 | `0B` | `VCC_GANG mask` | spare pad *n* becomes a second VCC pad. Refused (`84 01`) while VCC is on |
+| `0C` | `TRACE_REQ page` | 32 entries of the edge trace, page 0 to 7: when I/O, this end's own drive of I/O, CS, RST, VCC, RIGHT and LEFT each moved, in 60 MHz cycles since VCC rose |
+| `0D` | `CORE_RESET` | every register this side of the USB device back to its reset value, without reconfiguring; not answered; refused with `ERROR 01` while VCC is on |
+| `0E` | `FULL_RESET` | the same for the whole design, the USB device included: the host sees it leave and come back |
+| `0F` | `OFF_HOLD on` | `01`: while VCC is off the display bus and both buttons are driven low and not released; `00`, the reset value, releases them at all times. Taken only while VCC is off; `LINES` byte 28 bit 6 |
 | `85` | `FRAME_PAGE` | one of eight: `seq page flags frames(2) data(128)` |
 | `88` `89` | `LINES`, `DISPLAY_STATUS` | 29 and 21 bytes |
+| `8C` | `TRACE` | `version page count(2) data(128)`: `count` entries are held, 256 at most, four bytes each -- the levels after a change, then the time, 24 bits |
 
 A frame is copied to a second memory before it is sent, so a page is not
 half one frame and half the next; flag bit 1 says when the device wrote during
@@ -709,6 +714,49 @@ declares an AT protocol, and this one declares none (`PROTOCOL_NONE` in
 `usb_cdc_vendor.v`). CHECKED the plain way, 26 December 2026: `activations`
 read 0 after enumeration with ModemManager running. That descriptor byte is
 doing a job; leave it at zero.
+
+**The line settings are trusted blindly, and for some hours that was believed
+to have cost a card.** The bridge takes the bit time from the baud rate and the convention
+from the parity setting, checks neither against the card, and sends whatever
+the host writes as soon as the card is running. Bytes written while the port
+is at the wrong rate therefore reach the card as *different bytes*. On
+26 December 2026 a correct PPS written with the wrong line settings did that
+— the account of the device's owner, from the other client's side; the
+bridge keeps no record of what it sent — and for the rest of that morning the
+device did not complete an ATR. **That the one caused the other was wrong:**
+the device answers in full on the first activation after every
+reconfiguration of the FPGA, and did so before and after ("What is CHECKED"
+has what was measured; and that reading fell in its turn, because the device
+had no supply at all — "There was no supply", at the end of that section).
+The hazard is real
+all the same. Until the bridge has a
+guard of its own, a client must: set the ATR's rate at once after the open
+that raises DTR (there are 10 ms before the clock starts, and the kernel
+keeps the last settings between opens); write nothing until all of the ATR
+has been read; and change the baud only after the PPS echo has been read
+back.
+
+**The card clock is 10 MHz, and every rate follows from it.** It was 7.5 MHz
+(`CARD_DIV` 8, what `smartcard_serial.v` uses) until the afternoon of
+26 December 2026, so everything dated that day below was measured at 7.5 MHz
+and 20161 baud. 10 MHz is the standard for this device from then on. QUOTED,
+from the device's documentation by its owner: the clock may be anything from
+5 to 15 MHz. The bridge's bit time is 60 MHz / baud and the card's is F/D
+card clocks, so the host sets 10 MHz / (F/D):
+
+| when | F/D | baud | bit time, 60 MHz cycles |
+|---|---|---|---|
+| the ATR and the PPS exchange | 372 | 26882 | 2232 |
+| after `PPS1 = 87` | 4 | 2500000 | 24 |
+| after `PPS1 = 97` | 8 | 1250000 | 48 |
+
+`87` and `97` and their F/D are the Basys 3 bench's findings for this family
+(above); neither rate has been run on this bridge. A rate carried over from
+another rig is wrong here — 20161 and 1875000 from the 7.5 MHz bridge, 21505
+and 2 Mbaud from the 8 MHz bench — and a wrong rate does not fail: it sends
+different bytes. Parity chooses the convention and nothing else (odd is
+inverse; none and even are both direct), and stop and data bits are not
+looked at: the framing on the wire is the UART's own.
 
 ### VCC from a pad
 
@@ -788,16 +836,19 @@ own VCC.
   display master. A flash read on the contact is answered from the image the
   host loaded; a frame drawn over SPI comes back byte for byte; a byte clocked
   in before the card runs is not counted. **Every clock** it checks that while
-  VCC is low the clock and the reset are low and the contact is pulled low,
+  VCC is low the clock and the reset are low, that the contact is never
+  pulled low unless the card is running (it was the opposite until
+  26 December 2026: see "The contact is released" below),
   that no button line is driven unless the card is running, and that the gang
   does not change while VCC is up.
 - the constraints against the design: every pad placed once, no ball twice,
   the one pull-up on the card's I/O.
 - the mapped netlist: the supply, reset and clock are outputs, the display
-  bus is four inputs, and the contact, the buttons and the spare pads are
+  bus is four pads held low or released (`OFF_HOLD`), and the contact, the buttons and the spare pads are
   buffers with a tri-state net of their own. What each drives when it drives
   is read off the same netlist: the contact a constant zero, a spare pad the
-  net the VCC pad itself is driven from, LEFT a one and RIGHT a zero.
+  net the VCC pad itself is driven from, LEFT a one for a press (and a zero while `OFF_HOLD` holds it) and RIGHT a
+  zero.
 
 Eleven deliberate faults were put into the design and each was caught by the
 test whose header says it would be. Eight in the logic: a press not fenced by
@@ -865,6 +916,145 @@ dropped; `activations` went from 0 to 1.
 So a single pad carries this device through reset and an idle three seconds.
 That is all it shows. No byte has been sent *to* the card on this rig, no
 frame has been received, no flash read answered and no button pressed.
+
+**Later the same day the same activation no longer gave an ATR**, after
+another client had used the port (fourteen activations and 28 bytes written
+to the card, by this bridge's counters, with 8 characters back in all). With
+this bridge untouched in between — the same bitstream, never reloaded, the
+same 20161 baud and no parity — three more activations were made and the
+line monitor polled every 0.09 ms:
+
+- VCC at 0.1 ms after DTR; **RIGHT high by 0.3 ms**, so the rail passes a
+  logic threshold within a fraction of a millisecond; the clock at 10.1 ms
+  and reset released at 10.2 ms, as built; the device pulls CS low and starts
+  its first character at 10.9 to 11.1 ms.
+- Then it stops. Twice the host read `FB`, with exactly four edges on the
+  contact: `3B` whose last two data bits were never driven low. Once it read
+  `3B` and six more edges that did not make a character. Nothing followed in
+  the 0.4 s or 1.5 s the device was left running.
+- **The supply is not the cause.** Two of those runs were cold starts from
+  the VCC pad, minutes after the last power-down; the third was with the
+  device's VCC moved to the header's 3.3 V, powered throughout and reset by
+  RST alone. The three failed the same way, at the same point. A reading made
+  in between — that one pad sagged under the device's load — was wrong, and
+  so was the idea that it wanted longer between VCC and the clock: with VCC
+  permanent it had had minutes.
+
+- **Two resets later it did not start at all.** With VCC still on the
+  header and never removed in between, the nineteenth and twentieth
+  activations showed no CS pulse and no edge on the contact in 3 s and 0.4 s:
+  nothing after reset, where it had at least begun.
+- **A real power cycle brought the earlier behaviour back, and no more.**
+  With VCC returned to the pad, the twenty-first activation was a cold start:
+  CS low at 11.0 ms, `3B` whole and delivered, then six more edges inside
+  about 0.2 ms — too close together to be bits at this rate — and silence,
+  with CS left low. So the total silence was a state that reset alone does
+  not clear and removing power does; the stop inside the ATR is not. What
+  those last edges are cannot be told from a monitor polled every 0.09 ms.
+
+What changed is therefore in the device and survives a power cycle. What put
+it there is not something this bridge can show: its owner's account is in
+"Opening it" above.
+
+**That conclusion was wrong, and it is left here because of how it was
+reached.** Every activation above was made on a bitstream that had already
+activated the device once; nobody had asked what the first one after a load
+does. Asked, the answer was the same at every clock tried:
+
+| card clock | first activation after a load | every later one |
+|---|---|---|
+| 7.5 MHz | the whole ATR, 1 of 1 | `3B`, `FB` or nothing, 5 of 5 |
+| 10 MHz | the whole ATR, 4 of 4 | `3b` or `fb`, 7 of 7 |
+| 12 MHz | `3b 1b 87 05 32 2e`, then cut inside the sixth character as CS rose | `3b`, 1 of 1 |
+
+The device is not broken, and "the supply is not the cause" above proves
+less than it says: the two runs on the header's 3.3 V were resets of a device
+that had already run on that bitstream, which is the case that fails on any
+supply tried. A cold start on a stiff supply has not been made.
+
+What does not bring the good activation back, each CHECKED by one activation
+or more: time (7.5 minutes off, then `3b`; 100 seconds off and a reload, then
+the whole ATR); the host's line coding as a first open has it (9600 stored,
+then the ATR's rate: `fb` twice); a USB bus reset; and `CORE_RESET`, which
+puts every register this side of the USB device back to its reset value
+without reconfiguring (`3b`). What does not use it up: raising VCC for 2.4 ms
+with no clock and RST never released, straight after a load — the full
+activation after that still gave the whole ATR. So it is the device having
+*run* that matters, and only a reconfiguration undoes it. A reconfiguration
+does two things `CORE_RESET` does not: it lets go of every pad for about
+1.3 s (QUOTED, from this backend's own notes on the database: an unconfigured
+PIO has a weak pull-down), and it resets the USB device, which leaves the bus
+and comes back. `FULL_RESET` (`0E`) does the second without the first and
+exists to tell them apart; **it has been simulated and not run**, because the
+device on the bench is the only one of its kind and is not activated to
+satisfy curiosity.
+
+**What the edge trace (`0C`) shows**, to 17 ns, in five activations: this end
+does the same thing every time. VCC at 0 with the contact released; the clock
+at 10000.07 us; RST at 10050.02 us, 500 card clocks later; this end's own
+drive of the contact never asserted; no parity error. The device pulls CS low
+857 to 902 us after RST and starts `3B` 7.4 to 7.8 us after that, good run or
+bad. A good run is `3B 1B`, a pause of 2.83 ms — the same at 12 MHz, so it is
+the device's own time and not clock-derived — the other twelve characters,
+and CS low until 64 ms. A bad one is either `3B` cut after its sixth data bit
+(the two zero bits that end it never driven, read as `FB`), with CS released
+248 us after it fell; or `3B` whole, then two low pulses of under 83 ns one bit
+time apart where the parity and stop bits are, then nothing, with CS held low.
+Those pulses are the "six more edges" of the paragraph above. In no run did
+the display bus carry a byte: CS moves and SCLK does not.
+
+Two differences were measured and neither decides anything yet. The first
+rise of VCC after a load reaches RIGHT's threshold about 7 us sooner than any
+later one (104 against 111 us, 2 of 2 against 4 of 4) — but an activation
+with the slow rise gave the whole ATR. And the gap from CS falling to the
+start bit was 7.43 and 7.48 us in the two good traces and 7.70 and 7.78 us in
+the two bad ones, which is four samples.
+
+**The clock divider could not divide by an odd number** and nobody had asked
+it to: `CARD_DIV/2 - 1` made 15 MHz of a request for 12. It is one counter
+over the whole period now, 2 cycles high and 3 low at 12 MHz, and
+`smartcard_seq_tb.v` holds a second sequencer to it. **A port closed and
+opened again at once took VCC low for one 60 MHz cycle**, which no pad
+follows: the card was given a warm restart for a cold one. VCC now stays off
+`OFF_MIN` cycles, 200 ms here, counted from reset and from the end of every
+deactivation; the older bridges keep 0 and their behaviour. Both are CHECKED
+in simulation, each by a test that fails with the change taken out; the
+divider has run on the part at 12 MHz, the off time has not run on a part.
+
+**The contact is released at all times but for a zero bit the host sent.**
+Until that afternoon this bridge, like `smartcard_serial.v`, pulled the
+contact low whenever the card was off, again as a step of the way down, and
+for 2 etu after a character with bad parity. The device's owner: "you should
+never drive I/O when not transmitting". All three are gone here
+(`PARITY_RETRY` is 0), and the testbench fails on a contact pulled low with
+the card not running; that check was seen to fail with the old line put back.
+The older bridges are unchanged. One thing follows that is not liked: with
+the contact released and VCC at 0 V, the ball's own pull-up is the one path
+from 3.3 V to an unpowered card. On the part the contact still read low with
+the card off, so the card's pin holds it under a threshold.
+
+Four more activations on that build, one load, nothing sent to the card:
+the first gave the whole ATR; a plain second, `3b`; a third after `OFF_HOLD`
+had held the six listened-to lines low for 2 s, `fb`; a fourth after
+`FULL_RESET`, `3b`. The second of them showed what a released pad with no
+pull does — RIGHT read high 0.27 us after VCC rose where a cold start takes
+100, because the line had kept its charge for the 2 s between — and the third
+that this was not the cause. Two more pairs made for the owner's own capture
+went the same way.
+
+**There was no supply.** At the end of that day the owner found that the
+baseboard under the device does not connect VCC to the chip: "we've been
+powering the chip through rst/clk/etc". Every activation in this section,
+about thirty-five of them, ran a chip fed through its signal pins. That
+accounts for a device that stops at a different point each time and for
+nothing here having cured it; why a reconfiguration bought one good ATR was
+never found and is no longer a question about this bridge. **Every reading
+above that blames the bridge, the host's line settings or the device is
+withdrawn**, and none of the timings measured on the device — the pause
+inside the ATR, CS, the power-up edges — says anything about one that has a
+supply. What stands is what was checked without the device: the simulations,
+the pad tests and the bit-for-bit decode of each build. The lesson is the one
+this file already had and that was not applied: the rail was never measured.
 
 **Not checked by anything:** the display's three other wires and LEFT, which
 have carried nothing; whether one pad feeds the device when it is busy and not

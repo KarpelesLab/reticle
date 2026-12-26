@@ -107,6 +107,13 @@ module smartcard_console_ctrl_tb;
 
     // ---- what LINES and DISPLAY_STATUS are given, every field different ----
     reg  [3:0]   seq_low = 4'b0101;            // io_on, rst, clock, vcc
+    reg          io_drive = 1'b0;              // the UART pulling the contact low
+    wire         core_reset, full_reset, off_hold;
+    integer      cresets = 0, fresets = 0;
+    always @(posedge clk) if (core_reset) cresets = cresets + 1;
+    always @(posedge clk) if (full_reset) fresets = fresets + 1;
+    reg  [7:0]   tr_want;                      // the levels the trace should hold
+    integer      tr_t;
     reg  [12:0]  line_level = 13'b1_0110_1001_1010;
     reg  [103:0] line_edges;
     reg  [15:0]  frames = 16'h0A0B;
@@ -153,6 +160,7 @@ module smartcard_console_ctrl_tb;
         .line_level(line_level), .line_edges(line_edges), .lines_clear(lines_clear),
         .rx_chars(16'h1122), .tx_chars(16'h3344), .parity_errors(16'h5566),
         .rx_lost(16'h7788), .etu_div(16'h0B9A), .activations(8'hC3),
+        .io_drive(io_drive), .core_reset(core_reset), .full_reset(full_reset), .off_hold(off_hold),
         .disp_clear(disp_clear),
         .display_on(1'b1), .inverse(1'b0), .all_on(1'b1), .charge_pump(1'b0),
         .seg_remap(1'b1), .com_reverse(1'b0),
@@ -472,6 +480,84 @@ module smartcard_console_ctrl_tb;
         chk(rtype[r] !== 8'h84 || pb(r, 0) !== 8'h01, "a VCC_GANG 00 with VCC on did not answer ERROR 01");
         chk(vcc_gang !== 6'b000101, "the gang was taken off a supply that was up");
 
+        // ============ the edge trace ============
+        // VCC rose four lines up, which armed it: entry 0 is the levels then,
+        // at time 0. Three changes at known distances are entries 1 to 3, and
+        // two more only two clocks apart are entry 4 and, late because entry 4
+        // was still being written, entry 5 -- one entry for both lines' state.
+        tr_want = {seq_low[1], line_level[5], line_level[6], seq_low[0],
+                   seq_low[2], line_level[4], io_drive, line_level[0]};
+        @(negedge clk); line_level[0] = ~line_level[0];
+        repeat (10) @(negedge clk); io_drive = 1'b1;
+        repeat (7) @(negedge clk);  line_level[4] = ~line_level[4];
+        repeat (20) @(negedge clk); seq_low[2] = ~seq_low[2];
+        repeat (2) @(negedge clk);  line_level[6] = ~line_level[6];
+        repeat (10) @(negedge clk);
+        r = nrec; rec1(8'h0C, 8'h00); wait_rec(r + 1, 4000);
+        chk(rtype[r] !== 8'h8C || rlen[r] !== 132, "TRACE is not an 0x8C of 132 bytes");
+        chk(pb(r, 0) !== 8'h01 || pb(r, 1) !== 8'h00, "TRACE does not carry its version and the page asked for");
+        chk(pw(r, 2) !== 16'd6, "the trace does not hold six entries: the state as VCC rose, and five changes");
+        chk(pb(r, 4) !== tr_want || {pb(r, 5), pw(r, 6)} !== 24'd0,
+            "entry 0 is not the levels as VCC rose, at time 0");
+        chk(pb(r, 8) !== (tr_want ^ 8'h01), "entry 1 is not the contact moving");
+        chk(pb(r, 12) !== (tr_want ^ 8'h03), "entry 2 is not the UART taking the contact low");
+        chk(pb(r, 16) !== (tr_want ^ 8'h07), "entry 3 is not CS moving");
+        chk(pb(r, 20) !== (tr_want ^ 8'h0F), "entry 4 is not RST moving");
+        chk(pb(r, 24) !== (tr_want ^ 8'h2F), "entry 5 is not RIGHT moving");
+        tr_t = {pb(r, 9), pw(r, 10)};
+        chk({pb(r, 13), pw(r, 14)} !== tr_t + 10, "entry 2 is not ten clocks after entry 1");
+        chk({pb(r, 17), pw(r, 18)} !== tr_t + 17, "entry 3 is not seven clocks after entry 2");
+        chk({pb(r, 21), pw(r, 22)} !== tr_t + 37, "entry 4 is not twenty clocks after entry 3");
+        chk({pb(r, 25), pw(r, 26)} !== tr_t + 42,
+            "a change two clocks into an entry's write was not recorded as that write ended, five clocks after it began");
+        // A page there is not is refused; the last one there is, is not.
+        r = nrec; rec1(8'h0C, 8'h08); wait_rec(r + 1, 2000);
+        chk(rtype[r] !== 8'h84 || pb(r, 0) !== 8'h02, "a TRACE_REQ for a ninth page did not answer ERROR 02");
+        r = nrec; rec1(8'h0C, 8'h07); wait_rec(r + 1, 4000);
+        chk(rtype[r] !== 8'h8C || rlen[r] !== 132 || pb(r, 1) !== 8'h07 || pw(r, 2) !== 16'd6,
+            "TRACE page 7 is not page 7 of the same six entries");
+        line_level[0] = ~line_level[0]; line_level[4] = ~line_level[4];
+        line_level[6] = ~line_level[6]; seq_low[2] = ~seq_low[2]; io_drive = 1'b0;
+
+        // ============ CORE_RESET ============
+        // Refused under a powered card, and asked for once, for one clock,
+        // when VCC is off. What it resets is the top level's business.
+        r = nrec; rec0(8'h0D); wait_rec(r + 1, 2000);
+        chk(rtype[r] !== 8'h84 || pb(r, 0) !== 8'h01, "a CORE_RESET with VCC on did not answer ERROR 01");
+        chk(cresets != 0, "a CORE_RESET with VCC on was passed on");
+        seq_low[0] = 1'b0;
+        rec0(8'h0D);
+        quiet(r + 1, 40, "a CORE_RESET that was taken was answered");
+        chk(cresets != 1, "a CORE_RESET with VCC off was not passed on for exactly one clock");
+        chk(fresets != 0, "a CORE_RESET was passed on as a FULL_RESET too");
+        seq_low[0] = 1'b1;
+        // FULL_RESET, the same two ways.
+        r = nrec; rec0(8'h0E); wait_rec(r + 1, 2000);
+        chk(rtype[r] !== 8'h84 || pb(r, 0) !== 8'h01, "a FULL_RESET with VCC on did not answer ERROR 01");
+        chk(fresets != 0, "a FULL_RESET with VCC on was passed on");
+        seq_low[0] = 1'b0;
+        rec0(8'h0E);
+        quiet(r + 1, 40, "a FULL_RESET that was taken was answered");
+        chk(fresets != 1 || cresets != 1, "a FULL_RESET with VCC off was not passed on once, and alone");
+        seq_low[0] = 1'b1;
+        // OFF_HOLD: off at reset, refused with VCC on, taken with it off,
+        // reported in LINES beside the gang, and 02 is not a value.
+        chk(off_hold !== 1'b0, "OFF_HOLD is on before anybody asked");
+        r = nrec; rec1(8'h0F, 8'h01); wait_rec(r + 1, 2000);
+        chk(rtype[r] !== 8'h84 || pb(r, 0) !== 8'h01, "an OFF_HOLD with VCC on did not answer ERROR 01");
+        chk(off_hold !== 1'b0, "an OFF_HOLD with VCC on was taken");
+        seq_low[0] = 1'b0;
+        rec1(8'h0F, 8'h01); repeat (3) @(posedge clk);
+        chk(off_hold !== 1'b1, "OFF_HOLD 01 with VCC off was not taken");
+        r = nrec; rec0(8'h08); wait_rec(r + 1, 2000);
+        chk(pb(r, 28) !== 8'h45, "LINES does not report OFF_HOLD beside the gang");
+        r = nrec; rec1(8'h0F, 8'h02); wait_rec(r + 1, 2000);
+        chk(rtype[r] !== 8'h84 || pb(r, 0) !== 8'h02, "OFF_HOLD 02 did not answer ERROR 02");
+        chk(off_hold !== 1'b1, "a refused OFF_HOLD changed it");
+        rec1(8'h0F, 8'h00); repeat (3) @(posedge clk);
+        chk(off_hold !== 1'b0, "OFF_HOLD 00 did not release the lines");
+        seq_low[0] = 1'b1;
+
         // ============ a bus reset in the middle of a frame ============
         // The old session's pages stop, a hold is released, DISPLAY_AUTO is
         // off, and the next answer is the next thing on the pipe.
@@ -509,7 +595,7 @@ module smartcard_console_ctrl_tb;
 
         chk(frame_errors != 0, "a record's commit was not on its last byte and only there");
         if (errors == 0)
-            $display("PASS: the old records are unchanged behind the split, and frames, buttons, the monitor, the gang and a bus reset all hold");
+            $display("PASS: the old records are unchanged behind the split, and frames, buttons, the monitor, the trace, the gang and a bus reset all hold");
         $finish;
     end
 endmodule

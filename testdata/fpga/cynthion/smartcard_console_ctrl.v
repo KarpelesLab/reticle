@@ -29,6 +29,26 @@
 //                              input. For a card one pad cannot feed: the
 //                              pads named are wired to the card's VCC beside
 //                              the first. Taken only while VCC is off
+//     0C TRACE_REQ page(1)     32 entries of the edge trace, page 0 .. 7
+//     0D CORE_RESET            put every register this side of the USB device
+//                              back to what configuration left it at, without
+//                              reconfiguring. Not answered: the sender is one
+//                              of them. Refused (ERROR 01) while VCC is on.
+//                              It exists to tell a fault that is in this
+//                              logic's state from one that is on the board:
+//                              block RAM contents, the USB device and the
+//                              pads' own configuration are not touched
+//     0F OFF_HOLD on(1)        01: while VCC is off, the six lines this end
+//                              otherwise only listens to -- the display bus
+//                              and both buttons -- are driven low, so that
+//                              an unpowered card has every pin at 0 V and
+//                              not six of them floating. 00, the reset
+//                              value: they are released at all times. Taken
+//                              only while VCC is off; LINES byte 28 bit 6
+//     0E FULL_RESET            the same for the whole design, the USB device
+//                              included: the host sees it leave and come
+//                              back. Not answered. Refused (ERROR 01) while
+//                              VCC is on
 //
 //   fpga -> host
 //     85 FRAME_PAGE  seq(1) page(1) flags(1) frames(2 BE) data(128)
@@ -43,6 +63,20 @@
 //                    A byte is eight vertically stacked pixels, bit 0 on top:
 //                    the pixel at (x, y) is bit y % 8 of byte x of page y / 8.
 //     88 LINES       29 bytes, below
+//     8C TRACE  version(1) page(1) count(2 BE) data(128)
+//                    version is 01. `count` is how many entries the trace
+//                    holds, 0 .. 256, whatever the page; the page carries
+//                    entries 32 * page onward, and those at or past `count`
+//                    are stale. An entry is four bytes: the levels after a
+//                    change, then when, in 60 MHz cycles since VCC rose,
+//                    24 bits, most significant first. Levels: 0 I/O at the
+//                    pad, 1 this end's UART pulling I/O low (a zero it is
+//                    sending, or the error pulse after a character with bad
+//                    parity), 2 CS, 3 RST, 4 VCC, 5 RIGHT, 6 LEFT, 7 the
+//                    card clock running. Entry 0 is the levels as VCC rose.
+//                    The trace restarts every time VCC rises and stops when
+//                    it is full, so it holds the start of the activation in
+//                    progress or of the last one: `edge_trace`, below
 //     89 DISPLAY_STATUS  21 bytes, below
 //     84 ERROR code(1)   `mcu_ctrl`'s record. 01 a VCC_GANG while VCC is on
 //                    (nothing changes); 02 a record this does not know, of
@@ -210,6 +244,77 @@ module vendor_split (
 endmodule
 
 // ===================================================================
+// edge_trace — when each of eight lines moved, to one 60 MHz cycle.
+//
+// LINES says how often a line moved between two reads, and a host cannot
+// read it faster than about every 0.09 ms. That is two and a half bit times
+// of an ATR: enough to see that a card stopped, not enough to see where in
+// a character, how wide a pulse was, or which end made it. This is the
+// record of that.
+//
+// `arm` starts it again from nothing. From then on every change of `line`
+// is one four-byte entry: the eight levels after the change, then the
+// number of `clk` cycles since `arm`, 24 bits, most significant byte first.
+// The first entry is the levels at `arm` itself. It stops at 256 entries,
+// and the time stops at its last value (279 ms at 60 MHz) rather than wrap.
+//
+// An entry takes four clocks to write. A line that moves while one is being
+// written is recorded when the write ends, up to four clocks late, as one
+// entry holding the levels then; a pulse that begins and ends inside those
+// four clocks (67 ns) is not recorded at all.
+// ===================================================================
+module edge_trace (
+    input  wire       clk,
+    input  wire       rst_n,
+    input  wire       arm,        // one cycle: start again at entry 0, time 0
+    input  wire [7:0] line,       // synchronous to `clk` already
+    output wire [8:0] count,      // entries written, 0 .. 256
+    input  wire [9:0] rd_addr,
+    output wire [7:0] rd_data
+);
+    reg        armed;             // `arm` has been seen since reset
+    reg        fresh;             // nothing written since `arm`
+    reg [23:0] now;
+    reg [7:0]  seen;              // the levels the last entry holds
+    reg [8:0]  n;
+    reg        busy;
+    reg [1:0]  bidx;
+    reg [31:0] ent;               // the entry being written, next byte on top
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            armed <= 1'b0; fresh <= 1'b0; now <= 24'd0; seen <= 8'd0;
+            n <= 9'd0; busy <= 1'b0; bidx <= 2'd0; ent <= 32'd0;
+        end else if (arm) begin
+            armed <= 1'b1; fresh <= 1'b1; now <= 24'd0;
+            n <= 9'd0; busy <= 1'b0; bidx <= 2'd0;
+        end else begin
+            if (now != 24'hFFFFFF) now <= now + 24'd1;
+            if (busy) begin
+                ent  <= {ent[23:0], 8'd0};
+                bidx <= bidx + 2'd1;
+                if (bidx == 2'd3) begin
+                    busy <= 1'b0;
+                    n    <= n + 9'd1;
+                end
+            end else if (armed && !n[8] && (fresh || line != seen)) begin
+                ent   <= {line, now};
+                seen  <= line;
+                fresh <= 1'b0;
+                busy  <= 1'b1;
+                bidx  <= 2'd0;
+            end
+        end
+    end
+    assign count = n;
+
+    ram_sdp #(.WIDTH(8), .DEPTH(1024)) mem (
+        .wr_clk(clk), .wr_en(busy & ~arm), .wr_addr({n[7:0], bidx}), .wr_data(ent[31:24]),
+        .rd_clk(clk), .rd_en(1'b1), .rd_addr(rd_addr), .rd_data(rd_data)
+    );
+endmodule
+
+// ===================================================================
 // line_watch — each line through two flip-flops, its level, and an eight-bit
 // count of its edges that saturates and is zeroed by `clear`.
 //
@@ -291,6 +396,9 @@ module console_ctrl #(
     // The spare pads that are to be driven with the card's VCC. Changes only
     // while `seq_state[0]`, VCC, is low.
     output reg  [5:0]  vcc_gang,
+    output reg         core_reset,     // one cycle: CORE_RESET, taken with VCC off
+    output reg         full_reset,     // one cycle: FULL_RESET, taken with VCC off
+    output reg         off_hold,       // OFF_HOLD: hold the listened-to lines low while VCC is off
 
     // ---- what LINES reports ----
     input  wire [4:0]  seq_state,      // running, io_on, rst, clock, vcc
@@ -303,6 +411,7 @@ module console_ctrl #(
     input  wire [15:0] rx_lost,
     input  wire [15:0] etu_div,
     input  wire [7:0]  activations,
+    input  wire        io_drive,       // the UART is pulling the I/O line low
 
     // ---- the display model ----
     output reg         disp_clear,     // one cycle: zero the receiver and the model
@@ -334,8 +443,11 @@ module console_ctrl #(
 );
     localparam [7:0] R_FRAME = 8'h05, R_AUTO = 8'h06, R_BUTTONS = 8'h07,
                      R_LINES = 8'h08, R_DSTAT = 8'h09, R_DRESET = 8'h0A,
-                     R_GANG = 8'h0B;
-    localparam [7:0] T_ERROR = 8'h84, T_PAGE = 8'h85, T_LINES = 8'h88, T_DSTAT = 8'h89;
+                     R_GANG = 8'h0B, R_TRACE = 8'h0C, R_CRESET = 8'h0D,
+                     R_FRESET = 8'h0E, R_HOLD = 8'h0F;
+    localparam [7:0] T_ERROR = 8'h84, T_PAGE = 8'h85, T_LINES = 8'h88, T_DSTAT = 8'h89,
+                     T_TRACE = 8'h8C;
+    localparam [7:0] TRACE_VERSION = 8'h01;
     localparam [7:0] ERR_CARD_ON = 8'h01, ERR_PROTOCOL = 8'h02, ERR_CARD_OFF = 8'h03;
     localparam [7:0] LINES_VERSION = 8'h01;
 
@@ -375,6 +487,8 @@ module console_ctrl #(
     reg        req_dstat;
     reg        req_frame;
     reg        auto;
+    reg        req_trace;
+    reg [2:0]  tr_page;       // which 32 entries TRACE is to carry
 
     // ---------------- buttons ----------------
     reg [1:0]  hold;          // bit 0 LEFT, bit 1 RIGHT
@@ -411,6 +525,28 @@ module console_ctrl #(
         .rd_clk(clk), .rd_en(1'b1), .rd_addr(sn_rd_addr), .rd_data(sn_rd_data)
     );
 
+    // ---------------- the edge trace ----------------
+    // Armed by VCC rising, so it holds the activation in progress or the last
+    // one, and is read through the same address the frame copy is. Bit 0 I/O
+    // as the pad reads, 1 the UART pulling I/O low, 2 CS, 3 RST, 4 VCC,
+    // 5 RIGHT, 6 LEFT, 7 the card clock running. The four that are pads come
+    // through `line_watch`'s two flip-flops and so read two clocks later than
+    // the four that are this design's own registers.
+    reg        vcc_q;
+    wire [8:0] tr_count;
+    wire [7:0] tr_rd_data;
+    wire [7:0] tr_line = {seq_state[1], line_level[5], line_level[6], seq_state[0],
+                          seq_state[2], line_level[4], io_drive, line_level[0]};
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) vcc_q <= 1'b0;
+        else        vcc_q <= seq_state[0];
+    end
+    edge_trace trace (
+        .clk(clk), .rst_n(rst_n), .arm(seq_state[0] & ~vcc_q), .line(tr_line),
+        .count(tr_count), .rd_addr(sn_rd_addr), .rd_data(tr_rd_data)
+    );
+    reg        oram_trace;    // O_RAM is reading the trace, not the frame copy
+
     // ---------------- the record sender ----------------
     localparam [1:0] O_IDLE = 2'd0, O_HEAD = 2'd1, O_REG = 2'd2, O_RAM = 2'd3;
     reg [1:0]  ostate;
@@ -443,7 +579,7 @@ module console_ctrl #(
         line_edges[63:56],  line_edges[71:64], line_edges[79:72],
         line_edges[87:80],  line_edges[95:88], line_edges[103:96],
         rx_chars, tx_chars, parity_errors, rx_lost, etu_div, activations,
-        {2'b00, vcc_gang}
+        {1'b0, off_hold, vcc_gang}
     };
     wire [7:0] dstat_flags = {display_on, inverse, all_on, charge_pump,
                               seg_remap, com_reverse, auto, (fstate != F_IDLE)};
@@ -458,9 +594,10 @@ module console_ctrl #(
             pstate <= P_TYPE; rtype <= 8'd0; rlenh <= 8'd0; rlen <= 16'd0;
             rleft <= 16'd0; pidx <= 2'd0; p0 <= 8'd0; p1 <= 8'd0;
             c_stb <= 1'b0; c_type <= 8'd0; c_len <= 16'd0; c_last <= 8'd0;
-            vcc_gang <= 6'd0; gang_drop <= 1'b0;
+            vcc_gang <= 6'd0; gang_drop <= 1'b0; off_hold <= 1'b0;
             req_err <= 1'b0; err_code <= 8'd0; req_lines <= 1'b0;
             req_dstat <= 1'b0; req_frame <= 1'b0; auto <= 1'b0;
+            req_trace <= 1'b0; tr_page <= 3'd0; oram_trace <= 1'b0;
             hold <= 2'b00; timed <= 1'b0; ms_left <= 16'd0; presc <= {PRESC_W{1'b0}};
             fstate <= F_IDLE; cp_cnt <= 11'd0; cp_vld <= 1'b0; cp_wa <= 10'd0;
             fr_seq <= 8'd0; fr_flags <= 8'd0; fr_torn <= 1'b0; fr_frames <= 16'd0;
@@ -470,9 +607,11 @@ module console_ctrl #(
             opay <= {PAY_BITS{1'b0}}; oreg_left <= 6'd0; oram_left <= 8'd0;
             oprep <= 1'b0;
             in_data <= 8'd0; in_valid <= 1'b0; in_commit <= 1'b0;
-            disp_clear <= 1'b0;
+            disp_clear <= 1'b0; core_reset <= 1'b0; full_reset <= 1'b0;
         end else begin
             disp_clear  <= 1'b0;
+            core_reset  <= 1'b0;
+            full_reset  <= 1'b0;
 
             // ---------------- a timed press runs out ----------------
             if (timed && hold != 2'b00) begin
@@ -547,6 +686,24 @@ module console_ctrl #(
                 end else if (c_type == R_DRESET && c_len == 16'd0) begin
                     disp_clear <= 1'b1;
                     dropped    <= 16'd0;
+                end else if ((c_type == R_CRESET || c_type == R_FRESET) && c_len == 16'd0) begin
+                    if (seq_state[0]) begin
+                        req_err  <= 1'b1;
+                        err_code <= ERR_CARD_ON;
+                    end else begin
+                        core_reset <= (c_type == R_CRESET);
+                        full_reset <= (c_type == R_FRESET);
+                    end
+                end else if (c_type == R_TRACE && c_len == 16'd1 && c_last[7:3] == 5'd0) begin
+                    req_trace <= 1'b1;
+                    tr_page   <= c_last[2:0];
+                end else if (c_type == R_HOLD && c_len == 16'd1 && c_last[7:1] == 7'd0) begin
+                    if (seq_state[0]) begin
+                        req_err  <= 1'b1;
+                        err_code <= ERR_CARD_ON;
+                    end else begin
+                        off_hold <= c_last[0];
+                    end
                 end else if (c_type == R_GANG && c_len == 16'd1 && c_last[7:6] == 2'b00) begin
                     if (seq_state[0]) begin
                         req_err  <= 1'b1;
@@ -620,7 +777,17 @@ module console_ctrl #(
                         opay      <= {dstat_pay, {(PAY_BITS-168){1'b0}}};
                         oreg_left <= 6'd21; oram_left <= 8'd0;
                         ostate    <= O_HEAD;
+                    end else if (req_trace) begin
+                        req_trace  <= 1'b0;
+                        otype      <= T_TRACE; olen <= 16'd132;
+                        opay       <= {TRACE_VERSION, {5'd0, tr_page}, {7'd0, tr_count},
+                                       {(PAY_BITS-32){1'b0}}};
+                        oreg_left  <= 6'd4; oram_left <= 8'd128;
+                        sn_rd_addr <= {tr_page, 7'd0};
+                        oram_trace <= 1'b1;
+                        ostate     <= O_HEAD;
                     end else if (fstate == F_SEND && !fr_page[3]) begin
+                        oram_trace <= 1'b0;
                         otype      <= T_PAGE; olen <= 16'd133;
                         opay       <= {fr_seq, {4'd0, fr_page},
                                        {fr_flags[7:2], fr_torn, fr_flags[0]}, fr_frames,
@@ -666,7 +833,7 @@ module console_ctrl #(
                     if (oprep) begin
                         oprep <= 1'b0;
                     end else if (!in_valid) begin
-                        in_data   <= sn_rd_data;
+                        in_data   <= oram_trace ? tr_rd_data : sn_rd_data;
                         in_valid  <= 1'b1;
                         in_commit <= ram_last;
                     end else if (in_ready) begin
@@ -699,6 +866,7 @@ module console_ctrl #(
                 req_lines <= 1'b0;
                 req_dstat <= 1'b0;
                 req_frame <= 1'b0;
+                req_trace <= 1'b0;
                 fstate    <= F_IDLE;
                 ostate    <= O_IDLE;
                 in_valid  <= 1'b0;

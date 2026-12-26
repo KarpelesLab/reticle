@@ -43,7 +43,8 @@ set_io -io_standard LVCMOS33 card_clk C12
 # wants an external one to the card's VCC, not to the header's 3.3 V.
 set_io -io_standard LVCMOS33 -pullup yes card_io D11
 
-# ---- the display bus, all inputs: this end is the panel ----
+# ---- the display bus: this end is the panel and only listens ----
+# (and holds the four low while the card has no supply, if OFF_HOLD asks)
 set_io -io_standard LVCMOS33 spi_sclk C9
 set_io -io_standard LVCMOS33 spi_cs_n B9
 set_io -io_standard LVCMOS33 spi_dc   B4

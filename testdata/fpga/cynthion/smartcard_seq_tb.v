@@ -9,6 +9,7 @@
 `timescale 1ns / 1ps
 module smartcard_seq_tb;
     localparam integer CARD_DIV = 8, VCC_SETTLE = 50, RST_HOLD = 10, DEACT_STEP = 20;
+    localparam integer OFF_MIN = 150;
 
     reg clk = 1'b0;
     always #8 clk = ~clk;
@@ -18,11 +19,24 @@ module smartcard_seq_tb;
     wire [15:0] etu_div;
 
     smartcard_seq #(
-        .CARD_DIV(CARD_DIV), .VCC_SETTLE(VCC_SETTLE), .RST_HOLD(RST_HOLD), .DEACT_STEP(DEACT_STEP)
+        .CARD_DIV(CARD_DIV), .VCC_SETTLE(VCC_SETTLE), .RST_HOLD(RST_HOLD), .DEACT_STEP(DEACT_STEP),
+        .OFF_MIN(OFF_MIN)
     ) dut (
         .clk(clk), .rst_n(rst_n), .dtr(dtr), .configured(configured), .baud(baud),
         .card_vcc(card_vcc), .card_rst(card_rst), .card_clk(card_clk),
         .io_on(io_on), .running(running), .etu_div(etu_div)
+    );
+
+    // The same sequencer dividing by an odd number: 60 MHz / 5 is 12 MHz. Only
+    // its clock is looked at. The half-period counter the clock used to be made
+    // with rounded 5 down to 4 and made 15 MHz, which this catches.
+    wire odd_clk;
+    smartcard_seq #(
+        .CARD_DIV(5), .VCC_SETTLE(VCC_SETTLE), .RST_HOLD(RST_HOLD), .DEACT_STEP(DEACT_STEP)
+    ) odd (
+        .clk(clk), .rst_n(rst_n), .dtr(dtr), .configured(configured), .baud(baud),
+        .card_vcc(), .card_rst(), .card_clk(odd_clk),
+        .io_on(), .running(), .etu_div()
     );
 
     integer errors = 0;
@@ -69,6 +83,15 @@ module smartcard_seq_tb;
     always @(posedge clk) if (counting) begin
         if (card_clk) highs = highs + 1; else lows = lows + 1;
     end
+    integer odd_highs = 0, odd_rises = 0;
+    reg odd_prev = 0;
+    always @(posedge clk) begin
+        if (counting) begin
+            if (odd_clk) odd_highs = odd_highs + 1;
+            if (odd_clk && !odd_prev) odd_rises = odd_rises + 1;
+        end
+        odd_prev <= odd_clk;
+    end
 
     task rate(input [31:0] b, input [15:0] want, input [8*72-1:0] what);
         begin
@@ -94,9 +117,12 @@ module smartcard_seq_tb;
         check(card_vcc, "VCC came up before USB was configured");
 
         // ---- up ----
+        // DTR and the configuration are both there 104 cycles after reset, and
+        // VCC still waits until it has been off OFF_MIN cycles.
         configured = 1'b1;
-        repeat (VCC_SETTLE + RST_HOLD * CARD_DIV + 40) @(posedge clk);
+        repeat (OFF_MIN + VCC_SETTLE + RST_HOLD * CARD_DIV + 40) @(posedge clk);
         check(!card_vcc || !running || !card_rst, "the card is not up");
+        check(t_vcc_up < OFF_MIN, "VCC rose before it had been off OFF_MIN cycles from reset");
         check(t_clk_up - t_vcc_up < VCC_SETTLE, "CLK started before VCC had settled");
         check(t_rst_up - t_clk_up < RST_HOLD * CARD_DIV - CARD_DIV,
               "RST was released before RST_HOLD card clocks");
@@ -106,6 +132,9 @@ module smartcard_seq_tb;
         counting = 0;
         check(highs !== lows, "the card clock's duty is not 50 %");
         check(highs + lows !== CARD_DIV * 20, "the duty count lost cycles");
+        // The same window is 32 periods of five cycles, each 2 high and 3 low.
+        check(odd_rises !== (CARD_DIV * 20) / 5, "60 MHz / 5 is not one card clock per five cycles");
+        check(odd_highs !== 2 * ((CARD_DIV * 20) / 5), "60 MHz / 5 is not two cycles high, three low");
 
         // ---- the rates a host asks for ----
         rate(32'd20161,   16'd2976, "the ATR's rate at 7.5 MHz");
@@ -124,11 +153,14 @@ module smartcard_seq_tb;
         check(!(t_io_dn < t_vcc_dn), "VCC dropped before I/O");
         check(card_clk, "CLK is high with the card off");
 
-        // And up again: a second activation from scratch.
+        // And up again: a second activation from scratch. The port was
+        // closed 100 cycles ago and is opened again at once -- VCC must still
+        // have been off for OFF_MIN cycles when it rises, not for one.
         clk_seen = 0;
         dtr = 1'b1;
-        repeat (VCC_SETTLE + RST_HOLD * CARD_DIV + 40) @(posedge clk);
+        repeat (OFF_MIN + VCC_SETTLE + RST_HOLD * CARD_DIV + 40) @(posedge clk);
         check(!running, "a second activation failed");
+        check(t_vcc_up - t_vcc_dn < OFF_MIN, "a port opened again at once did not leave VCC off for OFF_MIN cycles");
         configured = 1'b0;
         repeat (3 * DEACT_STEP + 40) @(posedge clk);
         check(card_vcc, "losing USB did not power the card down");

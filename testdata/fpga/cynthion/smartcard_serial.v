@@ -176,7 +176,14 @@ module smartcard_seq #(
     parameter integer CARD_DIV   = 8,
     parameter integer VCC_SETTLE = 600_000,
     parameter integer RST_HOLD   = 500,
-    parameter integer DEACT_STEP = 6_000
+    parameter integer DEACT_STEP = 6_000,
+    // The least time VCC stays off before it may be raised again, in sys
+    // cycles, counted from reset and from the end of every deactivation. At 0,
+    // which is what the bridges written before this parameter get, a port
+    // closed and opened again at once takes VCC low for ONE cycle (17 ns): the
+    // pad does not even move, and what the card is given is a warm restart
+    // dressed as a cold one. Less than 2**24.
+    parameter integer OFF_MIN    = 0
 ) (
     input  wire        clk,            // 60 MHz
     input  wire        rst_n,
@@ -236,13 +243,21 @@ module smartcard_seq #(
         else if (div_was && !dividing) etu_div <= (quo[31:16] != 16'd0) ? 16'hFFFF : quo[15:0];
     end
 
-    // ---- card clock: 60 MHz / CARD_DIV, 50 % duty, gated low while stopped ----
+    // ---- card clock: 60 MHz / CARD_DIV, gated low while stopped ----
+    // One counter over the whole period: low first, for the longer half, then
+    // high. An even CARD_DIV is 50 % duty and is edge for edge the clock the
+    // half-period counter this replaces made; an odd one is high for one
+    // 60 MHz cycle less than it is low -- 12 MHz (CARD_DIV 5) is 2 cycles high
+    // and 3 low, 40 %, the bottom of the 40..60 % QUOTED from ISO 7816-3. The
+    // old counter could not do an odd division at all: CARD_DIV/2 - 1 rounded
+    // 5 down to the same thing as 4, and it made 15 MHz.
+    localparam integer CLK_LOW = CARD_DIV - CARD_DIV / 2;
     reg [$clog2(CARD_DIV)-1:0] cdiv = 0;
     reg clk_run = 1'b0, card_clk_r = 1'b0;
+    wire [$clog2(CARD_DIV)-1:0] cdiv_next = (cdiv == CARD_DIV - 1) ? 0 : cdiv + 1'b1;
     always @(posedge clk) begin
         if (!rst_n || !clk_run) begin cdiv <= 0; card_clk_r <= 1'b0; end
-        else if (cdiv == (CARD_DIV/2 - 1)) begin cdiv <= 0; card_clk_r <= ~card_clk_r; end
-        else cdiv <= cdiv + 1'b1;
+        else begin cdiv <= cdiv_next; card_clk_r <= (cdiv_next >= CLK_LOW); end
     end
     assign card_clk = card_clk_r;
 
@@ -252,16 +267,22 @@ module smartcard_seq #(
     reg [2:0]  state = S_OFF;
     reg [23:0] wait_cnt = 24'd0;
     reg        vcc_r = 1'b0, rst_r = 1'b0;
+    reg        off_done = 1'b0;     // VCC has been off for OFF_MIN cycles
     always @(posedge clk) begin
         if (!rst_n) begin
             state <= S_OFF; vcc_r <= 1'b0; rst_r <= 1'b0; clk_run <= 1'b0;
-            io_on <= 1'b0; running <= 1'b0; wait_cnt <= 24'd0;
+            io_on <= 1'b0; running <= 1'b0; wait_cnt <= 24'd0; off_done <= 1'b0;
         end else begin
             wait_cnt <= wait_cnt + 24'd1;
             case (state)
-                S_OFF: if (dtr && configured) begin
-                    vcc_r <= 1'b1; io_on <= 1'b1;   // VCC up, I/O released to its pull-up
-                    wait_cnt <= 24'd0; state <= S_VCC;
+                S_OFF: begin
+                    // `wait_cnt` wraps here, which is why reaching OFF_MIN is
+                    // remembered and not compared against again.
+                    if (wait_cnt == OFF_MIN) off_done <= 1'b1;
+                    if (dtr && configured && (off_done || OFF_MIN == 0)) begin
+                        vcc_r <= 1'b1; io_on <= 1'b1;   // VCC up, I/O released to its pull-up
+                        wait_cnt <= 24'd0; off_done <= 1'b0; state <= S_VCC;
+                    end
                 end
                 S_VCC: if (!dtr) state <= S_D_RST;
                     else if (wait_cnt == VCC_SETTLE) begin
@@ -281,7 +302,7 @@ module smartcard_seq #(
                 S_D_IO: begin
                     io_on <= 1'b0;   // I/O driven low from here
                     if (wait_cnt == DEACT_STEP) begin
-                        vcc_r <= 1'b0; state <= S_OFF;
+                        vcc_r <= 1'b0; wait_cnt <= 24'd0; off_done <= 1'b0; state <= S_OFF;
                     end
                 end
                 default: state <= S_OFF;
