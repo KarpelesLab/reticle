@@ -552,7 +552,10 @@ class FFh, so nothing was blocked), from a defect where the string selection
 was read combinationally off the SETUP during the data stage, when endpoint 0
 no longer holds it — fixed by latching which string at the SETUP offer
 (`usb_cdc_vendor_answers_the_interface_string` in `tests/ip_library.rs` pins
-it). Its hardware read-back is for the next reprogram window.
+it). Its hardware read-back is for the next reprogram window. **Read back, 26
+December 2026**, from the console bridge below, which instantiates the same
+`usb_cdc_vendor_ulpi`: the kernel shows interface 2's string as
+`smartcard-ctl`.
 
 **One shared-IP change.** `ip/usb/usb_device_fs`'s `usb_ctrl_ep` gained a
 `DESC_MAX` parameter (default 64) so the composite's 81-byte descriptor set
@@ -562,3 +565,313 @@ design synthesises byte for byte as it did (the `ip_library` footprint and
 "smartcard-ctl" string descriptor is answered on `usb_ctrl_ep`'s class hook,
 which is offered every GET_DESCRIPTOR it does not handle itself, so strings
 needed no core change.
+
+## The Cynthion console bridge (`smartcard_console.v`)
+
+The MCU-flash bridge above, for a device that also drives a display and reads
+two buttons — the same kind of device as on the Basys 3 bench at the top of
+this file, on the Cynthion's two PMOD headers. `testdata/fpga/cynthion/
+smartcard_console.v` is the bridge; `smartcard_console_ctrl.v` holds its
+records, and its header is their definition.
+
+**What is the same.** Everything a host of `smartcard_serial_mcu.v` uses: the
+serial port (`1209:0001`, DTR raises and drops the card, the baud rate is the
+bit time), the "smartcard-ctl" vendor interface and records `01..04` and
+`81..84`. `mcu_ctrl`, `mcu_flash_resp` and `smartcard_seq` are instantiated
+**unmodified**, because they are CHECKED on a part and a copy would not be. A
+new block, `vendor_split`, stands in front of `mcu_ctrl` on the vendor pipe and
+gives it its four record types; nothing new is sent unless a host asks.
+
+**What is new.** The device's four-wire display bus is received
+(`ip/bus/spi_display_rx`) into a display memory (`ip/video/ssd1306_slave`,
+128 x 64) that the host reads as eight page records; the two button lines are
+pressed by a record, for a time or until released; every header pad is watched,
+level and edge count; and a spare pad can be made a second VCC pad.
+
+### The wiring
+
+**`smartcard_console.rcf` is the wiring, and the only place it is written.**
+The Verilog names its ports by function and no ball. Moving a wire is one line
+of that file and a rebuild.
+
+| header | ball | signal | this end |
+|---|---|---|---|
+| A1 | `C9` | display SCLK | input |
+| A2 | `B9` | display CS | input |
+| A3 | `D11` | card I/O (the device's UART line) | open drain, the ball's pull-up |
+| A4 | `C12` | card clock, 7.5 MHz | **output** |
+| A10 | `C10` | card VCC | **output, and the card's whole supply** |
+| B1 | `B4` | display D/C | input |
+| B2 | `B5` | RIGHT button: idles high, a press drives it low | released, driven only during a press |
+| B3 | `B6` | LEFT button: idles low, a press drives it high | released, driven only during a press |
+| B4 | `B7` | card reset, high to run | output |
+| B7 | `C5` | display MOSI | input |
+| A7 A8 A9 | `C8 D8 D9` | `spare0..2` | released; see "VCC from a pad" |
+| B8 B9 B10 | `A5 A6 A7` | `spare3..5` | released |
+
+- **QUOTED, not checked:** which ball is which header pin, from Great Scott
+  Gadgets' `cynthion_r1_4.py` (`Connector("pmod", 0, "C9 B9 D11 C12 - - C8 D8
+  D9 C10 - -")`, `Connector("pmod", 1, "B4 B5 B6 B7 - - C5 A5 A6 A7 - -")`).
+  A1 to A4 carried a card on the earlier rig, so those four are known.
+  **A10 and B4 are CHECKED too**: an ATR needs the supply, the reset, the clock
+  and the I/O line all to be where the table says, and one came. B2 followed
+  the card's supply up and down and A2 moved at power-up and then idled high,
+  which is what RIGHT and a chip select do. A1, B1, B3 and B7 have carried
+  nothing yet; "CHECKED on the part" below has all of it.
+- **A reading of the request, not a measurement:** that "UART" is the card's
+  single half-duplex I/O contact and "UART_CLK" the clock **this end drives
+  into the device**, as on every other rig in this file. If that line is one
+  the device drives, `card_clk` must not be on it: two outputs would fight.
+- The two press levels are the Basys 3 bench's, where they are CHECKED on that
+  device. They are parameters: `--param RIGHT_PRESS_LEVEL=1`.
+
+**The old bridge must not be activated on this wiring.**
+`smartcard_serial_mcu.bit` puts VCC on A1, reset on A2 and the clock on A3,
+which here are the display's clock and select — outputs of the device — and
+its I/O line. Both bridges are `1209:0001` and look the same to `lsusb`. A host
+for this wiring should send `LINES_REQ` (`08 00 00`) **before raising DTR** and
+go on only if the answer is an `88`: the old bridge answers `84 02`.
+
+### Building it
+
+```sh
+reticle fpga \
+    testdata/fpga/cynthion/smartcard_console.v \
+    testdata/fpga/cynthion/smartcard_console_ctrl.v \
+    testdata/fpga/cynthion/smartcard_serial.v \
+    testdata/fpga/cynthion/smartcard_mcu_resp.v \
+    testdata/fpga/cynthion/smartcard_mcu_ctrl.v \
+    testdata/fpga/cynthion/usb_cdc_vendor.v \
+    ip/usb/usb_cdc_acm/rtl/usb_cdc_req.v \
+    ip/usb/usb_cdc_acm/rtl/usb_cdc_acm.v \
+    ip/usb/usb_cdc_acm/rtl/usb_cdc_acm_ulpi.v \
+    ip/usb/usb_device_ulpi/rtl/usb_ulpi_link.v \
+    ip/usb/usb_device_fs/rtl/usb_ctrl_ep.v \
+    ip/bus/iso7816_uart/rtl/iso7816_uart.v \
+    ip/memory/fifo_sync/rtl/fifo_sync.v \
+    ip/memory/ram_wrapper/rtl/ram_sdp.v \
+    ip/bus/spi_display_rx/rtl/spi_display_rx.v \
+    ip/video/ssd1306_slave/rtl/ssd1306_slave.v \
+    ip/util/cdc_sync/rtl/cdc_sync.v \
+    --top smartcard_console --device ecp5-12f-CABGA256 \
+    --constraints testdata/fpga/cynthion/smartcard_console.rcf \
+    --bitstream smartcard_console.bit
+```
+
+**CHECKED, 26 December 2026.** 5895 `LUT4`, 2721 flip-flops, 515 carry cells,
+246 distributed RAMs, 18 of the part's 56 `DP16KD` (16 the image, one the
+display memory, one its copy) and 36 pads. All 282368 set bits decode back
+through the database with 0 unexplained, and the arcs they select are exactly
+the 83194 the router chose. No warning but the pin-list note every Cynthion
+build prints (`F0202`). Built a second time from the same sources, the file is
+byte for byte the same (SHA-256 `2efb9e3d…a6816`), and that is the one that was
+loaded.
+
+**Moving a wire is a seven-minute round trip**: 410 s for that build, on a
+shared machine. `--place-effort 1` took 290 s on a revision a few dozen lookup
+tables smaller — not the tenth its help text suggests, because on this design
+the router is most of the time and the annealer is not. It is still the
+setting for trying a wire; build the one you keep at the default.
+
+### The records
+
+`type(1) | len(2 BE) | payload` on the vendor bulk pair, beside the old ones.
+The byte layouts of `LINES` and `DISPLAY_STATUS` are in
+`smartcard_console_ctrl.v`'s header and are not repeated here.
+
+| type | record | what it does |
+|---|---|---|
+| `05` | `DISPLAY_REQ` | copy the display memory now and send it |
+| `06` | `DISPLAY_AUTO en` | send it after every frame the device completes |
+| `07` | `BUTTONS state ms(2)` | bit 0 LEFT, bit 1 RIGHT; `ms` = 0 holds, otherwise released after `ms` milliseconds. Refused (`84 03`) unless the card is running |
+| `08` | `LINES_REQ` | the monitor: every pad's level and its edges since the last one, the UART's counters, how often VCC has been raised |
+| `09` | `DISPLAY_STATUS_REQ` | the display model's state and its counters, the receiver's errors |
+| `0A` | `DISPLAY_RESET` | zero the receiver, the model and the counters; the memory is kept |
+| `0B` | `VCC_GANG mask` | spare pad *n* becomes a second VCC pad. Refused (`84 01`) while VCC is on |
+| `85` | `FRAME_PAGE` | one of eight: `seq page flags frames(2) data(128)` |
+| `88` `89` | `LINES`, `DISPLAY_STATUS` | 29 and 21 bytes |
+
+A frame is copied to a second memory before it is sent, so a page is not
+half one frame and half the next; flag bit 1 says when the device wrote during
+the 17 us the copy takes. Eight records and not one, so one of `mcu_ctrl`'s
+notices waits behind a page and not behind a frame. No record's length on the
+wire is a multiple of the endpoint's 64 bytes, so each ends in a short packet.
+
+**Opening it.** `DISPLAY_AUTO` survives a host that exits without a bus reset.
+A host that expects answers in order sends `06 00 01 00` first and reads until
+the pipe is quiet.
+
+**Opening the serial port powers the card**, because the kernel raises DTR on
+open, so anything that opens a new `ttyACM` by itself would power it at every
+enumeration. On the bench machine nothing does: ModemManager 1.24 runs there
+with its strict filter, which probes an ACM port only when the interface
+declares an AT protocol, and this one declares none (`PROTOCOL_NONE` in
+`usb_cdc_vendor.v`). CHECKED the plain way, 26 December 2026: `activations`
+read 0 after enumeration with ModemManager running. That descriptor byte is
+doing a job; leave it at zero.
+
+### VCC from a pad
+
+The card's supply is ball `C10`: one `LVCMOS33` output. **It is enough for
+the device to answer its reset with a clean ATR and to sit powered for three
+seconds** — CHECKED once, 26 December 2026, below. Whether it is enough when
+the device is working — a display being drawn, flash reads being answered — is
+not known, and the design is built so that the answer can be read rather than
+guessed.
+
+**What the bitstream asks of the pad (a reading of the database, not a
+measurement).** The pad is written as `OUTPUT_LVCMOS33` and nothing else. In
+Project Trellis' `PIOT0` those bits are `F15 F16 F17` among others, which is
+exactly the pattern its `PIO*.DRIVE` field lists for **8**; `16` is the same
+pattern with `F18` added. `set_io -drive` is parsed and writes nothing on this
+family (`docs/fpga-trellis.md`, "What remains"), so 8 is what a pad gets
+whatever the constraints say. What that is in ohms, and what this device
+draws, are numbers this repository does not have.
+
+**What to watch, all of it in `LINES`:**
+
+- **`RIGHT`'s level and edge count.** If the device pulls that line up to its
+  own supply, as its idling high suggests, it is a logic-level view of the
+  card's VCC from the far side of the pad: high while the card is on, and an
+  edge nobody pressed is the supply crossing a logic threshold. That the
+  pull-up is to the card's own rail was an assumption; it is now OBSERVED, and
+  confirmed by the person who wired it. The line read low with the card off,
+  rose once when VCC did, stayed high with no further edge for the three
+  seconds the card was on, and fell once with it.
+- **A spare pad wired to the card's VCC** is the same without the assumption.
+- **Parity errors**, which stay at zero on a healthy contact, and whether the
+  ATR arrives at all (`characters received`).
+- **Activations**, against how many times DTR was raised.
+
+A logic input is a poor voltmeter: it says the rail is above a threshold
+somewhere between LVCMOS33's 0.8 V and 2.0 V, not that it is above what the
+device needs. A droop that stays above that is invisible here and wants a
+meter or a probe on the card's VCC pin.
+
+**If one pad is not enough**, in order of effort:
+
+1. **Gang more pads** (`0B VCC_GANG`). Wire spare pads to the card's VCC beside
+   A10 and name them in the mask: each is then driven with the sequencer's own
+   VCC, level for level, so *n* pads source *n* times what one does and still
+   pull the rail low when the card is off. Taken only while VCC is off; kept
+   across DTR cycles; withdrawn by a bus reset once VCC is off. A pad named by
+   mistake is pulled low, and driven high only when the card is next powered.
+   CHECKED in simulation and in the mapped netlist, and on a part as far as a
+   pad with no wire going low and coming back; never with VCC up.
+2. **Capacitance at the card**, if the trouble is a dip under a burst and not
+   the average. The cost is the rise: the sequencer waits 10 ms (`VCC_SETTLE`)
+   between VCC and the clock, which a large capacitor behind a pad's resistance
+   can outlast.
+3. **`DRIVE=16`**, one more bit per pad. This backend does not write it today.
+4. **A switch.** The pad drives a load switch from the header's 3.3 V and
+   carries no current itself, which is what the Basys 3 bench's relay is.
+
+**What not to do:** feed the card from the header's 3.3 V pin directly, or
+pull a card line up to it. Every line to the card is held low while its supply
+is off, VCC included, because a line that is high into an unpowered device
+feeds it through that pin's protection diode. A pull-up belongs on the card's
+own VCC.
+
+### What is CHECKED
+
+**In simulation**, by `tests/fpga_console.rs`, which runs:
+
+- `smartcard_console_ctrl_tb.v` — the vendor pipe as the top level wires it.
+  The old records answer behind `vendor_split` as they do without it (the CRC
+  is the value Python's `zlib.crc32` gives); every field of `LINES` and
+  `DISPLAY_STATUS` is where the header says; frames are sent from the copy
+  while the memory is rewritten, with a notice let out between two pages; a
+  press lasts exactly its milliseconds and does not outlive the card or a bus
+  reset; the gang is not taken or withdrawn while VCC is on; a bus reset in
+  the middle of a frame leaves nothing to come out afterwards.
+- `smartcard_console_tb.v` — the whole core, with a model card and a model
+  display master. A flash read on the contact is answered from the image the
+  host loaded; a frame drawn over SPI comes back byte for byte; a byte clocked
+  in before the card runs is not counted. **Every clock** it checks that while
+  VCC is low the clock and the reset are low and the contact is pulled low,
+  that no button line is driven unless the card is running, and that the gang
+  does not change while VCC is up.
+- the constraints against the design: every pad placed once, no ball twice,
+  the one pull-up on the card's I/O.
+- the mapped netlist: the supply, reset and clock are outputs, the display
+  bus is four inputs, and the contact, the buttons and the spare pads are
+  buffers with a tri-state net of their own. What each drives when it drives
+  is read off the same netlist: the contact a constant zero, a spare pad the
+  net the VCC pad itself is driven from, LEFT a one and RIGHT a zero.
+
+Eleven deliberate faults were put into the design and each was caught by the
+test whose header says it would be. Eight in the logic: a press not fenced by
+the card running, the gang taken with VCC on, the gang dropped under a live
+supply, the display not held in reset, the copy never written, the
+written-during-copy flag never set, a timed press a millisecond short, `LINES`
+not zeroing its counts. Three in the top level's pads: a ganged pad driving a
+constant one, a spare pad never released, the contact driven high instead of
+released.
+
+**CHECKED on the part, 26 December 2026** (Cynthion r1.4 with the wiring above
+attached). First **with the card unpowered** — DTR not raised, `activations`
+reading 0 throughout — everything in this list:
+
+- The bitstream loaded into SRAM through Apollo, `DONE` high, and the board
+  enumerated as `1209:0001` on its AUX port: `cdc_acm` on interfaces 0 and 1,
+  interface 2 class FFh with its string read back as `smartcard-ctl`.
+- **The records, over the real endpoint.** `STATUS` and `CRC_REQ` through
+  `vendor_split` (the CRC of the never-loaded image is `011ffca6`, which is
+  `zlib.crc32` of 32768 zero bytes: the block RAM starts empty); an unknown
+  type answered `84 02` and nothing else; `LINES` came as 29 bytes and its
+  second read showed the counts zeroed; `DISPLAY_STATUS` showed the model's
+  power-on state (off, contrast 127, page addressing); `DISPLAY_REQ` returned
+  eight pages of one copy, 136 bytes each across three packets. The
+  testbenches drive bytes and not packets, so this is the first time a record
+  longer than a packet went through `usb_bulk_ep`.
+- **The pads, with the card off.** SCLK, MOSI, D/C, CS, LEFT and RIGHT all
+  read low with no edges, and the six spare pads all read high: a pad with a
+  wire to the unpowered device is held down and a pad with nothing on it
+  floats up. That is the split the table predicts, six and six, and so the
+  first evidence for the rows quoted from the platform file — that those six
+  balls are the six wired pins, not which signal is on which. RIGHT reading
+  low also fits its pull-up being to the card's own rail: from the header's
+  3.3 V it would read high.
+- **A spare pad's enable has the right sense.** `VCC_GANG` on `spare0`, which
+  has no wire, took it from floating high to driven low — VCC's level while
+  the card is off — with one edge counted and its neighbour untouched; `gang
+  off` let it float back. What a ganged pad does while VCC is *high* has not
+  been seen.
+
+**One activation, the same day** — the first time this device was powered
+from a pad. DTR was raised once, the card left on for three seconds and DTR
+dropped; `activations` went from 0 to 1.
+
+- **The ATR came, whole and clean**: `3B 1B 87 05 32 2E 30 2E 32 04 33 00 00
+  04`, fourteen characters, **no parity error**. The host read the first
+  11.5 ms after DTR and the last at 21.9 ms, times that include USB's 1 ms
+  frames; the sequencer's own wait before the clock is 10 ms of that.
+  `T0 = 1B` promises `TA1` and eleven historical bytes and eleven arrived, so
+  nothing is missing; five of them are the text `2.0.2`. Read at 20161 baud,
+  set 0.1 ms after the port was opened.
+- **While it was on**, `LINES` showed VCC, clock, reset and the I/O released;
+  RIGHT high after one edge and no more; CS high after three edges in the first
+  0.4 s and still; LEFT low; SCLK, MOSI and D/C low with no edge at all. The
+  six spare pads did not move.
+- **No display traffic in those three seconds**: no command and no data byte,
+  and one SPI bit error, most likely CS's three edges as the supply came up
+  (an inference; nothing recorded which edge it was). **That silence is the
+  device's normal behaviour**, on the word of the person who built the rig:
+  nothing further happens until the ATR is answered and a session starts, and
+  nothing was sent to the card here. So this says the bus was quiet when it
+  should be, not that it works.
+- **After DTR dropped**: everything off, I/O, CS and RIGHT each one edge down.
+
+So a single pad carries this device through reset and an idle three seconds.
+That is all it shows. No byte has been sent *to* the card on this rig, no
+frame has been received, no flash read answered and no button pressed.
+
+**Not checked by anything:** the display's three other wires and LEFT, which
+have carried nothing; whether one pad feeds the device when it is busy and not
+idling; the display bus's rate against this clock (the receiver samples at
+60 MHz and wants `sclk` at 15 MHz or less, `ip/bus/spi_display_rx/README.md`);
+the two press levels on this device; and timing in nanoseconds, which this
+flow cannot give for an ECP5. What can be said of the last is a count: by LUT
+levels on the mapped netlist, carries not counted, the new blocks are at most
+7 deep, against 10 in `mcu_ctrl` and 8 in `mcu_flash_resp`, which run on a
+part at this clock.

@@ -1,0 +1,94 @@
+# Cynthion r1.4 pin map for smartcard_console.v (the console bridge).
+#
+# THIS FILE IS THE WIRING. The design names its ports by what they do and
+# this is the only place that says which ball each is on, so moving a wire is
+# one line here and a rebuild, which is minutes (docs/card-bench.md). Nothing
+# in the Verilog knows a ball.
+#
+# The two PMOD headers, pin by pin, from Great Scott Gadgets' platform file
+# (`cynthion_r1_4.py`: `Connector("pmod", 0, "C9 B9 D11 C12 - - C8 D8 D9 C10
+# - -")` and `Connector("pmod", 1, "B4 B5 B6 B7 - - C5 A5 A6 A7 - -")`).
+# Pins 5 and 11 are ground and 6 and 12 are 3.3 V on both headers.
+#
+#   pin    ball   wired to             pin    ball   wired to
+#   A1     C9     display SCLK         B1     B4     display D/C
+#   A2     B9     display CS           B2     B5     RIGHT button
+#   A3     D11    card I/O             B3     B6     LEFT button
+#   A4     C12    card CLK             B4     B7     card RST
+#   A7     C8     spare0               B7     C5     display MOSI
+#   A8     D8     spare1               B8     A5     spare3
+#   A9     D9     spare2               B9     A6     spare4
+#   A10    C10    card VCC             B10    A7     spare5
+#
+# CHECKED and QUOTED. A1 to A4 carried a card on an earlier rig, so those four
+# balls are known to be those four header pins, and A10 and B4 are known now
+# too: an ATR came through this file (docs/card-bench.md), which needs the
+# supply, the reset, the clock and the I/O all where the table says. B2
+# followed the card's supply and A2 idled high, as RIGHT and a chip select
+# do. A1, B1, B3 and B7 have carried nothing and are the platform file's
+# word. If a line is dead, LINES (record 08) shows every one of these pads'
+# level and whether it has moved, the quick way to find a row that is wrong.
+
+set_io -io_standard LVCMOS33 clk A8
+
+# ---- the card contact ----
+# VCC is a plain push-pull output and is the card's whole supply: one pad at
+# this standard's default drive. Whether that is enough is the open question
+# of this rig; docs/card-bench.md says what to watch and what to do if not.
+set_io -io_standard LVCMOS33 card_vcc C10
+set_io -io_standard LVCMOS33 card_rst B7
+set_io -io_standard LVCMOS33 card_clk C12
+# I/O is open drain with the ball's internal pull-up, the only pull-up this
+# end puts on the line. It is weak; a card whose I/O has no pull-up of its own
+# wants an external one to the card's VCC, not to the header's 3.3 V.
+set_io -io_standard LVCMOS33 -pullup yes card_io D11
+
+# ---- the display bus, all inputs: this end is the panel ----
+set_io -io_standard LVCMOS33 spi_sclk C9
+set_io -io_standard LVCMOS33 spi_cs_n B9
+set_io -io_standard LVCMOS33 spi_dc   B4
+set_io -io_standard LVCMOS33 spi_mosi C5
+
+# ---- the buttons ----
+# Released to high impedance except during a press, and no pull at this end:
+# the far side idles LEFT low and RIGHT high by its own resistors. Which level
+# a press drives is the design's LEFT_PRESS_LEVEL and RIGHT_PRESS_LEVEL
+# (`--param RIGHT_PRESS_LEVEL=1`), not anything here.
+set_io -io_standard LVCMOS33 btn_left  B6
+set_io -io_standard LVCMOS33 btn_right B5
+
+# ---- the header pins nothing is wired to ----
+# No pull, watched by LINES, and inputs until the host says otherwise. Wire
+# one to the card's VCC and its level and edge count say whether the supply
+# stays above a logic one; name it in a VCC_GANG record and it becomes a
+# second VCC pad beside C10, for a card one pad cannot feed.
+set_io -io_standard LVCMOS33 spare0 C8
+set_io -io_standard LVCMOS33 spare1 D8
+set_io -io_standard LVCMOS33 spare2 D9
+set_io -io_standard LVCMOS33 spare3 A5
+set_io -io_standard LVCMOS33 spare4 A6
+set_io -io_standard LVCMOS33 spare5 A7
+
+# AUX ULPI transceiver (no internal pull: the far end is the PHY)
+set_io -io_standard LVCMOS33 -slew fast ulpi_data[0] F16
+set_io -io_standard LVCMOS33 -slew fast ulpi_data[1] G15
+set_io -io_standard LVCMOS33 -slew fast ulpi_data[2] G16
+set_io -io_standard LVCMOS33 -slew fast ulpi_data[3] H15
+set_io -io_standard LVCMOS33 -slew fast ulpi_data[4] J15
+set_io -io_standard LVCMOS33 -slew fast ulpi_data[5] J16
+set_io -io_standard LVCMOS33 -slew fast ulpi_data[6] K15
+set_io -io_standard LVCMOS33 -slew fast ulpi_data[7] K16
+set_io -io_standard LVCMOS33 -slew fast ulpi_dir   E16
+set_io -io_standard LVCMOS33 -slew fast ulpi_nxt   F15
+set_io -io_standard LVCMOS33 -slew fast ulpi_stp   E15
+set_io -io_standard LVCMOS33 -slew fast ulpi_rst_n J13
+set_io -io_standard LVCMOS33 -slew fast ulpi_clk   D16
+
+# led0 VCC on, led1 a byte from the card, led2 configured, led3 answered a
+# flash read, led4 loaded and enabled, led5 the card is running.
+set_io -io_standard LVCMOS33 led0_n E13
+set_io -io_standard LVCMOS33 led1_n C13
+set_io -io_standard LVCMOS33 led2_n B14
+set_io -io_standard LVCMOS33 led3_n A15
+set_io -io_standard LVCMOS33 led4_n D12
+set_io -io_standard LVCMOS33 led5_n C11
