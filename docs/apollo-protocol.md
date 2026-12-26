@@ -1089,3 +1089,24 @@ board unreachable. The retry **bookkeeping** is unit-tested
 (`program::tests::reconnect_is_bounded_and_only_for_a_disconnect`: restart only
 on a disconnect, never on success or another error, and at most the bound); the
 re-enumeration itself is not.
+
+### 2026-12-26: a freshly booted board loaded, and Apollo did not re-enumerate
+
+The case above came up by itself and did not behave as reasoned. The board had
+been power cycled and was running its flash analyzer (`1d50:615b`, "USB
+Analyzer", and the analyzer's own test device on the AUX port); nothing had
+been loaded since. `reticle program` asked the gateware for the port (§2),
+Apollo enumerated, and the load ran straight through — `status before`
+`0x00200100` (DONE), ISC_ENABLE, ISC_ERASE, 268425 bytes in 1.2 s, DONE high —
+with **no disconnect and the reconnect path never entered**.
+
+So "that first ISC_ENABLE would re-enumerate Apollo mid-load" is **wrong for a
+board that has been through the §2 handover first**, which is every load this
+tool makes from gateware mode. The reading that fits both this and the
+`LSC_REFRESH` observation: what re-enumerates Apollo is the analyzer *taking
+the control port back*, not the analyzer going offline. After the handover it
+no longer holds the port, so taking it offline disturbs nothing; `LSC_REFRESH`
+reloaded an analyzer that had not been told to stop advertising, and that one
+took the port. This is one observation and an explanation that fits it, not a
+measurement of the mechanism. The reconnect path stays: it costs nothing when
+it is not entered, and it is still unmeasured.
